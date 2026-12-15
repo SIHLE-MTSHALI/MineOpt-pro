@@ -8,7 +8,9 @@ Provides endpoints for:
 - Plant processing simulation
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+import csv
+import io
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain.models_wash_table import WashTable, WashTableRow, WashPlantOperatingPoint
@@ -222,6 +224,111 @@ def replace_table_rows(table_id: str, payload: WashTableRowsUpdate, db: Session 
 
     db.commit()
     return {"message": "Rows replaced", "row_count": len(created_rows)}
+
+
+@router.post("/tables/{table_id}/import-csv")
+async def import_wash_table_csv(
+    table_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """Import float-sink washability rows from a CSV file, replacing existing rows."""
+    table = (
+        db.query(WashTable)
+        .filter(WashTable.wash_table_id == table_id)
+        .first()
+    )
+    if not table:
+        raise HTTPException(status_code=404, detail="Wash table not found")
+
+    raw_bytes = await file.read()
+    text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Uploaded CSV file is empty")
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=400, detail="CSV missing header row")
+
+    parsed_rows = []
+    for idx, raw_row in enumerate(reader):
+        norm = {str(k or "").strip().lower(): (v or "").strip() for k, v in raw_row.items()}
+
+        def _pick(*keys, default=None):
+            for k in keys:
+                val = norm.get(k)
+                if val is not None and val != "":
+                    return float(val)
+            return default
+
+        rd = _pick("rd_cutpoint", "rd", "sg", "density", "float_rd")
+        yld = _pick("cumulative_yield", "cumulative_yield_fraction", "yield", "yield_pct", "product_yield")
+        if rd is None or yld is None:
+            continue
+        if yld > 1.0:
+            yld = yld / 100.0
+        yld = max(0.0, min(1.0, yld))
+
+        ash = _pick("product_ash", "ash", "ash_pct", default=12.0)
+        cv = _pick("product_cv", "cv", "cv_mj_kg", "calorific_value", default=25.0)
+        rej_ash = _pick("reject_ash", "sink_ash", default=65.0)
+        moist = _pick("moisture", "moisture_pct")
+        sulphur = _pick("sulphur", "sulfur", "s_pct")
+
+        prod_q = {"Ash": round(ash, 3), "CV": round(cv, 3)}
+        if moist is not None:
+            prod_q["Moisture"] = round(moist, 3)
+        if sulphur is not None:
+            prod_q["Sulphur"] = round(sulphur, 3)
+
+        parsed_rows.append(
+            {
+                "rd": float(rd),
+                "yield": float(yld),
+                "prod_q": prod_q,
+                "rej_q": {"Ash": round(rej_ash, 3)},
+                "seq": idx,
+            }
+        )
+
+    if not parsed_rows:
+        raise HTTPException(
+            status_code=400,
+            detail="No valid float-sink rows found. Expected columns like rd_cutpoint, cumulative_yield, product_ash, product_cv.",
+        )
+
+    parsed_rows.sort(key=lambda r: r["rd"])
+    db.query(WashTableRow).filter(WashTableRow.wash_table_id == table_id).delete()
+
+    created = []
+    for seq_idx, pr in enumerate(parsed_rows):
+        db_row = WashTableRow(
+            row_id=str(uuid.uuid4()),
+            wash_table_id=table_id,
+            rd_cutpoint=pr["rd"],
+            cumulative_yield_fraction=pr["yield"],
+            product_quality_vector=pr["prod_q"],
+            reject_quality_vector=pr["rej_q"],
+            sequence=seq_idx,
+        )
+        db.add(db_row)
+        created.append(
+            {
+                "row_id": db_row.row_id,
+                "rd_cutpoint": db_row.rd_cutpoint,
+                "cumulative_yield": db_row.cumulative_yield_fraction,
+                "product_quality": db_row.product_quality_vector,
+                "reject_quality": db_row.reject_quality_vector,
+            }
+        )
+
+    db.commit()
+    return {
+        "table_id": table_id,
+        "table_name": table.name,
+        "rows_imported": len(created),
+        "rows": created,
+    }
 
 
 @router.delete("/tables/{table_id}")

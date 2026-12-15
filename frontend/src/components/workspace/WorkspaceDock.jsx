@@ -10,6 +10,7 @@ import ShiftRosterPanel from './panels/ShiftRosterPanel';
 import DiagnosticsPanel from './panels/DiagnosticsPanel';
 import GeologyToolsPanel from './panels/GeologyToolsPanel';
 import SectionViewerPanel from './panels/SectionViewerPanel';
+import HaulagePanel from './panels/HaulagePanel';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 
 const PANEL_COMPONENTS = {
@@ -58,11 +59,17 @@ const PANEL_COMPONENTS = {
       <SectionViewerPanel />
     </ErrorBoundary>
   ),
+  haulage: () => (
+    <ErrorBoundary fallbackTitle="3D Haulage & Fleet Error">
+      <HaulagePanel />
+    </ErrorBoundary>
+  ),
 };
 
 const MODE_TO_PANEL = {
   geology: 'panel-geology',
   schedule: 'panel-gantt',
+  haulage: 'panel-haulage',
   flow: 'panel-flow',
   shifts: 'panel-roster',
 };
@@ -70,6 +77,7 @@ const MODE_TO_PANEL = {
 const PANEL_TO_MODE = {
   'panel-geology': 'geology',
   'panel-gantt': 'schedule',
+  'panel-haulage': 'haulage',
   'panel-flow': 'flow',
   'panel-roster': 'shifts',
   'panel-diagnostics': 'diagnostics',
@@ -145,6 +153,13 @@ function buildDefaultLayout(api) {
     id: 'panel-section',
     component: 'sectionViewer',
     title: '2D Cross-Section',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-haulage',
+    component: 'haulage',
+    title: '3D Haulage & Fleet',
     position: { referencePanel: gantt, direction: 'within' },
   });
 

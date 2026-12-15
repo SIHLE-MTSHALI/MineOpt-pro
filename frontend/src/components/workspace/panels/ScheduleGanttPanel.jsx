@@ -1,17 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BarChart2,
   CalendarClock,
   CheckCircle2,
   GitBranch,
   Lock,
+  Pin,
   Play,
   Plus,
   ShieldAlert,
+  Sparkles,
+  X,
 } from 'lucide-react';
 import {
   calendarAPI,
   configAPI,
   optimizationAPI,
+  precedenceAPI,
   resourcesAPI,
   scheduleAPI,
 } from '../../../services/api';
@@ -47,6 +52,10 @@ export default function ScheduleGanttPanel() {
   const [solverMode, setSolverMode] = useState('fast');
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
+  const [activeJob, setActiveJob] = useState(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareData, setCompareData] = useState(null);
+  const [comparing, setComparing] = useState(false);
 
   const loadSiteContext = useCallback(
     async (siteId) => {
@@ -184,12 +193,6 @@ export default function ScheduleGanttPanel() {
     return map;
   }, [areas]);
 
-  const resourceById = useMemo(() => {
-    const map = {};
-    for (const r of resources) map[r.resource_id] = r;
-    return map;
-  }, [resources]);
-
   const ganttColumns = useMemo(() => {
     if (periods.length > 0) return periods.slice(0, 14);
     const uniquePids = [];
@@ -322,6 +325,108 @@ export default function ScheduleGanttPanel() {
     }
   };
 
+  const handleAutoPrecedence = async () => {
+    if (!currentSiteId || !precedenceAPI?.autoGenerate) return;
+    try {
+      const res = await precedenceAPI.autoGenerate({
+        site_id: currentSiteId,
+        advance_azimuth_deg: 90.0,
+      });
+      showToast(
+        `Auto-Precedence: created ${res.rules_created || 0} rules (${res.vertical_rules || 0} bench, ${res.strip_rules || 0} strip)`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Auto-precedence generation failed', 'error');
+    }
+  };
+
+  const handleAsyncSolve = async () => {
+    if (!currentSiteId || !effectiveVersionId || isPublished || !optimizationAPI?.submitJob) {
+      return;
+    }
+    setRunning(true);
+    try {
+      const job = await optimizationAPI.submitJob({
+        site_id: currentSiteId,
+        schedule_version_id: effectiveVersionId,
+        mode: solverMode,
+      });
+      setActiveJob(job);
+      const poll = async () => {
+        const cur = await optimizationAPI.getJob(job.job_id);
+        setActiveJob(cur);
+        if (cur.status === 'queued' || cur.status === 'running') {
+          setTimeout(() => {
+            poll().catch(() => setRunning(false));
+          }, 500);
+          return;
+        }
+        setRunning(false);
+        await loadVersionDetails(effectiveVersionId);
+        await loadSiteContext(currentSiteId);
+        bumpSceneRevision();
+        showToast(
+          cur.message || `Async solve ${cur.status}`,
+          cur.status === 'completed' ? 'success' : 'warning'
+        );
+      };
+      setTimeout(() => {
+        poll().catch(() => setRunning(false));
+      }, 350);
+    } catch (err) {
+      setRunning(false);
+      showToast(err?.response?.data?.detail || 'Async job submission failed', 'error');
+    }
+  };
+
+  const handleCancelJob = async () => {
+    if (!activeJob?.job_id || !optimizationAPI?.cancelJob) return;
+    try {
+      const res = await optimizationAPI.cancelJob(activeJob.job_id);
+      setActiveJob(res);
+      setRunning(false);
+      showToast('Optimization job cancelled', 'warning');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to cancel job', 'error');
+    }
+  };
+
+  const handleUpdateTask = async (taskId, patch) => {
+    if (!scheduleAPI?.updateTask || isPublished) return;
+    try {
+      const updated = await scheduleAPI.updateTask(taskId, patch);
+      setTasks((prev) =>
+        prev.map((item) => (item.task_id === taskId ? { ...item, ...updated } : item))
+      );
+      if (patch.status) {
+        showToast(
+          patch.status === 'Pinned'
+            ? 'Task pinned (preserved during re-solve)'
+            : 'Task unpinned',
+          'success'
+        );
+      }
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Task update failed', 'error');
+    }
+  };
+
+  const handleCompareScenarios = async () => {
+    if (visibleVersions.length < 1 || !scheduleAPI?.compareVersions) return;
+    setCompareOpen(true);
+    setComparing(true);
+    try {
+      const ids = visibleVersions.slice(0, 4).map((v) => v.version_id);
+      const data = await scheduleAPI.compareVersions(ids);
+      setCompareData(data);
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Scenario comparison failed', 'error');
+    } finally {
+      setComparing(false);
+    }
+  };
+
   const explanations = diagnostics?.decisions || [];
   const bindingConstraints = diagnostics?.bindingConstraints || [];
 
@@ -388,6 +493,25 @@ export default function ScheduleGanttPanel() {
             <CheckCircle2 className="h-3 w-3" /> Publish
           </button>
 
+          <button
+            type="button"
+            onClick={handleAutoPrecedence}
+            disabled={!currentSiteId}
+            title="Auto-generate bench & strip precedence rules from ActivityAreas"
+            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)] disabled:opacity-40"
+          >
+            <Sparkles className="h-3 w-3 text-amber-400" /> Auto-Precedence
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCompareScenarios}
+            disabled={visibleVersions.length < 1}
+            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)] disabled:opacity-40"
+          >
+            <BarChart2 className="h-3 w-3 text-sky-400" /> Compare
+          </button>
+
           <div className="ml-1 flex items-center gap-0.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-0)] p-0.5">
             {SUB_TABS.map((t) => (
               <button
@@ -427,8 +551,37 @@ export default function ScheduleGanttPanel() {
             <Play className="h-3 w-3" />
             <span>{running ? 'Solving…' : 'Optimize Schedule'}</span>
           </button>
+
+          <button
+            type="button"
+            onClick={handleAsyncSolve}
+            disabled={!effectiveVersionId || isPublished || running}
+            title="Run non-blocking background OR-Tools job with live progress"
+            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)] disabled:opacity-40"
+          >
+            <span>Async Job</span>
+          </button>
         </div>
       </div>
+
+      {activeJob && (activeJob.status === 'queued' || activeJob.status === 'running') && (
+        <div className="flex items-center gap-3 border-b border-[var(--border-hairline)] bg-[var(--accent-primary)]/10 px-3 py-1 text-[11px]">
+          <span className="font-medium text-[var(--accent-primary)]">{activeJob.message}</span>
+          <div className="flex-1 h-1.5 rounded-full bg-black/20 overflow-hidden max-w-xs">
+            <div
+              style={{ width: `${Math.max(10, activeJob.progress_pct || 15)}%` }}
+              className="h-full bg-[var(--accent-primary)] transition-all"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={handleCancelJob}
+            className="rounded border border-rose-500/40 px-2 py-0.5 text-[10px] text-rose-400 hover:bg-rose-500/10"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
 
       {/* KPI Summary Strip */}
       <div className="flex items-center gap-4 border-b border-[var(--border-hairline)] bg-[var(--surface-0)]/50 px-3 py-1 text-[11px] tabular-nums">
@@ -524,6 +677,7 @@ export default function ScheduleGanttPanel() {
                                     t.activity_area_id?.slice(0, 8) ||
                                     'Task';
                                   const isCoal = Boolean(t.kpi_tags?.is_coal);
+                                  const isPinned = (t.status || '').toLowerCase() === 'pinned';
                                   const isSel =
                                     selectedEntity?.id === (t.activity_area_id || t.task_id);
                                   return (
@@ -545,10 +699,13 @@ export default function ScheduleGanttPanel() {
                                         isCoal
                                           ? 'bg-emerald-500/15 text-[var(--status-ok-text)] border border-emerald-500/40'
                                           : 'bg-[var(--surface-2)] text-[var(--text-primary)] border border-[var(--border-strong)]'
-                                      } ${isSel ? 'ring-1 ring-[var(--accent-primary)]' : ''}`}
+                                      } ${isPinned ? 'ring-1 ring-amber-400' : ''} ${isSel ? 'ring-2 ring-[var(--accent-primary)]' : ''}`}
                                     >
                                       <div className="flex items-center justify-between gap-1">
-                                        <span className="truncate">{areaName}</span>
+                                        <span className="truncate flex items-center gap-1">
+                                          {isPinned && <Pin className="h-2.5 w-2.5 shrink-0 text-amber-400" />}
+                                          {areaName}
+                                        </span>
                                         <span className="shrink-0 opacity-80">
                                           {Math.round(t.planned_quantity || 0).toLocaleString()}t
                                         </span>
@@ -585,22 +742,22 @@ export default function ScheduleGanttPanel() {
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
                   <th className="py-1 px-2 font-medium">Area / Bench</th>
+                  <th className="py-1 px-2 font-medium">Period</th>
                   <th className="py-1 px-2 font-medium">Resource</th>
                   <th className="py-1 px-2 font-medium">Slice</th>
                   <th className="py-1 px-2 font-medium text-right">Planned (t)</th>
-                  <th className="py-1 px-2 font-medium">Status</th>
+                  <th className="py-1 px-2 font-medium">Status / Lock</th>
                 </tr>
               </thead>
               <tbody>
                 {visibleTasks.map((t) => {
                   const isSel = selectedEntity?.id === (t.activity_area_id || t.task_id);
+                  const isPinned = (t.status || '').toLowerCase() === 'pinned';
                   const areaLabel =
                     t.kpi_tags?.area_name ||
                     areaById[t.activity_area_id]?.name ||
                     t.activity_area_id?.slice(0, 8) ||
                     '—';
-                  const resLabel =
-                    resourceById[t.resource_id]?.name || t.resource_id?.slice(0, 8) || '—';
                   return (
                     <tr
                       key={t.task_id}
@@ -617,14 +774,65 @@ export default function ScheduleGanttPanel() {
                       }`}
                     >
                       <td className="py-1.5 px-2 font-medium">{areaLabel}</td>
-                      <td className="py-1.5 px-2 text-[var(--text-secondary)]">{resLabel}</td>
+                      <td className="py-1 px-2" onClick={(e) => e.stopPropagation()}>
+                        <select
+                          aria-label={`Period for ${areaLabel}`}
+                          disabled={isPublished}
+                          value={t.period_id || ''}
+                          onChange={(e) =>
+                            handleUpdateTask(t.task_id, { period_id: e.target.value })
+                          }
+                          className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 text-[11px]"
+                        >
+                          {ganttColumns.map((p) => (
+                            <option key={p.period_id} value={p.period_id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="py-1 px-2" onClick={(e) => e.stopPropagation()}>
+                        <select
+                          aria-label={`Resource for ${areaLabel}`}
+                          disabled={isPublished}
+                          value={t.resource_id || ''}
+                          onChange={(e) =>
+                            handleUpdateTask(t.task_id, { resource_id: e.target.value })
+                          }
+                          className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 text-[11px]"
+                        >
+                          {ganttRows.map((r) => (
+                            <option key={r.resource_id} value={r.resource_id}>
+                              {r.name}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
                       <td className="py-1.5 px-2 text-[var(--text-secondary)]">
                         {t.kpi_tags?.slice_index ?? '—'}
                       </td>
                       <td className="py-1.5 px-2 text-right font-medium">
                         {Number(t.planned_quantity || 0).toLocaleString()}
                       </td>
-                      <td className="py-1.5 px-2">{t.status}</td>
+                      <td className="py-1 px-2" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          disabled={isPublished}
+                          onClick={() =>
+                            handleUpdateTask(t.task_id, {
+                              status: isPinned ? 'Scheduled' : 'Pinned',
+                            })
+                          }
+                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium border ${
+                            isPinned
+                              ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                              : 'border-[var(--border-hairline)] bg-[var(--surface-2)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          <Pin className="h-2.5 w-2.5" />
+                          {isPinned ? 'Pinned' : 'Pin'}
+                        </button>
+                      </td>
                     </tr>
                   );
                 })}
@@ -687,6 +895,66 @@ export default function ScheduleGanttPanel() {
           </div>
         )}
       </div>
+
+      {compareOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-3xl rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)] p-4 shadow-xl text-xs">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-2 mb-3">
+              <div className="flex items-center gap-2 font-semibold text-sm">
+                <BarChart2 className="h-4 w-4 text-[var(--accent-primary)]" />
+                <span>Schedule Scenario Comparison</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Close comparison"
+                onClick={() => setCompareOpen(false)}
+                className="rounded p-1 hover:bg-[var(--surface-2)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            {comparing ? (
+              <div className="py-8 text-center text-[var(--text-muted)]">Comparing scenarios…</div>
+            ) : !compareData?.versions?.length ? (
+              <div className="py-8 text-center text-[var(--text-muted)]">No version comparison data available.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-[11px] tabular-nums">
+                  <thead>
+                    <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                      <th className="py-1.5 px-2">Version</th>
+                      <th className="py-1.5 px-2">Status</th>
+                      <th className="py-1.5 px-2 text-right">Total (t)</th>
+                      <th className="py-1.5 px-2 text-right">Coal (t)</th>
+                      <th className="py-1.5 px-2 text-right">Waste (t)</th>
+                      <th className="py-1.5 px-2 text-right">SR</th>
+                      <th className="py-1.5 px-2 text-right">Pinned</th>
+                      <th className="py-1.5 px-2 text-right">Δ vs Base</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {compareData.versions.map((v) => (
+                      <tr key={v.version_id} className="border-b border-[var(--border-hairline)]">
+                        <td className="py-1.5 px-2 font-semibold">{v.name}</td>
+                        <td className="py-1.5 px-2">{v.status}</td>
+                        <td className="py-1.5 px-2 text-right">{v.total_tonnes.toLocaleString()}</td>
+                        <td className="py-1.5 px-2 text-right text-emerald-400">{v.coal_tonnes.toLocaleString()}</td>
+                        <td className="py-1.5 px-2 text-right">{v.waste_tonnes.toLocaleString()}</td>
+                        <td className="py-1.5 px-2 text-right">{v.stripping_ratio ?? '—'}</td>
+                        <td className="py-1.5 px-2 text-right">{v.pinned_count}</td>
+                        <td className="py-1.5 px-2 text-right text-[var(--text-secondary)]">
+                          {v.delta_vs_baseline?.total_tonnes >= 0 ? '+' : ''}
+                          {(v.delta_vs_baseline?.total_tonnes ?? 0).toLocaleString()} t
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

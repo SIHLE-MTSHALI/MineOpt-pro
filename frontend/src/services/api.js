@@ -497,13 +497,30 @@ export const scheduleAPI = {
   updateTask: async (taskId, payload) =>
     (await api.put(`/schedule/tasks/${taskId}`, payload)).data,
   deleteTask: async (taskId) => (await api.delete(`/schedule/tasks/${taskId}`)).data,
+  compareVersions: async (versionIds) =>
+    (
+      await api.get('/schedule/versions/compare', {
+        params: {
+          version_ids: Array.isArray(versionIds) ? versionIds.join(',') : versionIds,
+        },
+      })
+    ).data,
   getDiagnostics: async (versionId) =>
     (await api.get(`/schedule/versions/${versionId}/diagnostics`)).data,
+};
+
+export const haulageAPI = {
+  listTrucks: async () => (await api.get('/haulage/trucks')).data,
+  evaluateRoute: async (payload) => (await api.post('/haulage/evaluate-route', payload)).data,
+  fleetSizing: async (payload) => (await api.post('/haulage/fleet-sizing', payload)).data,
 };
 
 export const optimizationAPI = {
   runFast: async (payload) => (await api.post('/optimization/run-fast', payload)).data,
   runFull: async (payload) => (await api.post('/optimization/run-full', payload)).data,
+  submitJob: async (payload) => (await api.post('/optimization/jobs', payload)).data,
+  getJob: async (jobId) => (await api.get(`/optimization/jobs/${jobId}`)).data,
+  cancelJob: async (jobId) => (await api.post(`/optimization/jobs/${jobId}/cancel`)).data,
   getStatus: async (requestId) =>
     (await api.get(`/optimization/status/${requestId}`)).data,
   getExplanations: async (versionId) =>
@@ -523,6 +540,7 @@ export const planningHorizonAPI = {
 export const precedenceAPI = {
   listBySite: async (siteId) => (await api.get(`/precedence/site/${siteId}`)).data,
   create: async (payload) => (await api.post('/precedence/rules', payload)).data,
+  autoGenerate: async (payload) => (await api.post('/precedence/auto-generate', payload)).data,
   validate: async (siteId) => (await api.get(`/precedence/validate/${siteId}`)).data,
 };
 
@@ -544,6 +562,22 @@ export const flowAPI = {
     (await api.post(`/flow/networks/${networkId}/nodes`, payload)).data,
   addArc: async (networkId, payload) =>
     (await api.post(`/flow/networks/${networkId}/arcs`, payload)).data,
+  createArc: async (networkId, payload) =>
+    (await api.post(`/flow/networks/${networkId}/arcs`, payload)).data,
+  updateArc: async (arcId, payload) => (await api.put(`/flow/arcs/${arcId}`, payload)).data,
+  deleteArc: async (arcId) => (await api.delete(`/flow/arcs/${arcId}`)).data,
+  getArcObjectives: async (arcId) => (await api.get(`/flow/arcs/${arcId}/objectives`)).data,
+  addArcObjective: async (arcId, payload) =>
+    (await api.post(`/flow/arcs/${arcId}/objectives`, payload)).data,
+  deleteObjective: async (objectiveId) =>
+    (await api.delete(`/flow/objectives/${objectiveId}`)).data,
+  simulateCircuit: async (payload, nodeId = null) =>
+    (
+      await api.post(
+        nodeId ? `/flow/wash-plants/${nodeId}/simulate-circuit` : '/flow/wash-plants/simulate-circuit',
+        payload
+      )
+    ).data,
   saveLayout: async (networkId, layout) =>
     (await api.put(`/flow/networks/${networkId}/layout`, layout)).data,
   optimizeFlow: async (payload) => (await api.post('/flow/optimize', payload)).data,
@@ -579,7 +613,15 @@ export const qualityAPI = {
 };
 
 export const washTableAPI = {
-  listBySite: async (siteId) => (await api.get(`/wash-plants/site/${siteId}`)).data,
+  listBySite: async (siteId) => (await api.get(`/wash-plants/tables/site/${siteId}`)).data,
+  getTable: async (tableId) => (await api.get(`/wash-plants/tables/${tableId}`)).data,
+  createTable: async (payload) => (await api.post('/wash-plants/tables', payload)).data,
+  importCsv: async (tableId, formData) =>
+    (
+      await api.post(`/wash-plants/tables/${tableId}/import-csv`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      })
+    ).data,
   getWashTables: async (siteId) =>
     (await api.get(`/wash-tables/site/${siteId}`)).data,
 };

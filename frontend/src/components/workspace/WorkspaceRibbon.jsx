@@ -17,6 +17,7 @@ import {
   Scissors,
   SlidersHorizontal,
   Sun,
+  Truck,
   Upload,
   Users,
 } from 'lucide-react';
@@ -29,6 +30,7 @@ import ImportExportModal from './modals/ImportExportModal';
 const PILLAR_MODES = [
   { id: 'geology', label: 'Geology & CAD', icon: Compass },
   { id: 'schedule', label: 'Production Schedule', icon: CalendarClock },
+  { id: 'haulage', label: 'Haulage & Fleet', icon: Truck },
   { id: 'flow', label: 'Flow & Wash Plant', icon: GitBranch },
   { id: 'shifts', label: 'Shift Roster', icon: Users },
 ];
