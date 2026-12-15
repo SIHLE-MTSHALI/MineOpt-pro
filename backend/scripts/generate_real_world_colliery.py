@@ -657,6 +657,8 @@ def populate_real_world_colliery(
         "Nomsa Khumalo", "Kagiso Molefe", "Bongani Zulu", "Willem Botha",
         "Zanele Mahlangu", "Jaco Pretorius", "Mpho Ndlovu", "Siyabonga Cele",
         "Naledi Mbeki", "Hendrik Coetzee", "Lerato Sithole", "Francois Joubert",
+        "Tshepo Modise", "Annelize Venter", "Sello Mofokeng", "Mandla Buthelezi",
+        "Dineo Mashaba", "Ruan du Plessis", "Karabo Sebeko", "Gerrit Nel",
     ]
     now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
     for idx_op, full_name in enumerate(names):
@@ -664,25 +666,39 @@ def populate_real_world_colliery(
         db.add(op)
         db.flush()
         exp = now_dt + timedelta(days=12 if idx_op in (2, 7) else 240)
-        db.add(PersonnelQualification(personnel_id=op.personnel_id, qualification_id=q_shv.qualification_id if idx_op % 2 == 0 else q_trk.qualification_id, issued_date=now_dt - timedelta(days=180), expiry_date=exp, is_active=True))
+        slot_in_crew = idx_op // 4
+        qual_id = q_shv.qualification_id if slot_in_crew < 4 else q_trk.qualification_id
+        db.add(PersonnelQualification(personnel_id=op.personnel_id, qualification_id=qual_id, issued_date=now_dt - timedelta(days=180), expiry_date=exp, is_active=True))
 
+    eq_coal = EquipmentUnit(site_id=site_id, resource_id=res_coal1.resource_id, unit_code="6040-02", name="CAT 6040 Coal Shovel", required_qualification_id=q_shv.qualification_id)
     db.add_all([
         EquipmentUnit(site_id=site_id, resource_id=res_ob1.resource_id, unit_code="R9400-01", name="Liebherr R9400 Face Shovel", required_qualification_id=q_shv.qualification_id),
         EquipmentUnit(site_id=site_id, resource_id=res_dl.resource_id, unit_code="M8200-01", name="Marion 8200 Dragline", required_qualification_id=q_shv.qualification_id),
-        EquipmentUnit(site_id=site_id, resource_id=res_coal1.resource_id, unit_code="6040-02", name="CAT 6040 Coal Shovel", required_qualification_id=q_shv.qualification_id),
+        eq_coal,
         EquipmentUnit(site_id=site_id, resource_id=res_ob1.resource_id, unit_code="785D-11", name="CAT 785D Haul Truck 11", required_qualification_id=q_trk.qualification_id),
     ])
-    db.add(LeaveAndMaintenanceWindow(site_id=site_id, target_type="equipment", target_id=res_coal1.resource_id, start_datetime=periods[4].start_datetime, end_datetime=periods[4].end_datetime, reason="Planned 2,000hr PM"))
+    db.flush()
+    db.add(LeaveAndMaintenanceWindow(site_id=site_id, target_type="equipment", target_id=eq_coal.unit_id, start_datetime=periods[4].start_datetime, end_datetime=periods[4].end_datetime, reason="Planned 2,000hr PM"))
     db.commit()
 
     roster_res = shift_scheduling_service.solve_roster(db=db, site_id=site_id, calendar_id=cal.calendar_id, fatigue_rule_set_id=fat.rule_set_id, persist=True, roll_up_capacity=True)
-    assert roster_res["manned_unit_shifts"] > 0, f"Roster solver manned 0 shifts: {roster_res}"
+    assert roster_res["manned_unit_shifts"] >= 100, f"Roster solver manned too few shifts: {roster_res}"
 
-    # 11. Two Production Schedule Versions (Base Published + Operational Draft with Pinned Tasks)
+    # 11. Two Production Schedule Versions (24-shift Base Published + 28-shift Operational Draft with Pinned Tasks)
     sv_base = ScheduleVersion(site_id=site_id, name="2026 Q1 Base Horizon Plan", schedule_type="Authoritative", status="Draft")
     db.add(sv_base)
     db.flush()
-    res_b = production_optimizer.optimize(db, ProductionScheduleConfig(site_id=site_id, schedule_version_id=sv_base.version_id, mode="fast", time_limit_seconds=12.0))
+    res_b = production_optimizer.optimize(
+        db,
+        ProductionScheduleConfig(
+            site_id=site_id,
+            schedule_version_id=sv_base.version_id,
+            horizon_start_period_id=periods[0].period_id,
+            horizon_end_period_id=periods[23].period_id,
+            mode="fast",
+            time_limit_seconds=12.0,
+        ),
+    )
     assert res_b.success and res_b.total_tonnes > 0, f"Base schedule produced 0t: {res_b}"
     sv_base.status = "Published"
     sv_base.published_at = datetime.now(timezone.utc)
@@ -690,8 +706,19 @@ def populate_real_world_colliery(
     sv_draft = ScheduleVersion(site_id=site_id, name="2026 Q1 Operational Draft", schedule_type="Operational", status="Draft")
     db.add(sv_draft)
     db.flush()
-    res_d = production_optimizer.optimize(db, ProductionScheduleConfig(site_id=site_id, schedule_version_id=sv_draft.version_id, mode="fast", time_limit_seconds=12.0))
-    assert res_d.success and res_d.total_tonnes > 0, f"Draft schedule produced 0t: {res_d}"
+    res_d = production_optimizer.optimize(
+        db,
+        ProductionScheduleConfig(
+            site_id=site_id,
+            schedule_version_id=sv_draft.version_id,
+            horizon_start_period_id=periods[0].period_id,
+            horizon_end_period_id=periods[27].period_id,
+            mode="fast",
+            time_limit_seconds=12.0,
+        ),
+    )
+    assert res_d.success and res_d.total_tonnes > 1_000_000, f"Draft schedule below 1Mt threshold: {res_d}"
+    assert abs(res_d.total_tonnes - res_b.total_tonnes) > 10_000, f"Draft delta vs Base too small: {res_d.total_tonnes} vs {res_b.total_tonnes}"
     draft_coal_tasks = db.query(Task).filter(Task.schedule_version_id == sv_draft.version_id).limit(2).all()
     for dt in draft_coal_tasks:
         dt.status = "Pinned"
@@ -752,11 +779,54 @@ def populate_real_world_colliery(
 
     # 11b. Seed Flow & CHPP Network + Reconciliation once schedule & roster exist
 
-    # 13. Seed Real Reconciliation (Survey Auto-Depletion + Q1 Actuals + Audited Stockpile Adjust)
+    # 13. Seed Real Reconciliation (Block-Aligned Q1 Actuals + Audited Stockpile Adjust)
+    area_lookup = {a.area_id: a.name for a in areas}
+    area_agg = {}
+    for t_row in db.query(Task).filter(Task.schedule_version_id == sv_draft.version_id).all():
+        if not t_row.activity_area_id or not (t_row.planned_quantity or 0):
+            continue
+        aname = area_lookup.get(t_row.activity_area_id)
+        if not aname:
+            continue
+        qty = float(t_row.planned_quantity)
+        qv = t_row.expected_quality_vector or {}
+        rec = area_agg.setdefault(aname, {"tonnes": 0.0, "ash_num": 0.0, "ash_den": 0.0, "cv_num": 0.0, "cv_den": 0.0})
+        rec["tonnes"] += qty
+        if qv.get("Ash") is not None:
+            rec["ash_num"] += qty * float(qv["Ash"])
+            rec["ash_den"] += qty
+        if qv.get("CV") is not None:
+            rec["cv_num"] += qty * float(qv["CV"])
+            rec["cv_den"] += qty
+
+    rng_act = random.Random(2026)
+    actual_rows = []
+    total_weigh = 0.0
+    for idx_blk, (aname, agg) in enumerate(sorted(area_agg.items())):
+        factor = 0.81 if idx_blk == 0 else rng_act.uniform(0.94, 1.01)
+        w_tonnes = round(agg["tonnes"] * factor, 1)
+        total_weigh += w_tonnes
+        p_ash = (agg["ash_num"] / agg["ash_den"]) if agg["ash_den"] > 0 else 16.0
+        p_cv = (agg["cv_num"] / agg["cv_den"]) if agg["cv_den"] > 0 else 24.5
+        rec_day = f"2026-01-{(idx_blk % 14) + 1:02d}"
+        actual_rows.append((rec_day, "weighbridge", aname, w_tonnes, round(p_ash + 0.3, 2), round(p_cv - 0.15, 2), f"Weighbridge dispatch {aname}"))
+
+    actual_rows.append(("2026-01-14", "plant_feed", "CHPP 1200tph", round(total_weigh * 0.982, 1), 16.2, 24.5, "CV04 weightometer feed into CHPP"))
+    actual_rows.append(("2026-01-14", "lab_assay", "RB1 Export Siding", round(total_weigh * 0.24, 1), 13.6, 26.1, "RB1 export train composite SABS"))
+
+    with open(pack_dir / "operational_actuals_q1.csv", "w", newline="", encoding="utf-8") as f_act:
+        w = csv.writer(f_act)
+        w.writerow(["record_date", "source_type", "area_or_node", "tonnes", "ash", "cv", "notes"])
+        w.writerows(actual_rows)
+
     recon = ReconciliationService(db)
     recon.import_actuals_csv(site_id=site_id, csv_bytes=(pack_dir / "operational_actuals_q1.csv").read_bytes())
     recon.adjust_stockpile(node_id=n_sp_w.node_id, surveyed_tonnes=44150.0, reason="Q1 drone photogrammetry stockpile check", adjusted_by="chief_geo")
-    recon.compute_kpis(site_id=site_id, schedule_version_id=sv_draft.version_id, save_snapshot=True)
+    kpis = recon.compute_kpis(site_id=site_id, schedule_version_id=sv_draft.version_id, save_snapshot=True)
+    assert 0.85 <= (kpis["f1_model_to_mine"] or 0) <= 1.05, f"F1 out of range: {kpis}"
+    assert 0.85 <= (kpis["f2_mine_to_plant"] or 0) <= 1.05, f"F2 out of range: {kpis}"
+    assert 0.85 <= (kpis["f3_model_to_plant"] or 0) <= 1.05, f"F3 out of range: {kpis}"
+    assert (kpis["spatial_compliance_pct"] or 0) >= 80.0, f"Spatial compliance too low: {kpis}"
 
     elapsed = round(time.perf_counter() - t0, 2)
     db.close()

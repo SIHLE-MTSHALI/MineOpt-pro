@@ -338,7 +338,11 @@ class ReconciliationService:
             .order_by(ActualProductionRecord.record_date.desc())
             .all()
         )
-        survey_t = sum(float(r.actual_tonnes or 0.0) for r in records if r.source_type == "survey")
+        survey_t = sum(
+            float(r.actual_tonnes or 0.0)
+            for r in records
+            if r.source_type == "survey" and (r.area_id is not None or r.node_id is None)
+        )
         weigh_t = sum(float(r.actual_tonnes or 0.0) for r in records if r.source_type == "weighbridge")
         plant_t = sum(float(r.actual_tonnes or 0.0) for r in records if r.source_type == "plant_feed")
 
