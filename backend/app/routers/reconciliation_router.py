@@ -1,0 +1,86 @@
+"""
+Operational Reconciliation & Auto-Depletion Router (Phase 7).
+"""
+
+from typing import List, Optional
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from ..database import get_db
+from ..services.reconciliation_service import ReconciliationService
+
+router = APIRouter(prefix="/reconciliation", tags=["Reconciliation"])
+
+
+class SurveyDepleteRequest(BaseModel):
+    site_id: str
+    period_id: Optional[str] = None
+    surface_id: Optional[str] = None
+    survey_points: Optional[List[List[float]]] = None
+    density_t_m3: float = Field(1.45, gt=0.5, le=6.0)
+
+
+class StockpileAdjustRequest(BaseModel):
+    node_id: str
+    surveyed_tonnes: float = Field(..., ge=0.0)
+    reason: str = Field(..., min_length=2)
+    adjusted_by: str = "engineer"
+
+
+@router.post("/survey-deplete")
+def survey_deplete(req: SurveyDepleteRequest, db: Session = Depends(get_db)):
+    """Compute surveyed cut volume against mining blocks and auto-deplete slice_states."""
+    try:
+        return ReconciliationService(db).survey_deplete(
+            site_id=req.site_id,
+            period_id=req.period_id,
+            surface_id=req.surface_id,
+            survey_points=req.survey_points,
+            density_t_m3=req.density_t_m3,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/actuals-import")
+async def import_actuals_csv(
+    site_id: str = Query(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """Import operational actuals (weighbridge, plant_feed, lab_assay, survey) from CSV."""
+    raw = await file.read()
+    try:
+        return ReconciliationService(db).import_actuals_csv(site_id=site_id, csv_bytes=raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/site/{site_id}/kpis")
+def get_reconciliation_kpis(
+    site_id: str,
+    schedule_version_id: Optional[str] = Query(default=None),
+    save_snapshot: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
+    """Return F1 (Model-to-Mine), F2 (Mine-to-Plant), F3, spatial compliance & quality variances."""
+    return ReconciliationService(db).compute_kpis(
+        site_id=site_id,
+        schedule_version_id=schedule_version_id,
+        save_snapshot=save_snapshot,
+    )
+
+
+@router.post("/stockpile-adjust")
+def adjust_stockpile_survey(req: StockpileAdjustRequest, db: Session = Depends(get_db)):
+    """Apply an audited survey adjustment to a FlowNode StockpileConfig."""
+    try:
+        return ReconciliationService(db).adjust_stockpile(
+            node_id=req.node_id,
+            surveyed_tonnes=req.surveyed_tonnes,
+            reason=req.reason,
+            adjusted_by=req.adjusted_by,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

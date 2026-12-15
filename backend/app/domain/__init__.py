@@ -64,6 +64,7 @@ from .models_shift_scheduling import (
     RosterTemplate,
     ShiftAssignment,
 )
+from .models_reconciliation import ActualProductionRecord, ReconciliationSnapshot
 
 __all__ = [
     # Core & Security
@@ -148,4 +149,7 @@ __all__ = [
     "EquipmentUnit",
     "LeaveAndMaintenanceWindow",
     "ShiftAssignment",
+    # Reconciliation
+    "ActualProductionRecord",
+    "ReconciliationSnapshot",
 ]

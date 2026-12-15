@@ -8,7 +8,7 @@ Provides endpoints for:
 - Export in JSON, CSV, HTML formats
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse, HTMLResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
@@ -518,4 +518,157 @@ def get_plant_summary(schedule_version_id: str, db: Session = Depends(get_db)):
         'plant_performance', schedule_version_id, None, None
     )
     return report.summary
+
+
+@router.get("/site/{site_id}/executive-pack")
+def get_executive_pack(
+    site_id: str,
+    schedule_version_id: Optional[str] = Query(default=None),
+    format: str = Query("json", pattern="^(json|html|csv)$"),
+    db: Session = Depends(get_db),
+):
+    """Generate a consolidated Executive Mine Plan Pack across geology, scheduling, haulage, CHPP, and reconciliation."""
+    from datetime import datetime, timezone
+    import html as html_lib
+    from ..domain.models_borehole import BoreholeCollar
+    from ..domain.models_core import Site
+    from ..domain.models_surface import Surface
+    from ..domain.models_wash_table import WashPlantOperatingPoint
+    from ..services.haulage_service import HaulageService
+    from ..services.reconciliation_service import ReconciliationService
+
+    site = db.query(Site).filter(Site.site_id == site_id).first()
+    if not site:
+        raise HTTPException(status_code=404, detail="Site not found")
+
+    sv = None
+    if schedule_version_id:
+        sv = (
+            db.query(models_scheduling.ScheduleVersion)
+            .filter(models_scheduling.ScheduleVersion.version_id == schedule_version_id)
+            .first()
+        )
+    if not sv:
+        sv = (
+            db.query(models_scheduling.ScheduleVersion)
+            .filter(models_scheduling.ScheduleVersion.site_id == site_id)
+            .order_by(models_scheduling.ScheduleVersion.created_at.desc())
+            .first()
+        )
+
+    tasks = (
+        db.query(models_scheduling.Task)
+        .filter(models_scheduling.Task.schedule_version_id == sv.version_id)
+        .all()
+        if sv
+        else []
+    )
+    total_t = sum(float(t.planned_quantity or 0.0) for t in tasks)
+    coal_t = sum(float(t.planned_quantity or 0.0) for t in tasks if (t.kpi_tags or {}).get("is_coal"))
+    waste_t = max(0.0, total_t - coal_t)
+    sr = round(waste_t / coal_t, 3) if coal_t > 0 else None
+
+    haul = HaulageService(db).size_site_truck_fleet(
+        site_id=site_id, schedule_version_id=sv.version_id if sv else None
+    )
+    wp_ops = (
+        db.query(WashPlantOperatingPoint)
+        .filter(WashPlantOperatingPoint.schedule_version_id == sv.version_id)
+        .all()
+        if sv
+        else []
+    )
+    recon = ReconciliationService(db).compute_kpis(
+        site_id=site_id, schedule_version_id=sv.version_id if sv else None
+    )
+
+    pack = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "site": {"site_id": site.site_id, "name": site.name, "crs_epsg": site.crs_epsg},
+        "geology_inventory": {
+            "boreholes": db.query(BoreholeCollar).filter(BoreholeCollar.site_id == site_id).count(),
+            "surfaces": db.query(Surface).filter(Surface.site_id == site_id).count(),
+        },
+        "schedule": {
+            "version_id": sv.version_id if sv else None,
+            "version_name": sv.name if sv else None,
+            "status": sv.status if sv else None,
+            "task_count": len(tasks),
+            "total_tonnes": round(total_t, 2),
+            "coal_tonnes": round(coal_t, 2),
+            "waste_tonnes": round(waste_t, 2),
+            "stripping_ratio": sr,
+        },
+        "haulage": {
+            "peak_trucks_required": haul.get("peak_trucks_required", 0),
+            "total_haulage_cost": haul.get("total_haulage_cost", 0.0),
+            "route_name": haul.get("route_name"),
+        },
+        "chpp": {
+            "operating_points": len(wp_ops),
+            "total_product_tonnes": round(sum(float(o.product_tonnes or 0.0) for o in wp_ops), 2),
+            "total_reject_tonnes": round(sum(float(o.reject_tonnes or 0.0) for o in wp_ops), 2),
+        },
+        "reconciliation": {
+            "f1_model_to_mine": recon.get("f1_model_to_mine"),
+            "f2_mine_to_plant": recon.get("f2_mine_to_plant"),
+            "f3_model_to_plant": recon.get("f3_model_to_plant"),
+            "spatial_compliance_pct": recon.get("spatial_compliance_pct"),
+        },
+    }
+
+    if format == "json":
+        return pack
+
+    if format == "csv":
+        lines = [
+            "Section,Metric,Value",
+            f"Site,Name,{pack['site']['name']}",
+            f"Geology,Boreholes,{pack['geology_inventory']['boreholes']}",
+            f"Geology,Surfaces,{pack['geology_inventory']['surfaces']}",
+            f"Schedule,Version,{pack['schedule']['version_name'] or 'None'}",
+            f"Schedule,Total Tonnes,{pack['schedule']['total_tonnes']}",
+            f"Schedule,Coal Tonnes,{pack['schedule']['coal_tonnes']}",
+            f"Schedule,Waste Tonnes,{pack['schedule']['waste_tonnes']}",
+            f"Schedule,Stripping Ratio,{pack['schedule']['stripping_ratio'] or ''}",
+            f"Haulage,Peak Trucks,{pack['haulage']['peak_trucks_required']}",
+            f"Haulage,Total Cost,{pack['haulage']['total_haulage_cost']}",
+            f"CHPP,Product Tonnes,{pack['chpp']['total_product_tonnes']}",
+            f"Reconciliation,F1 Model-to-Mine,{pack['reconciliation']['f1_model_to_mine'] or ''}",
+            f"Reconciliation,F2 Mine-to-Plant,{pack['reconciliation']['f2_mine_to_plant'] or ''}",
+            f"Reconciliation,F3 Model-to-Plant,{pack['reconciliation']['f3_model_to_plant'] or ''}",
+        ]
+        return PlainTextResponse(
+            content="\n".join(lines),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=executive_pack_{site_id[:8]}.csv"},
+        )
+
+    site_name = html_lib.escape(pack["site"]["name"])
+    html_doc = f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>MineOpt Pro Executive Pack — {site_name}</title>
+<style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:24px auto;color:#0f172a;line-height:1.5}}
+h1,h2{{border-bottom:1px solid #cbd5e1;padding-bottom:6px}}table{{width:100%;border-collapse:collapse;margin:12px 0}}
+td,th{{border:1px solid #e2e8f0;padding:8px;text-align:left}}th{{background:#f8fafc}}</style></head>
+<body><h1>Executive Mine Planning Pack — {site_name}</h1>
+<p>Generated: {pack['generated_at']} · Schedule Version: {html_lib.escape(str(pack['schedule']['version_name'] or 'None'))}</p>
+<h2>1. Geology & Spatial Inventory</h2>
+<table><tr><th>Boreholes</th><th>Surfaces</th></tr>
+<tr><td>{pack['geology_inventory']['boreholes']}</td><td>{pack['geology_inventory']['surfaces']}</td></tr></table>
+<h2>2. Production Schedule & Haulage</h2>
+<table><tr><th>Total (t)</th><th>Coal (t)</th><th>Waste (t)</th><th>Stripping Ratio</th><th>Peak Haul Trucks</th></tr>
+<tr><td>{pack['schedule']['total_tonnes']:,.1f}</td><td>{pack['schedule']['coal_tonnes']:,.1f}</td>
+<td>{pack['schedule']['waste_tonnes']:,.1f}</td><td>{pack['schedule']['stripping_ratio'] or '—'}</td>
+<td>{pack['haulage']['peak_trucks_required']}</td></tr></table>
+<h2>3. CHPP & Reconciliation (F1 / F2 / F3)</h2>
+<table><tr><th>CHPP Product (t)</th><th>CHPP Reject (t)</th><th>F1 Model-to-Mine</th><th>F2 Mine-to-Plant</th><th>F3 Overall</th></tr>
+<tr><td>{pack['chpp']['total_product_tonnes']:,.1f}</td><td>{pack['chpp']['total_reject_tonnes']:,.1f}</td>
+<td>{pack['reconciliation']['f1_model_to_mine'] or '—'}</td>
+<td>{pack['reconciliation']['f2_mine_to_plant'] or '—'}</td>
+<td>{pack['reconciliation']['f3_model_to_plant'] or '—'}</td></tr></table>
+</body></html>"""
+    return HTMLResponse(
+        content=html_doc,
+        headers={"Content-Disposition": f"attachment; filename=executive_pack_{site_id[:8]}.html"},
+    )
 

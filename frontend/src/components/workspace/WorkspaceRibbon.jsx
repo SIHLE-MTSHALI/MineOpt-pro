@@ -14,7 +14,9 @@ import {
   Pencil,
   RotateCcw,
   Ruler,
+  Scale,
   Scissors,
+  ShieldCheck,
   SlidersHorizontal,
   Sun,
   Truck,
@@ -33,6 +35,8 @@ const PILLAR_MODES = [
   { id: 'haulage', label: 'Haulage & Fleet', icon: Truck },
   { id: 'flow', label: 'Flow & Wash Plant', icon: GitBranch },
   { id: 'shifts', label: 'Shift Roster', icon: Users },
+  { id: 'reconciliation', label: 'Reconciliation', icon: Scale },
+  { id: 'admin', label: 'Admin & Packs', icon: ShieldCheck },
 ];
 
 const CAD_TOOLS = [

@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .database import Base, engine
 from . import domain  # noqa: F401  # Registers all active RC SQLAlchemy models
 from .routers import (
+    admin_router,
     annotation_router,
     auth_router,
     block_model_router,
@@ -33,6 +34,7 @@ from .routers import (
     precedence_router,
     quality_router,
     raster_router,
+    reconciliation_router,
     reporting_router,
     resources_router,
     schedule_router,
@@ -147,8 +149,10 @@ for _router in (
     quality_router.router,
     wash_table_router.router,
     demand_router.router,
+    reconciliation_router.router,
     reporting_router.router,
     csv_export_router.router,
+    admin_router.router,
 ):
     app.include_router(_router, dependencies=_AUTH_DEPS)
 

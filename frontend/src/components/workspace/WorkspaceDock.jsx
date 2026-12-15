@@ -11,6 +11,8 @@ import DiagnosticsPanel from './panels/DiagnosticsPanel';
 import GeologyToolsPanel from './panels/GeologyToolsPanel';
 import SectionViewerPanel from './panels/SectionViewerPanel';
 import HaulagePanel from './panels/HaulagePanel';
+import ReconciliationPanel from './panels/ReconciliationPanel';
+import AdminPanel from './panels/AdminPanel';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 
 const PANEL_COMPONENTS = {
@@ -64,6 +66,16 @@ const PANEL_COMPONENTS = {
       <HaulagePanel />
     </ErrorBoundary>
   ),
+  reconciliation: () => (
+    <ErrorBoundary fallbackTitle="Reconciliation Error">
+      <ReconciliationPanel />
+    </ErrorBoundary>
+  ),
+  admin: () => (
+    <ErrorBoundary fallbackTitle="Admin & Governance Error">
+      <AdminPanel />
+    </ErrorBoundary>
+  ),
 };
 
 const MODE_TO_PANEL = {
@@ -72,6 +84,8 @@ const MODE_TO_PANEL = {
   haulage: 'panel-haulage',
   flow: 'panel-flow',
   shifts: 'panel-roster',
+  reconciliation: 'panel-reconciliation',
+  admin: 'panel-admin',
 };
 
 const PANEL_TO_MODE = {
@@ -80,6 +94,8 @@ const PANEL_TO_MODE = {
   'panel-haulage': 'haulage',
   'panel-flow': 'flow',
   'panel-roster': 'shifts',
+  'panel-reconciliation': 'reconciliation',
+  'panel-admin': 'admin',
   'panel-diagnostics': 'diagnostics',
 };
 
@@ -160,6 +176,20 @@ function buildDefaultLayout(api) {
     id: 'panel-haulage',
     component: 'haulage',
     title: '3D Haulage & Fleet',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-reconciliation',
+    component: 'reconciliation',
+    title: 'Reconciliation',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-admin',
+    component: 'admin',
+    title: 'Admin & Reports',
     position: { referencePanel: gantt, direction: 'within' },
   });
 

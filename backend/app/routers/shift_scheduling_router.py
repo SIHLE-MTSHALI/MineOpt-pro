@@ -124,6 +124,11 @@ class SolveRosterRequest(BaseModel):
     time_limit_seconds: float = Field(10.0, gt=0.1, le=120.0)
 
 
+class ReassignAssignmentRequest(BaseModel):
+    personnel_id: str
+    reason: Optional[str] = None
+
+
 # =============================================================================
 # CRUD Endpoints
 # =============================================================================
@@ -717,4 +722,80 @@ def get_site_roster_overview(
             for a in assignments
         ],
         "capacity_rollup": capacity_rollup,
+    }
+
+
+@router.put("/assignments/{assignment_id}/reassign")
+def reassign_shift_assignment(
+    assignment_id: str,
+    req: ReassignAssignmentRequest,
+    db: Session = Depends(get_db),
+):
+    """Reassign a manned shift assignment to another operator, checking conflicts & certification."""
+    from datetime import date
+
+    assignment = (
+        db.query(ShiftAssignment)
+        .filter(ShiftAssignment.assignment_id == assignment_id)
+        .first()
+    )
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Shift assignment not found")
+
+    target = (
+        db.query(Personnel)
+        .filter(Personnel.personnel_id == req.personnel_id)
+        .first()
+    )
+    if not target:
+        raise HTTPException(status_code=404, detail="Target personnel not found")
+
+    double_booked = (
+        db.query(ShiftAssignment)
+        .filter(
+            ShiftAssignment.period_id == assignment.period_id,
+            ShiftAssignment.personnel_id == req.personnel_id,
+            ShiftAssignment.assignment_id != assignment_id,
+        )
+        .first()
+    )
+    if double_booked:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{target.full_name} is already assigned to another unit in this shift period.",
+        )
+
+    warnings: List[str] = []
+    unit = (
+        db.query(EquipmentUnit)
+        .filter(EquipmentUnit.unit_id == assignment.equipment_unit_id)
+        .first()
+    )
+    if unit and unit.required_qualification_id:
+        pqs = (
+            db.query(PersonnelQualification)
+            .filter(
+                PersonnelQualification.personnel_id == req.personnel_id,
+                PersonnelQualification.qualification_id == unit.required_qualification_id,
+                PersonnelQualification.is_active.is_(True),
+            )
+            .all()
+        )
+        if not pqs:
+            warnings.append("Operator lacks required equipment certification")
+        else:
+            for pq in pqs:
+                if pq.expiry_date and pq.expiry_date < date.today():
+                    warnings.append("Operator certification has expired")
+
+    assignment.personnel_id = req.personnel_id
+    if warnings:
+        assignment.conflict_flags = list(set((assignment.conflict_flags or []) + warnings))
+    db.commit()
+    db.refresh(assignment)
+    return {
+        "assignment_id": assignment.assignment_id,
+        "personnel_id": assignment.personnel_id,
+        "personnel_name": target.full_name,
+        "warnings": warnings,
     }

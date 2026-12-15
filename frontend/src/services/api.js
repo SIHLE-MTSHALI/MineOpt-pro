@@ -297,6 +297,8 @@ export const shiftSchedulingAPI = {
   createWindow: async (payload) => (await api.post('/shift-scheduling/windows', payload)).data,
   removeWindow: async (windowId) =>
     (await api.delete(`/shift-scheduling/windows/${windowId}`)).data,
+  reassignAssignment: async (assignmentId, payload) =>
+    (await api.put(`/shift-scheduling/assignments/${assignmentId}/reassign`, payload)).data,
 };
 
 // =============================================================================
@@ -647,6 +649,46 @@ export const reportingAPI = {
         responseType: format === 'pdf' ? 'blob' : 'text',
       })
     ).data,
+  getExecutivePack: async (siteId, scheduleVersionId = null, format = 'json') =>
+    (
+      await api.get(`/reporting/site/${siteId}/executive-pack`, {
+        params: {
+          ...(scheduleVersionId ? { schedule_version_id: scheduleVersionId } : {}),
+          format,
+        },
+        responseType: format === 'json' ? 'json' : 'text',
+      })
+    ).data,
+};
+
+export const reconciliationAPI = {
+  surveyDeplete: async (payload) =>
+    (await api.post('/reconciliation/survey-deplete', payload)).data,
+  importActualsCsv: async (siteId, formData) =>
+    (
+      await api.post('/reconciliation/actuals-import', formData, {
+        params: { site_id: siteId },
+        headers: { 'Content-Type': 'multipart/form-data' },
+      })
+    ).data,
+  getKpis: async (siteId, scheduleVersionId = null) =>
+    (
+      await api.get(`/reconciliation/site/${siteId}/kpis`, {
+        params: scheduleVersionId ? { schedule_version_id: scheduleVersionId } : {},
+      })
+    ).data,
+  adjustStockpile: async (payload) =>
+    (await api.post('/reconciliation/stockpile-adjust', payload)).data,
+};
+
+export const adminAPI = {
+  listUsers: async () => (await api.get('/admin/users')).data,
+  createUser: async (payload) => (await api.post('/admin/users', payload)).data,
+  updateUserRole: async (userId, role) =>
+    (await api.put(`/admin/users/${userId}/role`, { role })).data,
+  getAuditLogs: async (limit = 50) =>
+    (await api.get('/admin/audit-logs', { params: { limit } })).data,
+  getSystemHealth: async () => (await api.get('/admin/system-health')).data,
 };
 
 export const csvExportAPI = {

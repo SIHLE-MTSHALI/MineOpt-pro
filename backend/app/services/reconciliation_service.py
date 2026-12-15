@@ -1,0 +1,498 @@
+"""
+Operational Reconciliation & Auto-Depletion Service (Phase 7).
+
+Provides:
+- Field survey cut/fill auto-depletion against ActivityArea mining blocks
+- Weighbridge / plant feed / lab assay CSV ingestion
+- F1 (Model-to-Mine), F2 (Mine-to-Plant), F3 (Model-to-Plant) reconciliation math
+- Audited stockpile survey volume/tonnage adjustments
+"""
+
+from __future__ import annotations
+
+import csv
+from datetime import datetime, timezone
+import io
+import json
+import math
+from typing import Any, Dict, List, Optional
+import uuid
+
+from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
+
+from ..domain.models_core import AuditLog, Site
+from ..domain.models_flow import FlowNetwork, FlowNode, StockpileConfig
+from ..domain.models_reconciliation import ActualProductionRecord, ReconciliationSnapshot
+from ..domain.models_resource import ActivityArea
+from ..domain.models_scheduling import ScheduleVersion, Task
+from .surface_service import get_surface_service
+
+
+def _polygon_area_2d(pts: List[List[float]]) -> float:
+    if len(pts) < 3:
+        return 0.0
+    area = 0.0
+    for i in range(len(pts)):
+        x1, y1 = float(pts[i][0]), float(pts[i][1])
+        x2, y2 = float(pts[(i + 1) % len(pts)][0]), float(pts[(i + 1) % len(pts)][1])
+        area += x1 * y2 - x2 * y1
+    return abs(area) * 0.5
+
+
+def _area_centroid_footprint(area: ActivityArea) -> Dict[str, float]:
+    geom = area.geometry or {}
+    cx = cy = 0.0
+    footprint = 10000.0
+    top_z = float(area.elevation_rl) if area.elevation_rl is not None else 0.0
+
+    if isinstance(geom, dict):
+        if isinstance(geom.get("vertices"), list) and geom["vertices"]:
+            verts = [v for v in geom["vertices"] if isinstance(v, (list, tuple)) and len(v) >= 2]
+            if verts:
+                cx = sum(float(v[0]) for v in verts) / len(verts)
+                cy = sum(float(v[1]) for v in verts) / len(verts)
+                pa = _polygon_area_2d(verts)
+                if pa > 1.0:
+                    footprint = pa
+                if area.elevation_rl is None:
+                    zs = [float(v[2]) for v in verts if len(v) > 2]
+                    if zs:
+                        top_z = sum(zs) / len(zs)
+        elif isinstance(geom.get("position"), (list, tuple)) and len(geom["position"]) >= 2:
+            pos = geom["position"]
+            size = geom.get("size") or [100.0, 100.0, 10.0]
+            cx = float(pos[0])
+            cy = float(pos[1])
+            footprint = max(1.0, float(size[0] or 100.0) * float(size[1] or 100.0))
+            if area.elevation_rl is None and len(pos) > 2:
+                top_z = float(pos[2])
+    return {"cx": cx, "cy": cy, "footprint_m2": footprint, "top_z": top_z}
+
+
+def _idw_elevation(points: List[List[float]], x: float, y: float) -> Optional[float]:
+    if not points:
+        return None
+    num = 0.0
+    den = 0.0
+    for pt in points:
+        if len(pt) < 3:
+            continue
+        dx = float(pt[0]) - x
+        dy = float(pt[1]) - y
+        d2 = dx * dx + dy * dy
+        if d2 < 1e-6:
+            return float(pt[2])
+        w = 1.0 / d2
+        num += w * float(pt[2])
+        den += w
+    return (num / den) if den > 0 else None
+
+
+class ReconciliationService:
+    def __init__(self, db: Session):
+        self.db = db
+
+    def survey_deplete(
+        self,
+        site_id: str,
+        period_id: Optional[str] = None,
+        surface_id: Optional[str] = None,
+        survey_points: Optional[List[List[float]]] = None,
+        density_t_m3: float = 1.45,
+        record_date: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        if not self.db.query(Site).filter(Site.site_id == site_id).first():
+            raise ValueError("Site not found")
+
+        tin = None
+        surf_service = None
+        if surface_id:
+            surf_service = get_surface_service(self.db)
+            tin = surf_service.load_surface(surface_id)
+            if not tin:
+                raise ValueError("Survey surface not found")
+
+        if tin is None and not survey_points:
+            raise ValueError("Provide either surface_id or survey_points for survey depletion")
+
+        areas = (
+            self.db.query(ActivityArea)
+            .filter(ActivityArea.site_id == site_id, ActivityArea.is_locked.is_(False))
+            .all()
+        )
+        rdate = record_date or datetime.now(timezone.utc).replace(tzinfo=None)
+        total_depleted = 0.0
+        blocks_updated: List[Dict[str, Any]] = []
+
+        for area in areas:
+            info = _area_centroid_footprint(area)
+            if tin is not None and surf_service is not None:
+                survey_z = surf_service.query_elevation(tin, info["cx"], info["cy"])
+            else:
+                survey_z = _idw_elevation(survey_points or [], info["cx"], info["cy"])
+            if survey_z is None:
+                continue
+
+            cut_depth = max(0.0, info["top_z"] - float(survey_z))
+            if cut_depth <= 0.01:
+                continue
+
+            raw_cut_tonnes = cut_depth * info["footprint_m2"] * float(density_t_m3)
+            slices = list(area.slice_states) if isinstance(area.slice_states, list) else []
+            depleted_from_slices = 0.0
+
+            if slices:
+                rem_to_cut = raw_cut_tonnes
+                new_slices = []
+                for sl in slices:
+                    if not isinstance(sl, dict):
+                        new_slices.append(sl)
+                        continue
+                    sl_copy = dict(sl)
+                    qty = float(sl_copy.get("tonnes", sl_copy.get("quantity", 0.0)) or 0.0)
+                    st = str(sl_copy.get("status", "")).lower()
+                    if st not in {"mined", "complete", "completed"} and qty > 1e-6 and rem_to_cut > 1e-6:
+                        take = min(qty, rem_to_cut)
+                        new_qty = max(0.0, qty - take)
+                        sl_copy["tonnes"] = round(new_qty, 3)
+                        if "quantity" in sl_copy:
+                            sl_copy["quantity"] = round(new_qty, 3)
+                        if new_qty <= 1e-3:
+                            sl_copy["status"] = "Mined"
+                        depleted_from_slices += take
+                        rem_to_cut -= take
+                    new_slices.append(sl_copy)
+                area.slice_states = new_slices
+                flag_modified(area, "slice_states")
+                logged_tonnes = depleted_from_slices if depleted_from_slices > 0 else raw_cut_tonnes
+            else:
+                logged_tonnes = raw_cut_tonnes
+
+            if logged_tonnes <= 0.01:
+                continue
+
+            self.db.add(
+                ActualProductionRecord(
+                    record_id=str(uuid.uuid4()),
+                    site_id=site_id,
+                    period_id=period_id,
+                    source_type="survey",
+                    record_date=rdate,
+                    area_id=area.area_id,
+                    actual_tonnes=round(logged_tonnes, 2),
+                    actual_quality_vector={},
+                    notes=f"Auto-depleted from survey (cut {cut_depth:.2f}m @ {density_t_m3} t/m3)",
+                )
+            )
+            total_depleted += logged_tonnes
+            blocks_updated.append(
+                {
+                    "area_id": area.area_id,
+                    "area_name": area.name,
+                    "cut_depth_m": round(cut_depth, 2),
+                    "depleted_tonnes": round(logged_tonnes, 2),
+                    "survey_rl": round(float(survey_z), 2),
+                }
+            )
+
+        self.db.commit()
+        return {
+            "site_id": site_id,
+            "blocks_depleted": len(blocks_updated),
+            "total_depleted_tonnes": round(total_depleted, 2),
+            "blocks": blocks_updated,
+        }
+
+    def import_actuals_csv(self, site_id: str, csv_bytes: bytes) -> Dict[str, Any]:
+        if not self.db.query(Site).filter(Site.site_id == site_id).first():
+            raise ValueError("Site not found")
+
+        text = csv_bytes.decode("utf-8-sig", errors="replace").strip()
+        if not text:
+            raise ValueError("Uploaded CSV file is empty")
+        reader = csv.DictReader(io.StringIO(text))
+        if not reader.fieldnames:
+            raise ValueError("CSV missing header row")
+
+        areas = {
+            a.name.strip().lower(): a.area_id
+            for a in self.db.query(ActivityArea).filter(ActivityArea.site_id == site_id).all()
+        }
+        net_ids = [
+            n.network_id
+            for n in self.db.query(FlowNetwork).filter(FlowNetwork.site_id == site_id).all()
+        ]
+        nodes = (
+            {
+                n.name.strip().lower(): n.node_id
+                for n in self.db.query(FlowNode).filter(FlowNode.network_id.in_(net_ids)).all()
+            }
+            if net_ids
+            else {}
+        )
+
+        by_source: Dict[str, float] = {}
+        count = 0
+        for row in reader:
+            norm = {str(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+            tonnes_raw = norm.get("tonnes") or norm.get("actual_tonnes") or norm.get("qty") or ""
+            if not tonnes_raw:
+                continue
+            tonnes = float(tonnes_raw)
+            src = (norm.get("source_type") or norm.get("source") or "weighbridge").lower()
+            if src not in {"survey", "weighbridge", "plant_feed", "lab_assay"}:
+                src = "weighbridge"
+
+            date_str = norm.get("record_date") or norm.get("date")
+            rdate = datetime.now(timezone.utc).replace(tzinfo=None)
+            if date_str:
+                try:
+                    rdate = datetime.fromisoformat(date_str.replace("Z", "+00:00")).replace(tzinfo=None)
+                except ValueError:
+                    pass
+
+            loc_name = (norm.get("area_or_node") or norm.get("area_name") or norm.get("node_name") or "").lower()
+            area_id = norm.get("area_id") or areas.get(loc_name)
+            node_id = norm.get("node_id") or nodes.get(loc_name)
+
+            qvec: Dict[str, float] = {}
+            for qk, alias in (("Ash", "ash"), ("CV", "cv"), ("Moisture", "moisture"), ("Sulphur", "sulphur")):
+                val = norm.get(alias) or norm.get(qk.lower())
+                if val:
+                    try:
+                        qvec[qk] = float(val)
+                    except ValueError:
+                        pass
+
+            self.db.add(
+                ActualProductionRecord(
+                    record_id=str(uuid.uuid4()),
+                    site_id=site_id,
+                    period_id=norm.get("period_id") or None,
+                    source_type=src,
+                    record_date=rdate,
+                    area_id=area_id,
+                    node_id=node_id,
+                    actual_tonnes=round(tonnes, 3),
+                    actual_quality_vector=qvec,
+                    notes=norm.get("notes") or None,
+                )
+            )
+            by_source[src] = round(by_source.get(src, 0.0) + tonnes, 2)
+            count += 1
+
+        if count == 0:
+            raise ValueError("No valid actual production rows parsed from CSV")
+
+        self.db.commit()
+        return {"site_id": site_id, "records_imported": count, "by_source": by_source}
+
+    def compute_kpis(
+        self,
+        site_id: str,
+        schedule_version_id: Optional[str] = None,
+        save_snapshot: bool = False,
+    ) -> Dict[str, Any]:
+        sv = None
+        if schedule_version_id:
+            sv = (
+                self.db.query(ScheduleVersion)
+                .filter(ScheduleVersion.version_id == schedule_version_id)
+                .first()
+            )
+        if not sv:
+            sv = (
+                self.db.query(ScheduleVersion)
+                .filter(ScheduleVersion.site_id == site_id)
+                .order_by(ScheduleVersion.created_at.desc())
+                .first()
+            )
+
+        planned_tonnes = 0.0
+        planned_ash_num = 0.0
+        planned_ash_den = 0.0
+        planned_cv_num = 0.0
+        planned_cv_den = 0.0
+        planned_by_area: Dict[str, float] = {}
+
+        if sv:
+            tasks = self.db.query(Task).filter(Task.schedule_version_id == sv.version_id).all()
+            for t in tasks:
+                qty = float(t.planned_quantity or 0.0)
+                planned_tonnes += qty
+                if t.activity_area_id:
+                    planned_by_area[t.activity_area_id] = planned_by_area.get(t.activity_area_id, 0.0) + qty
+                qv = t.expected_quality_vector or {}
+                if isinstance(qv, dict):
+                    if qv.get("Ash") is not None:
+                        planned_ash_num += qty * float(qv["Ash"])
+                        planned_ash_den += qty
+                    if qv.get("CV") is not None:
+                        planned_cv_num += qty * float(qv["CV"])
+                        planned_cv_den += qty
+
+        records = (
+            self.db.query(ActualProductionRecord)
+            .filter(ActualProductionRecord.site_id == site_id)
+            .order_by(ActualProductionRecord.record_date.desc())
+            .all()
+        )
+        survey_t = sum(float(r.actual_tonnes or 0.0) for r in records if r.source_type == "survey")
+        weigh_t = sum(float(r.actual_tonnes or 0.0) for r in records if r.source_type == "weighbridge")
+        plant_t = sum(float(r.actual_tonnes or 0.0) for r in records if r.source_type == "plant_feed")
+
+        mine_actual_t = survey_t if survey_t > 0 else weigh_t
+        plant_actual_t = plant_t if plant_t > 0 else weigh_t
+
+        f1 = round(mine_actual_t / planned_tonnes, 4) if planned_tonnes > 0 and mine_actual_t > 0 else None
+        f2 = round(plant_actual_t / mine_actual_t, 4) if mine_actual_t > 0 and plant_actual_t > 0 else None
+        f3 = round(f1 * f2, 4) if (f1 is not None and f2 is not None) else None
+
+        actual_ash_num = actual_ash_den = actual_cv_num = actual_cv_den = 0.0
+        actual_by_area: Dict[str, float] = {}
+        for r in records:
+            qty = float(r.actual_tonnes or 0.0)
+            if r.area_id and r.source_type in {"survey", "weighbridge"}:
+                actual_by_area[r.area_id] = actual_by_area.get(r.area_id, 0.0) + qty
+            qv = r.actual_quality_vector or {}
+            if isinstance(qv, dict):
+                if qv.get("Ash") is not None and qty > 0:
+                    actual_ash_num += qty * float(qv["Ash"])
+                    actual_ash_den += qty
+                if qv.get("CV") is not None and qty > 0:
+                    actual_cv_num += qty * float(qv["CV"])
+                    actual_cv_den += qty
+
+        # Spatial compliance (% of compared blocks within +/-15% of plan)
+        compared = 0
+        compliant = 0
+        for aid, act_q in actual_by_area.items():
+            plan_q = planned_by_area.get(aid)
+            if plan_q and plan_q > 0:
+                compared += 1
+                if abs(act_q - plan_q) / plan_q <= 0.15:
+                    compliant += 1
+        spatial_comp = round((compliant / compared) * 100.0, 1) if compared > 0 else (100.0 if mine_actual_t > 0 else None)
+
+        p_ash = round(planned_ash_num / planned_ash_den, 2) if planned_ash_den > 0 else None
+        a_ash = round(actual_ash_num / actual_ash_den, 2) if actual_ash_den > 0 else None
+        p_cv = round(planned_cv_num / planned_cv_den, 2) if planned_cv_den > 0 else None
+        a_cv = round(actual_cv_num / actual_cv_den, 2) if actual_cv_den > 0 else None
+
+        if save_snapshot:
+            self.db.add(
+                ReconciliationSnapshot(
+                    snapshot_id=str(uuid.uuid4()),
+                    site_id=site_id,
+                    schedule_version_id=sv.version_id if sv else None,
+                    planned_tonnes=round(planned_tonnes, 2),
+                    surveyed_tonnes=round(mine_actual_t, 2),
+                    plant_tonnes=round(plant_actual_t, 2),
+                    f1_model_to_mine=f1,
+                    f2_mine_to_plant=f2,
+                    f3_model_to_plant=f3,
+                    spatial_compliance_pct=spatial_comp,
+                    summary={"planned_ash": p_ash, "actual_ash": a_ash, "planned_cv": p_cv, "actual_cv": a_cv},
+                )
+            )
+            self.db.commit()
+
+        return {
+            "site_id": site_id,
+            "schedule_version_id": sv.version_id if sv else None,
+            "schedule_version_name": sv.name if sv else None,
+            "planned_tonnes": round(planned_tonnes, 2),
+            "survey_tonnes": round(survey_t, 2),
+            "weighbridge_tonnes": round(weigh_t, 2),
+            "plant_feed_tonnes": round(plant_t, 2),
+            "mine_actual_tonnes": round(mine_actual_t, 2),
+            "f1_model_to_mine": f1,
+            "f2_mine_to_plant": f2,
+            "f3_model_to_plant": f3,
+            "spatial_compliance_pct": spatial_comp,
+            "quality_comparison": {
+                "planned_ash_pct": p_ash,
+                "actual_ash_pct": a_ash,
+                "ash_variance_pct": round(a_ash - p_ash, 2) if (a_ash is not None and p_ash is not None) else None,
+                "planned_cv_mj_kg": p_cv,
+                "actual_cv_mj_kg": a_cv,
+                "cv_variance_mj_kg": round(a_cv - p_cv, 2) if (a_cv is not None and p_cv is not None) else None,
+            },
+            "recent_records": [
+                {
+                    "record_id": r.record_id,
+                    "source_type": r.source_type,
+                    "record_date": r.record_date.isoformat() if r.record_date else None,
+                    "area_id": r.area_id,
+                    "node_id": r.node_id,
+                    "actual_tonnes": r.actual_tonnes,
+                    "actual_quality_vector": r.actual_quality_vector or {},
+                    "notes": r.notes,
+                }
+                for r in records[:25]
+            ],
+        }
+
+    def adjust_stockpile(
+        self,
+        node_id: str,
+        surveyed_tonnes: float,
+        reason: str,
+        adjusted_by: str = "engineer",
+    ) -> Dict[str, Any]:
+        node = self.db.query(FlowNode).filter(FlowNode.node_id == node_id).first()
+        if not node:
+            raise ValueError("Stockpile FlowNode not found")
+        net = self.db.query(FlowNetwork).filter(FlowNetwork.network_id == node.network_id).first()
+        site_id = net.site_id if net else None
+
+        sc = self.db.query(StockpileConfig).filter(StockpileConfig.node_id == node_id).first()
+        prev_tonnes = float(sc.current_inventory_tonnes or 0.0) if sc else 0.0
+        if not sc:
+            sc = StockpileConfig(node_id=node_id, current_inventory_tonnes=float(surveyed_tonnes))
+            self.db.add(sc)
+        else:
+            sc.current_inventory_tonnes = float(surveyed_tonnes)
+
+        delta = round(float(surveyed_tonnes) - prev_tonnes, 2)
+        if site_id:
+            self.db.add(
+                ActualProductionRecord(
+                    record_id=str(uuid.uuid4()),
+                    site_id=site_id,
+                    source_type="survey",
+                    record_date=datetime.now(timezone.utc).replace(tzinfo=None),
+                    node_id=node_id,
+                    actual_tonnes=round(float(surveyed_tonnes), 2),
+                    notes=f"Stockpile survey adjustment ({delta:+.1f} t): {reason}",
+                )
+            )
+        self.db.add(
+            AuditLog(
+                log_id=str(uuid.uuid4()),
+                action="STOCKPILE_SURVEY_ADJUST",
+                resource_type="FlowNode",
+                resource_id=node_id,
+                site_id=site_id,
+                username=adjusted_by,
+                details=json.dumps(
+                    {
+                        "node_name": node.name,
+                        "previous_tonnes": prev_tonnes,
+                        "surveyed_tonnes": float(surveyed_tonnes),
+                        "delta_tonnes": delta,
+                        "reason": reason,
+                    }
+                ),
+            )
+        )
+        self.db.commit()
+        return {
+            "node_id": node_id,
+            "node_name": node.name,
+            "previous_tonnes": prev_tonnes,
+            "adjusted_tonnes": float(surveyed_tonnes),
+            "delta_tonnes": delta,
+            "reason": reason,
+        }
