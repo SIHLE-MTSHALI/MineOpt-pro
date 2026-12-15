@@ -1,0 +1,664 @@
+"""
+OR-Tools CP-SAT Shift Scheduling Service — Milestone 4 (Pillar 4).
+
+Solves customizable mining crew/personnel-to-equipment shift assignments with:
+- Arbitrary RosterTemplate cycles (4-panel 2D/2N/4O, 7-on/7-off, custom shifts)
+- Personnel qualification & expiry verification
+- Leave and planned maintenance windows
+- Hard fatigue rules (min rest hours, max consecutive shifts/nights, rolling 7-day cap)
+- Fairness balancing across operators
+- Direct roll-up of manned fleet hours into ResourcePeriodParameters.availability_fraction
+"""
+
+from collections import defaultdict
+from datetime import date, datetime
+from typing import Dict, List, Optional, Tuple
+import uuid
+
+from ortools.sat.python import cp_model
+from sqlalchemy.orm import Session
+
+from ..domain.models_calendar import Period
+from ..domain.models_resource import Resource, ResourcePeriodParameters
+from ..domain.models_shift_scheduling import (
+    Crew,
+    EquipmentUnit,
+    FatigueRuleSet,
+    LeaveAndMaintenanceWindow,
+    Personnel,
+    PersonnelQualification,
+    RosterTemplate,
+    ShiftAssignment,
+)
+
+
+def _normalize_shift_token(token: Optional[str]) -> str:
+    """Normalize shift pattern tokens ('D' -> 'day', 'N' -> 'night', etc.)."""
+    raw = (token or "").strip().lower()
+    if raw in {"d", "day", "day shift", "am"}:
+        return "day"
+    if raw in {"n", "night", "night shift", "pm"}:
+        return "night"
+    if raw in {"a", "afternoon", "swing"}:
+        return "afternoon"
+    if raw in {"on", "work", "working", "duty", "any", "shift"}:
+        return "on"
+    if raw in {"off", "o", "rest", "-", ""}:
+        return "off"
+    return raw
+
+
+class ShiftSchedulingService:
+    """Google OR-Tools CP-SAT shift scheduling and ResourcePeriodParameters roll-up."""
+
+    @staticmethod
+    def evaluate_crew_shift(
+        crew: Optional[Crew],
+        template: Optional[RosterTemplate],
+        period: Period,
+        anchor_date: date,
+    ) -> Tuple[bool, str]:
+        """
+        Determine whether a crew is rostered on duty during `period`.
+
+        Returns `(is_on_duty, token)`. If `crew` or `template` is missing or empty,
+        the crew is treated as unconstrained/available for general pool scheduling.
+        """
+        if crew is None or template is None or not template.is_active:
+            return True, "ANY"
+        pattern = template.pattern_json or []
+        if not pattern:
+            return True, "ANY"
+
+        period_date = period.start_datetime.date()
+        day_offset = (period_date - anchor_date).days + int(crew.cycle_offset_days or 0)
+        idx = day_offset % len(pattern)
+        raw_token = str(pattern[idx])
+        norm_token = _normalize_shift_token(raw_token)
+        if norm_token == "off":
+            return False, "OFF"
+
+        if period.group_shift and norm_token in {"day", "night", "afternoon"}:
+            period_shift = _normalize_shift_token(period.group_shift)
+            if period_shift not in {"off", "on"} and period_shift != norm_token:
+                return False, raw_token
+
+        return True, raw_token
+
+    @staticmethod
+    def is_window_overlapping(
+        window: LeaveAndMaintenanceWindow, period: Period
+    ) -> bool:
+        """Return True if a leave or maintenance window overlaps a scheduling period."""
+        return (
+            window.start_datetime < period.end_datetime
+            and window.end_datetime > period.start_datetime
+        )
+
+    @staticmethod
+    def has_valid_qualification(
+        person_quals: List[PersonnelQualification],
+        required_qual_id: Optional[str],
+        at_time: datetime,
+    ) -> bool:
+        """Verify personnel holds an active, non-expired required qualification."""
+        if not required_qual_id:
+            return True
+        for pq in person_quals:
+            if not pq.is_active:
+                continue
+            if pq.qualification_id != required_qual_id:
+                continue
+            if pq.expiry_date is None or pq.expiry_date >= at_time:
+                return True
+        return False
+
+    @staticmethod
+    def _resolve_fatigue_rules(
+        db: Session, site_id: str, fatigue_rule_set_id: Optional[str]
+    ) -> Tuple[int, int, float, float, Optional[str]]:
+        rule_set = None
+        if fatigue_rule_set_id:
+            rule_set = (
+                db.query(FatigueRuleSet)
+                .filter(
+                    FatigueRuleSet.rule_set_id == fatigue_rule_set_id,
+                    FatigueRuleSet.site_id == site_id,
+                )
+                .first()
+            )
+        if rule_set is None:
+            rule_set = (
+                db.query(FatigueRuleSet)
+                .filter(
+                    FatigueRuleSet.site_id == site_id,
+                    FatigueRuleSet.is_default.is_(True),
+                )
+                .first()
+            )
+        if rule_set is None:
+            rule_set = (
+                db.query(FatigueRuleSet)
+                .filter(FatigueRuleSet.site_id == site_id)
+                .first()
+            )
+        if rule_set is None:
+            return 4, 2, 12.0, 60.0, None
+        return (
+            max(1, int(rule_set.max_consecutive_shifts)),
+            max(1, int(rule_set.max_consecutive_nights)),
+            max(0.0, float(rule_set.min_rest_hours_between_shifts)),
+            max(1.0, float(rule_set.max_hours_per_rolling_week)),
+            rule_set.rule_set_id,
+        )
+
+    def solve_roster(
+        self,
+        db: Session,
+        site_id: str,
+        calendar_id: str,
+        fatigue_rule_set_id: Optional[str] = None,
+        respect_crew_rosters: bool = True,
+        persist: bool = True,
+        roll_up_capacity: bool = True,
+        time_limit_seconds: float = 10.0,
+    ) -> Dict:
+        """
+        Solve personnel-to-equipment shift assignments with OR-Tools CP-SAT
+        and optionally persist ShiftAssignment rows & roll up fleet availability
+        into ResourcePeriodParameters.
+        """
+        periods: List[Period] = (
+            db.query(Period)
+            .filter(Period.calendar_id == calendar_id)
+            .order_by(Period.start_datetime.asc())
+            .all()
+        )
+        if not periods:
+            return {
+                "status": "NO_PERIODS",
+                "site_id": site_id,
+                "calendar_id": calendar_id,
+                "assignments_created": 0,
+                "manned_unit_shifts": 0,
+                "unmanned_unit_shifts": 0,
+                "maintenance_unit_shifts": 0,
+                "coverage_pct": 0.0,
+                "capacity_updates": 0,
+                "assignments": [],
+                "capacity_rollup": [],
+            }
+
+        units: List[EquipmentUnit] = (
+            db.query(EquipmentUnit)
+            .filter(
+                EquipmentUnit.site_id == site_id,
+                EquipmentUnit.status != "Retired",
+            )
+            .order_by(EquipmentUnit.unit_code.asc())
+            .all()
+        )
+        personnel: List[Personnel] = (
+            db.query(Personnel)
+            .filter(Personnel.site_id == site_id, Personnel.is_active.is_(True))
+            .order_by(Personnel.employee_code.asc())
+            .all()
+        )
+        crews: Dict[str, Crew] = {
+            c.crew_id: c
+            for c in db.query(Crew)
+            .filter(Crew.site_id == site_id, Crew.is_active.is_(True))
+            .all()
+        }
+        templates: Dict[str, RosterTemplate] = {
+            t.template_id: t
+            for t in db.query(RosterTemplate)
+            .filter(RosterTemplate.site_id == site_id)
+            .all()
+        }
+        windows: List[LeaveAndMaintenanceWindow] = (
+            db.query(LeaveAndMaintenanceWindow)
+            .filter(LeaveAndMaintenanceWindow.site_id == site_id)
+            .all()
+        )
+        all_quals: List[PersonnelQualification] = (
+            db.query(PersonnelQualification)
+            .join(Personnel, Personnel.personnel_id == PersonnelQualification.personnel_id)
+            .filter(Personnel.site_id == site_id)
+            .all()
+        )
+        quals_by_person: Dict[str, List[PersonnelQualification]] = defaultdict(list)
+        for pq in all_quals:
+            quals_by_person[pq.personnel_id].append(pq)
+
+        equip_windows: Dict[str, List[LeaveAndMaintenanceWindow]] = defaultdict(list)
+        person_windows: Dict[str, List[LeaveAndMaintenanceWindow]] = defaultdict(list)
+        for w in windows:
+            if w.target_type == "equipment":
+                equip_windows[w.target_id].append(w)
+            elif w.target_type == "personnel":
+                person_windows[w.target_id].append(w)
+
+        (
+            max_consec_shifts,
+            max_consec_nights,
+            min_rest_hours,
+            max_weekly_hours,
+            resolved_rule_set_id,
+        ) = self._resolve_fatigue_rules(db, site_id, fatigue_rule_set_id)
+
+        anchor_date = periods[0].start_datetime.date()
+        period_hours = [max(0.0, p.calculated_duration_hours) for p in periods]
+
+        model = cp_model.CpModel()
+        x: Dict[Tuple[int, int, int], cp_model.IntVar] = {}
+        manned: Dict[Tuple[int, int], cp_model.IntVar] = {}
+        unit_maint: Dict[Tuple[int, int], bool] = {}
+        eligible_reason: Dict[Tuple[int, int], str] = {}
+
+        for u_idx, unit in enumerate(units):
+            min_ops = max(1, int(unit.min_operators_required or 1))
+            for t_idx, period in enumerate(periods):
+                is_maint = (
+                    (unit.status or "").lower() == "maintenance"
+                    or bool(period.is_maintenance_window)
+                    or any(
+                        self.is_window_overlapping(w, period)
+                        for w in equip_windows.get(unit.unit_id, [])
+                    )
+                )
+                unit_maint[(u_idx, t_idx)] = is_maint
+                if is_maint or not period.is_working_period:
+                    continue
+
+                eligible_p: List[int] = []
+                for p_idx, person in enumerate(personnel):
+                    if any(
+                        self.is_window_overlapping(w, period)
+                        for w in person_windows.get(person.personnel_id, [])
+                    ):
+                        continue
+                    if not self.has_valid_qualification(
+                        quals_by_person.get(person.personnel_id, []),
+                        unit.required_qualification_id,
+                        period.start_datetime,
+                    ):
+                        continue
+                    if respect_crew_rosters and person.crew_id:
+                        crew = crews.get(person.crew_id)
+                        tpl = (
+                            templates.get(crew.roster_template_id)
+                            if crew and crew.roster_template_id
+                            else None
+                        )
+                        on_duty, _ = self.evaluate_crew_shift(
+                            crew, tpl, period, anchor_date
+                        )
+                        if not on_duty:
+                            continue
+
+                    var = model.NewBoolVar(f"x_p{p_idx}_u{u_idx}_t{t_idx}")
+                    x[(p_idx, u_idx, t_idx)] = var
+                    eligible_p.append(p_idx)
+
+                m_var = model.NewBoolVar(f"manned_u{u_idx}_t{t_idx}")
+                manned[(u_idx, t_idx)] = m_var
+                if len(eligible_p) < min_ops:
+                    model.Add(m_var == 0)
+                    eligible_reason[(u_idx, t_idx)] = "INSUFFICIENT_QUALIFIED_OPERATORS"
+                else:
+                    model.Add(
+                        sum(x[(p_idx, u_idx, t_idx)] for p_idx in eligible_p)
+                        == min_ops * m_var
+                    )
+                    eligible_reason[(u_idx, t_idx)] = "FATIGUE_OR_ROSTER_LIMIT"
+
+        # Build work[p_idx, t_idx] and enforce fatigue / non-overlap rules
+        work: Dict[Tuple[int, int], cp_model.IntVar] = {}
+        person_shift_counts: List[cp_model.IntVar] = []
+
+        # Precompute calendar-date groupings & raw contiguous windows for fatigue rules
+        date_to_periods: Dict[date, List[int]] = defaultdict(list)
+        night_date_to_periods: Dict[date, List[int]] = defaultdict(list)
+        for t_idx, period in enumerate(periods):
+            d = period.start_datetime.date()
+            date_to_periods[d].append(t_idx)
+            if _normalize_shift_token(period.group_shift) == "night":
+                night_date_to_periods[d].append(t_idx)
+        sorted_dates = sorted(date_to_periods.keys())
+        sorted_night_dates = sorted(night_date_to_periods.keys())
+
+        # Rest conflict pairs: t1 < t2 where gap between end(t1) and start(t2) < min_rest_hours
+        rest_conflict_pairs: List[Tuple[int, int]] = []
+        if min_rest_hours > 0:
+            for t1 in range(len(periods)):
+                end1 = periods[t1].end_datetime
+                for t2 in range(t1 + 1, len(periods)):
+                    gap_hours = (periods[t2].start_datetime - end1).total_seconds() / 3600.0
+                    if gap_hours < min_rest_hours - 1e-6:
+                        rest_conflict_pairs.append((t1, t2))
+                    else:
+                        break
+
+        # Rolling 7-day windows
+        seven_day_windows: List[List[int]] = []
+        for t0 in range(len(periods)):
+            start0 = periods[t0].start_datetime
+            win = [t0]
+            for t in range(t0 + 1, len(periods)):
+                if (periods[t].start_datetime - start0).total_seconds() < 7 * 86400 - 1e-6:
+                    win.append(t)
+                else:
+                    break
+            if win:
+                seven_day_windows.append(win)
+
+        max_weekly_tenths = int(round(max_weekly_hours * 10))
+        period_tenths = [int(round(h * 10)) for h in period_hours]
+
+        for p_idx in range(len(personnel)):
+            active_ts: List[int] = []
+            for t_idx in range(len(periods)):
+                vars_t = [
+                    x[(p_idx, u_idx, t_idx)]
+                    for u_idx in range(len(units))
+                    if (p_idx, u_idx, t_idx) in x
+                ]
+                if not vars_t:
+                    continue
+                w_var = model.NewBoolVar(f"work_p{p_idx}_t{t_idx}")
+                model.Add(sum(vars_t) == w_var)
+                work[(p_idx, t_idx)] = w_var
+                active_ts.append(t_idx)
+
+            # 1. Min rest hours between consecutive shifts (covers Day -> immediate Night flip)
+            for t1, t2 in rest_conflict_pairs:
+                if (p_idx, t1) in work and (p_idx, t2) in work:
+                    model.Add(work[(p_idx, t1)] + work[(p_idx, t2)] <= 1)
+
+            # 2a. Max consecutive shifts by contiguous calendar days
+            if len(sorted_dates) > max_consec_shifts:
+                win_len = max_consec_shifts + 1
+                for i in range(len(sorted_dates) - win_len + 1):
+                    day_slice = sorted_dates[i : i + win_len]
+                    if (day_slice[-1] - day_slice[0]).days == max_consec_shifts:
+                        vars_win = [
+                            work[(p_idx, t_idx)]
+                            for d in day_slice
+                            for t_idx in date_to_periods[d]
+                            if (p_idx, t_idx) in work
+                        ]
+                        if len(vars_win) > max_consec_shifts:
+                            model.Add(sum(vars_win) <= max_consec_shifts)
+
+            # 2b. Also cap raw contiguous periods to prevent multi-shift bursts on same/adjacent days
+            if len(periods) > max_consec_shifts:
+                win_len = max_consec_shifts + 1
+                for i in range(len(periods) - win_len + 1):
+                    vars_win = [
+                        work[(p_idx, t_idx)]
+                        for t_idx in range(i, i + win_len)
+                        if (p_idx, t_idx) in work
+                    ]
+                    if len(vars_win) > max_consec_shifts:
+                        model.Add(sum(vars_win) <= max_consec_shifts)
+
+            # 3. Max consecutive night shifts
+            if len(sorted_night_dates) > max_consec_nights:
+                win_len_n = max_consec_nights + 1
+                for i in range(len(sorted_night_dates) - win_len_n + 1):
+                    night_slice = sorted_night_dates[i : i + win_len_n]
+                    if (night_slice[-1] - night_slice[0]).days == max_consec_nights:
+                        vars_n = [
+                            work[(p_idx, t_idx)]
+                            for d in night_slice
+                            for t_idx in night_date_to_periods[d]
+                            if (p_idx, t_idx) in work
+                        ]
+                        if len(vars_n) > max_consec_nights:
+                            model.Add(sum(vars_n) <= max_consec_nights)
+
+            # 4. Rolling 7-day hours cap
+            for win in seven_day_windows:
+                terms = [
+                    period_tenths[t_idx] * work[(p_idx, t_idx)]
+                    for t_idx in win
+                    if (p_idx, t_idx) in work
+                ]
+                if terms:
+                    model.Add(sum(terms) <= max_weekly_tenths)
+
+            p_cnt = model.NewIntVar(0, len(periods), f"cnt_p{p_idx}")
+            model.Add(p_cnt == sum(work[(p_idx, t_idx)] for t_idx in active_ts))
+            person_shift_counts.append(p_cnt)
+
+        # Objective: maximize manned effective equipment hours, secondary balance workload
+        obj_terms = []
+        for (u_idx, t_idx), m_var in manned.items():
+            eff_hours = min(
+                float(units[u_idx].rated_hours_per_shift or period_hours[t_idx]),
+                period_hours[t_idx],
+            )
+            weight = max(1, int(round(eff_hours * 10)) * 1000)
+            obj_terms.append(weight * m_var)
+
+        if len(person_shift_counts) > 1:
+            max_cnt = model.NewIntVar(0, len(periods), "max_person_shifts")
+            min_cnt = model.NewIntVar(0, len(periods), "min_person_shifts")
+            model.AddMaxEquality(max_cnt, person_shift_counts)
+            model.AddMinEquality(min_cnt, person_shift_counts)
+            obj_terms.append(-10 * (max_cnt - min_cnt))
+
+        model.Maximize(sum(obj_terms) if obj_terms else 0)
+
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = float(time_limit_seconds)
+        solver.parameters.num_search_workers = 1  # deterministic reproducible solves
+        status_code = solver.Solve(model)
+        status_name = solver.StatusName(status_code)
+
+        solved_ok = status_code in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+
+        # Build output records
+        period_ids = [p.period_id for p in periods]
+        if persist:
+            (
+                db.query(ShiftAssignment)
+                .filter(
+                    ShiftAssignment.site_id == site_id,
+                    ShiftAssignment.period_id.in_(period_ids),
+                )
+                .delete(synchronize_session=False)
+            )
+
+        assignments_out: List[Dict] = []
+        manned_unit_shifts = 0
+        unmanned_unit_shifts = 0
+        maintenance_unit_shifts = 0
+
+        # Track unique manned productive hours per (resource_id, period_id) for capacity roll-up
+        resource_manned_hours: Dict[Tuple[str, str], float] = defaultdict(float)
+
+        for u_idx, unit in enumerate(units):
+            for t_idx, period in enumerate(periods):
+                p_dur = period_hours[t_idx]
+                if unit_maint.get((u_idx, t_idx), False) or not period.is_working_period:
+                    maintenance_unit_shifts += 1
+                    row_dict = {
+                        "assignment_id": str(uuid.uuid4()),
+                        "site_id": site_id,
+                        "period_id": period.period_id,
+                        "crew_id": None,
+                        "equipment_unit_id": unit.unit_id,
+                        "personnel_id": None,
+                        "role": "Maintenance",
+                        "planned_productive_hours": 0.0,
+                        "status": "Maintenance",
+                        "conflict_flags": ["MAINTENANCE_WINDOW"],
+                    }
+                    if persist:
+                        db.add(ShiftAssignment(**row_dict))
+                    assignments_out.append(row_dict)
+                    continue
+
+                assigned_people: List[Personnel] = []
+                if solved_ok:
+                    for p_idx, person in enumerate(personnel):
+                        var = x.get((p_idx, u_idx, t_idx))
+                        if var is not None and solver.Value(var) == 1:
+                            assigned_people.append(person)
+
+                if assigned_people:
+                    manned_unit_shifts += 1
+                    # Determine changeover loss from assigned crew's RosterTemplate
+                    changeover = 0.5
+                    lead_crew_id = assigned_people[0].crew_id
+                    if lead_crew_id and lead_crew_id in crews:
+                        tpl = templates.get(crews[lead_crew_id].roster_template_id or "")
+                        if tpl is not None:
+                            changeover = float(tpl.changeover_loss_hours or 0.0)
+                    prod_hours = round(
+                        max(
+                            0.0,
+                            min(
+                                float(unit.rated_hours_per_shift or p_dur),
+                                max(0.0, p_dur - changeover),
+                                p_dur,
+                            ),
+                        ),
+                        4,
+                    )
+                    # Count unit productive hours ONCE per (resource_id, period_id)
+                    resource_manned_hours[(unit.resource_id, period.period_id)] += prod_hours
+
+                    for person in assigned_people:
+                        row_dict = {
+                            "assignment_id": str(uuid.uuid4()),
+                            "site_id": site_id,
+                            "period_id": period.period_id,
+                            "crew_id": person.crew_id,
+                            "equipment_unit_id": unit.unit_id,
+                            "personnel_id": person.personnel_id,
+                            "role": person.role or "Operator",
+                            "planned_productive_hours": prod_hours,
+                            "status": "Assigned",
+                            "conflict_flags": [],
+                        }
+                        if persist:
+                            db.add(ShiftAssignment(**row_dict))
+                        assignments_out.append(row_dict)
+                else:
+                    unmanned_unit_shifts += 1
+                    reason = eligible_reason.get((u_idx, t_idx), "NO_ELIGIBLE_OPERATOR")
+                    row_dict = {
+                        "assignment_id": str(uuid.uuid4()),
+                        "site_id": site_id,
+                        "period_id": period.period_id,
+                        "crew_id": None,
+                        "equipment_unit_id": unit.unit_id,
+                        "personnel_id": None,
+                        "role": "Operator",
+                        "planned_productive_hours": 0.0,
+                        "status": "Unmanned",
+                        "conflict_flags": [reason],
+                    }
+                    if persist:
+                        db.add(ShiftAssignment(**row_dict))
+                    assignments_out.append(row_dict)
+
+        capacity_rollup_out: List[Dict] = []
+        if roll_up_capacity and units:
+            units_by_res: Dict[str, List[EquipmentUnit]] = defaultdict(list)
+            for u in units:
+                units_by_res[u.resource_id].append(u)
+
+            resources_map: Dict[str, Resource] = {
+                r.resource_id: r
+                for r in db.query(Resource)
+                .filter(Resource.resource_id.in_(list(units_by_res.keys())))
+                .all()
+            }
+
+            existing_params = {
+                (rp.resource_id, rp.period_id): rp
+                for rp in db.query(ResourcePeriodParameters)
+                .filter(
+                    ResourcePeriodParameters.resource_id.in_(list(units_by_res.keys())),
+                    ResourcePeriodParameters.period_id.in_(period_ids),
+                )
+                .all()
+            }
+
+            for res_id, res_units in units_by_res.items():
+                for t_idx, period in enumerate(periods):
+                    p_dur = period_hours[t_idx]
+                    fleet_cap = sum(
+                        max(0.0, min(float(u.rated_hours_per_shift or p_dur), p_dur))
+                        for u in res_units
+                    )
+                    manned_hrs = resource_manned_hours.get((res_id, period.period_id), 0.0)
+                    avail = (
+                        round(min(1.0, max(0.0, manned_hrs / fleet_cap)), 4)
+                        if fleet_cap > 0
+                        else 0.0
+                    )
+                    note = (
+                        f"Shift CP-SAT roll-up: {manned_hrs:.2f}h / {fleet_cap:.2f}h manned"
+                    )
+                    if persist:
+                        rp = existing_params.get((res_id, period.period_id))
+                        if rp is None:
+                            rp = ResourcePeriodParameters(
+                                resource_id=res_id,
+                                period_id=period.period_id,
+                                availability_fraction=avail,
+                                utilisation_fraction=1.0,
+                                efficiency_fraction=1.0,
+                                rate_factor=1.0,
+                                notes=note,
+                            )
+                            db.add(rp)
+                        else:
+                            rp.availability_fraction = avail
+                            rp.notes = note
+
+                    res_obj = resources_map.get(res_id)
+                    capacity_rollup_out.append(
+                        {
+                            "resource_id": res_id,
+                            "resource_name": res_obj.name if res_obj else res_id,
+                            "period_id": period.period_id,
+                            "period_name": period.name,
+                            "manned_hours": round(manned_hrs, 2),
+                            "fleet_capacity_hours": round(fleet_cap, 2),
+                            "availability_fraction": avail,
+                        }
+                    )
+
+        if persist:
+            db.commit()
+
+        available_shifts = manned_unit_shifts + unmanned_unit_shifts
+        coverage_pct = (
+            round(100.0 * manned_unit_shifts / available_shifts, 1)
+            if available_shifts > 0
+            else 0.0
+        )
+
+        return {
+            "status": status_name,
+            "site_id": site_id,
+            "calendar_id": calendar_id,
+            "fatigue_rule_set_id": resolved_rule_set_id,
+            "assignments_created": len(assignments_out),
+            "manned_unit_shifts": manned_unit_shifts,
+            "unmanned_unit_shifts": unmanned_unit_shifts,
+            "maintenance_unit_shifts": maintenance_unit_shifts,
+            "coverage_pct": coverage_pct,
+            "capacity_updates": len(capacity_rollup_out),
+            "assignments": assignments_out,
+            "capacity_rollup": capacity_rollup_out,
+        }
+
+
+shift_scheduling_service = ShiftSchedulingService()

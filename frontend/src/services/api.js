@@ -217,12 +217,59 @@ export const calendarAPI = {
 };
 
 export const resourcesAPI = {
-  listBySite: async (siteId) => (await api.get(`/resources/site/${siteId}`)).data,
+  listBySite: async (siteId) =>
+    (await api.get('/config/resources', { params: siteId ? { site_id: siteId } : {} })).data,
   create: async (siteId, payload) =>
     (await api.post(`/resources/site/${siteId}`, payload)).data,
   update: async (resourceId, payload) =>
     (await api.put(`/resources/${resourceId}`, payload)).data,
   remove: async (resourceId) => (await api.delete(`/resources/${resourceId}`)).data,
+};
+
+// =============================================================================
+// Pillar 4: Shift Scheduling & Workforce/Equipment Rostering (OR-Tools CP-SAT)
+// =============================================================================
+
+export const shiftSchedulingAPI = {
+  getRosterOverview: async (siteId, calendarId = null) =>
+    (
+      await api.get(`/shift-scheduling/roster/${siteId}`, {
+        params: calendarId ? { calendar_id: calendarId } : {},
+      })
+    ).data,
+  solve: async (payload) => (await api.post('/shift-scheduling/solve', payload)).data,
+  listTemplates: async (siteId) =>
+    (await api.get('/shift-scheduling/roster-templates', { params: { site_id: siteId } })).data,
+  createTemplate: async (payload) =>
+    (await api.post('/shift-scheduling/roster-templates', payload)).data,
+  listFatigueRules: async (siteId) =>
+    (await api.get('/shift-scheduling/fatigue-rules', { params: { site_id: siteId } })).data,
+  createFatigueRule: async (payload) =>
+    (await api.post('/shift-scheduling/fatigue-rules', payload)).data,
+  listQualifications: async (siteId) =>
+    (await api.get('/shift-scheduling/qualifications', { params: { site_id: siteId } })).data,
+  createQualification: async (payload) =>
+    (await api.post('/shift-scheduling/qualifications', payload)).data,
+  listCrews: async (siteId) =>
+    (await api.get('/shift-scheduling/crews', { params: { site_id: siteId } })).data,
+  createCrew: async (payload) => (await api.post('/shift-scheduling/crews', payload)).data,
+  listPersonnel: async (siteId) =>
+    (await api.get('/shift-scheduling/personnel', { params: { site_id: siteId } })).data,
+  createPersonnel: async (payload) =>
+    (await api.post('/shift-scheduling/personnel', payload)).data,
+  assignQualification: async (personnelId, payload) =>
+    (
+      await api.post(`/shift-scheduling/personnel/${personnelId}/qualifications`, payload)
+    ).data,
+  listEquipmentUnits: async (siteId) =>
+    (await api.get('/shift-scheduling/equipment-units', { params: { site_id: siteId } })).data,
+  createEquipmentUnit: async (payload) =>
+    (await api.post('/shift-scheduling/equipment-units', payload)).data,
+  listWindows: async (siteId) =>
+    (await api.get('/shift-scheduling/windows', { params: { site_id: siteId } })).data,
+  createWindow: async (payload) => (await api.post('/shift-scheduling/windows', payload)).data,
+  removeWindow: async (windowId) =>
+    (await api.delete(`/shift-scheduling/windows/${windowId}`)).data,
 };
 
 // =============================================================================

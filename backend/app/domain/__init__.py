@@ -53,6 +53,17 @@ from .models_surface_history import ExcavationProgress, SurfaceComparison, Surfa
 from .models_demand import CustomerOrder, DemandFulfillment, DemandSchedule
 from .models_planning_horizon import HorizonTarget, PlanningHorizon
 from .models_precedence import PrecedenceRule, PrecedenceTemplate
+from .models_shift_scheduling import (
+    Crew,
+    EquipmentUnit,
+    FatigueRuleSet,
+    LeaveAndMaintenanceWindow,
+    Personnel,
+    PersonnelQualification,
+    Qualification,
+    RosterTemplate,
+    ShiftAssignment,
+)
 
 __all__ = [
     # Core & Security
@@ -126,4 +137,14 @@ __all__ = [
     "HorizonTarget",
     "PrecedenceRule",
     "PrecedenceTemplate",
+    # Shift Scheduling & Workforce Rostering
+    "RosterTemplate",
+    "FatigueRuleSet",
+    "Qualification",
+    "Crew",
+    "Personnel",
+    "PersonnelQualification",
+    "EquipmentUnit",
+    "LeaveAndMaintenanceWindow",
+    "ShiftAssignment",
 ]
