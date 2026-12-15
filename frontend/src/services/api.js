@@ -316,6 +316,8 @@ export const boreholeAPI = {
     (await api.get(`/boreholes/${siteId}/paged`, { params })).data,
   getScenePack: async (siteId) =>
     (await api.get(`/boreholes/${siteId}/scene-pack`)).data,
+  fenceCorrelation: async (payload) =>
+    (await api.post('/boreholes/fence-correlation', payload)).data,
   getQaqc: async (siteId, dtmSurfaceId = null) =>
     (
       await api.get(`/boreholes/${siteId}/qaqc`, {
@@ -422,12 +424,24 @@ export const pitDesignAPI = {
   sliceBlocks: async (payload) => (await api.post('/design/slice-blocks', payload)).data,
   designDump: async (payload) => (await api.post('/design/dump-lifts', payload)).data,
   sectionSlice: async (payload) => (await api.post('/design/section-slice', payload)).data,
+  generateMiningModel: async (payload) =>
+    (await api.post('/design/generate-mining-model', payload, { timeout: 120000 })).data,
+  cutFillVolume: async (payload) =>
+    (await api.post('/design/cut-fill-volume', payload)).data,
 };
 
 export const geologyStudioAPI = {
   listSeams: async (siteId) => (await api.get(`/geology/site/${siteId}/seams`)).data,
   composite: async (payload) => (await api.post('/geology/composite', payload)).data,
   buildSeamSurfaces: async (payload) => (await api.post('/geology/seams/build', payload)).data,
+  buildStratigraphy: async (payload) =>
+    (await api.post('/geology/stratigraphy/build', payload, { timeout: 120000 })).data,
+  getStratigraphySummary: async (siteId) =>
+    (await api.get(`/geology/site/${siteId}/stratigraphy/summary`)).data,
+  generateContours: async (payload) =>
+    (await api.post('/geology/contours', payload)).data,
+  evaluatePolygonReserves: async (payload) =>
+    (await api.post('/geology/reserves/evaluate-polygon', payload)).data,
 };
 
 export const annotationAPI = {

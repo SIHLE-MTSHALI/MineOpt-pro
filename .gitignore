@@ -33,7 +33,7 @@ coverage/
 *.log
 backend/mineopt_pro.db
 backend/storage/
-sample_mine_data/mpumalanga_colliery/
+sample_mine_data/
 *.db
 
 README_part1.md

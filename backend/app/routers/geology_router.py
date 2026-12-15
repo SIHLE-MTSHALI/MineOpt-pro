@@ -37,6 +37,41 @@ class BuildSeamRequest(BaseModel):
     quality_fields: Optional[List[str]] = None
 
 
+class StratigraphicModelRequest(BaseModel):
+    site_id: str
+    seam_order: Optional[List[str]] = None
+    grid_spacing_m: float = Field(120.0, gt=5.0, le=1000.0)
+    top_surface_id: Optional[str] = None
+    bow_depth_m: float = Field(4.0, ge=0.0, le=100.0)
+    fault_lines: Optional[List[List[List[float]]]] = None
+    min_mining_thickness_m: float = Field(0.5, gt=0.05, le=20.0)
+    roof_loss_m: float = Field(0.05, ge=0.0, le=2.0)
+    floor_loss_m: float = Field(0.05, ge=0.0, le=2.0)
+    roof_dilution_m: float = Field(0.05, ge=0.0, le=2.0)
+    floor_dilution_m: float = Field(0.05, ge=0.0, le=2.0)
+    dilution_density: float = Field(2.35, gt=0.5, le=5.0)
+    dilution_ash: float = Field(75.0, ge=0.0, le=100.0)
+    coal_density: float = Field(1.38, gt=0.5, le=3.5)
+    waste_density: float = Field(2.30, gt=0.5, le=5.0)
+    measured_radius_m: float = Field(450.0, gt=10.0, le=5000.0)
+    indicated_radius_m: float = Field(950.0, gt=10.0, le=10000.0)
+    save_surfaces: bool = True
+
+
+class ContourRequest(BaseModel):
+    site_id: str
+    attribute: str = "elevation"
+    seam_name: Optional[str] = None
+    surface_id: Optional[str] = None
+    interval: float = Field(10.0, gt=0.05, le=500.0)
+    save_as_cad: bool = False
+
+
+class PolygonReservesRequest(BaseModel):
+    site_id: str
+    vertices: List[List[float]] = Field(..., min_length=3)
+
+
 @router.get("/site/{site_id}/seams")
 def list_site_seams(site_id: str, db: Session = Depends(get_db)):
     """List distinct geological seams discovered across imported drillhole intervals."""
@@ -74,6 +109,50 @@ def build_seam_surfaces(payload: BuildSeamRequest, db: Session = Depends(get_db)
             density_t_m3=payload.density_t_m3,
             quality_fields=payload.quality_fields,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/stratigraphy/build")
+def build_stratigraphic_model(payload: StratigraphicModelRequest, db: Session = Depends(get_db)):
+    """Build conformable multi-seam Minex stratigraphic model with Loss/Dilution & JORC/SAMREC reserves."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    try:
+        return SeamModelingService(db).build_stratigraphic_model(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/site/{site_id}/stratigraphy/summary")
+def get_stratigraphy_summary(site_id: str, db: Session = Depends(get_db)):
+    """Retrieve cached Minex stratigraphic summary and reserve statement for a site."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    summary = SeamModelingService(db).get_stratigraphy_summary(site_id)
+    if not summary:
+        return {"site_id": site_id, "seams_modeled": 0, "seams": []}
+    return summary
+
+
+@router.post("/contours")
+def generate_geology_contours(payload: ContourRequest, db: Session = Depends(get_db)):
+    """Generate marching-squares contour lines for elevation, isopach, overburden, strip ratio, or coal quality."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    try:
+        return SeamModelingService(db).generate_contours(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/reserves/evaluate-polygon")
+def evaluate_polygon_reserves(payload: PolygonReservesRequest, db: Session = Depends(get_db)):
+    """Evaluate Minex ROM coal reserves, waste BCM, strip ratio, and JORC classification inside a polygon."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    try:
+        return SeamModelingService(db).evaluate_polygon_reserves(payload.site_id, payload.vertices)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { Canvas, useThree } from '@react-three/fiber';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Grid, OrbitControls } from '@react-three/drei';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
 import {
+  Box,
   Layers,
   Maximize2,
   Pause,
@@ -12,6 +13,8 @@ import {
   Scissors,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
+  Tag,
   Trash2,
 } from 'lucide-react';
 import {
@@ -37,6 +40,9 @@ import {
 } from '../../../cad/worldOrigin';
 import { computeSegmentMetrics, findBestSnap } from '../../../cad/snapEngine';
 import CadCommandBar from '../CadCommandBar';
+import CoordinateGridCage from '../cad/CoordinateGridCage';
+import Borehole3DPack from '../cad/Borehole3DPack';
+import ViewportHudOverlay from '../cad/ViewportHudOverlay';
 
 // Enable BVH accelerated raycasting once for CAD precision picking
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
@@ -49,8 +55,8 @@ function CameraRig({ cameraPreset, fitSignal, sceneRadius, controlsRef }) {
   useEffect(() => {
     const dist = Math.max(120, sceneRadius * 1.45);
     const dirMap = {
-      iso: [dist * 0.78, dist * 0.62, dist * 0.78],
-      plan: [0, dist * 1.55, 0.01],
+      iso: [dist * 0.78, dist * 0.56, dist * 0.78],
+      plan: [0, dist * 1.6, 0.01],
       north: [0, dist * 0.35, dist * 1.35],
       east: [dist * 1.35, dist * 0.35, 0],
     };
@@ -63,6 +69,34 @@ function CameraRig({ cameraPreset, fitSignal, sceneRadius, controlsRef }) {
       ctrl.update();
     }
   }, [camera, cameraPreset, fitSignal, sceneRadius, controlsRef]);
+
+  return null;
+}
+
+function CameraTelemetryTracker({ controlsRef, onTelemetry }) {
+  const { camera, size } = useThree();
+  const lastRef = useRef({ az: 0, ppm: 0.05, t: 0 });
+
+  useFrame(() => {
+    const now = performance.now();
+    if (now - lastRef.current.t < 140) return;
+    const tgt = controlsRef.current?.target || new THREE.Vector3();
+    const dx = camera.position.x - tgt.x;
+    const dz = camera.position.z - tgt.z;
+    const azDeg = (Math.atan2(dx, dz) * 180) / Math.PI;
+    const dist = Math.max(10, camera.position.distanceTo(tgt));
+    const fovRad = ((camera.fov || 45) * Math.PI) / 180;
+    const visH = 2 * dist * Math.tan(fovRad / 2);
+    const ppm = size.height / Math.max(1, visH);
+
+    if (
+      Math.abs(azDeg - lastRef.current.az) > 1.5 ||
+      Math.abs(ppm - lastRef.current.ppm) / Math.max(0.001, lastRef.current.ppm) > 0.05
+    ) {
+      lastRef.current = { az: azDeg, ppm, t: now };
+      onTelemetry({ azimuthDeg: azDeg, pxPerMeter: ppm });
+    }
+  });
 
   return null;
 }
@@ -86,35 +120,28 @@ function InstancedBlockModel({
   colorBy,
   opacity,
   wireframe,
-  sectionPlane,
+  clippingPlanes,
   onSelect,
 }) {
   const meshRef = useRef(null);
 
-  const filtered = useMemo(() => {
-    if (!Array.isArray(blocks) || blocks.length === 0) return [];
-    if (!sectionPlane?.enabled) return blocks;
-    const axisKey = sectionPlane.axis === 'y' ? 'y' : sectionPlane.axis === 'x' ? 'x' : 'z';
-    return blocks.filter((b) => (b[axisKey] ?? 0) <= sectionPlane.offset);
-  }, [blocks, sectionPlane]);
-
   const stats = useMemo(() => {
-    const vals = filtered.map((b) => b.value).filter((v) => typeof v === 'number');
+    const vals = (blocks || []).map((b) => b.value).filter((v) => typeof v === 'number');
     return {
       min: vals.length ? Math.min(...vals) : 0,
       max: vals.length ? Math.max(...vals) : 100,
     };
-  }, [filtered]);
+  }, [blocks]);
 
   useEffect(() => {
     const mesh = meshRef.current;
-    if (!mesh || filtered.length === 0) return;
+    if (!mesh || !blocks || blocks.length === 0) return;
     const dummy = new THREE.Object3D();
     const sx = blockSize?.x || 10;
     const sy = blockSize?.y || 10;
     const sz = blockSize?.z || 5;
 
-    filtered.forEach((b, idx) => {
+    blocks.forEach((b, idx) => {
       const [lx, ly, lz] = worldToScene([b.x, b.y, b.z], origin);
       dummy.position.set(lx, ly, lz);
       dummy.scale.set(sx * 0.96, sz * 0.96, sy * 0.96);
@@ -124,17 +151,17 @@ function InstancedBlockModel({
     });
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-  }, [filtered, blockSize, origin, stats.min, stats.max, colorBy]);
+  }, [blocks, blockSize, origin, stats.min, stats.max, colorBy]);
 
-  if (filtered.length === 0) return null;
+  if (!blocks || blocks.length === 0) return null;
 
   return (
     <instancedMesh
       ref={meshRef}
-      args={[null, null, filtered.length]}
+      args={[null, null, blocks.length]}
       onClick={(e) => {
         e.stopPropagation();
-        const b = filtered[e.instanceId];
+        const b = blocks[e.instanceId];
         if (!b) return;
         onSelect({
           type: 'Block Model Cell',
@@ -157,12 +184,36 @@ function InstancedBlockModel({
         transparent={opacity < 1}
         opacity={opacity}
         roughness={0.6}
+        clippingPlanes={clippingPlanes}
       />
     </instancedMesh>
   );
 }
 
-function TinSurfaceMesh({ surface, origin, wireframe, opacity, onSelect, onSceneClick, onHover }) {
+const SEAM_SURF_COLORS = {
+  ANDERSON: '#f59e0b',
+  'DIETZ 2': '#fb923c',
+  'DIETZ 3': '#ef4444',
+  CANYON: '#ec4899',
+  'LOWER CANYON': '#a855f7',
+  SMITH: '#38bdf8',
+};
+
+function TinSurfaceMesh({
+  surface,
+  origin,
+  wireframe,
+  opacity,
+  drapedTexture,
+  drapedBounds,
+  clippingPlanes,
+  onSelect,
+  onSceneClick,
+  onHover,
+}) {
+  const sType = surface?.surface_type || 'terrain';
+  const useDraped = sType === 'terrain' && Boolean(drapedTexture) && Array.isArray(drapedBounds) && drapedBounds.length >= 4;
+
   const geometry = useMemo(() => {
     const verts = surface?.vertices || [];
     const tris = surface?.triangles || [];
@@ -179,43 +230,63 @@ function TinSurfaceMesh({ surface, origin, wireframe, opacity, onSelect, onScene
 
     const positions = new Float32Array(verts.length * 3);
     const colors = new Float32Array(verts.length * 3);
+    const uvs = new Float32Array(verts.length * 2);
     const tmpCol = new THREE.Color();
-    const sType = surface.surface_type || 'terrain';
+
+    const bx0 = drapedBounds?.[0] ?? 0;
+    const by0 = drapedBounds?.[1] ?? 0;
+    const bw = Math.max(1, (drapedBounds?.[2] ?? 1) - bx0);
+    const bh = Math.max(1, (drapedBounds?.[3] ?? 1) - by0);
+
+    const seamKey = String(surface.seam_name || '').toUpperCase();
+    const baseSeamCol = SEAM_SURF_COLORS[seamKey] ? new THREE.Color(SEAM_SURF_COLORS[seamKey]) : null;
 
     for (let i = 0; i < verts.length; i++) {
+      const vx = verts[i][0];
+      const vy = verts[i][1];
       const [lx, ly, lz] = worldToScene(verts[i], origin);
       positions[i * 3] = lx;
       positions[i * 3 + 1] = ly;
       positions[i * 3 + 2] = lz;
 
+      // Three.js Plane/Image texture V runs bottom-to-top in UV space
+      uvs[i * 2] = Math.max(0, Math.min(1, (vx - bx0) / bw));
+      uvs[i * 2 + 1] = Math.max(0, Math.min(1, (vy - by0) / bh));
+
       const t = Math.max(0, Math.min(1, ((verts[i][2] ?? minZ) - minZ) / zSpan));
       if (sType === 'pit_design') {
-        tmpCol.setHSL(0.56, 0.45, 0.28 + t * 0.28);
+        tmpCol.setHSL(0.54, 0.72, 0.34 + t * 0.25);
       } else if (sType === 'seam_roof' || sType === 'seam_floor') {
-        tmpCol.setHSL(0.09 + t * 0.04, 0.78, 0.36 + t * 0.2);
+        if (baseSeamCol) {
+          tmpCol.copy(baseSeamCol).offsetHSL(0, 0, (t - 0.5) * 0.14);
+        } else {
+          tmpCol.setHSL(0.09 + t * 0.04, 0.78, 0.38 + t * 0.2);
+        }
       } else if (sType === 'dump_design') {
-        tmpCol.setHSL(0.75, 0.35, 0.35 + t * 0.2);
+        tmpCol.setHSL(0.75, 0.45, 0.36 + t * 0.2);
       } else {
-        // Natural Highveld hypsometric ramp (valley olive -> grassland sage -> ridge ochre)
-        tmpCol.setHSL(0.28 - t * 0.16, 0.28 + t * 0.12, 0.26 + t * 0.26);
+        tmpCol.setHSL(0.28 - t * 0.16, 0.28 + t * 0.12, 0.28 + t * 0.26);
       }
       colors[i * 3] = tmpCol.r;
       colors[i * 3 + 1] = tmpCol.g;
       colors[i * 3 + 2] = tmpCol.b;
     }
+
     const indices = new Uint32Array(tris.length * 3);
     for (let i = 0; i < tris.length; i++) {
       indices[i * 3] = tris[i][0];
       indices[i * 3 + 1] = tris[i][1];
       indices[i * 3 + 2] = tris[i][2];
     }
+
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
     geom.setIndex(new THREE.BufferAttribute(indices, 1));
     geom.computeVertexNormals();
     return geom;
-  }, [surface, origin]);
+  }, [surface, origin, sType, drapedBounds]);
 
   useEffect(() => {
     return () => {
@@ -224,6 +295,9 @@ function TinSurfaceMesh({ surface, origin, wireframe, opacity, onSelect, onScene
   }, [geometry]);
 
   if (!geometry) return null;
+
+  const isSeam = sType === 'seam_roof' || sType === 'seam_floor';
+  const effectiveOpacity = isSeam ? Math.min(opacity, 0.58) : opacity;
 
   return (
     <mesh
@@ -250,18 +324,20 @@ function TinSurfaceMesh({ surface, origin, wireframe, opacity, onSelect, onScene
     >
       <meshStandardMaterial
         color="#ffffff"
-        vertexColors
+        map={useDraped ? drapedTexture : null}
+        vertexColors={!useDraped}
         wireframe={wireframe}
-        transparent={opacity < 1}
-        opacity={opacity}
+        transparent={effectiveOpacity < 1}
+        opacity={effectiveOpacity}
         side={THREE.DoubleSide}
-        roughness={0.85}
+        roughness={0.84}
+        clippingPlanes={clippingPlanes}
       />
     </mesh>
   );
 }
 
-function AerialRasterMesh({ raster, origin, terrainZ, opacity, onHover, onSceneClick }) {
+function AerialRasterFallbackMesh({ raster, origin, terrainZ, opacity, onHover, onSceneClick }) {
   const [texture, setTexture] = useState(null);
 
   useEffect(() => {
@@ -275,8 +351,7 @@ function AerialRasterMesh({ raster, origin, terrainZ, opacity, onHover, onSceneC
       .then((blob) => {
         if (!active || !blob) return;
         objUrl = URL.createObjectURL(blob);
-        const loader = new THREE.TextureLoader();
-        loader.load(objUrl, (tex) => {
+        new THREE.TextureLoader().load(objUrl, (tex) => {
           if (!active) {
             tex.dispose();
             return;
@@ -299,7 +374,7 @@ function AerialRasterMesh({ raster, origin, terrainZ, opacity, onHover, onSceneC
   const h = Math.max(1, maxY - minY);
   const cx = 0.5 * (minX + maxX) - origin.x;
   const cz = 0.5 * (minY + maxY) - origin.y;
-  const yLocal = Number.isFinite(terrainZ) ? terrainZ - origin.z + 0.8 : 0.8;
+  const yLocal = Number.isFinite(terrainZ) ? terrainZ - origin.z : 0;
 
   return (
     <mesh
@@ -312,100 +387,41 @@ function AerialRasterMesh({ raster, origin, terrainZ, opacity, onHover, onSceneC
       }}
     >
       <planeGeometry args={[w, h]} />
-      <meshBasicMaterial
-        map={texture}
-        transparent
-        opacity={opacity}
-        depthWrite={false}
-        polygonOffset
-        polygonOffsetFactor={-1}
-        side={THREE.DoubleSide}
-      />
+      <meshBasicMaterial map={texture} transparent opacity={opacity} depthWrite={false} side={THREE.DoubleSide} />
     </mesh>
   );
 }
 
-function InstancedBoreholePack({ pack, origin, selectedId, collarRadius = 1.5, opacity, onSelect }) {
-  const collarRef = useRef(null);
-
-  const lineGeom = useMemo(() => {
-    const segs = pack?.trace_segments_xyz || [];
-    if (segs.length < 6) return null;
-    const arr = new Float32Array(segs.length);
-    for (let i = 0; i < segs.length; i += 3) {
-      arr[i] = segs[i] - origin.x;
-      arr[i + 1] = segs[i + 2] - origin.z;
-      arr[i + 2] = segs[i + 1] - origin.y;
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(arr, 3));
-    return g;
-  }, [pack, origin]);
+function ContourLines3D({ activeContours, origin, visible = true }) {
+  const lineObjs = useMemo(() => {
+    if (!visible || !activeContours?.contours?.length) return [];
+    return activeContours.contours.map((c) => {
+      const pts = (c.points || []).map((p) => new THREE.Vector3(...worldToScene(p, origin)));
+      const geometry = new THREE.BufferGeometry().setFromPoints(pts);
+      const material = new THREE.LineBasicMaterial({
+        color: c.is_major ? '#facc15' : '#cbd5e1',
+        transparent: true,
+        opacity: c.is_major ? 0.92 : 0.45,
+      });
+      return { line: new THREE.Line(geometry, material), geometry, material };
+    });
+  }, [visible, activeContours, origin]);
 
   useEffect(() => {
     return () => {
-      lineGeom?.dispose();
+      lineObjs.forEach((o) => {
+        o.geometry?.dispose();
+        o.material?.dispose();
+      });
     };
-  }, [lineGeom]);
+  }, [lineObjs]);
 
-  useEffect(() => {
-    const mesh = collarRef.current;
-    const n = pack?.count || 0;
-    if (!mesh || n === 0) return;
-    const dummy = new THREE.Object3D();
-    const xyz = pack.collars_xyz || [];
-    const cids = pack.collar_ids || [];
-    const colNormal = new THREE.Color('#f5f5f7');
-    const colSel = new THREE.Color('#0a84ff');
-
-    for (let i = 0; i < n; i++) {
-      const ex = xyz[i * 3] || 0;
-      const ny = xyz[i * 3 + 1] || 0;
-      const rl = xyz[i * 3 + 2] || 0;
-      dummy.position.set(ex - origin.x, rl - origin.z + 1.0, ny - origin.y);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
-      mesh.setColorAt(i, cids[i] === selectedId ? colSel : colNormal);
-    }
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-  }, [pack, origin, selectedId]);
-
-  if (!pack || pack.count === 0) return null;
-
+  if (lineObjs.length === 0) return null;
   return (
     <group>
-      <instancedMesh
-        ref={collarRef}
-        args={[null, null, pack.count]}
-        onClick={(e) => {
-          e.stopPropagation();
-          const idx = e.instanceId;
-          const cid = pack.collar_ids?.[idx];
-          if (!cid) return;
-          const xyz = pack.collars_xyz || [];
-          onSelect({
-            type: 'Borehole',
-            id: cid,
-            label: pack.hole_ids?.[idx] || cid,
-            data: {
-              easting: xyz[idx * 3],
-              northing: xyz[idx * 3 + 1],
-              elevation: xyz[idx * 3 + 2],
-              total_depth_m: pack.total_depths?.[idx],
-            },
-          });
-        }}
-      >
-        <sphereGeometry args={[collarRadius, 10, 10]} />
-        <meshStandardMaterial transparent={opacity < 1} opacity={opacity} />
-      </instancedMesh>
-      {lineGeom && (
-        <lineSegments geometry={lineGeom}>
-          <lineBasicMaterial color="#30d158" transparent={opacity < 1} opacity={opacity} />
-        </lineSegments>
-      )}
+      {lineObjs.map((o, idx) => (
+        <primitive key={idx} object={o.line} />
+      ))}
     </group>
   );
 }
@@ -418,6 +434,7 @@ function MiningBlockMesh({
   playbackState,
   wireframe,
   opacity,
+  clippingPlanes,
   onSelect,
   onHoverPoint,
 }) {
@@ -427,10 +444,7 @@ function MiningBlockMesh({
     ? geom.position
     : [(idx % 4) * 26 - 39, 0, Math.floor(idx / 4) * 26 - 26];
   const extrudeDepth = Array.isArray(geom.size) && typeof geom.size[1] === 'number' ? geom.size[1] : 8;
-  const size = useMemo(
-    () => (Array.isArray(geom.size) ? geom.size : [22, 8, 22]),
-    [geom.size]
-  );
+  const size = useMemo(() => (Array.isArray(geom.size) ? geom.size : [22, 8, 22]), [geom.size]);
   const elev = typeof area.elevation_rl === 'number' ? area.elevation_rl : pos[1];
 
   const extrudeGeom = useMemo(() => {
@@ -455,8 +469,8 @@ function MiningBlockMesh({
   }, [extrudeGeom]);
 
   const isCoalBlock =
-    /seam|coal/i.test(area.name || '') ||
-    /seam|coal/i.test(area.bench_level || '') ||
+    /seam|coal|anderson|dietz|canyon|smith|roland/i.test(area.name || '') ||
+    /seam|coal|anderson|dietz|canyon|smith|roland/i.test(area.bench_level || '') ||
     (Array.isArray(area.slice_states) &&
       area.slice_states.some((s) => /coal/i.test(s?.material || '') || s?.is_coal));
 
@@ -495,7 +509,7 @@ function MiningBlockMesh({
     },
     onPointerMove: (e) => {
       e.stopPropagation();
-      onHoverPoint(sceneToWorld(e.point, origin));
+      if (onHoverPoint) onHoverPoint(e.point);
     },
   };
 
@@ -509,6 +523,7 @@ function MiningBlockMesh({
           opacity={effectiveOpacity}
           roughness={0.65}
           metalness={0.1}
+          clippingPlanes={clippingPlanes}
         />
       </mesh>
     );
@@ -525,6 +540,7 @@ function MiningBlockMesh({
         opacity={effectiveOpacity}
         roughness={0.65}
         metalness={0.1}
+        clippingPlanes={clippingPlanes}
       />
     </mesh>
   );
@@ -532,7 +548,7 @@ function MiningBlockMesh({
 
 function StockpileMesh({ pile, idx, origin, sceneRadius = 120, selected, wireframe, opacity, onSelect }) {
   const geomPos = pile.location_geometry?.position;
-  const scale = Math.max(1, Math.min(3.2, sceneRadius / 450));
+  const scale = Math.max(1, Math.min(3.2, sceneRadius / 550));
   const [x, y, z] =
     Array.isArray(geomPos) && geomPos.length >= 2
       ? worldToScene([geomPos[0], geomPos[1], geomPos[2] ?? origin.z + 5], origin)
@@ -554,14 +570,8 @@ function StockpileMesh({ pile, idx, origin, sceneRadius = 120, selected, wirefra
         });
       }}
     >
-      <coneGeometry args={[12 * scale, 9 * scale, 16]} />
-      <meshStandardMaterial
-        color={selected ? '#0a84ff' : '#ff9f0a'}
-        wireframe={wireframe}
-        transparent={opacity < 1}
-        opacity={opacity}
-        roughness={0.8}
-      />
+      <coneGeometry args={[14 * scale, 10 * scale, 16]} />
+      <meshStandardMaterial color={selected ? '#0a84ff' : '#ff9f0a'} wireframe={wireframe} transparent={opacity < 1} opacity={opacity} roughness={0.8} />
     </mesh>
   );
 }
@@ -588,43 +598,39 @@ function CadStringLines({ cadStrings, origin, visible, opacity, selectedId, onSe
           opacity,
         });
         return {
-          raw: s,
           id: s.string_id,
-          object: new THREE.Line(geometry, material),
+          name: s.name,
+          string_type: s.string_type,
+          vertex_count: verts.length,
+          line: new THREE.Line(geometry, material),
           geometry,
           material,
         };
       });
-  }, [cadStrings, origin, visible, opacity, selectedId]);
+  }, [visible, cadStrings, origin, opacity, selectedId]);
 
   useEffect(() => {
     return () => {
-      for (const l of lines) {
-        l.geometry.dispose();
-        l.material.dispose();
-      }
+      lines.forEach((l) => {
+        l.geometry?.dispose();
+        l.material?.dispose();
+      });
     };
   }, [lines]);
 
   return (
     <group>
-      {lines.map((l) => (
+      {lines.map((item) => (
         <primitive
-          key={l.id}
-          object={l.object}
+          key={item.id}
+          object={item.line}
           onClick={(e) => {
             e.stopPropagation();
             onSelect({
               type: 'CAD String',
-              id: l.id,
-              label: l.raw.name,
-              data: {
-                string_type: l.raw.string_type,
-                layer: l.raw.layer,
-                vertices: (l.raw.vertices || l.raw.vertex_data || []).length,
-                is_closed: l.raw.is_closed,
-                length_m: l.raw.length,
-              },
+              id: item.id,
+              label: item.name,
+              data: { string_type: item.string_type, vertices: item.vertex_count },
             });
           }}
         />
@@ -637,11 +643,9 @@ function DraftStringOverlay({ points, closed, origin, snapIndicator }) {
   const lineObj = useMemo(() => {
     if (!points || points.length < 2) return null;
     const pts = points.map((p) => new THREE.Vector3(...worldToScene(p, origin)));
-    if (closed && points.length >= 3) {
-      pts.push(new THREE.Vector3(...worldToScene(points[0], origin)));
-    }
+    if (closed && points.length >= 3) pts.push(pts[0].clone());
     const geom = new THREE.BufferGeometry().setFromPoints(pts);
-    const mat = new THREE.LineBasicMaterial({ color: '#38bdf8' });
+    const mat = new THREE.LineBasicMaterial({ color: '#0a84ff' });
     return { line: new THREE.Line(geom, mat), geom, mat };
   }, [points, closed, origin]);
 
@@ -654,20 +658,17 @@ function DraftStringOverlay({ points, closed, origin, snapIndicator }) {
 
   return (
     <group>
-      {(points || []).map((pt, idx) => {
-        const [lx, ly, lz] = worldToScene(pt, origin);
-        return (
-          <mesh key={idx} position={[lx, ly, lz]}>
-            <sphereGeometry args={[0.9, 10, 10]} />
-            <meshStandardMaterial color="#38bdf8" />
-          </mesh>
-        );
-      })}
+      {(points || []).map((pt, idx) => (
+        <mesh key={idx} position={worldToScene(pt, origin)}>
+          <sphereGeometry args={[2.5, 12, 12]} />
+          <meshStandardMaterial color="#0a84ff" />
+        </mesh>
+      ))}
       {lineObj && <primitive object={lineObj.line} />}
-      {snapIndicator?.point && (
+      {snapIndicator?.snapped && snapIndicator?.point && (
         <mesh position={worldToScene(snapIndicator.point, origin)}>
-          <ringGeometry args={[1.4, 2.0, 16]} />
-          <meshBasicMaterial color="#facc15" side={THREE.DoubleSide} />
+          <octahedronGeometry args={[3.5, 0]} />
+          <meshStandardMaterial color="#30d158" emissive="#30d158" emissiveIntensity={0.6} />
         </mesh>
       )}
     </group>
@@ -676,10 +677,10 @@ function DraftStringOverlay({ points, closed, origin, snapIndicator }) {
 
 function MeasureLineOverlay({ points, origin }) {
   const lineObj = useMemo(() => {
-    if (points.length !== 2) return null;
-    const p1 = new THREE.Vector3(...worldToScene(points[0], origin));
-    const p2 = new THREE.Vector3(...worldToScene(points[1], origin));
-    const geom = new THREE.BufferGeometry().setFromPoints([p1, p2]);
+    if (!points || points.length < 2) return null;
+    const p0 = new THREE.Vector3(...worldToScene(points[0], origin));
+    const p1 = new THREE.Vector3(...worldToScene(points[1], origin));
+    const geom = new THREE.BufferGeometry().setFromPoints([p0, p1]);
     const mat = new THREE.LineBasicMaterial({ color: '#ff9f0a' });
     return { line: new THREE.Line(geom, mat), geom, mat };
   }, [points, origin]);
@@ -695,7 +696,7 @@ function MeasureLineOverlay({ points, origin }) {
     <group>
       {points.map((pt, i) => (
         <mesh key={i} position={worldToScene(pt, origin)}>
-          <sphereGeometry args={[1.1, 12, 12]} />
+          <sphereGeometry args={[3.0, 12, 12]} />
           <meshStandardMaterial color="#ff9f0a" />
         </mesh>
       ))}
@@ -716,11 +717,20 @@ export default function Viewport3DPanel() {
   const colorBy = useWorkspaceStore((s) => s.colorBy);
   const cameraPreset = useWorkspaceStore((s) => s.cameraPreset);
   const setCameraPreset = useWorkspaceStore((s) => s.setCameraPreset);
+  const verticalExaggeration = useWorkspaceStore((s) => s.verticalExaggeration);
+  const setVerticalExaggeration = useWorkspaceStore((s) => s.setVerticalExaggeration);
+  const showCoordinateGrid = useWorkspaceStore((s) => s.showCoordinateGrid);
+  const toggleCoordinateGrid = useWorkspaceStore((s) => s.toggleCoordinateGrid);
+  const showBoreholeLabels = useWorkspaceStore((s) => s.showBoreholeLabels);
+  const toggleBoreholeLabels = useWorkspaceStore((s) => s.toggleBoreholeLabels);
+  const showContours = useWorkspaceStore((s) => s.showContours);
+  const activeContours = useWorkspaceStore((s) => s.activeContours);
+  const clippingBox = useWorkspaceStore((s) => s.clippingBox);
+  const setClippingBox = useWorkspaceStore((s) => s.setClippingBox);
+  const setInspectedBoreholeId = useWorkspaceStore((s) => s.setInspectedBoreholeId);
   const setCursorCoords = useWorkspaceStore((s) => s.setCursorCoords);
   const worldOrigin = useWorkspaceStore((s) => s.worldOrigin);
   const setWorldOrigin = useWorkspaceStore((s) => s.setWorldOrigin);
-  const sectionPlane = useWorkspaceStore((s) => s.sectionPlane);
-  const setSectionPlane = useWorkspaceStore((s) => s.setSectionPlane);
   const setSectionLine = useWorkspaceStore((s) => s.setSectionLine);
   const measurePoints = useWorkspaceStore((s) => s.measurePoints);
   const addMeasurePoint = useWorkspaceStore((s) => s.addMeasurePoint);
@@ -744,7 +754,6 @@ export default function Viewport3DPanel() {
 
   const [sceneData, setSceneData] = useState({
     areas: [],
-    boreholes: [],
     boreholePack: null,
     surfaces: [],
     rasters: [],
@@ -756,16 +765,18 @@ export default function Viewport3DPanel() {
     scheduledAreaPeriod: {},
   });
   const [loading, setLoading] = useState(false);
+  const [drapedState, setDrapedState] = useState({ rasterId: null, texture: null });
+  const [hudTelemetry, setHudTelemetry] = useState({ azimuthDeg: 45, pxPerMeter: 0.08 });
 
-  // Interactive Slice Bench & Pit Design HUD state
+  // Slice Bench & Pit Design HUD state
   const [selectedStringId, setSelectedStringId] = useState('');
-  const [stripWidth, setStripWidth] = useState(40);
-  const [blockLength, setBlockLength] = useState(50);
-  const [topRL, setTopRL] = useState(20);
-  const [bottomRL, setBottomRL] = useState(10);
-  const [numBenches, setNumBenches] = useState(3);
-  const [batterDeg, setBatterDeg] = useState(70);
-  const [bermWidth, setBermWidth] = useState(6);
+  const [stripWidth, setStripWidth] = useState(200);
+  const [blockLength, setBlockLength] = useState(300);
+  const [topRL, setTopRL] = useState(1120);
+  const [bottomRL, setBottomRL] = useState(1095);
+  const [numBenches, setNumBenches] = useState(4);
+  const [batterDeg, setBatterDeg] = useState(65);
+  const [bermWidth, setBermWidth] = useState(8);
   const [sectionClicks, setSectionClicks] = useState([]);
   const [fitSignal, setFitSignal] = useState(0);
 
@@ -790,7 +801,7 @@ export default function Viewport3DPanel() {
         if (cancelled) return;
         const surfList = surfRes.status === 'fulfilled' && Array.isArray(surfRes.value) ? surfRes.value : [];
         const detailedSurfaces = await Promise.all(
-          surfList.slice(0, 6).map((s) => surfaceAPI.get(s.surface_id).catch(() => null))
+          surfList.slice(0, 18).map((s) => surfaceAPI.get(s.surface_id).catch(() => null))
         );
 
         const bmList = bmRes.status === 'fulfilled' && Array.isArray(bmRes.value) ? bmRes.value : [];
@@ -825,7 +836,6 @@ export default function Viewport3DPanel() {
 
         const nextData = {
           areas: areasRes.status === 'fulfilled' && Array.isArray(areasRes.value) ? areasRes.value : [],
-          boreholes: [],
           boreholePack: packRes.status === 'fulfilled' ? packRes.value : null,
           surfaces: detailedSurfaces.filter(Boolean),
           rasters: rasRes.status === 'fulfilled' && Array.isArray(rasRes.value) ? rasRes.value : [],
@@ -837,8 +847,21 @@ export default function Viewport3DPanel() {
           scheduledAreaPeriod,
         };
         if (cancelled) return;
-        setWorldOrigin(computeWorldOrigin(nextData));
+        const origin = computeWorldOrigin(nextData);
+        setWorldOrigin(origin);
         setSceneData(nextData);
+
+        // Initialize 2D Section Line to actual site UTM corridor when missing
+        const b = nextData.boreholePack?.bounds;
+        if (b && b.max_e > b.min_e && !useWorkspaceStore.getState().sectionLine) {
+          const midN = 0.5 * (b.min_n + b.max_n);
+          setSectionLine({
+            start: [b.min_e + (b.max_e - b.min_e) * 0.1, midN],
+            end: [b.max_e - (b.max_e - b.min_e) * 0.1, midN],
+            swathWidth: 250,
+          });
+        }
+
         if (nextData.cadStrings.length > 0) {
           setSelectedStringId((prev) =>
             nextData.cadStrings.some((s) => s.string_id === prev)
@@ -853,7 +876,47 @@ export default function Viewport3DPanel() {
     return () => {
       cancelled = true;
     };
-  }, [currentSiteId, sceneRevision, activeScheduleVersionId, setWorldOrigin]);
+  }, [currentSiteId, sceneRevision, activeScheduleVersionId, setWorldOrigin, setSectionLine]);
+
+  // Load primary aerial raster texture once to drape onto the 3D Topography TIN
+  const primaryRaster = sceneData.rasters?.[0] || null;
+  const drapedTexture =
+    primaryRaster?.raster_id && drapedState.rasterId === primaryRaster.raster_id
+      ? drapedState.texture
+      : null;
+
+  useEffect(() => {
+    const rid = primaryRaster?.raster_id;
+    if (!rid) return undefined;
+    let active = true;
+    let objUrl = null;
+    let loadedTex = null;
+    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    fetch(rasterAPI.imageUrl(rid), {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (!active || !blob) return;
+        objUrl = URL.createObjectURL(blob);
+        new THREE.TextureLoader().load(objUrl, (tex) => {
+          if (!active) {
+            tex.dispose();
+            return;
+          }
+          tex.colorSpace = THREE.SRGBColorSpace;
+          loadedTex = tex;
+          setDrapedState({ rasterId: rid, texture: tex });
+        });
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (loadedTex) loadedTex.dispose();
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [primaryRaster?.raster_id]);
 
   const activeSceneData = useMemo(
     () =>
@@ -874,7 +937,41 @@ export default function Viewport3DPanel() {
     [currentSiteId, sceneData]
   );
 
-  // Snap targets built from visible CAD strings & boreholes
+  const hasTerrainSurface = useMemo(
+    () => activeSceneData.surfaces.some((s) => (s.surface_type || 'terrain') === 'terrain'),
+    [activeSceneData.surfaces]
+  );
+
+  const sceneBounds = useMemo(() => {
+    const bp = activeSceneData.boreholePack?.bounds;
+    if (bp && bp.max_e > bp.min_e) return bp;
+    let min_e = Infinity;
+    let max_e = -Infinity;
+    let min_n = Infinity;
+    let max_n = -Infinity;
+    let min_rl = Infinity;
+    let max_rl = -Infinity;
+    for (const s of activeSceneData.surfaces || []) {
+      for (const v of s.vertices || []) {
+        if (v[0] < min_e) min_e = v[0];
+        if (v[0] > max_e) max_e = v[0];
+        if (v[1] < min_n) min_n = v[1];
+        if (v[1] > max_n) max_n = v[1];
+        if (v[2] < min_rl) min_rl = v[2];
+        if (v[2] > max_rl) max_rl = v[2];
+      }
+    }
+    if (Number.isFinite(min_e)) return { min_e, max_e, min_n, max_n, min_rl, max_rl };
+    return {
+      min_e: worldOrigin.x - 300,
+      max_e: worldOrigin.x + 300,
+      min_n: worldOrigin.y - 300,
+      max_n: worldOrigin.y + 300,
+      min_rl: worldOrigin.z - 60,
+      max_rl: worldOrigin.z + 60,
+    };
+  }, [activeSceneData.boreholePack?.bounds, activeSceneData.surfaces, worldOrigin]);
+
   const snapTargets = useMemo(() => {
     const vertices = [];
     const segments = [];
@@ -906,20 +1003,32 @@ export default function Viewport3DPanel() {
     [activeSceneData, worldOrigin]
   );
 
-  const terrainMaxZ = useMemo(() => {
-    let top = worldOrigin.z;
-    let found = false;
-    for (const s of activeSceneData.surfaces || []) {
-      if ((s.surface_type || 'terrain') !== 'terrain') continue;
-      for (const v of (s.vertices || []).slice(0, 120)) {
-        if (Number.isFinite(v[2])) {
-          top = found ? Math.max(top, v[2]) : v[2];
-          found = true;
-        }
-      }
+  // Live 3D Section Clipping Planes (parallel corridor slice in E-W, N-S, or Bench RL)
+  const clippingPlanes = useMemo(() => {
+    if (!clippingBox?.enabled) return null;
+    const pct = Math.max(0.05, Math.min(0.95, (clippingBox.positionPct ?? 50) / 100));
+    const halfThick = Math.max(20, (clippingBox.thicknessM ?? 250) * 0.5);
+    if (clippingBox.mode === 'ns') {
+      const spanE = Math.max(100, sceneBounds.max_e - sceneBounds.min_e);
+      const centerE = sceneBounds.min_e + pct * spanE - worldOrigin.x;
+      return [
+        new THREE.Plane(new THREE.Vector3(1, 0, 0), -(centerE - halfThick)),
+        new THREE.Plane(new THREE.Vector3(-1, 0, 0), centerE + halfThick),
+      ];
     }
-    return found ? top : worldOrigin.z;
-  }, [activeSceneData.surfaces, worldOrigin.z]);
+    if (clippingBox.mode === 'z') {
+      const spanZ = Math.max(20, sceneBounds.max_rl - sceneBounds.min_rl);
+      const cutY = (sceneBounds.min_rl + pct * spanZ - worldOrigin.z) * verticalExaggeration;
+      return [new THREE.Plane(new THREE.Vector3(0, -1, 0), cutY)];
+    }
+    // Default E-W corridor across Northing
+    const spanN = Math.max(100, sceneBounds.max_n - sceneBounds.min_n);
+    const centerN = sceneBounds.min_n + pct * spanN - worldOrigin.y;
+    return [
+      new THREE.Plane(new THREE.Vector3(0, 0, 1), -(centerN - halfThick)),
+      new THREE.Plane(new THREE.Vector3(0, 0, -1), centerN + halfThick),
+    ];
+  }, [clippingBox, sceneBounds, worldOrigin, verticalExaggeration]);
 
   useEffect(() => {
     if (!isPlaying) return undefined;
@@ -957,16 +1066,25 @@ export default function Viewport3DPanel() {
     showToast,
   ]);
 
+  const unscaleScenePt = useCallback(
+    (scenePt) => ({
+      x: scenePt.x,
+      y: scenePt.y / Math.max(1, verticalExaggeration),
+      z: scenePt.z,
+    }),
+    [verticalExaggeration]
+  );
+
   const handleScenePointerMove = (scenePt) => {
-    const rawWorld = sceneToWorld(scenePt, worldOrigin);
-    const snapRes = findBestSnap(rawWorld, snapMode, snapTargets, 8.0);
+    const rawWorld = sceneToWorld(unscaleScenePt(scenePt), worldOrigin);
+    const snapRes = findBestSnap(rawWorld, snapMode, snapTargets, 12.0);
     setCursorCoords(snapRes.point);
     setSnapIndicator(snapRes.snapped ? snapRes : null);
   };
 
   const handleScenePointClick = (scenePt) => {
-    const rawWorld = sceneToWorld(scenePt, worldOrigin);
-    const snapRes = findBestSnap(rawWorld, snapMode, snapTargets, 8.0);
+    const rawWorld = sceneToWorld(unscaleScenePt(scenePt), worldOrigin);
+    const snapRes = findBestSnap(rawWorld, snapMode, snapTargets, 12.0);
     const wp = snapRes.point;
 
     if (cadTool === 'draw-string') {
@@ -984,7 +1102,7 @@ export default function Viewport3DPanel() {
         setSectionLine({
           start: sectionClicks[0],
           end: [wp.x, wp.y],
-          swathWidth: 40,
+          swathWidth: 250,
         });
         setSectionClicks([]);
         showToast('2D Cross-Section updated — open "2D Cross-Section" tab below', 'info');
@@ -992,6 +1110,18 @@ export default function Viewport3DPanel() {
       return true;
     }
     return false;
+  };
+
+  const handleSyncSectionFromSlicer = () => {
+    const pct = Math.max(0.05, Math.min(0.95, (clippingBox.positionPct ?? 50) / 100));
+    if (clippingBox.mode === 'ns') {
+      const e = sceneBounds.min_e + pct * (sceneBounds.max_e - sceneBounds.min_e);
+      setSectionLine({ start: [e, sceneBounds.min_n], end: [e, sceneBounds.max_n], swathWidth: 250 });
+    } else {
+      const n = sceneBounds.min_n + pct * (sceneBounds.max_n - sceneBounds.min_n);
+      setSectionLine({ start: [sceneBounds.min_e, n], end: [sceneBounds.max_e, n], swathWidth: 250 });
+    }
+    showToast('2D Cross-Section synced to 3D slicer plane', 'success');
   };
 
   const handleSlicePolygon = async () => {
@@ -1012,10 +1142,7 @@ export default function Viewport3DPanel() {
         block_model_id: activeSceneData.blockModels?.[0]?.model_id || null,
       });
       bumpSceneRevision();
-      showToast(
-        `Sliced ${res.blocks_created} blocks (${res.total_tonnes?.toLocaleString()} t)`,
-        'success'
-      );
+      showToast(`Sliced ${res.blocks_created} blocks (${res.total_tonnes?.toLocaleString()} t)`, 'success');
     } catch (err) {
       showToast(err?.response?.data?.detail || 'Slice Bench failed', 'error');
     }
@@ -1038,10 +1165,7 @@ export default function Viewport3DPanel() {
         berm_width_m: Number(bermWidth),
       });
       bumpSceneRevision();
-      showToast(
-        `Projected ${res.benches_projected}-bench pit shell (${res.triangle_count} tris)`,
-        'success'
-      );
+      showToast(`Projected ${res.benches_projected}-bench pit shell (${res.triangle_count} tris)`, 'success');
     } catch (err) {
       showToast(err?.response?.data?.detail || 'Pit shell projection failed', 'error');
     }
@@ -1064,8 +1188,8 @@ export default function Viewport3DPanel() {
 
   return (
     <div className="relative flex h-full w-full flex-col bg-[var(--viewport-bg)] overflow-hidden">
-      {/* Top-Left ViewCube & Preset Bar */}
-      <div className="pointer-events-auto absolute left-3 top-3 z-10 flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/90 backdrop-blur-md p-1 text-[11px] shadow-md">
+      {/* Top-Left ViewCube, Fit All & Engineering View Toggles */}
+      <div className="pointer-events-auto absolute left-3 top-3 z-10 flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/90 backdrop-blur-md p-1 text-[11px] shadow-md">
         {['iso', 'plan', 'north', 'east'].map((p) => (
           <button
             key={p}
@@ -1084,9 +1208,46 @@ export default function Viewport3DPanel() {
           type="button"
           onClick={() => setFitSignal((s) => s + 1)}
           title="Fit all mine data in viewport"
-          className="ml-1 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
+          className="ml-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
         >
           <Maximize2 className="h-3 w-3" /> Fit All
+        </button>
+        <div className="h-3.5 w-px bg-[var(--border-hairline)] mx-0.5" />
+        <button
+          type="button"
+          onClick={toggleCoordinateGrid}
+          title="Toggle 3D UTM Coordinate Grid Cage"
+          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+            showCoordinateGrid
+              ? 'bg-[var(--accent-primary)]/18 text-[var(--accent-primary)]'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <Box className="h-3 w-3" /> Grid
+        </button>
+        <button
+          type="button"
+          onClick={toggleBoreholeLabels}
+          title="Toggle Borehole Collar ID Labels"
+          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+            showBoreholeLabels
+              ? 'bg-[var(--accent-primary)]/18 text-[var(--accent-primary)]'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <Tag className="h-3 w-3" /> IDs
+        </button>
+        <button
+          type="button"
+          onClick={() => setClippingBox({ enabled: !clippingBox?.enabled })}
+          title="Toggle 3D Live Section Clipping Slicer"
+          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+            clippingBox?.enabled
+              ? 'bg-[var(--accent-primary)]/18 text-[var(--accent-primary)]'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <SlidersHorizontal className="h-3 w-3" /> Slice
         </button>
         <button
           type="button"
@@ -1098,8 +1259,8 @@ export default function Viewport3DPanel() {
         </button>
       </div>
 
-      {/* Top-Right Scene Entity Summary */}
-      <div className="pointer-events-none absolute right-3 top-3 z-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/85 backdrop-blur-md px-2.5 py-1 text-[11px] text-[var(--text-secondary)] tabular-nums">
+      {/* Top-Right Scene Telemetry Pill */}
+      <div className="pointer-events-none absolute right-3 top-3 z-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/88 backdrop-blur-md px-2.5 py-1 text-[11px] text-[var(--text-secondary)] tabular-nums shadow">
         {currentSiteId
           ? `Blocks: ${activeSceneData.blocks.length} · Areas: ${activeSceneData.areas.length} · BH: ${bhCount} · Surfaces: ${activeSceneData.surfaces.length}`
           : 'No active site selected'}
@@ -1111,34 +1272,14 @@ export default function Viewport3DPanel() {
           <label className="flex items-center gap-1.5 font-medium">
             <input
               type="checkbox"
-              checked={sectionPlane.enabled}
-              onChange={(e) => setSectionPlane({ enabled: e.target.checked })}
+              checked={clippingBox.enabled}
+              onChange={(e) => setClippingBox({ enabled: e.target.checked })}
               className="accent-[var(--accent-primary)]"
             />
             Section Slice
           </label>
-          <select
-            aria-label="Section axis"
-            value={sectionPlane.axis}
-            onChange={(e) => setSectionPlane({ axis: e.target.value })}
-            className="h-5 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 text-[11px]"
-          >
-            <option value="z">Z (Bench)</option>
-            <option value="x">X (East)</option>
-            <option value="y">Y (North)</option>
-          </select>
-          <input
-            type="range"
-            aria-label="Section offset"
-            min={-500}
-            max={2500}
-            step={5}
-            value={sectionPlane.offset}
-            onChange={(e) => setSectionPlane({ offset: Number(e.target.value) })}
-            className="w-24 accent-[var(--accent-primary)]"
-          />
           <span className="tabular-nums text-[var(--text-muted)]">
-            {sectionClicks.length === 1 ? 'Click endpoint for 2D slice…' : 'Click 2 pts for 2D section'}
+            {sectionClicks.length === 1 ? 'Click endpoint for 2D slice…' : 'Click 2 pts in 3D for 2D section'}
           </span>
         </div>
       )}
@@ -1169,21 +1310,13 @@ export default function Viewport3DPanel() {
           <label className="flex items-center gap-1">L:<input type="number" value={blockLength} onChange={(e) => setBlockLength(e.target.value)} className="h-6 w-12 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1 tabular-nums" /></label>
           <label className="flex items-center gap-1">Top:<input type="number" value={topRL} onChange={(e) => setTopRL(e.target.value)} className="h-6 w-12 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1 tabular-nums" /></label>
           <label className="flex items-center gap-1">Bot:<input type="number" value={bottomRL} onChange={(e) => setBottomRL(e.target.value)} className="h-6 w-12 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1 tabular-nums" /></label>
-          <button
-            type="button"
-            onClick={handleSlicePolygon}
-            className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white"
-          >
+          <button type="button" onClick={handleSlicePolygon} className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white">
             Slice Blocks
           </button>
           <label className="flex items-center gap-1">Benches:<input type="number" value={numBenches} onChange={(e) => setNumBenches(e.target.value)} className="h-6 w-10 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1 tabular-nums" /></label>
           <label className="flex items-center gap-1">Batter°:<input type="number" value={batterDeg} onChange={(e) => setBatterDeg(e.target.value)} className="h-6 w-10 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1 tabular-nums" /></label>
           <label className="flex items-center gap-1">Berm:<input type="number" value={bermWidth} onChange={(e) => setBermWidth(e.target.value)} className="h-6 w-10 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1 tabular-nums" /></label>
-          <button
-            type="button"
-            onClick={handleProjectPit}
-            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 hover:bg-[var(--surface-3)]"
-          >
+          <button type="button" onClick={handleProjectPit} className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 hover:bg-[var(--surface-3)]">
             <Layers className="h-3 w-3" /> Project Pit
           </button>
         </div>
@@ -1201,12 +1334,7 @@ export default function Viewport3DPanel() {
                 <strong>{measureStats.azimuthDeg.toFixed(1)}°</strong> · Grade:{' '}
                 <strong>{measureStats.gradePct.toFixed(1)}%</strong>
               </span>
-              <button
-                type="button"
-                onClick={clearMeasurePoints}
-                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                aria-label="Clear measurement"
-              >
+              <button type="button" onClick={clearMeasurePoints} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]" aria-label="Clear measurement">
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             </>
@@ -1222,9 +1350,7 @@ export default function Viewport3DPanel() {
       {!loading && currentSiteId && totalEntities === 0 && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
           <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)]/90 backdrop-blur-md px-5 py-4 text-center max-w-sm shadow-lg">
-            <div className="text-xs font-semibold text-[var(--text-primary)]">
-              Empty Model Space
-            </div>
+            <div className="text-xs font-semibold text-[var(--text-primary)]">Empty Model Space</div>
             <p className="mt-1 text-[11px] text-[var(--text-secondary)] leading-relaxed">
               Use <strong>Import / Export</strong> in the top bar to load boreholes, DXF/Surpac strings, DTMs, and aerial imagery, or activate <strong>Draw String</strong> to sketch a pit boundary directly in 3D.
             </p>
@@ -1235,7 +1361,8 @@ export default function Viewport3DPanel() {
       {/* 3D WebGL Canvas */}
       <div className="flex-1 min-h-0">
         <Canvas
-          camera={{ position: [140, 110, 140], fov: 45, near: 0.5, far: 35000 }}
+          gl={{ localClippingEnabled: true }}
+          camera={{ position: [1400, 1000, 1400], fov: 45, near: 1.0, far: 120000 }}
           onPointerMissed={() => setSelectedEntity(null)}
         >
           <CameraRig
@@ -1244,149 +1371,177 @@ export default function Viewport3DPanel() {
             sceneRadius={sceneRadius}
             controlsRef={controlsRef}
           />
-          <ambientLight intensity={0.7} />
-          <hemisphereLight args={['#e2e8f0', '#1e293b', 0.6]} />
+          <CameraTelemetryTracker controlsRef={controlsRef} onTelemetry={setHudTelemetry} />
+          <ambientLight intensity={0.72} />
+          <hemisphereLight args={['#f8fafc', '#1e293b', 0.68]} />
           <directionalLight
-            position={[Math.max(120, sceneRadius), Math.max(200, sceneRadius * 1.4), Math.max(90, sceneRadius * 0.7)]}
-            intensity={0.95}
+            position={[Math.max(500, sceneRadius * 1.2), Math.max(800, sceneRadius * 1.6), Math.max(400, sceneRadius * 0.8)]}
+            intensity={1.0}
           />
 
           <Grid
-            args={[Math.max(600, Math.round(sceneRadius * 2.6)), Math.max(600, Math.round(sceneRadius * 2.6))]}
-            cellSize={sceneRadius > 500 ? 50 : 10}
+            args={[Math.max(2000, Math.round(sceneRadius * 3.0)), Math.max(2000, Math.round(sceneRadius * 3.0))]}
+            position={[0, (sceneBounds.min_rl - worldOrigin.z - 12) * verticalExaggeration, 0]}
+            cellSize={sceneRadius > 1500 ? 250 : sceneRadius > 400 ? 100 : 25}
             cellThickness={0.5}
-            sectionSize={sceneRadius > 500 ? 250 : 50}
+            sectionSize={sceneRadius > 1500 ? 1000 : sceneRadius > 400 ? 500 : 100}
             sectionThickness={1}
-            fadeDistance={Math.max(800, sceneRadius * 4.5)}
-            cellColor="#2a3140"
-            sectionColor="#3f4a5e"
+            fadeDistance={Math.max(4000, sceneRadius * 5.0)}
+            cellColor="#1e293b"
+            sectionColor="#334155"
           />
 
           <mesh
             rotation={[-Math.PI / 2, 0, 0]}
-            position={[0, -0.05, 0]}
+            position={[0, -0.5, 0]}
             onPointerMove={(e) => handleScenePointerMove(e.point)}
             onClick={(e) => {
               if (handleScenePointClick(e.point)) e.stopPropagation();
             }}
           >
-            <planeGeometry args={[Math.max(4000, sceneRadius * 6), Math.max(4000, sceneRadius * 6)]} />
+            <planeGeometry args={[Math.max(12000, sceneRadius * 8), Math.max(12000, sceneRadius * 8)]} />
             <meshBasicMaterial transparent opacity={0} depthWrite={false} />
           </mesh>
 
-          {layers.topography?.visible &&
-            activeSceneData.surfaces.map((surf) => (
-              <TinSurfaceMesh
-                key={surf.surface_id}
-                surface={surf}
-                origin={worldOrigin}
-                wireframe={wireframe}
-                opacity={layers.topography.opacity}
-                onSelect={setSelectedEntity}
-                onHover={handleScenePointerMove}
-                onSceneClick={handleScenePointClick}
-              />
-            ))}
-
-          {layers.aerialImagery?.visible &&
-            activeSceneData.rasters.map((r) => (
-              <AerialRasterMesh
-                key={r.raster_id}
-                raster={r}
-                origin={worldOrigin}
-                terrainZ={terrainMaxZ}
-                opacity={layers.aerialImagery.opacity}
-                onHover={handleScenePointerMove}
-                onSceneClick={handleScenePointClick}
-              />
-            ))}
-
-          {layers.blockModel?.visible && (
-            <InstancedBlockModel
-              blocks={activeSceneData.blocks}
-              blockSize={activeSceneData.blockSize}
+          <group scale={[1, verticalExaggeration, 1]}>
+            <CoordinateGridCage
+              bounds={sceneBounds}
               origin={worldOrigin}
-              colorBy={colorBy}
-              opacity={layers.blockModel.opacity}
-              wireframe={wireframe}
-              sectionPlane={sectionPlane}
-              onSelect={setSelectedEntity}
+              visible={showCoordinateGrid}
+              vex={verticalExaggeration}
             />
-          )}
 
-          {layers.miningBlocks?.visible &&
-            activeSceneData.areas.map((area, idx) => {
-              const pSet = activeSceneData.scheduledAreaPeriod?.[area.area_id];
-              let playbackState = 'future';
-              if (pSet && pSet.size > 0) {
-                if (pSet.has(activePeriodIndex)) {
-                  playbackState = 'active';
-                } else {
-                  const maxScheduled = Math.max(...pSet);
-                  if (maxScheduled < activePeriodIndex) {
+            {layers.topography?.visible &&
+              activeSceneData.surfaces.map((surf) => (
+                <TinSurfaceMesh
+                  key={surf.surface_id}
+                  surface={surf}
+                  origin={worldOrigin}
+                  wireframe={wireframe}
+                  opacity={layers.topography.opacity}
+                  drapedTexture={layers.aerialImagery?.visible ? drapedTexture : null}
+                  drapedBounds={primaryRaster?.bounds}
+                  clippingPlanes={clippingPlanes}
+                  onSelect={setSelectedEntity}
+                  onHover={handleScenePointerMove}
+                  onSceneClick={handleScenePointClick}
+                />
+              ))}
+
+            {!hasTerrainSurface &&
+              layers.aerialImagery?.visible &&
+              activeSceneData.rasters.map((r) => (
+                <AerialRasterFallbackMesh
+                  key={r.raster_id}
+                  raster={r}
+                  origin={worldOrigin}
+                  terrainZ={sceneBounds.max_rl}
+                  opacity={layers.aerialImagery.opacity}
+                  onHover={handleScenePointerMove}
+                  onSceneClick={handleScenePointClick}
+                />
+              ))}
+
+            {showContours && (
+              <ContourLines3D
+                activeContours={activeContours}
+                origin={worldOrigin}
+                visible={showContours}
+              />
+            )}
+
+            {layers.blockModel?.visible && (
+              <InstancedBlockModel
+                blocks={activeSceneData.blocks}
+                blockSize={activeSceneData.blockSize}
+                origin={worldOrigin}
+                colorBy={colorBy}
+                opacity={layers.blockModel.opacity}
+                wireframe={wireframe}
+                clippingPlanes={clippingPlanes}
+                onSelect={setSelectedEntity}
+              />
+            )}
+
+            {layers.miningBlocks?.visible &&
+              activeSceneData.areas.map((area, idx) => {
+                const pSet = activeSceneData.scheduledAreaPeriod?.[area.area_id];
+                let playbackState = 'future';
+                if (pSet && pSet.size > 0) {
+                  if (pSet.has(activePeriodIndex)) {
+                    playbackState = 'active';
+                  } else if (Math.max(...pSet) < activePeriodIndex) {
                     playbackState = 'mined';
                   }
                 }
-              }
-              return (
-                <MiningBlockMesh
-                  key={area.area_id || idx}
-                  area={area}
+                return (
+                  <MiningBlockMesh
+                    key={area.area_id || idx}
+                    area={area}
+                    idx={idx}
+                    origin={worldOrigin}
+                    selected={selectedEntity?.id === area.area_id}
+                    playbackState={playbackState}
+                    wireframe={wireframe}
+                    opacity={layers.miningBlocks.opacity}
+                    clippingPlanes={clippingPlanes}
+                    onSelect={setSelectedEntity}
+                    onHoverPoint={handleScenePointerMove}
+                  />
+                );
+              })}
+
+            {layers.boreholes?.visible && (
+              <Borehole3DPack
+                pack={activeSceneData.boreholePack}
+                origin={worldOrigin}
+                selectedId={selectedEntity?.id}
+                collarRadius={Math.max(2.0, Math.min(22.0, sceneRadius * 0.0038))}
+                sceneRadius={sceneRadius}
+                colorBy={colorBy}
+                opacity={layers.boreholes.opacity}
+                showLabels={showBoreholeLabels}
+                clippingPlanes={clippingPlanes}
+                vex={verticalExaggeration}
+                onSelect={setSelectedEntity}
+                onInspectBorehole={setInspectedBoreholeId}
+                onHover={handleScenePointerMove}
+              />
+            )}
+
+            {layers.stockpiles?.visible &&
+              activeSceneData.stockpiles.map((sp, idx) => (
+                <StockpileMesh
+                  key={sp.node_id || sp.config_id || idx}
+                  pile={sp}
                   idx={idx}
                   origin={worldOrigin}
-                  selected={selectedEntity?.id === area.area_id}
-                  playbackState={playbackState}
+                  sceneRadius={sceneRadius}
+                  selected={selectedEntity?.id === (sp.node_id || sp.config_id)}
                   wireframe={wireframe}
-                  opacity={layers.miningBlocks.opacity}
+                  opacity={layers.stockpiles.opacity}
                   onSelect={setSelectedEntity}
-                  onHoverPoint={setCursorCoords}
                 />
-              );
-            })}
+              ))}
 
-          {layers.boreholes?.visible && (
-            <InstancedBoreholePack
-              pack={activeSceneData.boreholePack}
+            <CadStringLines
+              cadStrings={activeSceneData.cadStrings}
               origin={worldOrigin}
+              visible={layers.cadStrings?.visible}
+              opacity={layers.cadStrings?.opacity ?? 1}
               selectedId={selectedEntity?.id}
-              collarRadius={Math.max(1.2, Math.min(7.0, sceneRadius * 0.0045))}
-              opacity={layers.boreholes.opacity}
               onSelect={setSelectedEntity}
             />
-          )}
 
-          {layers.stockpiles?.visible &&
-            activeSceneData.stockpiles.map((sp, idx) => (
-              <StockpileMesh
-                key={sp.node_id || sp.config_id || idx}
-                pile={sp}
-                idx={idx}
-                origin={worldOrigin}
-                sceneRadius={sceneRadius}
-                selected={selectedEntity?.id === (sp.node_id || sp.config_id)}
-                wireframe={wireframe}
-                opacity={layers.stockpiles.opacity}
-                onSelect={setSelectedEntity}
-              />
-            ))}
+            <DraftStringOverlay
+              points={draftStringPoints}
+              closed={draftClosed}
+              origin={worldOrigin}
+              snapIndicator={snapIndicator}
+            />
 
-          <CadStringLines
-            cadStrings={activeSceneData.cadStrings}
-            origin={worldOrigin}
-            visible={layers.cadStrings?.visible}
-            opacity={layers.cadStrings?.opacity ?? 1}
-            selectedId={selectedEntity?.id}
-            onSelect={setSelectedEntity}
-          />
-
-          <DraftStringOverlay
-            points={draftStringPoints}
-            closed={draftClosed}
-            origin={worldOrigin}
-            snapIndicator={snapIndicator}
-          />
-
-          <MeasureLineOverlay points={measurePoints} origin={worldOrigin} />
+            <MeasureLineOverlay points={measurePoints} origin={worldOrigin} />
+          </group>
 
           <OrbitControls
             ref={controlsRef}
@@ -1400,38 +1555,29 @@ export default function Viewport3DPanel() {
 
       <CadCommandBar onCommitDraft={handleCommitDraft} />
 
-      {/* Bottom-Left Compact Geological & CAD Legend */}
-      <div className="pointer-events-none absolute left-3 bottom-3 z-10 hidden sm:flex items-center gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/85 backdrop-blur-md px-2.5 py-1 text-[10px] text-[var(--text-secondary)]">
-        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#30d158]" /> Active Dig / BH</span>
-        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#1e293b] border border-white/20" /> Coal Seam</span>
-        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#a1887f]" /> Overburden</span>
-        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#ff9f0a]" /> ROM Stockpile</span>
-      </div>
+      <ViewportHudOverlay
+        azimuthDeg={hudTelemetry.azimuthDeg}
+        pxPerMeter={hudTelemetry.pxPerMeter}
+        colorBy={colorBy}
+        terrainBounds={sceneBounds}
+        activeContours={activeContours}
+        vex={verticalExaggeration}
+        onSetVex={setVerticalExaggeration}
+        onSnapCamera={setCameraPreset}
+        clippingBox={clippingBox}
+        onChangeClipping={setClippingBox}
+        onSyncSection2D={handleSyncSectionFromSlicer}
+      />
 
       {/* Bottom Floating Period Playback Scrubber */}
       <div className="pointer-events-auto absolute bottom-3 left-1/2 z-10 -translate-x-1/2 flex items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-xs shadow-lg">
-        <button
-          type="button"
-          onClick={() => setActivePeriodIndex(Math.max(0, activePeriodIndex - 1))}
-          aria-label="Previous period"
-          className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-        >
+        <button type="button" onClick={() => setActivePeriodIndex(Math.max(0, activePeriodIndex - 1))} aria-label="Previous period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
           <SkipBack className="h-3.5 w-3.5" />
         </button>
-        <button
-          type="button"
-          onClick={() => setIsPlaying(!isPlaying)}
-          aria-label={isPlaying ? 'Pause schedule playback' : 'Play schedule playback'}
-          className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-primary)] text-white hover:bg-[var(--accent-hover)]"
-        >
+        <button type="button" onClick={() => setIsPlaying(!isPlaying)} aria-label={isPlaying ? 'Pause schedule playback' : 'Play schedule playback'} className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-primary)] text-white hover:bg-[var(--accent-hover)]">
           {isPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
         </button>
-        <button
-          type="button"
-          onClick={() => setActivePeriodIndex(activePeriodIndex + 1)}
-          aria-label="Next period"
-          className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-        >
+        <button type="button" onClick={() => setActivePeriodIndex(activePeriodIndex + 1)} aria-label="Next period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
           <SkipForward className="h-3.5 w-3.5" />
         </button>
         <input

@@ -9,6 +9,7 @@ import MaterialFlowPanel from './panels/MaterialFlowPanel';
 import ShiftRosterPanel from './panels/ShiftRosterPanel';
 import DiagnosticsPanel from './panels/DiagnosticsPanel';
 import GeologyToolsPanel from './panels/GeologyToolsPanel';
+import VulcanMineDesignPanel from './panels/VulcanMineDesignPanel';
 import SectionViewerPanel from './panels/SectionViewerPanel';
 import HaulagePanel from './panels/HaulagePanel';
 import ReconciliationPanel from './panels/ReconciliationPanel';
@@ -34,6 +35,11 @@ const PANEL_COMPONENTS = {
   geology: () => (
     <ErrorBoundary fallbackTitle="Geology Tools Error">
       <GeologyToolsPanel />
+    </ErrorBoundary>
+  ),
+  mineDesign: () => (
+    <ErrorBoundary fallbackTitle="Mine Design Studio Error">
+      <VulcanMineDesignPanel />
     </ErrorBoundary>
   ),
   gantt: () => (
@@ -80,6 +86,7 @@ const PANEL_COMPONENTS = {
 
 const MODE_TO_PANEL = {
   geology: 'panel-geology',
+  design: 'panel-mine-design',
   schedule: 'panel-gantt',
   haulage: 'panel-haulage',
   flow: 'panel-flow',
@@ -90,6 +97,7 @@ const MODE_TO_PANEL = {
 
 const PANEL_TO_MODE = {
   'panel-geology': 'geology',
+  'panel-mine-design': 'design',
   'panel-gantt': 'schedule',
   'panel-haulage': 'haulage',
   'panel-flow': 'flow',
@@ -131,10 +139,17 @@ function buildDefaultLayout(api) {
   const geology = api.addPanel({
     id: 'panel-geology',
     component: 'geology',
-    title: 'Geology & Block Model',
+    title: 'Geology & Minex Studio',
     position: { referencePanel: viewport, direction: 'below' },
-    initialHeight: 300,
+    initialHeight: 310,
     minimumHeight: 160,
+  });
+
+  api.addPanel({
+    id: 'panel-mine-design',
+    component: 'mineDesign',
+    title: 'Mine Design (Vulcan)',
+    position: { referencePanel: geology, direction: 'within' },
   });
 
   const gantt = api.addPanel({
@@ -201,6 +216,8 @@ export default function WorkspaceDock({ resetSignal }) {
   const dockApiRef = useRef(null);
   const activeMode = useWorkspaceStore((s) => s.activeMode);
   const setActiveMode = useWorkspaceStore((s) => s.setActiveMode);
+  const workflowStage = useWorkspaceStore((s) => s.workflowStage);
+  const layoutPreset = useWorkspaceStore((s) => s.layoutPreset);
 
   const onReady = useCallback(
     (event) => {
@@ -224,6 +241,38 @@ export default function WorkspaceDock({ resetSignal }) {
       panel?.api?.setActive();
     }
   }, [activeMode]);
+
+  useEffect(() => {
+    const api = dockApiRef.current;
+    if (!api) return;
+    const stagePanel =
+      workflowStage === 'design'
+        ? 'panel-mine-design'
+        : workflowStage === 'data' || workflowStage === 'geomodel'
+          ? 'panel-geology'
+          : workflowStage === 'schedule'
+            ? 'panel-gantt'
+            : workflowStage === 'ops'
+              ? 'panel-flow'
+              : null;
+    if (stagePanel && (activeMode === 'geology' || activeMode === 'design' || activeMode === 'schedule' || activeMode === 'flow')) {
+      api.getPanel(stagePanel)?.api?.setActive();
+    }
+  }, [workflowStage, activeMode]);
+
+  useEffect(() => {
+    const api = dockApiRef.current;
+    if (!api) return;
+    const bottomGrp = api.getPanel('panel-geology')?.group;
+    const vpGrp = api.getPanel('panel-viewport')?.group;
+    if (layoutPreset === 'cad-focus' && bottomGrp?.api?.setSize) {
+      bottomGrp.api.setSize({ height: 34 });
+    } else if (layoutPreset === 'workbench-focus' && vpGrp?.api?.setSize) {
+      vpGrp.api.setSize({ height: 150 });
+    } else if (bottomGrp?.api?.setSize) {
+      bottomGrp.api.setSize({ height: 310 });
+    }
+  }, [layoutPreset]);
 
   useEffect(() => {
     if (resetSignal > 0) {

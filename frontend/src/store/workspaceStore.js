@@ -19,12 +19,21 @@ const getInitialTheme = () => {
 
 export const useWorkspaceStore = create((set) => ({
   theme: getInitialTheme(),
-  activeMode: 'geology', // 'geology' | 'schedule' | 'flow' | 'shifts'
+  activeMode: 'geology', // 'geology' | 'schedule' | 'haulage' | 'flow' | 'shifts' | 'reconciliation' | 'admin'
+  workflowStage: 'geomodel', // 'data' | 'geomodel' | 'design' | 'schedule' | 'ops'
+  layoutPreset: 'split', // 'split' | 'cad-focus' | 'workbench-focus'
   cadTool: 'orbit', // 'select' | 'orbit' | 'measure' | 'section' | 'draw-string' | 'slice-bench'
   displayMode: 'solid', // 'solid' | 'wireframe' | 'shaded-edges'
   snapMode: 'vertex', // 'vertex' | 'edge' | 'grid' | 'off'
   colorBy: 'material', // 'material' | 'period' | 'ash' | 'cv' | 'resource'
   cameraPreset: 'iso', // 'iso' | 'plan' | 'north' | 'east'
+  verticalExaggeration: 3, // 1..10x Z exaggeration
+  showCoordinateGrid: true,
+  showBoreholeLabels: true,
+  showContours: true,
+  activeContours: null, // { attribute, seam_name, unit, min_val, max_val, contours: [...] }
+  clippingBox: { enabled: false, mode: 'ew', positionPct: 50, thicknessM: 250 },
+  inspectedBoreholeId: null,
   cursorCoords: { x: 0, y: 0, z: 0 },
   worldOrigin: { x: 0, y: 0, z: 0 },
   sectionPlane: { enabled: false, axis: 'z', offset: 0 },
@@ -60,7 +69,38 @@ export const useWorkspaceStore = create((set) => ({
       }
       return { theme: next };
     }),
-  setActiveMode: (activeMode) => set({ activeMode }),
+  setActiveMode: (activeMode) => {
+    const modeToStage = {
+      geology: 'geomodel',
+      schedule: 'schedule',
+      haulage: 'schedule',
+      flow: 'ops',
+      shifts: 'ops',
+      reconciliation: 'ops',
+      admin: 'ops',
+    };
+    set({ activeMode, workflowStage: modeToStage[activeMode] || 'geomodel' });
+  },
+  setWorkflowStage: (workflowStage) => {
+    const stageToMode = {
+      data: 'geology',
+      geomodel: 'geology',
+      design: 'geology',
+      schedule: 'schedule',
+      ops: 'flow',
+    };
+    set({ workflowStage, activeMode: stageToMode[workflowStage] || 'geology' });
+  },
+  setLayoutPreset: (layoutPreset) => set({ layoutPreset }),
+  setVerticalExaggeration: (verticalExaggeration) =>
+    set({ verticalExaggeration: Math.max(1, Math.min(10, Number(verticalExaggeration) || 1)) }),
+  toggleCoordinateGrid: () => set((s) => ({ showCoordinateGrid: !s.showCoordinateGrid })),
+  toggleBoreholeLabels: () => set((s) => ({ showBoreholeLabels: !s.showBoreholeLabels })),
+  toggleContours: () => set((s) => ({ showContours: !s.showContours })),
+  setActiveContours: (activeContours) => set({ activeContours }),
+  setClippingBox: (patch) =>
+    set((s) => ({ clippingBox: { ...s.clippingBox, ...patch } })),
+  setInspectedBoreholeId: (inspectedBoreholeId) => set({ inspectedBoreholeId }),
   setCadTool: (cadTool) => set({ cadTool }),
   setDisplayMode: (displayMode) => set({ displayMode }),
   setSnapMode: (snapMode) => set({ snapMode }),

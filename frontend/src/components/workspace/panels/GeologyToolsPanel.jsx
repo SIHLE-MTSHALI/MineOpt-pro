@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -25,18 +25,58 @@ import { useWorkspaceStore } from '../../../store/workspaceStore';
 
 const SUB_TABS = [
   { id: 'modeling', label: 'Block Model & Kriging' },
-  { id: 'boreholes', label: 'Boreholes & QA/QC' },
-  { id: 'seams', label: 'Seam Modeling' },
+  { id: 'boreholes', label: 'Boreholes & Strip Log' },
+  { id: 'seams', label: 'Minex Stratigraphy' },
+  { id: 'fence', label: 'Fence Correlation' },
   { id: 'variography', label: 'Variography & Reserves' },
 ];
+
+const SEAM_PALETTE = {
+  ANDERSON: '#f59e0b',
+  'DIETZ 2': '#fb923c',
+  'DIETZ 3': '#ef4444',
+  CANYON: '#ec4899',
+  'LOWER CANYON': '#c084fc',
+  SMITH: '#38bdf8',
+  ROLAND: '#2dd4bf',
+};
+
+function lithFill(lith, seam) {
+  if (seam) {
+    return SEAM_PALETTE[String(seam).toUpperCase().trim()] || '#f59e0b';
+  }
+  const l = String(lith || '').toLowerCase();
+  if (l.includes('coal')) return '#f59e0b';
+  if (l.includes('sand')) return '#d4a373';
+  if (l.includes('clink')) return '#dc2626';
+  if (l.includes('clay')) return '#a78bfa';
+  if (l.includes('silt')) return '#94a3b8';
+  if (l.includes('soil')) return '#92400e';
+  return '#64748b';
+}
 
 export default function GeologyToolsPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
+  const setActiveContours = useWorkspaceStore((s) => s.setActiveContours);
+  const workflowStage = useWorkspaceStore((s) => s.workflowStage);
+  const inspectedBoreholeId = useWorkspaceStore((s) => s.inspectedBoreholeId);
+  const setInspectedBoreholeId = useWorkspaceStore((s) => s.setInspectedBoreholeId);
 
   const [subTab, setSubTab] = useState('modeling');
+  const prevStageRef = useRef(workflowStage);
+
+  useEffect(() => {
+    if (prevStageRef.current === workflowStage) return;
+    prevStageRef.current = workflowStage;
+    if (workflowStage === 'data') {
+      setSubTab('boreholes');
+    } else if (workflowStage === 'geomodel') {
+      setSubTab('seams');
+    }
+  }, [workflowStage]);
   const [boreholes, setBoreholes] = useState([]);
   const [models, setModels] = useState([]);
   const [surfaces, setSurfaces] = useState([]);
@@ -46,19 +86,30 @@ export default function GeologyToolsPanel() {
   const [rotationDeg, setRotationDeg] = useState(0);
   const [busy, setBusy] = useState(false);
 
-  // Paginated boreholes & QA/QC (handles 5,000+ collars cleanly)
+  // Paginated boreholes, QA/QC & Graphic Strip Log
   const [bhSearch, setBhSearch] = useState('');
   const [bhPage, setBhPage] = useState(0);
   const [bhPaged, setBhPaged] = useState({ total: 0, items: [] });
   const [qaqcData, setQaqcData] = useState(null);
+  const [stripLogHole, setStripLogHole] = useState(null);
 
-  // Stratigraphic Seam Modeling
+  // Stratigraphic Seam Modeling & Minex Multi-Seam Reserve Engine
   const [seams, setSeams] = useState([]);
   const [selectedSeam, setSelectedSeam] = useState('');
-  const [bowDepth, setBowDepth] = useState(2.0);
-  const [gridSpacing, setGridSpacing] = useState(25);
+  const [bowDepth, setBowDepth] = useState(4.0);
+  const [gridSpacing, setGridSpacing] = useState(140);
   const [topSurfaceId, setTopSurfaceId] = useState('');
   const [seamBuildResult, setSeamBuildResult] = useState(null);
+  const [stratSummary, setStratSummary] = useState(null);
+  const [minMiningThk, setMinMiningThk] = useState(0.6);
+  const [lossTotalM, setLossTotalM] = useState(0.1);
+  const [dilTotalM, setDilTotalM] = useState(0.1);
+  const [contourAttr, setContourAttr] = useState('elevation');
+  const [contourInterval, setContourInterval] = useState(15);
+
+  // Fence Correlation Diagram
+  const [fenceData, setFenceData] = useState(null);
+  const [fenceSwath, setFenceSwath] = useState(400);
 
   // Variography, Swath & Reserves
   const [variogram, setVariogram] = useState(null);
@@ -72,8 +123,15 @@ export default function GeologyToolsPanel() {
       blockModelAPI.listBySite(currentSiteId),
       surfaceAPI.listBySite(currentSiteId),
       geologyStudioAPI?.listSeams ? geologyStudioAPI.listSeams(currentSiteId) : Promise.resolve([]),
-    ]).then(([bhRes, bmRes, surfRes, seamRes]) => {
-      setBoreholes(bhRes.status === 'fulfilled' && Array.isArray(bhRes.value) ? bhRes.value : []);
+      geologyStudioAPI?.getStratigraphySummary
+        ? geologyStudioAPI.getStratigraphySummary(currentSiteId)
+        : Promise.resolve(null),
+    ]).then(([bhRes, bmRes, surfRes, seamRes, stratRes]) => {
+      const bhList = bhRes.status === 'fulfilled' && Array.isArray(bhRes.value) ? bhRes.value : [];
+      setBoreholes(bhList);
+      if (bhList.length > 0 && !inspectedBoreholeId) {
+        setInspectedBoreholeId(bhList[0].collar_id);
+      }
       const bmList = bmRes.status === 'fulfilled' && Array.isArray(bmRes.value) ? bmRes.value : [];
       setModels(bmList);
       if (bmList.length > 0 && !bmList.some((m) => m.model_id === selectedModelId)) {
@@ -81,10 +139,15 @@ export default function GeologyToolsPanel() {
       }
       const sList = surfRes.status === 'fulfilled' && Array.isArray(surfRes.value) ? surfRes.value : [];
       setSurfaces(sList);
+      const topo = sList.find((s) => s.surface_type === 'terrain');
+      if (topo && !topSurfaceId) setTopSurfaceId(topo.surface_id);
       const smList = seamRes.status === 'fulfilled' && Array.isArray(seamRes.value) ? seamRes.value : [];
       setSeams(smList);
       if (smList.length > 0 && !selectedSeam) {
         setSelectedSeam(smList[0].seam_name);
+      }
+      if (stratRes.status === 'fulfilled' && stratRes.value?.seams_modeled > 0) {
+        setStratSummary(stratRes.value);
       }
     });
   };
@@ -97,9 +160,16 @@ export default function GeologyToolsPanel() {
       blockModelAPI.listBySite(currentSiteId),
       surfaceAPI.listBySite(currentSiteId),
       geologyStudioAPI?.listSeams ? geologyStudioAPI.listSeams(currentSiteId) : Promise.resolve([]),
-    ]).then(([bhRes, bmRes, surfRes, seamRes]) => {
+      geologyStudioAPI?.getStratigraphySummary
+        ? geologyStudioAPI.getStratigraphySummary(currentSiteId)
+        : Promise.resolve(null),
+    ]).then(([bhRes, bmRes, surfRes, seamRes, stratRes]) => {
       if (cancelled) return;
-      setBoreholes(bhRes.status === 'fulfilled' && Array.isArray(bhRes.value) ? bhRes.value : []);
+      const bhList = bhRes.status === 'fulfilled' && Array.isArray(bhRes.value) ? bhRes.value : [];
+      setBoreholes(bhList);
+      if (bhList.length > 0 && !useWorkspaceStore.getState().inspectedBoreholeId) {
+        setInspectedBoreholeId(bhList[0].collar_id);
+      }
       const bmList = bmRes.status === 'fulfilled' && Array.isArray(bmRes.value) ? bmRes.value : [];
       setModels(bmList);
       if (bmList.length > 0) {
@@ -109,16 +179,80 @@ export default function GeologyToolsPanel() {
       }
       const sList = surfRes.status === 'fulfilled' && Array.isArray(surfRes.value) ? surfRes.value : [];
       setSurfaces(sList);
+      const topo = sList.find((s) => s.surface_type === 'terrain');
+      if (topo) setTopSurfaceId((prev) => prev || topo.surface_id);
       const smList = seamRes.status === 'fulfilled' && Array.isArray(seamRes.value) ? seamRes.value : [];
       setSeams(smList);
       if (smList.length > 0) {
         setSelectedSeam((prev) => prev || smList[0].seam_name);
       }
+      if (stratRes.status === 'fulfilled' && stratRes.value?.seams_modeled > 0) {
+        setStratSummary(stratRes.value);
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [currentSiteId]);
+  }, [currentSiteId, setInspectedBoreholeId]);
+
+  // Fetch Graphic Strip Log details whenever inspectedBoreholeId changes
+  useEffect(() => {
+    if (!inspectedBoreholeId || !boreholeAPI?.getDetails) return undefined;
+    let cancelled = false;
+    boreholeAPI
+      .getDetails(inspectedBoreholeId)
+      .then((res) => {
+        if (!cancelled && res) setStripLogHole(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedBoreholeId]);
+
+  const handleLoadFence = async (orientation = 'ew') => {
+    if (!currentSiteId || !boreholeAPI?.fenceCorrelation) return;
+    setBusy(true);
+    try {
+      const bhs = activeBoreholes;
+      let start = null;
+      let end = null;
+      if (bhs.length >= 2) {
+        const minE = Math.min(...bhs.map((h) => h.easting));
+        const maxE = Math.max(...bhs.map((h) => h.easting));
+        const minN = Math.min(...bhs.map((h) => h.northing));
+        const maxN = Math.max(...bhs.map((h) => h.northing));
+        const midE = 0.5 * (minE + maxE);
+        const midN = 0.5 * (minN + maxN);
+        if (orientation === 'ns') {
+          start = [midE, minN];
+          end = [midE, maxN];
+        } else {
+          start = [minE, midN];
+          end = [maxE, midN];
+        }
+      }
+      const res = await boreholeAPI.fenceCorrelation({
+        site_id: currentSiteId,
+        start,
+        end,
+        swath_width_m: Number(fenceSwath) || 400,
+        max_holes: 14,
+      });
+      setFenceData(res);
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Fence correlation failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (subTab === 'fence' && !fenceData && currentSiteId && boreholes.length >= 2) {
+      handleLoadFence('ew');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subTab, currentSiteId, boreholes.length]);
 
   useEffect(() => {
     if (!currentSiteId || subTab !== 'boreholes' || !boreholeAPI?.listPaged) return;
@@ -251,6 +385,60 @@ export default function GeologyToolsPanel() {
       );
     } catch (err) {
       showToast(err?.response?.data?.detail || 'Seam modeling failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBuildMultiSeamStratigraphy = async () => {
+    if (!currentSiteId || !geologyStudioAPI?.buildStratigraphy) return;
+    setBusy(true);
+    try {
+      const halfLoss = (Number(lossTotalM) || 0) * 0.5;
+      const halfDil = (Number(dilTotalM) || 0) * 0.5;
+      const res = await geologyStudioAPI.buildStratigraphy({
+        site_id: currentSiteId,
+        grid_spacing_m: Number(gridSpacing) || 140,
+        top_surface_id: topSurfaceId || null,
+        bow_depth_m: Number(bowDepth) || 4.0,
+        min_mining_thickness_m: Number(minMiningThk) || 0.6,
+        roof_loss_m: halfLoss,
+        floor_loss_m: halfLoss,
+        roof_dilution_m: halfDil,
+        floor_dilution_m: halfDil,
+        save_surfaces: true,
+      });
+      setStratSummary(res);
+      refreshData();
+      bumpSceneRevision();
+      showToast(
+        `Built Minex stack (${res.seams_modeled} seams · ${Math.round(res.totals?.rom_tonnes || 0).toLocaleString()} t ROM · SR ${res.totals?.overall_strip_ratio_bcm_t})`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Stratigraphic model build failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGenerateContours = async () => {
+    if (!currentSiteId || !geologyStudioAPI?.generateContours) return;
+    setBusy(true);
+    try {
+      const res = await geologyStudioAPI.generateContours({
+        site_id: currentSiteId,
+        attribute: contourAttr,
+        seam_name: selectedSeam || undefined,
+        interval: Number(contourInterval) || 10,
+      });
+      setActiveContours(res);
+      showToast(
+        `Generated ${res.contour_count} ${res.attribute} contours (${res.min_val}–${res.max_val} ${res.unit}) on 3D Viewport`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Contour generation failed', 'error');
     } finally {
       setBusy(false);
     }
@@ -485,168 +673,456 @@ export default function GeologyToolsPanel() {
       )}
 
       {subTab === 'boreholes' && (
-        <div className="flex-1 overflow-auto p-3 space-y-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-0.5">
-              <Search className="h-3 w-3 text-[var(--text-muted)]" />
-              <input
-                value={bhSearch}
-                onChange={(e) => {
-                  setBhSearch(e.target.value);
-                  setBhPage(0);
-                }}
-                placeholder="Search HoleID (handles 5,000+ holes)…"
-                className="bg-transparent text-[11px] focus:outline-none w-48"
-              />
+        <div className="flex-1 overflow-auto p-3 grid grid-cols-1 lg:grid-cols-3 gap-3">
+          <div className="lg:col-span-2 space-y-2 flex flex-col min-h-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-0.5">
+                <Search className="h-3 w-3 text-[var(--text-muted)]" />
+                <input
+                  value={bhSearch}
+                  onChange={(e) => {
+                    setBhSearch(e.target.value);
+                    setBhPage(0);
+                  }}
+                  placeholder="Search HoleID (handles 5,000+ holes)…"
+                  className="bg-transparent text-[11px] focus:outline-none w-48"
+                />
+              </div>
+              <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                Total: {bhPaged.total} collars (Page {bhPage + 1})
+              </span>
+              <button
+                type="button"
+                disabled={bhPage === 0}
+                onClick={() => setBhPage((p) => Math.max(0, p - 1))}
+                className="rounded border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] disabled:opacity-40"
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                disabled={(bhPage + 1) * 50 >= bhPaged.total}
+                onClick={() => setBhPage((p) => p + 1)}
+                className="rounded border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] disabled:opacity-40"
+              >
+                Next
+              </button>
+              <button
+                type="button"
+                onClick={handleRunQaqc}
+                className="ml-auto inline-flex items-center gap-1 rounded bg-[var(--surface-2)] border border-[var(--border-strong)] px-2.5 py-0.5 text-[11px]"
+              >
+                <AlertTriangle className="h-3 w-3 text-[var(--status-warn-text)]" /> Run QA/QC Scan
+              </button>
             </div>
-            <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-              Total: {bhPaged.total} collars (Page {bhPage + 1})
-            </span>
-            <button
-              type="button"
-              disabled={bhPage === 0}
-              onClick={() => setBhPage((p) => Math.max(0, p - 1))}
-              className="rounded border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] disabled:opacity-40"
-            >
-              Prev
-            </button>
-            <button
-              type="button"
-              disabled={(bhPage + 1) * 50 >= bhPaged.total}
-              onClick={() => setBhPage((p) => p + 1)}
-              className="rounded border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] disabled:opacity-40"
-            >
-              Next
-            </button>
-            <button
-              type="button"
-              onClick={handleRunQaqc}
-              className="ml-auto inline-flex items-center gap-1 rounded bg-[var(--surface-2)] border border-[var(--border-strong)] px-2.5 py-0.5 text-[11px]"
-            >
-              <AlertTriangle className="h-3 w-3 text-[var(--status-warn-text)]" /> Run QA/QC Scan
-            </button>
+
+            {qaqcData && (
+              <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] p-2 text-[11px]">
+                <strong>QA/QC:</strong> {qaqcData.total_holes} holes · {qaqcData.total_intervals} intervals ·{' '}
+                <span className="text-[var(--status-warn-text)]">{qaqcData.issue_count} issue(s)</span>
+              </div>
+            )}
+
+            <div className="rounded border border-[var(--border-hairline)] overflow-auto flex-1 max-h-56">
+              <table className="w-full text-left text-[11px] tabular-nums">
+                <thead className="bg-[var(--surface-0)] text-[var(--text-muted)] border-b border-[var(--border-hairline)]">
+                  <tr>
+                    <th className="px-2 py-1">Hole ID</th>
+                    <th className="px-2 py-1">Easting</th>
+                    <th className="px-2 py-1">Northing</th>
+                    <th className="px-2 py-1">RL (m)</th>
+                    <th className="px-2 py-1">Depth (m)</th>
+                    <th className="px-2 py-1">Intervals</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {(bhPaged.items || []).map((c) => (
+                    <tr
+                      key={c.collar_id}
+                      onClick={() => {
+                        setInspectedBoreholeId(c.collar_id);
+                        setSelectedEntity({
+                          type: 'Borehole',
+                          id: c.collar_id,
+                          label: c.hole_id,
+                          data: c,
+                        });
+                      }}
+                      className={`hover:bg-[var(--surface-2)] cursor-pointer ${
+                        inspectedBoreholeId === c.collar_id ? 'bg-[var(--accent-primary)]/12' : ''
+                      }`}
+                    >
+                      <td className="px-2 py-1 font-medium">{c.hole_id}</td>
+                      <td className="px-2 py-1">{c.easting?.toFixed(2)}</td>
+                      <td className="px-2 py-1">{c.northing?.toFixed(2)}</td>
+                      <td className="px-2 py-1">{c.elevation?.toFixed(2)}</td>
+                      <td className="px-2 py-1">{c.total_depth ? Number(c.total_depth).toFixed(1) : '—'}</td>
+                      <td className="px-2 py-1">{c.interval_count}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
 
-          {qaqcData && (
-            <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] p-2 text-[11px]">
-              <strong>QA/QC:</strong> {qaqcData.total_holes} holes · {qaqcData.total_intervals} intervals ·{' '}
-              <span className="text-[var(--status-warn-text)]">{qaqcData.issue_count} issue(s)</span>
+          {/* Interactive Graphic Strip Log */}
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/70 p-2.5 flex flex-col">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-1 mb-1.5">
+              <span className="font-semibold text-[11px]">
+                Graphic Strip Log: {stripLogHole?.hole_id || 'Select Borehole'}
+              </span>
+              {stripLogHole && (
+                <span className="text-[10px] text-[var(--text-muted)] tabular-nums">
+                  RL {stripLogHole.elevation?.toFixed(1)}m · TD {stripLogHole.total_depth?.toFixed(1)}m
+                </span>
+              )}
             </div>
-          )}
-
-          <div className="rounded border border-[var(--border-hairline)] overflow-auto max-h-40">
-            <table className="w-full text-left text-[11px] tabular-nums">
-              <thead className="bg-[var(--surface-0)] text-[var(--text-muted)] border-b border-[var(--border-hairline)]">
-                <tr>
-                  <th className="px-2 py-1">Hole ID</th>
-                  <th className="px-2 py-1">Easting</th>
-                  <th className="px-2 py-1">Northing</th>
-                  <th className="px-2 py-1">RL (m)</th>
-                  <th className="px-2 py-1">Depth (m)</th>
-                  <th className="px-2 py-1">Intervals</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
-                {(bhPaged.items || []).map((c) => (
-                  <tr
-                    key={c.collar_id}
-                    onClick={() =>
-                      setSelectedEntity({
-                        type: 'Borehole',
-                        id: c.collar_id,
-                        label: c.hole_id,
-                        data: c,
-                      })
-                    }
-                    className="hover:bg-[var(--surface-2)] cursor-pointer"
-                  >
-                    <td className="px-2 py-1 font-medium">{c.hole_id}</td>
-                    <td className="px-2 py-1">{c.easting?.toFixed(2)}</td>
-                    <td className="px-2 py-1">{c.northing?.toFixed(2)}</td>
-                    <td className="px-2 py-1">{c.elevation?.toFixed(2)}</td>
-                    <td className="px-2 py-1">{c.total_depth ?? '—'}</td>
-                    <td className="px-2 py-1">{c.interval_count}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            {stripLogHole?.intervals?.length ? (
+              <div className="overflow-auto flex-1">
+                <svg
+                  viewBox="0 0 320 210"
+                  className="w-full h-48"
+                  role="img"
+                  aria-label="Graphic Borehole Strip Log"
+                >
+                  {(() => {
+                    const maxD = Math.max(
+                      stripLogHole.total_depth || 60,
+                      ...stripLogHole.intervals.map((i) => i.to_depth)
+                    );
+                    const mapY = (d) => 10 + (d / Math.max(1, maxD)) * 188;
+                    const visibleIntervals = stripLogHole.intervals.filter((iv) => iv.to_depth > iv.from_depth);
+                    return (
+                      <g>
+                        {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+                          const d = f * maxD;
+                          const y = mapY(d);
+                          return (
+                            <g key={f}>
+                              <line x1="34" x2="310" y1={y} y2={y} stroke="var(--border-hairline)" strokeDasharray="2,2" />
+                              <text x="30" y={y + 3} textAnchor="end" fontSize="8" fill="var(--text-muted)">
+                                {d.toFixed(0)}m
+                              </text>
+                            </g>
+                          );
+                        })}
+                        {visibleIntervals.map((iv, idx) => {
+                          const y0 = mapY(iv.from_depth);
+                          const h = Math.max(2, mapY(iv.to_depth) - y0);
+                          const ash = iv.quality_vector?.Ash_ADB ?? iv.quality_vector?.Ash;
+                          const cv = iv.quality_vector?.CV_ARB ?? iv.quality_vector?.CV;
+                          const isCoal = Boolean(iv.seam_name) || /coal/i.test(iv.lithology_code || '');
+                          return (
+                            <g key={iv.interval_id || idx}>
+                              <rect
+                                x="38"
+                                y={y0}
+                                width="28"
+                                height={h}
+                                fill={lithFill(iv.lithology_code, iv.seam_name)}
+                                stroke="#0f172a"
+                                strokeWidth="0.4"
+                              />
+                              {isCoal && ash != null && (
+                                <rect
+                                  x="148"
+                                  y={y0}
+                                  width={Math.min(60, Math.max(4, Number(ash) * 2.2))}
+                                  height={h}
+                                  fill="#f97316"
+                                  opacity="0.85"
+                                />
+                              )}
+                              {isCoal && cv != null && (
+                                <rect
+                                  x="225"
+                                  y={y0}
+                                  width={Math.min(65, Math.max(4, Number(cv) * 2.6))}
+                                  height={h}
+                                  fill="#22c55e"
+                                  opacity="0.85"
+                                />
+                              )}
+                              {(isCoal && h >= 4) && (
+                                <text x="70" y={y0 + Math.min(9, h * 0.8)} fontSize="8" fontWeight="600" fill="var(--text-primary)">
+                                  {iv.seam_name || iv.lithology_code} ({(iv.to_depth - iv.from_depth).toFixed(1)}m)
+                                </text>
+                              )}
+                            </g>
+                          );
+                        })}
+                        <text x="52" y="8" textAnchor="middle" fontSize="7.5" fill="var(--text-muted)">Lith/Seam</text>
+                        <text x="175" y="8" textAnchor="middle" fontSize="7.5" fill="var(--text-muted)">Ash %</text>
+                        <text x="255" y="8" textAnchor="middle" fontSize="7.5" fill="var(--text-muted)">CV MJ/kg</text>
+                      </g>
+                    );
+                  })()}
+                </svg>
+              </div>
+            ) : (
+              <div className="flex-1 flex items-center justify-center text-[11px] text-[var(--text-muted)]">
+                Click any borehole in 3D or the table to inspect lithology &amp; quality logs.
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {subTab === 'seams' && (
-        <div className="flex-1 overflow-auto p-3 space-y-3">
-          <div className="flex flex-wrap items-end gap-2">
-            <label className="space-y-1">
-              <span className="block text-[11px] text-[var(--text-secondary)]">Seam</span>
-              <select
-                value={selectedSeam}
-                onChange={(e) => setSelectedSeam(e.target.value)}
-                className="h-6 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2"
-              >
+        <div className="flex-1 overflow-auto p-3 space-y-2.5">
+          {/* Minex Controls Bar */}
+          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">Single Seam</span>
+              <select value={selectedSeam} onChange={(e) => setSelectedSeam(e.target.value)} className="h-6 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5">
                 {seams.length === 0 ? (
-                  <option value="">No named seams in intervals</option>
+                  <option value="">No named seams</option>
                 ) : (
                   seams.map((s) => (
                     <option key={s.seam_name} value={s.seam_name}>
-                      {s.seam_name} ({s.hole_count} holes · avg {s.avg_thickness_m}m)
+                      {s.seam_name} ({s.hole_count} BH · {s.avg_thickness_m}m)
                     </option>
                   ))
                 )}
               </select>
             </label>
-            <label className="space-y-1">
-              <span className="block text-[11px] text-[var(--text-secondary)]">Topography Clip</span>
-              <select
-                value={topSurfaceId}
-                onChange={(e) => setTopSurfaceId(e.target.value)}
-                className="h-6 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2"
-              >
-                <option value="">None</option>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">Topography DTM</span>
+              <select value={topSurfaceId} onChange={(e) => setTopSurfaceId(e.target.value)} className="h-6 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5">
+                <option value="">Auto Collar Topo</option>
                 {activeSurfaces.map((s) => (
-                  <option key={s.surface_id} value={s.surface_id}>
-                    {s.name}
-                  </option>
+                  <option key={s.surface_id} value={s.surface_id}>{s.name}</option>
                 ))}
               </select>
             </label>
-            <label className="space-y-1">
-              <span className="block text-[11px] text-[var(--text-secondary)]">BOW Depth (m)</span>
-              <input
-                type="number"
-                step="0.5"
-                value={bowDepth}
-                onChange={(e) => setBowDepth(e.target.value)}
-                className="h-6 w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1.5 tabular-nums"
-              />
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">BOW m</span>
+              <input type="number" step="0.5" value={bowDepth} onChange={(e) => setBowDepth(e.target.value)} className="h-6 w-12 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1 tabular-nums" />
             </label>
-            <label className="space-y-1">
-              <span className="block text-[11px] text-[var(--text-secondary)]">Grid (m)</span>
-              <input
-                type="number"
-                value={gridSpacing}
-                onChange={(e) => setGridSpacing(e.target.value)}
-                className="h-6 w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1.5 tabular-nums"
-              />
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">Grid m</span>
+              <input type="number" value={gridSpacing} onChange={(e) => setGridSpacing(e.target.value)} className="h-6 w-14 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1 tabular-nums" />
             </label>
-            <button
-              type="button"
-              onClick={handleBuildSeam}
-              disabled={!selectedSeam || busy}
-              className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white disabled:opacity-40"
-            >
-              <Database className="h-3 w-3" /> Build Seam Roof/Floor
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">Min Thk</span>
+              <input type="number" step="0.1" value={minMiningThk} onChange={(e) => setMinMiningThk(e.target.value)} className="h-6 w-12 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1 tabular-nums" />
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">Loss m</span>
+              <input type="number" step="0.02" value={lossTotalM} onChange={(e) => setLossTotalM(e.target.value)} className="h-6 w-12 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1 tabular-nums" />
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">Dil m</span>
+              <input type="number" step="0.02" value={dilTotalM} onChange={(e) => setDilTotalM(e.target.value)} className="h-6 w-12 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1 tabular-nums" />
+            </label>
+            <button type="button" onClick={handleBuildMultiSeamStratigraphy} disabled={seams.length === 0 || busy} className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white disabled:opacity-40">
+              <Database className="h-3 w-3" /> Build Multi-Seam Minex Model
+            </button>
+            <button type="button" onClick={handleBuildSeam} disabled={!selectedSeam || busy} className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[11px] disabled:opacity-40">
+              Build Single Seam
             </button>
           </div>
 
+          {/* 3D Contour Controls */}
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-semibold text-[var(--text-secondary)]">3D Contours:</span>
+            <select aria-label="Contour attribute" value={contourAttr} onChange={(e) => setContourAttr(e.target.value)} className="h-6 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1.5">
+              <option value="elevation">Topography Elevation (mRL)</option>
+              <option value="roof_rl">Seam Roof Structure (mRL)</option>
+              <option value="thickness_m">Seam Isopach Thickness (m)</option>
+              <option value="overburden_m">Overburden Cover Depth (m)</option>
+              <option value="strip_ratio">Cumulative Strip Ratio (BCM/t)</option>
+              <option value="ash_pct">ROM Ash (%)</option>
+              <option value="cv_mj_kg">ROM CV (MJ/kg)</option>
+            </select>
+            <label className="flex items-center gap-1">
+              Interval:
+              <input type="number" step="0.5" value={contourInterval} onChange={(e) => setContourInterval(e.target.value)} className="h-6 w-14 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1 tabular-nums" />
+            </label>
+            <button type="button" onClick={handleGenerateContours} disabled={busy} className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-2)] px-2.5 hover:bg-[var(--surface-3)]">
+              Generate 3D Contours
+            </button>
+            {stratSummary?.totals && (
+              <span className="ml-auto tabular-nums text-[11px] text-[var(--text-secondary)]">
+                Total ROM: <strong className="text-[var(--status-ok-text)]">{Math.round(stratSummary.totals.rom_tonnes).toLocaleString()} t</strong> ·
+                Waste: <strong>{Math.round(stratSummary.totals.total_waste_bcm).toLocaleString()} BCM</strong> ·
+                Overall SR: <strong>{stratSummary.totals.overall_strip_ratio_bcm_t} BCM/t</strong>
+              </span>
+            )}
+          </div>
+
           {seamBuildResult && (
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] p-2.5 tabular-nums">
-              <div><span className="text-[var(--text-muted)]">Area:</span> <strong>{seamBuildResult.area_m2.toLocaleString()} m²</strong></div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-2.5 py-1.5 tabular-nums text-[11px]">
+              <div><span className="text-[var(--text-muted)]">Seam Area:</span> <strong>{seamBuildResult.area_m2.toLocaleString()} m²</strong></div>
               <div><span className="text-[var(--text-muted)]">Avg Thickness:</span> <strong>{seamBuildResult.avg_thickness_m} m</strong></div>
               <div><span className="text-[var(--text-muted)]">Volume:</span> <strong>{seamBuildResult.volume_m3.toLocaleString()} m³</strong></div>
-              <div><span className="text-[var(--text-muted)]">In-Situ Reserves:</span> <strong className="text-[var(--status-ok-text)]">{seamBuildResult.in_situ_tonnes.toLocaleString()} t</strong></div>
+              <div><span className="text-[var(--text-muted)]">In-Situ:</span> <strong className="text-[var(--status-ok-text)]">{seamBuildResult.in_situ_tonnes.toLocaleString()} t</strong></div>
             </div>
           )}
+
+          {/* Minex Multi-Seam Reserve & JORC Statement Table */}
+          {stratSummary?.seams?.length > 0 && (
+            <div className="rounded border border-[var(--border-hairline)] overflow-auto max-h-44">
+              <table className="w-full text-left text-[11px] tabular-nums">
+                <thead className="bg-[var(--surface-0)] text-[var(--text-muted)] border-b border-[var(--border-hairline)]">
+                  <tr>
+                    <th className="px-2 py-1">Seam</th>
+                    <th className="px-2 py-1">BH</th>
+                    <th className="px-2 py-1">Thk (m)</th>
+                    <th className="px-2 py-1">Cover (m)</th>
+                    <th className="px-2 py-1">In-Situ (kt)</th>
+                    <th className="px-2 py-1">ROM (kt)</th>
+                    <th className="px-2 py-1">SR (BCM/t)</th>
+                    <th className="px-2 py-1">Ash / CV</th>
+                    <th className="px-2 py-1">Meas / Ind (kt)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {stratSummary.seams.map((s) => (
+                    <tr key={s.seam_name} className="hover:bg-[var(--surface-2)]">
+                      <td className="px-2 py-1 font-semibold inline-flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-full" style={{ background: lithFill('', s.seam_name) }} />
+                        {s.seam_name}
+                      </td>
+                      <td className="px-2 py-1">{s.intercept_holes}</td>
+                      <td className="px-2 py-1">{s.avg_thickness_m}</td>
+                      <td className="px-2 py-1">{s.avg_cover_m}</td>
+                      <td className="px-2 py-1">{Math.round(s.insitu_tonnes / 1000).toLocaleString()}</td>
+                      <td className="px-2 py-1 font-semibold text-[var(--status-ok-text)]">{Math.round(s.rom_tonnes / 1000).toLocaleString()}</td>
+                      <td className="px-2 py-1">{s.incremental_sr_bcm_t}</td>
+                      <td className="px-2 py-1">{s.rom_ash_pct}% · {s.rom_cv_mj_kg}</td>
+                      <td className="px-2 py-1">{Math.round(s.measured_tonnes / 1000).toLocaleString()} / {Math.round(s.indicated_tonnes / 1000).toLocaleString()}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {subTab === 'fence' && (
+        <div className="flex-1 overflow-auto p-3 flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-semibold">Minex Multi-Borehole Stratigraphic Fence Diagram</span>
+            <label className="flex items-center gap-1 text-[var(--text-secondary)]">
+              Swath (m):
+              <input type="number" value={fenceSwath} onChange={(e) => setFenceSwath(e.target.value)} className="h-6 w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1.5 tabular-nums" />
+            </label>
+            <button type="button" onClick={() => handleLoadFence('ew')} disabled={busy} className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white">
+              West → East Fence
+            </button>
+            <button type="button" onClick={() => handleLoadFence('ns')} disabled={busy} className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-2)] px-2.5">
+              South → North Fence
+            </button>
+            {fenceData && (
+              <span className="ml-auto text-[var(--text-muted)] tabular-nums">
+                {fenceData.holes?.length || 0} holes · {Math.round(fenceData.total_length_m)}m length · RL {fenceData.z_min}–{fenceData.z_max}m
+              </span>
+            )}
+          </div>
+
+          <div className="flex-1 min-h-[190px] rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2 flex items-center justify-center">
+            {fenceData?.holes?.length >= 2 ? (
+              <svg viewBox="0 0 920 220" className="h-full w-full max-h-[240px]" role="img" aria-label="Stratigraphic Fence Correlation Diagram">
+                {(() => {
+                  const W = 920;
+                  const H = 220;
+                  const pL = 46;
+                  const pR = 16;
+                  const pT = 18;
+                  const pB = 22;
+                  const pw = W - pL - pR;
+                  const ph = H - pT - pB;
+                  const len = Math.max(1, fenceData.total_length_m);
+                  const z0 = fenceData.z_min;
+                  const z1 = fenceData.z_max;
+                  const zSpan = Math.max(1, z1 - z0);
+                  const mx = (ch) => pL + (ch / len) * pw;
+                  const my = (z) => pT + ((z1 - z) / zSpan) * ph;
+
+                  const topoD = (fenceData.terrain_profile || [])
+                    .map((tp, i) => `${i === 0 ? 'M' : 'L'} ${mx(tp.chainage_m).toFixed(1)} ${my(tp.elevation_m).toFixed(1)}`)
+                    .join(' ');
+
+                  return (
+                    <g>
+                      {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+                        const y = pT + f * ph;
+                        const rl = z1 - f * zSpan;
+                        return (
+                          <g key={f}>
+                            <line x1={pL} x2={W - pR} y1={y} y2={y} stroke="var(--border-hairline)" strokeDasharray="3,3" />
+                            <text x={pL - 5} y={y + 3} textAnchor="end" fontSize="8.5" fill="var(--text-muted)">
+                              {rl.toFixed(0)}
+                            </text>
+                          </g>
+                        );
+                      })}
+
+                      {/* Correlated Seam Ribbons */}
+                      {(fenceData.seam_correlations || []).map((sc) => {
+                        const col = lithFill('', sc.seam_name);
+                        return (
+                          <g key={sc.seam_name}>
+                            {sc.segments.map((seg, i) => {
+                              const pts = `${mx(seg.ch0).toFixed(1)},${my(seg.roof0).toFixed(1)} ${mx(seg.ch1).toFixed(1)},${my(seg.roof1).toFixed(1)} ${mx(seg.ch1).toFixed(1)},${my(seg.floor1).toFixed(1)} ${mx(seg.ch0).toFixed(1)},${my(seg.floor0).toFixed(1)}`;
+                              return (
+                                <polygon
+                                  key={i}
+                                  points={pts}
+                                  fill={col}
+                                  fillOpacity={seg.pinched_gap ? 0.16 : 0.34}
+                                  stroke={col}
+                                  strokeWidth="1.1"
+                                  strokeDasharray={seg.pinched_gap ? '4,3' : undefined}
+                                />
+                              );
+                            })}
+                          </g>
+                        );
+                      })}
+
+                      {/* Terrain Surface Line */}
+                      {topoD && <path d={topoD} fill="none" stroke="#22c55e" strokeWidth="1.8" />}
+
+                      {/* Borehole Sticks */}
+                      {fenceData.holes.map((h) => {
+                        const x = mx(h.chainage_m);
+                        return (
+                          <g
+                            key={h.collar_id}
+                            className="cursor-pointer"
+                            onClick={() => {
+                              setInspectedBoreholeId(h.collar_id);
+                              setSelectedEntity({ type: 'Borehole', id: h.collar_id, label: h.hole_id, data: h });
+                            }}
+                          >
+                            <line x1={x} x2={x} y1={my(h.elevation)} y2={my(h.elevation - h.total_depth)} stroke="#64748b" strokeWidth="1.5" />
+                            {(h.intervals || []).map((iv, idx) => (
+                              <rect
+                                key={idx}
+                                x={x - 3.5}
+                                y={my(iv.top_rl)}
+                                width="7"
+                                height={Math.max(1.5, my(iv.bot_rl) - my(iv.top_rl))}
+                                fill={lithFill(iv.lithology, iv.seam)}
+                              />
+                            ))}
+                            <text x={x} y={my(h.elevation) - 4} textAnchor="middle" fontSize="8" fontWeight="600" fill="var(--text-primary)">
+                              {h.hole_id}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </g>
+                  );
+                })()}
+              </svg>
+            ) : (
+              <div className="text-[var(--text-muted)]">Click West → East Fence to correlate boreholes across stratigraphy.</div>
+            )}
+          </div>
         </div>
       )}
 

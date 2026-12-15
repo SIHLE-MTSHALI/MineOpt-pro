@@ -295,10 +295,13 @@ class BoreholeImportService:
         """Build column mappings for collar file."""
         mappings = {}
         
-        # Start with suggested mappings
+        # Start with suggested mappings (first exact match wins; never let HOLE_TYPE overwrite HOLE_ID)
         for col in result.columns:
             if col.suggested_mapping:
-                mappings[col.suggested_mapping] = col.name
+                if col.suggested_mapping == "HoleID" and "type" in col.name.lower():
+                    mappings.setdefault("HoleType", col.name)
+                    continue
+                mappings.setdefault(col.suggested_mapping, col.name)
         
         # Override with custom mappings
         if custom:
@@ -316,6 +319,7 @@ class BoreholeImportService:
                 "TotalDepth": ("total_depth", "totaldepth", "eoh", "max_depth", "depth"),
                 "Azimuth": ("azimuth", "azi", "brg"),
                 "Dip": ("dip", "inclination"),
+                "HoleType": ("hole_type", "holetype", "type"),
             },
         )
         # Ensure required fields have substring fallbacks

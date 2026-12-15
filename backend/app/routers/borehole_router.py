@@ -281,21 +281,18 @@ def list_boreholes_paged(
     }
 
 
+@router.get("/{site_id}/pack-3d")
 @router.get("/{site_id}/scene-pack")
 def get_borehole_scene_pack(site_id: str, db: Session = Depends(get_db)):
     """
     Compact packed geometry payload for high-speed WebGL rendering of 5,000+ boreholes.
-    Returns collars and minimum-curvature trace line segments in 2 bulk DB queries.
+    Returns collars, minimum-curvature trace line segments, site UTM bounds, and
+    3D downhole lithology/seam interval segments for Vulcan/Minex cylindrical borehole rendering.
     """
+    from ..services.compositing_service import interpolate_point_on_trace
+
     collars = (
-        db.query(
-            BoreholeCollar.collar_id,
-            BoreholeCollar.hole_id,
-            BoreholeCollar.easting,
-            BoreholeCollar.northing,
-            BoreholeCollar.elevation,
-            BoreholeCollar.total_depth,
-        )
+        db.query(BoreholeCollar)
         .filter(BoreholeCollar.site_id == site_id)
         .order_by(BoreholeCollar.hole_id)
         .all()
@@ -304,63 +301,339 @@ def get_borehole_scene_pack(site_id: str, db: Session = Depends(get_db)):
         return {
             "count": 0,
             "origin": [0.0, 0.0, 0.0],
+            "bounds": {"min_e": 0.0, "max_e": 0.0, "min_n": 0.0, "max_n": 0.0, "min_rl": 0.0, "max_rl": 0.0},
             "collar_ids": [],
             "hole_ids": [],
             "collars_xyz": [],
             "trace_segments_xyz": [],
             "total_depths": [],
+            "interval_segments": [],
+            "lithologies": [],
+            "seams": [],
         }
 
+    cids = [c.collar_id for c in collars]
     ox = sum(c.easting for c in collars) / len(collars)
     oy = sum(c.northing for c in collars) / len(collars)
     oz = sum(c.elevation for c in collars) / len(collars)
 
+    min_e = min(c.easting for c in collars)
+    max_e = max(c.easting for c in collars)
+    min_n = min(c.northing for c in collars)
+    max_n = max(c.northing for c in collars)
+    min_rl = min(c.elevation - float(c.total_depth or 40.0) for c in collars)
+    max_rl = max(c.elevation for c in collars)
+
     traces = (
-        db.query(
-            Borehole3DTrace.collar_id,
-            Borehole3DTrace.sequence,
-            Borehole3DTrace.easting,
-            Borehole3DTrace.northing,
-            Borehole3DTrace.elevation,
-        )
-        .join(BoreholeCollar, BoreholeCollar.collar_id == Borehole3DTrace.collar_id)
-        .filter(BoreholeCollar.site_id == site_id)
+        db.query(Borehole3DTrace)
+        .filter(Borehole3DTrace.collar_id.in_(cids))
         .order_by(Borehole3DTrace.collar_id, Borehole3DTrace.sequence)
         .all()
     )
 
-    by_cid: Dict[str, List[Any]] = {}
-    for cid, _seq, e, n, z in traces:
-        by_cid.setdefault(cid, []).append((e, n, z))
+    by_cid_pts: Dict[str, List[Any]] = {}
+    by_cid_traces: Dict[str, List[Borehole3DTrace]] = {}
+    for tr in traces:
+        by_cid_pts.setdefault(tr.collar_id, []).append((tr.easting, tr.northing, tr.elevation))
+        by_cid_traces.setdefault(tr.collar_id, []).append(tr)
 
     segments: List[float] = []
     collars_xyz: List[float] = []
     collar_ids: List[str] = []
     hole_ids: List[str] = []
     total_depths: List[float] = []
+    collar_map: Dict[str, BoreholeCollar] = {}
 
-    for cid, hid, e, n, z, td in collars:
+    for c in collars:
+        cid = c.collar_id
+        collar_map[cid] = c
         collar_ids.append(cid)
-        hole_ids.append(hid)
-        td_val = float(td or 40.0)
+        hole_ids.append(c.hole_id)
+        td_val = float(c.total_depth or 40.0)
         total_depths.append(td_val)
-        collars_xyz.extend([float(e), float(n), float(z)])
-        pts = by_cid.get(cid)
+        collars_xyz.extend([float(c.easting), float(c.northing), float(c.elevation)])
+        pts = by_cid_pts.get(cid)
         if pts and len(pts) >= 2:
             for k in range(len(pts) - 1):
                 p0, p1 = pts[k], pts[k + 1]
                 segments.extend([p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]])
         else:
-            segments.extend([float(e), float(n), float(z), float(e), float(n), float(z - td_val)])
+            segments.extend([float(c.easting), float(c.northing), float(c.elevation), float(c.easting), float(c.northing), float(c.elevation - td_val)])
+
+    intervals = (
+        db.query(BoreholeInterval)
+        .filter(BoreholeInterval.collar_id.in_(cids))
+        .order_by(BoreholeInterval.collar_id, BoreholeInterval.from_depth)
+        .limit(25000)
+        .all()
+    )
+
+    interval_segments: List[Dict[str, Any]] = []
+    lith_set = set()
+    seam_set = set()
+    for iv in intervals:
+        col = collar_map.get(iv.collar_id)
+        if not col or iv.to_depth <= iv.from_depth:
+            continue
+        tr_list = by_cid_traces.get(iv.collar_id, [])
+        p0 = interpolate_point_on_trace(col, tr_list, float(iv.from_depth))
+        p1 = interpolate_point_on_trace(col, tr_list, float(iv.to_depth))
+        lith = (iv.lithology_code or "Unknown").strip()
+        seam = (iv.seam_name or "").strip() or None
+        is_coal = bool(seam) or ("coal" in lith.lower())
+        if lith:
+            lith_set.add(lith)
+        if seam:
+            seam_set.add(seam)
+        qv = iv.quality_vector or {}
+        ash_val = qv.get("Ash_ADB", qv.get("Ash", qv.get("ash")))
+        cv_val = qv.get("CV_ARB", qv.get("CV", qv.get("cv")))
+        interval_segments.append({
+            "cid": iv.collar_id,
+            "hid": col.hole_id,
+            "p0": [round(float(p0[0]), 2), round(float(p0[1]), 2), round(float(p0[2]), 2)],
+            "p1": [round(float(p1[0]), 2), round(float(p1[1]), 2), round(float(p1[2]), 2)],
+            "from_m": round(float(iv.from_depth), 2),
+            "to_m": round(float(iv.to_depth), 2),
+            "lith": lith,
+            "seam": seam,
+            "is_coal": is_coal,
+            "ash": round(float(ash_val), 2) if ash_val is not None else None,
+            "cv": round(float(cv_val), 2) if cv_val is not None else None,
+        })
 
     return {
         "count": len(collars),
         "origin": [round(ox, 4), round(oy, 4), round(oz, 4)],
+        "bounds": {
+            "min_e": round(float(min_e), 2),
+            "max_e": round(float(max_e), 2),
+            "min_n": round(float(min_n), 2),
+            "max_n": round(float(max_n), 2),
+            "min_rl": round(float(min_rl), 2),
+            "max_rl": round(float(max_rl), 2),
+        },
         "collar_ids": collar_ids,
         "hole_ids": hole_ids,
         "collars_xyz": collars_xyz,
         "trace_segments_xyz": segments,
         "total_depths": total_depths,
+        "interval_segments": interval_segments,
+        "lithologies": sorted(lith_set),
+        "seams": sorted(seam_set),
+    }
+
+
+class FenceCorrelationRequest(BaseModel):
+    site_id: str
+    collar_ids: Optional[List[str]] = None
+    start: Optional[List[float]] = None
+    end: Optional[List[float]] = None
+    swath_width_m: float = Field(350.0, gt=5.0, le=5000.0)
+    max_holes: int = Field(16, ge=2, le=40)
+
+
+@router.post("/fence-correlation")
+def compute_fence_correlation(
+    payload: FenceCorrelationRequest,
+    db: Session = Depends(get_db),
+):
+    """
+    Build a Minex-style multi-borehole stratigraphic correlation fence diagram.
+    Projects holes within `swath_width_m` of an arbitrary E-W/N-S/oblique line (or ordered explicit `collar_ids`),
+    samples the site topography TIN if available, and builds seam-by-seam roof/floor correlation polygons.
+    """
+    import math
+    from ..domain.models_surface import Surface, SurfaceType
+    from ..services.surface_service import SurfaceService
+
+    collars = db.query(BoreholeCollar).filter(BoreholeCollar.site_id == payload.site_id).all()
+    if not collars:
+        raise HTTPException(404, "No boreholes found for site")
+
+    if payload.collar_ids:
+        cmap = {c.collar_id: c for c in collars}
+        selected = [cmap[cid] for cid in payload.collar_ids if cid in cmap]
+        if len(selected) < 2:
+            raise HTTPException(400, "At least 2 valid collar_ids required")
+        sx, sy = float(selected[0].easting), float(selected[0].northing)
+        ex, ey = float(selected[-1].easting), float(selected[-1].northing)
+        dx, dy = ex - sx, ey - sy
+        line_len = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / line_len, dy / line_len
+        projected = []
+        ch_acc = 0.0
+        for idx, c in enumerate(selected):
+            if idx > 0:
+                ch_acc += math.hypot(c.easting - selected[idx - 1].easting, c.northing - selected[idx - 1].northing)
+            projected.append((ch_acc, c))
+    else:
+        if payload.start and payload.end and len(payload.start) >= 2 and len(payload.end) >= 2:
+            sx, sy = float(payload.start[0]), float(payload.start[1])
+            ex, ey = float(payload.end[0]), float(payload.end[1])
+        else:
+            min_e = min(c.easting for c in collars)
+            max_e = max(c.easting for c in collars)
+            mid_n = 0.5 * (min(c.northing for c in collars) + max(c.northing for c in collars))
+            sx, sy, ex, ey = min_e, mid_n, max_e, mid_n
+
+        dx, dy = ex - sx, ey - sy
+        line_len = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / line_len, dy / line_len
+        candidates = []
+        for c in collars:
+            vx, vy = float(c.easting) - sx, float(c.northing) - sy
+            chain = vx * ux + vy * uy
+            perp = abs(-vy * ux + vx * uy)
+            if -50.0 <= chain <= line_len + 50.0 and perp <= payload.swath_width_m:
+                candidates.append((chain, perp, c))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+        if len(candidates) > payload.max_holes:
+            # Subsample evenly across chainage while preferring smallest perpendicular offset
+            step = len(candidates) / float(payload.max_holes)
+            picked = []
+            for k in range(payload.max_holes):
+                seg = candidates[int(k * step) : max(int(k * step) + 1, int((k + 1) * step))]
+                best = min(seg, key=lambda x: x[1])
+                picked.append(best)
+            candidates = picked
+        elif len(candidates) < 2:
+            # Widen automatically if swath missed
+            all_sorted = sorted(
+                (( (float(c.easting) - sx) * ux + (float(c.northing) - sy) * uy, c ) for c in collars),
+                key=lambda x: x[0],
+            )
+            step = max(1, len(all_sorted) // min(len(all_sorted), payload.max_holes))
+            candidates = [(ch, 0.0, c) for ch, c in all_sorted[::step][: payload.max_holes]]
+
+        projected = [(max(0.0, float(ch)), c) for ch, _p, c in candidates]
+
+    hole_cids = [c.collar_id for _ch, c in projected]
+    ivs_all = (
+        db.query(BoreholeInterval)
+        .filter(BoreholeInterval.collar_id.in_(hole_cids))
+        .order_by(BoreholeInterval.collar_id, BoreholeInterval.from_depth)
+        .all()
+    )
+    ivs_by_cid: Dict[str, List[BoreholeInterval]] = {}
+    for iv in ivs_all:
+        ivs_by_cid.setdefault(iv.collar_id, []).append(iv)
+
+    # Terrain profile along the section line
+    surf_row = (
+        db.query(Surface)
+        .filter(Surface.site_id == payload.site_id, Surface.surface_type == SurfaceType.TERRAIN.value)
+        .order_by(Surface.created_at.desc())
+        .first()
+    )
+    terrain_profile = []
+    if surf_row:
+        ssvc = SurfaceService(db)
+        tin = ssvc.load_surface(surf_row.surface_id)
+        if tin:
+            for k in range(41):
+                t = k / 40.0
+                px = sx + t * dx
+                py = sy + t * dy
+                pz = ssvc.query_elevation(tin, px, py)
+                if pz is not None:
+                    terrain_profile.append({"chainage_m": round(t * line_len, 1), "elevation_m": round(float(pz), 2)})
+
+    holes_out = []
+    seam_names_order: List[str] = []
+    seen_seams = set()
+    z_min = float("inf")
+    z_max = float("-inf")
+
+    for ch, c in projected:
+        el = float(c.elevation)
+        td = float(c.total_depth or 40.0)
+        z_max = max(z_max, el)
+        z_min = min(z_min, el - td)
+        iv_list = []
+        for iv in ivs_by_cid.get(c.collar_id, []):
+            top_rl = round(el - float(iv.from_depth), 2)
+            bot_rl = round(el - float(iv.to_depth), 2)
+            z_min = min(z_min, bot_rl)
+            seam = (iv.seam_name or "").strip() or None
+            lith = (iv.lithology_code or "Rock").strip()
+            is_coal = bool(seam) or ("coal" in lith.lower())
+            if seam and seam not in seen_seams:
+                seen_seams.add(seam)
+                seam_names_order.append(seam)
+            qv = iv.quality_vector or {}
+            iv_list.append({
+                "from_m": round(float(iv.from_depth), 2),
+                "to_m": round(float(iv.to_depth), 2),
+                "top_rl": top_rl,
+                "bot_rl": bot_rl,
+                "thickness_m": round(float(iv.to_depth - iv.from_depth), 2),
+                "lithology": lith,
+                "seam": seam,
+                "is_coal": is_coal,
+                "ash": qv.get("Ash_ADB", qv.get("Ash")),
+                "cv": qv.get("CV_ARB", qv.get("CV")),
+            })
+        holes_out.append({
+            "collar_id": c.collar_id,
+            "hole_id": c.hole_id,
+            "chainage_m": round(ch, 1),
+            "easting": round(c.easting, 2),
+            "northing": round(c.northing, 2),
+            "elevation": round(el, 2),
+            "total_depth": round(td, 2),
+            "intervals": iv_list,
+        })
+
+    # Correlate seams across consecutive holes
+    seam_correlations = []
+    for sname in seam_names_order:
+        picks = []
+        for idx, h in enumerate(holes_out):
+            matching = [iv for iv in h["intervals"] if iv["seam"] == sname]
+            if matching:
+                roof = max(m["top_rl"] for m in matching)
+                floor = min(m["bot_rl"] for m in matching)
+                picks.append((idx, h["chainage_m"], roof, floor, round(roof - floor, 2)))
+            else:
+                picks.append(None)
+
+        segments_out = []
+        prev_valid = None
+        for cur in picks:
+            if cur is None:
+                continue
+            if prev_valid is not None:
+                i0, c0, r0, f0, th0 = prev_valid
+                i1, c1, r1, f1, th1 = cur
+                segments_out.append({
+                    "h0_idx": i0,
+                    "h1_idx": i1,
+                    "ch0": c0,
+                    "roof0": r0,
+                    "floor0": f0,
+                    "thick0": th0,
+                    "ch1": c1,
+                    "roof1": r1,
+                    "floor1": f1,
+                    "thick1": th1,
+                    "pinched_gap": (i1 - i0) > 1,
+                })
+            prev_valid = cur
+        if picks:
+            seam_correlations.append({"seam_name": sname, "segments": segments_out})
+
+    return {
+        "site_id": payload.site_id,
+        "section_start": [round(sx, 2), round(sy, 2)],
+        "section_end": [round(ex, 2), round(ey, 2)],
+        "total_length_m": round(max(line_len, *(h["chainage_m"] for h in holes_out), 1.0), 1),
+        "z_min": round(z_min if math.isfinite(z_min) else 0.0, 1),
+        "z_max": round((z_max + 5.0) if math.isfinite(z_max) else 100.0, 1),
+        "terrain_profile": terrain_profile,
+        "holes": holes_out,
+        "seam_correlations": seam_correlations,
     }
 
 

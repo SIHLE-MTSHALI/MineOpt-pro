@@ -19,14 +19,15 @@ export default function SectionViewerPanel() {
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
   const sceneRevision = useWorkspaceStore((s) => s.sceneRevision);
 
-  const [swathWidth, setSwathWidth] = useState(40);
+  const worldOrigin = useWorkspaceStore((s) => s.worldOrigin);
+  const [swathWidth, setSwathWidth] = useState(250);
   const [sliceData, setSliceData] = useState(null);
   const [loading, setLoading] = useState(false);
 
   const activeLine = sectionLine || {
-    start: [-60, 0],
-    end: [60, 0],
-    swathWidth: 40,
+    start: [(worldOrigin?.x || 0) - 60, worldOrigin?.y || 0],
+    end: [(worldOrigin?.x || 0) + 60, worldOrigin?.y || 0],
+    swathWidth: 250,
   };
 
   const fetchSlice = async (line, swath) => {
@@ -236,7 +237,7 @@ export default function SectionViewerPanel() {
                       y={mapY(iv.z_top)}
                       width={8}
                       height={Math.max(2, mapY(iv.z_bottom) - mapY(iv.z_top))}
-                      fill={iv.seam_name ? '#10b981' : '#64748b'}
+                      fill={iv.seam_name ? '#f59e0b' : /sand/i.test(iv.lithology || '') ? '#d4a373' : '#64748b'}
                     />
                   ))}
                   <text

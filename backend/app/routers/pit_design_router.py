@@ -21,7 +21,39 @@ class ProjectPitRequest(BaseModel):
     batter_angle_deg: float = Field(70.0, ge=15.0, le=89.5)
     berm_width_m: float = Field(6.0, ge=0.0, le=40.0)
     ramp_width_m: float = Field(0.0, ge=0.0, le=60.0)
+    ramp_gradient_pct: float = Field(10.0, ge=2.0, le=20.0)
+    ramp_clockwise: bool = True
+    clip_to_surface_id: Optional[str] = None
     name_prefix: str = "Pit"
+
+
+class GenerateMiningModelRequest(BaseModel):
+    site_id: str
+    boundary_vertices: List[List[float]] = Field(..., min_length=3)
+    azimuth_deg: float = 0.0
+    strip_width_m: float = Field(220.0, gt=10.0, le=2000.0)
+    block_length_m: float = Field(320.0, gt=10.0, le=2000.0)
+    seam_names: Optional[List[str]] = None
+    top_surface_id: Optional[str] = None
+    bench_height_m: float = Field(25.0, gt=2.0, le=100.0)
+    min_coal_thickness_m: float = Field(0.6, gt=0.1, le=20.0)
+    roof_loss_m: float = Field(0.05, ge=0.0, le=2.0)
+    floor_loss_m: float = Field(0.05, ge=0.0, le=2.0)
+    roof_dilution_m: float = Field(0.05, ge=0.0, le=2.0)
+    floor_dilution_m: float = Field(0.05, ge=0.0, le=2.0)
+    ob_density: float = Field(2.30, gt=0.5, le=5.0)
+    coal_density: float = Field(1.38, gt=0.5, le=3.5)
+    name_prefix: str = "S"
+    replace_existing: bool = False
+    auto_precedence: bool = True
+
+
+class CutFillRequest(BaseModel):
+    site_id: str
+    base_surface_id: str
+    design_surface_id: str
+    boundary_vertices: Optional[List[List[float]]] = None
+    grid_spacing_m: float = Field(35.0, gt=2.0, le=500.0)
 
 
 class SliceBlocksRequest(BaseModel):
@@ -65,7 +97,7 @@ def _ensure_site(db: Session, site_id: str):
 
 @router.post("/project-pit")
 def project_pit(payload: ProjectPitRequest, db: Session = Depends(get_db)):
-    """Project multi-bench open-pit shell strings and TIN surface."""
+    """Project multi-bench open-pit shell strings, optional haul ramp, and PIT_DESIGN TIN surface."""
     _ensure_site(db, payload.site_id)
     try:
         return PitDesignService(db).project_pit_benches(
@@ -78,7 +110,30 @@ def project_pit(payload: ProjectPitRequest, db: Session = Depends(get_db)):
             berm_width_m=payload.berm_width_m,
             ramp_width_m=payload.ramp_width_m,
             name_prefix=payload.name_prefix,
+            ramp_gradient_pct=payload.ramp_gradient_pct,
+            ramp_clockwise=payload.ramp_clockwise,
+            clip_to_surface_id=payload.clip_to_surface_id,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/generate-mining-model")
+def generate_mining_model(payload: GenerateMiningModelRequest, db: Session = Depends(get_db)):
+    """Vulcan Geo-Model -> Mining Model: slice pit boundary across modeled coal seams into ActivityAreas."""
+    _ensure_site(db, payload.site_id)
+    try:
+        return PitDesignService(db).generate_mining_model_from_geomodel(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/cut-fill-volume")
+def compute_cut_fill_volume(payload: CutFillRequest, db: Session = Depends(get_db)):
+    """Compute surface-to-surface Cut, Fill, Net BCM, and Max Depth between two TIN surfaces."""
+    _ensure_site(db, payload.site_id)
+    try:
+        return PitDesignService(db).compute_cut_fill_volume(**payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

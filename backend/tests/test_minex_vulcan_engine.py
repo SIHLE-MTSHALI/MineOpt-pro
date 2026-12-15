@@ -1,0 +1,222 @@
+"""
+Verification Suite for GEOVIA Minex Stratigraphic & Maptek Vulcan 3D Mine Design Engines:
+- 3D scene-pack interval_segments & UTM bounds
+- Multi-borehole Fence Correlation (with seam ribbons & pinch-out flags)
+- Multi-Seam Conformable Stratigraphic Gridding, Loss/Dilution & JORC classification
+- Marching-Squares Contour generation (Elevation, Thickness, Strip Ratio, Ash)
+- Polygon Reserve Evaluation
+- Vulcan Pit + Helical Haul Ramp Projection (OSA, Pit Depth, Ramp Length)
+- Vulcan Geo-Model -> Mining Model block generation & Cut/Fill surface volume calculation
+"""
+
+import io
+import os
+import sys
+
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+
+from app.database import Base, get_db
+from app.main import app
+
+
+@pytest.fixture()
+def mv_client(tmp_path, monkeypatch):
+    db_file = tmp_path / "minex_vulcan.db"
+    monkeypatch.setenv("RASTER_STORAGE_DIR", str(tmp_path / "rasters"))
+    engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as client:
+        client.post("/auth/register", json={"username": "mv_eng", "password": "StrongPassword!999"})
+        tok = client.post("/auth/token", data={"username": "mv_eng", "password": "StrongPassword!999"}).json()["access_token"]
+        yield client, {"Authorization": f"Bearer {tok}"}
+    app.dependency_overrides.clear()
+    engine.dispose()
+
+
+def _seed_multi_seam_boreholes(client, headers):
+    site = client.post("/config/sites", json={"name": "Decker Bench Test", "time_zone": "America/Denver"}, headers=headers).json()
+    sid = site["site_id"]
+
+    # 3x3 borehole grid with > 60m real relief & two dipping seams (ANDERSON & DIETZ 2)
+    c_rows = ["HOLE_ID,EASTING,NORTHING,ELEVATION,TOTAL_DEPTH,HOLE_TYPE"]
+    l_rows = ["HOLE_ID,FROM,TO,SEAM,LITHOLOGY"]
+    a_rows = ["HOLE_ID,FROM,TO,ASH_ADB,CV_ARB"]
+    idx = 0
+    for ix in range(3):
+        for iy in range(3):
+            idx += 1
+            hid = f"DH-{idx:02d}"
+            e = 355000.0 + ix * 300.0
+            n = 4989000.0 + iy * 300.0
+            el = 1050.0 + ix * 22.0 + iy * 12.0  # up to 68m relief across grid
+            c_rows.append(f"{hid},{e},{n},{el},95,COAL TEST")
+            # OB -> Anderson (6m) -> IB -> Dietz 2 (4.5m) -> Floor
+            l_rows.append(f"{hid},0,20,,Sandstone")
+            l_rows.append(f"{hid},20,26,ANDERSON,Bituminous Coal")
+            l_rows.append(f"{hid},26,38,,Shale")
+            l_rows.append(f"{hid},38,42.5,DIETZ 2,Bituminous Coal")
+            l_rows.append(f"{hid},42.5,60,,Siltstone")
+            a_rows.append(f"{hid},20,26,{7.0 + ix},{21.5 - ix * 0.4}")
+            a_rows.append(f"{hid},38,42.5,{8.2 + iy},{20.8 - iy * 0.3}")
+
+    imp = client.post(
+        "/boreholes/import",
+        data={"site_id": sid},
+        files={
+            "collar_file": ("collars.csv", io.BytesIO("\n".join(c_rows).encode()), "text/csv"),
+            "lithology_file": ("lithology.csv", io.BytesIO("\n".join(l_rows).encode()), "text/csv"),
+            "assay_file": ("assays.csv", io.BytesIO("\n".join(a_rows).encode()), "text/csv"),
+        },
+        headers=headers,
+    )
+    assert imp.status_code == 200 and imp.json()["collars_imported"] == 9
+    return sid
+
+
+def test_minex_stratigraphy_contours_fence_and_vulcan_mining_model(mv_client):
+    client, headers = mv_client
+    sid = _seed_multi_seam_boreholes(client, headers)
+
+    # 1. Upgraded scene-pack with bounds & 3D interval_segments
+    pack = client.get(f"/boreholes/{sid}/scene-pack", headers=headers)
+    assert pack.status_code == 200
+    pd = pack.json()
+    assert pd["count"] == 9
+    assert len(pd["interval_segments"]) == 45
+    assert pd["bounds"]["max_rl"] - pd["bounds"]["min_rl"] >= 60.0
+    assert "ANDERSON" in pd["seams"]
+
+    # 2. Minex Multi-Seam Stratigraphic Build & Summary
+    sb = client.post(
+        "/geology/stratigraphy/build",
+        json={
+            "site_id": sid,
+            "seam_order": ["ANDERSON", "DIETZ 2"],
+            "grid_spacing_m": 100.0,
+            "bow_depth_m": 3.0,
+            "min_mining_thickness_m": 0.5,
+            "roof_loss_m": 0.05,
+            "floor_loss_m": 0.05,
+            "roof_dilution_m": 0.05,
+            "floor_dilution_m": 0.05,
+        },
+        headers=headers,
+    )
+    assert sb.status_code == 200
+    sdata = sb.json()
+    assert sdata["seams_modeled"] == 2
+    assert sdata["totals"]["rom_tonnes"] > 1_000_000
+    assert sdata["totals"]["mining_loss_tonnes"] > 0
+    assert sdata["totals"]["dilution_tonnes"] > 0
+    assert sdata["totals"]["measured_tonnes"] > 0
+
+    gs = client.get(f"/geology/site/{sid}/stratigraphy/summary", headers=headers)
+    assert gs.status_code == 200 and gs.json()["seams_modeled"] == 2
+
+    # 3. Marching-Squares Contours & Polygon Reserve Evaluator
+    cnt = client.post(
+        "/geology/contours",
+        json={"site_id": sid, "attribute": "elevation", "interval": 10.0},
+        headers=headers,
+    )
+    assert cnt.status_code == 200 and cnt.json()["contour_count"] >= 2
+
+    poly_res = client.post(
+        "/geology/reserves/evaluate-polygon",
+        json={
+            "site_id": sid,
+            "vertices": [
+                [355050.0, 4989050.0],
+                [355550.0, 4989050.0],
+                [355550.0, 4989550.0],
+                [355050.0, 4989550.0],
+            ],
+        },
+        headers=headers,
+    )
+    assert poly_res.status_code == 200 and poly_res.json()["rom_tonnes"] > 0
+
+    # 4. Multi-Borehole Fence Correlation Diagram
+    fnc = client.post(
+        "/boreholes/fence-correlation",
+        json={"site_id": sid, "start": [355000.0, 4989300.0], "end": [355600.0, 4989300.0], "swath_width_m": 200.0},
+        headers=headers,
+    )
+    assert fnc.status_code == 200
+    fdata = fnc.json()
+    assert len(fdata["holes"]) >= 3
+    assert len(fdata["seam_correlations"]) >= 2
+
+    # 5. Vulcan 3D Pit Shell + Helical Haul Ramp & Cut/Fill Volume
+    surfs = client.get(f"/surfaces/site/{sid}", headers=headers).json()
+    roof_id = surfs[0]["surface_id"]
+    pit = client.post(
+        "/design/project-pit",
+        json={
+            "site_id": sid,
+            "base_vertices": [
+                [355100.0, 4989100.0, 1020.0],
+                [355500.0, 4989100.0, 1020.0],
+                [355500.0, 4989500.0, 1020.0],
+                [355100.0, 4989500.0, 1020.0],
+            ],
+            "num_benches": 4,
+            "bench_height_m": 15.0,
+            "batter_angle_deg": 65.0,
+            "berm_width_m": 8.0,
+            "ramp_width_m": 24.0,
+            "ramp_gradient_pct": 10.0,
+        },
+        headers=headers,
+    )
+    assert pit.status_code == 200
+    pdata = pit.json()
+    assert pdata["overall_slope_angle_deg"] > 30.0
+    assert pdata["ramp_length_m"] > 100.0
+    assert pdata["excavation_volume_bcm"] > 1_000_000.0
+
+    cf = client.post(
+        "/design/cut-fill-volume",
+        json={"site_id": sid, "base_surface_id": roof_id, "design_surface_id": pdata["surface_id"], "grid_spacing_m": 50.0},
+        headers=headers,
+    )
+    assert cf.status_code == 200 and (cf.json()["cut_volume_bcm"] + cf.json()["fill_volume_bcm"]) > 0
+
+    # 6. Vulcan Geo-Model -> Mining Model Block Generator
+    mm = client.post(
+        "/design/generate-mining-model",
+        json={
+            "site_id": sid,
+            "boundary_vertices": [
+                [355100.0, 4989100.0],
+                [355500.0, 4989100.0],
+                [355500.0, 4989500.0],
+                [355100.0, 4989500.0],
+            ],
+            "strip_width_m": 200.0,
+            "block_length_m": 200.0,
+            "seam_names": ["ANDERSON", "DIETZ 2"],
+            "auto_precedence": True,
+        },
+        headers=headers,
+    )
+    assert mm.status_code == 200
+    mdata = mm.json()
+    assert mdata["blocks_created"] >= 8
+    assert mdata["coal_blocks"] >= 4
+    assert mdata["total_coal_tonnes"] > 0 and mdata["avg_strip_ratio"] > 0

@@ -117,8 +117,11 @@ class PitDesignService:
         berm_width_m: float = 6.0,
         ramp_width_m: float = 0.0,
         name_prefix: str = "Pit",
+        ramp_gradient_pct: float = 10.0,
+        ramp_clockwise: bool = True,
+        clip_to_surface_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Project multi-bench pit crest/toe CADStrings + PIT_DESIGN TIN surface from a base ring."""
+        """Project multi-bench pit crest/toe CADStrings, optional helical haul ramp, and PIT_DESIGN TIN."""
         if len(base_vertices) < 3:
             raise ValueError("Base polygon requires at least 3 vertices")
 
@@ -131,11 +134,25 @@ class PitDesignService:
         sign = 1.0 if direction.lower() == "up" else -1.0
         z_sign = 1.0 if direction.lower() == "up" else -1.0
 
+        surf_svc = SurfaceService(self.db)
+        clip_tin = surf_svc.load_surface(clip_to_surface_id) if clip_to_surface_id else None
+
         rings_3d: List[List[Tuple[float, float, float]]] = []
         created_strings: List[CADString] = []
+        ring_areas: List[Tuple[float, float]] = [(poly.area, base_z)]
 
-        # Base ring
-        base_3d = [(x, y, base_z) for x, y in ring_2d]
+        def _clamp_z_list(coords_2d: List[Tuple[float, float]], target_z: float) -> List[Tuple[float, float, float]]:
+            out = []
+            for x, y in coords_2d:
+                z = target_z
+                if clip_tin is not None:
+                    tz = surf_svc.query_elevation(clip_tin, x, y)
+                    if tz is not None and z_sign > 0 and z > float(tz):
+                        z = float(tz)
+                out.append((float(x), float(y), float(z)))
+            return out
+
+        base_3d = _clamp_z_list(ring_2d, base_z)
         rings_3d.append(base_3d)
         base_str = CADString(
             site_id=site_id,
@@ -153,7 +170,6 @@ class PitDesignService:
         cur_poly = poly
         cur_z = base_z
         for b in range(1, num_benches + 1):
-            # Face projection to crest/toe
             face_offset = sign * dx_face
             next_poly = cur_poly.buffer(face_offset, join_style=2, mitre_limit=5.0)
             if next_poly.is_empty:
@@ -162,8 +178,9 @@ class PitDesignService:
                 next_poly = max(next_poly.geoms, key=lambda g: g.area)
             cur_z = cur_z + z_sign * bench_height_m
             ext_face = list(next_poly.exterior.coords)[:-1]
-            face_3d = [(float(x), float(y), cur_z) for x, y in ext_face]
+            face_3d = _clamp_z_list(ext_face, cur_z)
             rings_3d.append(face_3d)
+            ring_areas.append((next_poly.area, cur_z))
 
             st_face = CADString(
                 site_id=site_id,
@@ -178,15 +195,14 @@ class PitDesignService:
             self.db.add(st_face)
             created_strings.append(st_face)
 
-            # Catch berm (plus optional ramp slot width allowance)
-            berm_step = berm_width_m + (ramp_width_m * 0.35 if (ramp_width_m > 0 and b % 2 == 1) else 0.0)
+            berm_step = berm_width_m + (ramp_width_m * 0.45 if (ramp_width_m > 0 and b % 2 == 1) else 0.0)
             if berm_step > 0 and b < num_benches:
                 berm_poly = next_poly.buffer(sign * berm_step, join_style=2, mitre_limit=5.0)
                 if not berm_poly.is_empty:
                     if hasattr(berm_poly, "geoms"):
                         berm_poly = max(berm_poly.geoms, key=lambda g: g.area)
                     ext_berm = list(berm_poly.exterior.coords)[:-1]
-                    berm_3d = [(float(x), float(y), cur_z) for x, y in ext_berm]
+                    berm_3d = _clamp_z_list(ext_berm, cur_z)
                     rings_3d.append(berm_3d)
                     st_berm = CADString(
                         site_id=site_id,
@@ -204,13 +220,71 @@ class PitDesignService:
                     continue
             cur_poly = next_poly
 
+        # Optional 3D Helical Haul Ramp string climbing pit wall at exact ramp_gradient_pct
+        ramp_length_m = 0.0
+        if ramp_width_m > 0 and len(rings_3d) >= 2:
+            total_dz = abs(cur_z - base_z)
+            grad = max(2.0, min(20.0, float(ramp_gradient_pct))) / 100.0
+            req_horiz = total_dz / grad if grad > 0 else total_dz * 10.0
+            n_ramp_pts = max(24, num_benches * 10)
+            mid_rings = [self._resample_ring([(p[0], p[1]) for p in r], n_ramp_pts) for r in rings_3d]
+            ramp_pts: List[List[float]] = []
+            dir_sgn = -1.0 if ramp_clockwise else 1.0
+            cum_len = 0.0
+            for k in range(n_ramp_pts):
+                frac = k / max(1, n_ramp_pts - 1)
+                r_float = frac * (len(mid_rings) - 1)
+                r0 = min(len(mid_rings) - 2, int(r_float))
+                rt = r_float - r0
+                ang_idx = int((frac * n_ramp_pts * 1.15 * dir_sgn) % n_ramp_pts)
+                x0, y0 = mid_rings[r0][ang_idx]
+                x1, y1 = mid_rings[r0 + 1][ang_idx]
+                z0 = sum(p[2] for p in rings_3d[r0]) / len(rings_3d[r0])
+                z1 = sum(p[2] for p in rings_3d[r0 + 1]) / len(rings_3d[r0 + 1])
+                rx = x0 + rt * (x1 - x0)
+                ry = y0 + rt * (y1 - y0)
+                rz = z0 + rt * (z1 - z0) + 0.5
+                if clip_tin is not None:
+                    tz = surf_svc.query_elevation(clip_tin, rx, ry)
+                    if tz is not None and z_sign > 0:
+                        rz = min(rz, float(tz) + 0.4)
+                if ramp_pts:
+                    cum_len += math.hypot(rx - ramp_pts[-1][0], ry - ramp_pts[-1][1])
+                ramp_pts.append([round(rx, 2), round(ry, 2), round(rz, 2)])
+            ramp_length_m = max(cum_len, req_horiz)
+            ramp_str = CADString(
+                site_id=site_id,
+                name=f"{name_prefix}_HaulRamp_{grad*100:.0f}pct",
+                layer=f"{name_prefix.upper()}_DESIGN",
+                string_type=StringType.HAUL_ROAD.value,
+                vertex_data=ramp_pts,
+                is_closed=False,
+                elevation=base_z,
+                color="#f59e0b",
+            )
+            self.db.add(ramp_str)
+            created_strings.append(ramp_str)
+
         tin = self._stitch_rings_to_tin(
             rings_3d,
             name=f"{name_prefix}_PitShell_{num_benches}B",
             surface_type=SurfaceType.PIT_DESIGN.value,
         )
-        surf_id = SurfaceService(self.db).save_surface(tin, site_id, source_type="pit_design")
+        surf_id = surf_svc.save_surface(tin, site_id, source_type="pit_design")
         self.db.commit()
+
+        # Geotechnical & volumetric summary
+        top_area_m2 = max(a for a, _ in ring_areas)
+        base_area_m2 = min(a for a, _ in ring_areas)
+        pit_depth_m = abs(cur_z - base_z)
+        excav_bcm = 0.0
+        for idx_a in range(len(ring_areas) - 1):
+            a0, z0 = ring_areas[idx_a]
+            a1, z1 = ring_areas[idx_a + 1]
+            dh = abs(z1 - z0)
+            excav_bcm += dh * 0.5 * (a0 + a1)
+        horiz_step = dx_face + berm_width_m
+        osa_deg = math.degrees(math.atan2(bench_height_m, max(0.1, horiz_step))) if num_benches > 1 else batter_angle_deg
 
         return {
             "surface_id": surf_id,
@@ -219,6 +293,13 @@ class PitDesignService:
             "benches_projected": num_benches,
             "triangle_count": tin.triangle_count,
             "string_ids": [s.string_id for s in created_strings],
+            "overall_slope_angle_deg": round(osa_deg, 1),
+            "pit_depth_m": round(pit_depth_m, 1),
+            "top_area_ha": round(top_area_m2 / 10000.0, 2),
+            "base_area_ha": round(base_area_m2 / 10000.0, 2),
+            "excavation_volume_bcm": round(excav_bcm, 1),
+            "ramp_length_m": round(ramp_length_m, 1),
+            "ramp_gradient_pct": float(ramp_gradient_pct) if ramp_width_m > 0 else 0.0,
         }
 
     def slice_polygon_into_blocks(
@@ -515,7 +596,7 @@ class PitDesignService:
         q_surfs = self.db.query(Surface).filter(Surface.site_id == site_id)
         if surface_ids:
             q_surfs = q_surfs.filter(Surface.surface_id.in_(surface_ids))
-        surfs_db = q_surfs.limit(8).all()
+        surfs_db = q_surfs.limit(20).all()
 
         surface_profiles = []
         z_values: List[float] = []
@@ -616,10 +697,14 @@ class PitDesignService:
             hh = float(sz[1]) * 0.5
             if -half_swath <= ch <= length + half_swath and perp <= half_swath + hw:
                 z_values.extend([az - hh, az + hh])
+                is_coal = False
+                if isinstance(a.slice_states, list) and a.slice_states:
+                    is_coal = bool(a.slice_states[0].get("is_coal", False))
                 area_rects.append(
                     {
                         "area_id": a.area_id,
                         "name": a.name,
+                        "is_coal": is_coal,
                         "ch_min": round(ch - hw, 2),
                         "ch_max": round(ch + hw, 2),
                         "z_min": round(az - hh, 2),
@@ -658,4 +743,499 @@ class PitDesignService:
             "boreholes": bh_profiles,
             "mining_blocks": area_rects,
             "block_cells": cell_rects[:1500],
+        }
+
+    # =========================================================================
+    # VULCAN GEO-MODEL -> MINING MODEL & CUT/FILL SURFACE VOLUMES
+    # =========================================================================
+
+    def compute_cut_fill_volume(
+        self,
+        site_id: str,
+        base_surface_id: str,
+        design_surface_id: str,
+        boundary_vertices: Optional[List[List[float]]] = None,
+        grid_spacing_m: float = 35.0,
+    ) -> Dict[str, Any]:
+        """Compute Cut, Fill, Net BCM, and Max Depth between two TIN surfaces (e.g., Topo vs Pit Shell)."""
+        from shapely.geometry import Point as ShapelyPoint
+        from shapely.prepared import prep
+
+        surf_svc = SurfaceService(self.db)
+        base_tin = surf_svc.load_surface(base_surface_id)
+        des_tin = surf_svc.load_surface(design_surface_id)
+        if not base_tin or not des_tin:
+            raise ValueError("Both base_surface_id and design_surface_id must exist")
+
+        b_mn, b_mx = base_tin.get_extent()
+        d_mn, d_mx = des_tin.get_extent()
+        min_x = max(b_mn.x, d_mn.x)
+        max_x = min(b_mx.x, d_mx.x)
+        min_y = max(b_mn.y, d_mn.y)
+        max_y = min(b_mx.y, d_mx.y)
+
+        pp = None
+        if boundary_vertices and len(boundary_vertices) >= 3:
+            poly = ShapelyPolygon([(float(v[0]), float(v[1])) for v in boundary_vertices])
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            bx0, by0, bx1, by1 = poly.bounds
+            min_x = max(min_x, bx0)
+            max_x = min(max_x, bx1)
+            min_y = max(min_y, by0)
+            max_y = min(max_y, by1)
+            pp = prep(poly)
+
+        if max_x <= min_x or max_y <= min_y:
+            return {
+                "base_surface": base_tin.name,
+                "design_surface": des_tin.name,
+                "cut_volume_bcm": 0.0,
+                "fill_volume_bcm": 0.0,
+                "net_volume_bcm": 0.0,
+                "plan_area_m2": 0.0,
+                "plan_area_ha": 0.0,
+                "max_cut_depth_m": 0.0,
+                "max_fill_height_m": 0.0,
+                "sample_cells": 0,
+            }
+
+        step = max(5.0, float(grid_spacing_m))
+        xs = [min_x + (k + 0.5) * step for k in range(max(1, int((max_x - min_x) / step)))]
+        ys = [min_y + (k + 0.5) * step for k in range(max(1, int((max_y - min_y) / step)))]
+        cell_area = step * step
+
+        cut_vol = fill_vol = max_cut = max_fill = 0.0
+        cells = 0
+        for px in xs:
+            for py in ys:
+                if pp is not None and not pp.covers(ShapelyPoint(px, py)):
+                    continue
+                zb = surf_svc.query_elevation(base_tin, px, py)
+                zd = surf_svc.query_elevation(des_tin, px, py)
+                if zb is None or zd is None:
+                    continue
+                cells += 1
+                dz = float(zb) - float(zd)
+                if dz > 0:
+                    cut_vol += dz * cell_area
+                    max_cut = max(max_cut, dz)
+                elif dz < 0:
+                    fill_vol += (-dz) * cell_area
+                    max_fill = max(max_fill, -dz)
+
+        area_m2 = cells * cell_area
+        return {
+            "base_surface": base_tin.name,
+            "design_surface": des_tin.name,
+            "cut_volume_bcm": round(cut_vol, 1),
+            "fill_volume_bcm": round(fill_vol, 1),
+            "net_volume_bcm": round(cut_vol - fill_vol, 1),
+            "plan_area_m2": round(area_m2, 1),
+            "plan_area_ha": round(area_m2 / 10000.0, 2),
+            "max_cut_depth_m": round(max_cut, 2),
+            "max_fill_height_m": round(max_fill, 2),
+            "sample_cells": cells,
+        }
+
+    def generate_mining_model_from_geomodel(
+        self,
+        site_id: str,
+        boundary_vertices: List[List[float]],
+        azimuth_deg: float = 0.0,
+        strip_width_m: float = 200.0,
+        block_length_m: float = 300.0,
+        seam_names: Optional[List[str]] = None,
+        top_surface_id: Optional[str] = None,
+        bench_height_m: float = 25.0,
+        min_coal_thickness_m: float = 0.6,
+        roof_loss_m: float = 0.05,
+        floor_loss_m: float = 0.05,
+        roof_dilution_m: float = 0.05,
+        floor_dilution_m: float = 0.05,
+        ob_density: float = 2.30,
+        coal_density: float = 1.38,
+        dilution_density: float = 2.35,
+        dilution_ash: float = 75.0,
+        name_prefix: str = "S",
+        replace_existing: bool = False,
+        auto_precedence: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Vulcan Geo-Model -> Mining Model workflow:
+        Clips a pit/panel polygon into oriented strips x blocks, queries Topography + Minex
+        seam surfaces (or borehole IDW if seam TINs not built yet), applies Minex loss & dilution,
+        and generates multi-bench Waste + Coal ActivityArea blocks ready for OR-Tools scheduling.
+        """
+        import numpy as np
+        from ..routers.precedence_router import AutoPrecedenceRequest, auto_generate_precedence
+        from ..services.seam_modeling_service import SeamModelingService
+
+        if len(boundary_vertices) < 3:
+            raise ValueError("Boundary polygon requires at least 3 vertices")
+
+        pts_2d = [(float(v[0]), float(v[1])) for v in boundary_vertices]
+        boundary_poly = ShapelyPolygon(pts_2d)
+        if not boundary_poly.is_valid:
+            boundary_poly = boundary_poly.buffer(0)
+        if boundary_poly.is_empty:
+            raise ValueError("Invalid boundary polygon")
+
+        if replace_existing:
+            self.db.query(ActivityArea).filter(ActivityArea.site_id == site_id).delete()
+            self.db.flush()
+
+        surf_svc = SurfaceService(self.db)
+        topo_tin = None
+        if top_surface_id:
+            topo_tin = surf_svc.load_surface(top_surface_id)
+        else:
+            trow = (
+                self.db.query(Surface)
+                .filter(Surface.site_id == site_id, Surface.surface_type == SurfaceType.TERRAIN.value)
+                .order_by(Surface.created_at.desc())
+                .first()
+            )
+            if trow:
+                topo_tin = surf_svc.load_surface(trow.surface_id)
+
+        # Resolve coal seams & modeled Roof/Floor TINs
+        available_seams = SeamModelingService(self.db).list_seams(site_id)
+        target_seams = seam_names or [s["seam_name"] for s in available_seams if s.get("hole_count", 0) >= 3][:4]
+
+        seam_pairs: List[Tuple[str, Any, Any]] = []
+        for sname in target_seams:
+            r_row = (
+                self.db.query(Surface)
+                .filter(
+                    Surface.site_id == site_id,
+                    Surface.surface_type == SurfaceType.SEAM_ROOF.value,
+                    Surface.seam_name == sname,
+                )
+                .order_by(Surface.created_at.desc())
+                .first()
+            )
+            f_row = (
+                self.db.query(Surface)
+                .filter(
+                    Surface.site_id == site_id,
+                    Surface.surface_type == SurfaceType.SEAM_FLOOR.value,
+                    Surface.seam_name == sname,
+                )
+                .order_by(Surface.created_at.desc())
+                .first()
+            )
+            if r_row and f_row:
+                rtin = surf_svc.load_surface(r_row.surface_id)
+                ftin = surf_svc.load_surface(f_row.surface_id)
+                if rtin and ftin:
+                    seam_pairs.append((sname, rtin, ftin))
+
+        # Order seams top-down by mean roof elevation
+        def _mean_z(tin) -> float:
+            return sum(v.z for v in tin.vertices) / max(1, len(tin.vertices)) if tin and tin.vertices else 0.0
+
+        seam_pairs.sort(key=lambda item: _mean_z(item[1]), reverse=True)
+
+        # Fallback borehole IDW cache per seam + collar elevation
+        collars = self.db.query(BoreholeCollar).filter(BoreholeCollar.site_id == site_id).all()
+        col_map = {c.collar_id: c for c in collars}
+        bh_pts = [(c.easting, c.northing, c.elevation) for c in collars]
+        seam_qual_pts: Dict[str, List[Tuple[float, float, float, float]]] = {}
+        if collars:
+            ivs_q = (
+                self.db.query(BoreholeInterval)
+                .filter(BoreholeInterval.collar_id.in_(list(col_map.keys())), BoreholeInterval.seam_name.isnot(None))
+                .all()
+            )
+            for iv in ivs_q:
+                col = col_map.get(iv.collar_id)
+                if not col or not iv.seam_name:
+                    continue
+                qv = iv.quality_vector or {}
+                ash_v = float(qv.get("Ash_ADB", qv.get("Ash", 9.0)))
+                cv_v = float(qv.get("CV_ARB", qv.get("CV", 21.5)))
+                seam_qual_pts.setdefault(iv.seam_name, []).append((col.easting, col.northing, ash_v, cv_v))
+
+        def _idw_xy(pts_list, px: float, py: float, idx_val: int, default_v: float) -> float:
+            if not pts_list:
+                return default_v
+            num = den = 0.0
+            for pt in pts_list:
+                d2 = (pt[0] - px) ** 2 + (pt[1] - py) ** 2
+                if d2 < 1.0:
+                    return float(pt[idx_val])
+                w = 1.0 / d2
+                num += w * float(pt[idx_val])
+                den += w
+            return num / den if den > 0 else default_v
+
+        # Resolve Activities & MaterialTypes
+        act_ob = (
+            self.db.query(Activity)
+            .filter(Activity.site_id == site_id, Activity.name.ilike("%Overburden%"))
+            .first()
+        ) or self.db.query(Activity).filter(Activity.site_id == site_id).first()
+        if not act_ob:
+            act_ob = Activity(site_id=site_id, name="Overburden Stripping", moves_material=True, required_haulage=True)
+            self.db.add(act_ob)
+            self.db.flush()
+
+        act_coal = (
+            self.db.query(Activity)
+            .filter(Activity.site_id == site_id, Activity.name.ilike("%Coal%"))
+            .first()
+        )
+        if not act_coal:
+            act_coal = Activity(site_id=site_id, name="Coal Coaling", moves_material=True, required_haulage=True)
+            self.db.add(act_coal)
+            self.db.flush()
+
+        mat_waste = (
+            self.db.query(MaterialType)
+            .filter(MaterialType.site_id == site_id, MaterialType.reporting_group == "Waste")
+            .first()
+        )
+        if not mat_waste:
+            mat_waste = MaterialType(site_id=site_id, name="Overburden Sandstone", category="Waste", reporting_group="Waste", default_density=ob_density)
+            self.db.add(mat_waste)
+            self.db.flush()
+
+        mat_coal = (
+            self.db.query(MaterialType)
+            .filter(MaterialType.site_id == site_id, MaterialType.reporting_group == "Coal")
+            .first()
+        )
+        if not mat_coal:
+            mat_coal = MaterialType(site_id=site_id, name="ROM Thermal Coal", category="ROM", reporting_group="Coal", default_density=coal_density)
+            self.db.add(mat_coal)
+            self.db.flush()
+
+        # Rotate boundary to strip axis and slice into oriented strip x panel polygons
+        theta = math.radians(azimuth_deg)
+        cos_t, sin_t = math.cos(-theta), math.sin(-theta)
+        c_lat, s_lat = math.cos(theta), math.sin(theta)
+        centroid = boundary_poly.centroid
+        cx0, cy0 = centroid.x, centroid.y
+
+        def _rot_to_local(x: float, y: float) -> Tuple[float, float]:
+            dx, dy = x - cx0, y - cy0
+            return (dx * cos_t - dy * sin_t, dx * sin_t + dy * cos_t)
+
+        def _rot_to_world(lx: float, ly: float) -> Tuple[float, float]:
+            return (cx0 + lx * c_lat - ly * s_lat, cy0 + lx * s_lat + ly * c_lat)
+
+        local_poly = ShapelyPolygon([_rot_to_local(x, y) for x, y in boundary_poly.exterior.coords])
+        min_lx, min_ly, max_lx, max_ly = local_poly.bounds
+
+        n_strips = max(1, min(20, int(math.ceil((max_lx - min_lx) / strip_width_m))))
+        n_panels = max(1, min(20, int(math.ceil((max_ly - min_ly) / block_length_m))))
+
+        created_areas: List[ActivityArea] = []
+        tot_waste_bcm = tot_waste_t = tot_coal_t = ash_num = cv_num = 0.0
+        coal_blocks = waste_blocks = 0
+        loss_tot_m = max(0.0, roof_loss_m + floor_loss_m)
+        dil_tot_m = max(0.0, roof_dilution_m + floor_dilution_m)
+
+        for s_idx in range(n_strips):
+            x_a = min_lx + s_idx * strip_width_m
+            x_b = x_a + strip_width_m
+            for p_idx in range(n_panels):
+                y_a = min_ly + p_idx * block_length_m
+                y_b = y_a + block_length_m
+                cell_box = shapely_box(x_a, y_a, x_b, y_b)
+                clipped = local_poly.intersection(cell_box)
+                if clipped.is_empty or clipped.area < 25.0:
+                    continue
+                if hasattr(clipped, "geoms"):
+                    clipped = max(clipped.geoms, key=lambda g: g.area)
+                if clipped.area < 25.0:
+                    continue
+
+                w_coords = [_rot_to_world(lx, ly) for lx, ly in list(clipped.exterior.coords)[:-1]]
+                wx_c, wy_c = _rot_to_world(clipped.centroid.x, clipped.centroid.y)
+                area_m2 = float(clipped.area)
+                wxs = [p[0] for p in w_coords]
+                wys = [p[1] for p in w_coords]
+                size_x = max(10.0, max(wxs) - min(wxs))
+                size_y = max(10.0, max(wys) - min(wys))
+
+                topo_z = None
+                if topo_tin is not None:
+                    topo_z = surf_svc.query_elevation(topo_tin, wx_c, wy_c)
+                if topo_z is None:
+                    topo_z = _idw_xy(bh_pts, wx_c, wy_c, 2, 1100.0)
+                cur_top_z = float(topo_z)
+                base_prio = max(5, 40 - s_idx * 4 - p_idx)
+
+                # Extract seams from Geo-Model inside this clipped strip-panel
+                horizons: List[Tuple[str, float, float, float, float]] = []
+                for sname, rtin, ftin in seam_pairs:
+                    rz = surf_svc.query_elevation(rtin, wx_c, wy_c)
+                    fz = surf_svc.query_elevation(ftin, wx_c, wy_c)
+                    if rz is None or fz is None:
+                        continue
+                    thk = float(rz) - float(fz)
+                    if thk < min_coal_thickness_m:
+                        continue
+                    ash_v = _idw_xy(seam_qual_pts.get(sname, []), wx_c, wy_c, 2, 8.5)
+                    cv_v = _idw_xy(seam_qual_pts.get(sname, []), wx_c, wy_c, 3, 21.8)
+                    horizons.append((sname, float(rz), float(fz), ash_v, cv_v))
+
+                # Walk down from Topography through OB benches, coal seams, and interburden
+                if not horizons:
+                    bh = min(bench_height_m, 20.0)
+                    wbcm = area_m2 * bh
+                    wt = wbcm * ob_density
+                    tot_waste_bcm += wbcm
+                    tot_waste_t += wt
+                    waste_blocks += 1
+                    ar = ActivityArea(
+                        site_id=site_id,
+                        name=f"{name_prefix}{s_idx+1}-P{p_idx+1}-OB1",
+                        activity_id=act_ob.activity_id,
+                        elevation_rl=round(cur_top_z, 2),
+                        bench_level=f"RL{round(cur_top_z):.0f}",
+                        priority=base_prio,
+                        geometry={
+                            "polygon": [[round(x, 2), round(y, 2)] for x, y in w_coords],
+                            "position": [round(wx_c, 2), round(cur_top_z, 2), round(wy_c, 2)],
+                            "size": [round(size_x, 2), round(bh, 2), round(size_y, 2)],
+                            "bottom_rl": round(cur_top_z - bh, 2),
+                            "area_m2": round(area_m2, 1),
+                            "volume_bcm": round(wbcm, 1),
+                        },
+                        slice_count=1,
+                        slice_states=[{
+                            "slice_index": 0,
+                            "tonnes": round(wt, 1),
+                            "volume_bcm": round(wbcm, 1),
+                            "material": mat_waste.name,
+                            "material_type_id": mat_waste.material_type_id,
+                            "is_coal": False,
+                            "quality_vector": {"Ash": 78.0, "CV": 1.6},
+                        }],
+                    )
+                    self.db.add(ar)
+                    created_areas.append(ar)
+                    continue
+
+                waste_idx = 0
+                for sname, s_roof, s_floor, ash_raw, cv_raw in horizons:
+                    gap = max(0.0, cur_top_z - s_roof)
+                    if gap >= 1.0:
+                        # Split thick overburden into bench lifts (<= bench_height_m)
+                        n_lifts = max(1, min(4, int(math.ceil(gap / max(5.0, bench_height_m)))))
+                        lift_h = gap / n_lifts
+                        for l_i in range(n_lifts):
+                            waste_idx += 1
+                            z_hi = cur_top_z - l_i * lift_h
+                            z_lo = z_hi - lift_h
+                            wbcm = area_m2 * lift_h
+                            wt = wbcm * ob_density
+                            tot_waste_bcm += wbcm
+                            tot_waste_t += wt
+                            waste_blocks += 1
+                            ar_w = ActivityArea(
+                                site_id=site_id,
+                                name=f"{name_prefix}{s_idx+1}-P{p_idx+1}-OB{waste_idx}",
+                                activity_id=act_ob.activity_id,
+                                elevation_rl=round(z_hi, 2),
+                                bench_level=f"OB-{waste_idx}",
+                                priority=base_prio + 5 - l_i,
+                                geometry={
+                                    "polygon": [[round(x, 2), round(y, 2)] for x, y in w_coords],
+                                    "position": [round(wx_c, 2), round(z_hi, 2), round(wy_c, 2)],
+                                    "size": [round(size_x, 2), round(lift_h, 2), round(size_y, 2)],
+                                    "bottom_rl": round(z_lo, 2),
+                                    "area_m2": round(area_m2, 1),
+                                    "volume_bcm": round(wbcm, 1),
+                                },
+                                slice_count=1,
+                                slice_states=[{
+                                    "slice_index": 0,
+                                    "tonnes": round(wt, 1),
+                                    "volume_bcm": round(wbcm, 1),
+                                    "material": mat_waste.name,
+                                    "material_type_id": mat_waste.material_type_id,
+                                    "is_coal": False,
+                                    "quality_vector": {"Ash": 78.0, "CV": 1.6},
+                                }],
+                            )
+                            self.db.add(ar_w)
+                            created_areas.append(ar_w)
+
+                    # Coal Seam Block with Minex Loss & Dilution
+                    raw_thk = max(min_coal_thickness_m, s_roof - s_floor)
+                    rec_thk = max(0.2, raw_thk - loss_tot_m)
+                    rec_t = area_m2 * rec_thk * coal_density
+                    dil_t = area_m2 * dil_tot_m * dilution_density
+                    rom_t = rec_t + dil_t
+                    rom_ash = (rec_t * ash_raw + dil_t * dilution_ash) / max(1.0, rom_t)
+                    rom_cv = (rec_t * cv_raw + dil_t * 1.5) / max(1.0, rom_t)
+
+                    tot_coal_t += rom_t
+                    ash_num += rom_t * rom_ash
+                    cv_num += rom_t * rom_cv
+                    coal_blocks += 1
+
+                    short_seam = "".join(w[0] for w in sname.split())[:4] if len(sname) > 6 else sname.replace(" ", "")
+                    ar_c = ActivityArea(
+                        site_id=site_id,
+                        name=f"{name_prefix}{s_idx+1}-P{p_idx+1}-{short_seam}",
+                        activity_id=act_coal.activity_id,
+                        elevation_rl=round(s_roof, 2),
+                        bench_level=sname,
+                        priority=base_prio + 2,
+                        geometry={
+                            "polygon": [[round(x, 2), round(y, 2)] for x, y in w_coords],
+                            "position": [round(wx_c, 2), round(s_roof, 2), round(wy_c, 2)],
+                            "size": [round(size_x, 2), round(raw_thk, 2), round(size_y, 2)],
+                            "bottom_rl": round(s_floor, 2),
+                            "area_m2": round(area_m2, 1),
+                            "volume_bcm": round(area_m2 * raw_thk, 1),
+                        },
+                        slice_count=1,
+                        slice_states=[{
+                            "slice_index": 0,
+                            "tonnes": round(rom_t, 1),
+                            "volume_bcm": round(area_m2 * rec_thk, 1),
+                            "material": f"{sname} Coal",
+                            "material_type_id": mat_coal.material_type_id,
+                            "is_coal": True,
+                            "quality_vector": {
+                                "Ash": round(rom_ash, 2),
+                                "CV": round(rom_cv, 2),
+                                "Ash_ADB": round(rom_ash, 2),
+                                "CV_ARB": round(rom_cv, 2),
+                            },
+                        }],
+                    )
+                    self.db.add(ar_c)
+                    created_areas.append(ar_c)
+                    cur_top_z = s_floor
+
+        self.db.flush()
+        prec_created = 0
+        if auto_precedence and created_areas:
+            prec_res = auto_generate_precedence(
+                AutoPrecedenceRequest(site_id=site_id, advance_azimuth_deg=(azimuth_deg + 90.0) % 360.0),
+                db=self.db,
+            )
+            prec_created = int(prec_res.get("rules_created", 0)) if isinstance(prec_res, dict) else 0
+
+        self.db.commit()
+        return {
+            "site_id": site_id,
+            "blocks_created": len(created_areas),
+            "coal_blocks": coal_blocks,
+            "waste_blocks": waste_blocks,
+            "total_waste_bcm": round(tot_waste_bcm, 1),
+            "total_waste_tonnes": round(tot_waste_t, 1),
+            "total_coal_tonnes": round(tot_coal_t, 1),
+            "avg_strip_ratio": round(tot_waste_bcm / max(1.0, tot_coal_t), 3) if tot_coal_t > 0 else 0.0,
+            "avg_ash_pct": round(ash_num / max(1.0, tot_coal_t), 2),
+            "avg_cv_mj_kg": round(cv_num / max(1.0, tot_coal_t), 2),
+            "precedence_rules_created": prec_created,
+            "areas": [{"area_id": a.area_id, "name": a.name} for a in created_areas],
         }

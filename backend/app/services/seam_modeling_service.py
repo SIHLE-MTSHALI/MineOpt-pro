@@ -11,14 +11,21 @@ Builds continuous 2.5D seam surfaces & isopachs directly from borehole picks:
 
 from __future__ import annotations
 
+import json
 import math
+import os
+from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+from scipy.spatial import cKDTree
+from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
+from shapely.prepared import prep
 from sqlalchemy.orm import Session
 
 from ..domain.models_borehole import Borehole3DTrace, BoreholeCollar, BoreholeInterval
-from ..domain.models_surface import SurfaceType
+from ..domain.models_surface import CADString, StringType, Surface, SurfaceType
 from .compositing_service import interpolate_point_on_trace
 from .surface_service import Point3D, SurfaceService, TINSurface, Triangle
 
@@ -264,4 +271,756 @@ class SeamModelingService:
             "in_situ_tonnes": round(in_situ_tonnes, 2),
             "bow_depth_m": bow_depth_m,
             "mean_qualities": mean_qualities,
+        }
+
+    # =========================================================================
+    # MINEX-GRADE MULTI-SEAM STRATIGRAPHIC ENGINE, CONTOURS & RESERVES
+    # =========================================================================
+
+    @staticmethod
+    def _cache_dir() -> Path:
+        base = os.environ.get("RASTER_STORAGE_DIR")
+        p = (Path(base).parent / "strat_cache") if base else (Path(tempfile.gettempdir()) / "mineopt_strat_cache")
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @staticmethod
+    def _fault_side_signature(x: float, y: float, fault_lines: List[List[List[float]]]) -> Tuple[int, ...]:
+        """Classify which side of each 2D polyline fault a point (x, y) lies on."""
+        sig = []
+        for line in fault_lines:
+            if len(line) < 2:
+                continue
+            # Use the closest segment of the fault polyline to determine side reliably
+            best_d2 = float("inf")
+            best_cross = 1.0
+            for k in range(len(line) - 1):
+                x0, y0 = float(line[k][0]), float(line[k][1])
+                x1, y1 = float(line[k + 1][0]), float(line[k + 1][1])
+                dx, dy = x1 - x0, y1 - y0
+                seg_l2 = dx * dx + dy * dy
+                if seg_l2 < 1e-9:
+                    continue
+                t = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / seg_l2))
+                px, py = x0 + t * dx, y0 + t * dy
+                d2 = (x - px) ** 2 + (y - py) ** 2
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_cross = dx * (y - y0) - dy * (x - x0)
+            sig.append(1 if best_cross >= 0.0 else -1)
+        return tuple(sig)
+
+    @staticmethod
+    def _interp_grid_with_faults(
+        pts_xy: np.ndarray,
+        vals: np.ndarray,
+        gx: np.ndarray,
+        gy: np.ndarray,
+        fault_lines: Optional[List[List[List[float]]]] = None,
+    ) -> np.ndarray:
+        """Interpolate scattered borehole picks onto (gx, gy), respecting fault partition lines."""
+        if not fault_lines:
+            lin = LinearNDInterpolator(pts_xy, vals)
+            near = NearestNDInterpolator(pts_xy, vals)
+            out = lin(gx, gy)
+            nan_mask = ~np.isfinite(out)
+            if np.any(nan_mask):
+                out[nan_mask] = near(gx[nan_mask], gy[nan_mask])
+            return out
+
+        pt_sigs = [SeamModelingService._fault_side_signature(float(p[0]), float(p[1]), fault_lines) for p in pts_xy]
+        by_sig: Dict[Tuple[int, ...], List[int]] = {}
+        for idx, s in enumerate(pt_sigs):
+            by_sig.setdefault(s, []).append(idx)
+
+        out = np.full(gx.shape, np.nan, dtype=float)
+        ny, nx = gx.shape
+        # Evaluate partition interpolators
+        interps = {}
+        for sig, idxs in by_sig.items():
+            sub_xy = pts_xy[idxs]
+            sub_v = vals[idxs]
+            lin_s = LinearNDInterpolator(sub_xy, sub_v) if len(idxs) >= 3 else None
+            near_s = NearestNDInterpolator(sub_xy, sub_v)
+            interps[sig] = (lin_s, near_s)
+
+        lin_all = LinearNDInterpolator(pts_xy, vals)
+        near_all = NearestNDInterpolator(pts_xy, vals)
+
+        for iy in range(ny):
+            for ix in range(nx):
+                x, y = float(gx[iy, ix]), float(gy[iy, ix])
+                sig = SeamModelingService._fault_side_signature(x, y, fault_lines)
+                if sig in interps:
+                    lin_s, near_s = interps[sig]
+                    v = float(lin_s(x, y)) if lin_s is not None else float("nan")
+                    if not math.isfinite(v):
+                        v = float(near_s(x, y))
+                else:
+                    v = float(lin_all(x, y))
+                    if not math.isfinite(v):
+                        v = float(near_all(x, y))
+                out[iy, ix] = v
+        return out
+
+    def _upsert_seam_surface(self, tin: TINSurface, site_id: str) -> str:
+        """Save a seam surface cleanly, replacing any previous modeled surface with identical name & type."""
+        existing = (
+            self.db.query(Surface)
+            .filter(
+                Surface.site_id == site_id,
+                Surface.name == tin.name,
+                Surface.surface_type == tin.surface_type,
+            )
+            .all()
+        )
+        for row in existing:
+            self.db.delete(row)
+        if existing:
+            self.db.flush()
+        return SurfaceService(self.db).save_surface(tin, site_id, source_type="seam_modeling")
+
+    def build_stratigraphic_model(
+        self,
+        site_id: str,
+        seam_order: Optional[List[str]] = None,
+        grid_spacing_m: float = 120.0,
+        top_surface_id: Optional[str] = None,
+        bow_depth_m: float = 4.0,
+        fault_lines: Optional[List[List[List[float]]]] = None,
+        min_mining_thickness_m: float = 0.5,
+        roof_loss_m: float = 0.05,
+        floor_loss_m: float = 0.05,
+        roof_dilution_m: float = 0.05,
+        floor_dilution_m: float = 0.05,
+        dilution_density: float = 2.35,
+        dilution_ash: float = 75.0,
+        coal_density: float = 1.38,
+        waste_density: float = 2.30,
+        measured_radius_m: float = 450.0,
+        indicated_radius_m: float = 950.0,
+        save_surfaces: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Full Minex conformable multi-seam stratigraphic modeler:
+        - Auto-orders seams top-down (unless specified)
+        - Enforces non-crossing horizons & Base-of-Weathering (BOW / LOX) truncation
+        - Supports fault-line domain partitioning
+        - Computes thickness isopachs, OB/IB depth, strip ratio (BCM/t), Loss & Dilution ROM tonnes,
+          and JORC/SAMREC Measured / Indicated / Inferred reserve statement.
+        """
+        collars = self.db.query(BoreholeCollar).filter(BoreholeCollar.site_id == site_id).all()
+        if not collars:
+            raise ValueError("Site has no boreholes")
+
+        cid_map = {c.collar_id: c for c in collars}
+        cids = list(cid_map.keys())
+        traces_all = (
+            self.db.query(Borehole3DTrace)
+            .filter(Borehole3DTrace.collar_id.in_(cids))
+            .order_by(Borehole3DTrace.collar_id, Borehole3DTrace.sequence)
+            .all()
+        )
+        tr_map: Dict[str, List[Borehole3DTrace]] = {}
+        for t in traces_all:
+            tr_map.setdefault(t.collar_id, []).append(t)
+
+        ivs_all = (
+            self.db.query(BoreholeInterval)
+            .filter(BoreholeInterval.collar_id.in_(cids), BoreholeInterval.seam_name.isnot(None))
+            .all()
+        )
+        seam_stats_tmp: Dict[str, List[float]] = {}
+        by_seam_cid: Dict[str, Dict[str, List[BoreholeInterval]]] = {}
+        for iv in ivs_all:
+            sname = (iv.seam_name or "").strip()
+            if not sname:
+                continue
+            by_seam_cid.setdefault(sname, {}).setdefault(iv.collar_id, []).append(iv)
+            seam_stats_tmp.setdefault(sname, []).append(float(cid_map[iv.collar_id].elevation - iv.from_depth))
+
+        if seam_order:
+            ordered_seams = [s for s in seam_order if len(by_seam_cid.get(s, {})) >= 3]
+        else:
+            # Auto-order seams top-down by mean roof RL descending, keeping seams with >= 10 intercepts (or >= 3 for small sites)
+            min_holes = 10 if len(collars) >= 40 else 3
+            eligible = [(s, float(np.mean(rls))) for s, rls in seam_stats_tmp.items() if len(by_seam_cid.get(s, {})) >= min_holes]
+            if not eligible:
+                eligible = [(s, float(np.mean(rls))) for s, rls in seam_stats_tmp.items() if len(by_seam_cid.get(s, {})) >= 3]
+            eligible.sort(key=lambda item: item[1], reverse=True)
+            ordered_seams = [s for s, _ in eligible]
+
+        if not ordered_seams:
+            raise ValueError("No correlatable coal seams (>= 3 intercepts) found")
+
+        # Shared regular UTM grid covering borehole collars
+        all_xy = np.array([[c.easting, c.northing] for c in collars], dtype=float)
+        all_z = np.array([c.elevation for c in collars], dtype=float)
+        min_x, min_y = float(all_xy[:, 0].min()), float(all_xy[:, 1].min())
+        max_x, max_y = float(all_xy[:, 0].max()), float(all_xy[:, 1].max())
+        step = max(5.0, float(grid_spacing_m))
+        xs = np.arange(min_x, max_x + step * 0.5, step)
+        ys = np.arange(min_y, max_y + step * 0.5, step)
+        if len(xs) < 4:
+            xs = np.linspace(min_x, max_x + 10.0, 6)
+            step = float(xs[1] - xs[0])
+        if len(ys) < 4:
+            ys = np.linspace(min_y, max_y + 10.0, 6)
+        gx, gy = np.meshgrid(xs, ys)
+        ny, nx = gx.shape
+        cell_area = float((xs[1] - xs[0]) * (ys[1] - ys[0]))
+
+        # Hull mask from all collars
+        collar_lin = LinearNDInterpolator(all_xy, all_z)
+        collar_near = NearestNDInterpolator(all_xy, all_z)
+        topo_grid = collar_lin(gx, gy)
+        hull_mask = np.isfinite(topo_grid)
+        topo_grid = np.where(hull_mask, topo_grid, collar_near(gx, gy))
+
+        surf_svc = SurfaceService(self.db)
+        if not top_surface_id:
+            trow = (
+                self.db.query(Surface)
+                .filter(Surface.site_id == site_id, Surface.surface_type == SurfaceType.TERRAIN.value)
+                .order_by(Surface.created_at.desc())
+                .first()
+            )
+            top_surface_id = trow.surface_id if trow else None
+        if top_surface_id:
+            topo_tin = surf_svc.load_surface(top_surface_id)
+            if topo_tin:
+                for iy in range(ny):
+                    for ix in range(nx):
+                        tz = surf_svc.query_elevation(topo_tin, float(gx[iy, ix]), float(gy[iy, ix]))
+                        if tz is not None:
+                            topo_grid[iy, ix] = float(tz)
+
+        bow_grid = topo_grid - float(bow_depth_m)
+        prev_floor = None
+        total_coal_m = np.zeros((ny, nx), dtype=float)
+        total_rom_t_grid = np.zeros((ny, nx), dtype=float)
+        total_waste_m = np.zeros((ny, nx), dtype=float)
+        any_seam_valid = np.zeros((ny, nx), dtype=bool)
+        loss_m_total = max(0.0, float(roof_loss_m) + float(floor_loss_m))
+        dil_m_total = max(0.0, float(roof_dilution_m) + float(floor_dilution_m))
+
+        seam_results: List[Dict[str, Any]] = []
+        seam_grids_cache: Dict[str, Dict[str, np.ndarray]] = {}
+
+        for sname in ordered_seams:
+            cid_groups = by_seam_cid[sname]
+            s_xy, s_roof, s_thk, s_ash, s_cv = [], [], [], [], []
+            for cid, h_ivs in cid_groups.items():
+                col = cid_map[cid]
+                tr_list = tr_map.get(cid, [])
+                fd = min(x.from_depth for x in h_ivs)
+                td = max(x.to_depth for x in h_ivs)
+                rx, ry, rz = interpolate_point_on_trace(col, tr_list, fd)
+                _fx, _fy, fz = interpolate_point_on_trace(col, tr_list, td)
+                thk = max(0.05, rz - fz)
+                s_xy.append((rx, ry))
+                s_roof.append(rz)
+                s_thk.append(thk)
+
+                ash_num = ash_den = cv_num = cv_den = 0.0
+                for x in h_ivs:
+                    w = max(0.01, float(x.to_depth - x.from_depth))
+                    qv = x.quality_vector or {}
+                    a_v = qv.get("Ash_ADB", qv.get("Ash", qv.get("ash")))
+                    c_v = qv.get("CV_ARB", qv.get("CV", qv.get("cv")))
+                    if a_v is not None:
+                        ash_num += float(a_v) * w
+                        ash_den += w
+                    if c_v is not None:
+                        cv_num += float(c_v) * w
+                        cv_den += w
+                s_ash.append((ash_num / ash_den) if ash_den > 0 else 12.0)
+                s_cv.append((cv_num / cv_den) if cv_den > 0 else 21.0)
+
+            pts_s = np.array(s_xy, dtype=float)
+            roof_g = self._interp_grid_with_faults(pts_s, np.array(s_roof), gx, gy, fault_lines)
+            thk_g = np.clip(self._interp_grid_with_faults(pts_s, np.array(s_thk), gx, gy, fault_lines), 0.0, 100.0)
+            ash_g = np.clip(self._interp_grid_with_faults(pts_s, np.array(s_ash), gx, gy, fault_lines), 1.0, 85.0)
+            cv_g = np.clip(self._interp_grid_with_faults(pts_s, np.array(s_cv), gx, gy, fault_lines), 1.0, 36.0)
+
+            # Enforce conformable non-crossing stratigraphy below BOW & overlying seam floor
+            upper_cap = bow_grid if prev_floor is None else np.minimum(bow_grid, prev_floor - 0.3)
+            roof_clamped = np.minimum(roof_g, upper_cap)
+            floor_g = roof_clamped - thk_g
+            prev_floor = np.where(hull_mask, np.minimum(upper_cap, floor_g), prev_floor if prev_floor is not None else floor_g)
+
+            valid_s = hull_mask & (thk_g >= float(min_mining_thickness_m))
+            any_seam_valid |= valid_s
+
+            # Overburden / Interburden thickness above this seam
+            ob_above_g = np.maximum(0.0, (topo_grid - roof_clamped) if prev_floor is None else (
+                (topo_grid - roof_clamped) if sname == ordered_seams[0] else np.maximum(0.0, upper_cap - roof_clamped)
+            ))
+
+            # Minex loss & dilution calculations per valid cell
+            rec_thk_g = np.where(valid_s, np.maximum(0.0, thk_g - loss_m_total), 0.0)
+            dil_thk_g = np.where(valid_s & (rec_thk_g > 0), float(dil_m_total), 0.0)
+
+            insitu_t_g = np.where(valid_s, thk_g * cell_area * float(coal_density), 0.0)
+            loss_t_g = np.where(valid_s, np.maximum(0.0, thk_g - rec_thk_g) * cell_area * float(coal_density), 0.0)
+            rec_t_g = rec_thk_g * cell_area * float(coal_density)
+            dil_t_g = dil_thk_g * cell_area * float(dilution_density)
+            rom_t_g = rec_t_g + dil_t_g
+
+            rom_ash_g = np.where(
+                rom_t_g > 0,
+                (rec_t_g * ash_g + dil_t_g * float(dilution_ash)) / np.maximum(1e-6, rom_t_g),
+                ash_g,
+            )
+            rom_cv_g = np.where(
+                rom_t_g > 0,
+                (rec_t_g * cv_g + dil_t_g * 1.5) / np.maximum(1e-6, rom_t_g),
+                cv_g,
+            )
+
+            # JORC / SAMREC Drillhole Distance Classification
+            tree = cKDTree(pts_s)
+            dists, _ = tree.query(np.column_stack([gx.ravel(), gy.ravel()]))
+            dists = dists.reshape((ny, nx))
+            meas_mask = valid_s & (dists <= float(measured_radius_m))
+            ind_mask = valid_s & (dists > float(measured_radius_m)) & (dists <= float(indicated_radius_m))
+            inf_mask = valid_s & (dists > float(indicated_radius_m))
+
+            total_coal_m = np.where(valid_s, total_coal_m + thk_g, total_coal_m)
+            total_rom_t_grid += rom_t_g
+            # Total waste depth is from natural topography down to bottom of lowest economic seam minus coal
+            if sname == ordered_seams[0]:
+                total_waste_m = np.where(valid_s, np.maximum(0.0, topo_grid - roof_clamped), total_waste_m)
+            else:
+                total_waste_m = np.where(valid_s, np.maximum(total_waste_m, np.maximum(0.0, topo_grid - floor_g) - total_coal_m), total_waste_m)
+
+            roof_id = floor_id = None
+            if save_surfaces and int(np.sum(valid_s)) >= 3:
+                roof_tin = self._grid_to_masked_tin(gx, gy, roof_clamped, valid_s, f"{sname} Roof", SurfaceType.SEAM_ROOF.value, sname)
+                floor_tin = self._grid_to_masked_tin(gx, gy, floor_g, valid_s, f"{sname} Floor", SurfaceType.SEAM_FLOOR.value, sname)
+                if roof_tin.triangles:
+                    roof_id = self._upsert_seam_surface(roof_tin, site_id)
+                if floor_tin.triangles:
+                    floor_id = self._upsert_seam_surface(floor_tin, site_id)
+
+            ins_tot = float(np.sum(insitu_t_g))
+            loss_tot = float(np.sum(loss_t_g))
+            dil_tot = float(np.sum(dil_t_g))
+            rom_tot = float(np.sum(rom_t_g))
+            ob_bcm = float(np.sum(np.where(valid_s, ob_above_g, 0.0)) * cell_area)
+
+            seam_results.append({
+                "seam_name": sname,
+                "intercept_holes": len(pts_s),
+                "valid_area_ha": round(float(np.sum(valid_s) * cell_area) / 10000.0, 2),
+                "avg_thickness_m": round(float(np.mean(thk_g[valid_s])) if np.any(valid_s) else 0.0, 2),
+                "avg_roof_rl": round(float(np.mean(roof_clamped[valid_s])) if np.any(valid_s) else 0.0, 2),
+                "avg_cover_m": round(float(np.mean((topo_grid - roof_clamped)[valid_s])) if np.any(valid_s) else 0.0, 2),
+                "insitu_tonnes": round(ins_tot, 1),
+                "mining_loss_tonnes": round(loss_tot, 1),
+                "dilution_tonnes": round(dil_tot, 1),
+                "rom_tonnes": round(rom_tot, 1),
+                "overburden_bcm": round(ob_bcm, 1),
+                "incremental_sr_bcm_t": round(ob_bcm / max(1.0, rom_tot), 3) if rom_tot > 0 else 0.0,
+                "rom_ash_pct": round(float(np.sum(rom_t_g * rom_ash_g) / max(1.0, rom_tot)), 2),
+                "rom_cv_mj_kg": round(float(np.sum(rom_t_g * rom_cv_g) / max(1.0, rom_tot)), 2),
+                "measured_tonnes": round(float(np.sum(rom_t_g[meas_mask])), 1),
+                "indicated_tonnes": round(float(np.sum(rom_t_g[ind_mask])), 1),
+                "inferred_tonnes": round(float(np.sum(rom_t_g[inf_mask])), 1),
+                "roof_surface_id": roof_id,
+                "floor_surface_id": floor_id,
+            })
+
+            seam_grids_cache[sname] = {
+                "roof_rl": np.where(valid_s, roof_clamped, np.nan),
+                "floor_rl": np.where(valid_s, floor_g, np.nan),
+                "thickness_m": np.where(valid_s, thk_g, np.nan),
+                "overburden_m": np.where(valid_s, ob_above_g, np.nan),
+                "ash_pct": np.where(valid_s, rom_ash_g, np.nan),
+                "cv_mj_kg": np.where(valid_s, rom_cv_g, np.nan),
+                "insitu_t": insitu_t_g,
+                "loss_t": loss_t_g,
+                "dil_t": dil_t_g,
+                "rom_t": rom_t_g,
+                "ob_bcm": np.where(valid_s, ob_above_g * cell_area, 0.0),
+                "meas_mask": meas_mask,
+                "ind_mask": ind_mask,
+                "inf_mask": inf_mask,
+                "valid_mask": valid_s,
+            }
+
+        sr_grid = np.where(
+            (total_rom_t_grid > 1.0) & any_seam_valid,
+            (total_waste_m * cell_area) / np.maximum(1.0, total_rom_t_grid),
+            np.nan,
+        )
+        cum_waste_bcm = float(np.sum(np.where(any_seam_valid, total_waste_m, 0.0)) * cell_area)
+        cum_rom_t = float(np.sum(total_rom_t_grid))
+
+        summary = {
+            "site_id": site_id,
+            "seams_modeled": len(seam_results),
+            "seam_order": [s["seam_name"] for s in seam_results],
+            "grid_spacing_m": step,
+            "grid_shape": [int(ny), int(nx)],
+            "bounds": [round(min_x, 2), round(min_y, 2), round(max_x, 2), round(max_y, 2)],
+            "bow_depth_m": float(bow_depth_m),
+            "modifying_factors": {
+                "min_mining_thickness_m": min_mining_thickness_m,
+                "roof_loss_m": roof_loss_m,
+                "floor_loss_m": floor_loss_m,
+                "roof_dilution_m": roof_dilution_m,
+                "floor_dilution_m": floor_dilution_m,
+                "coal_density": coal_density,
+                "dilution_density": dilution_density,
+                "measured_radius_m": measured_radius_m,
+                "indicated_radius_m": indicated_radius_m,
+            },
+            "totals": {
+                "insitu_tonnes": round(sum(s["insitu_tonnes"] for s in seam_results), 1),
+                "mining_loss_tonnes": round(sum(s["mining_loss_tonnes"] for s in seam_results), 1),
+                "dilution_tonnes": round(sum(s["dilution_tonnes"] for s in seam_results), 1),
+                "rom_tonnes": round(cum_rom_t, 1),
+                "total_waste_bcm": round(cum_waste_bcm, 1),
+                "overall_strip_ratio_bcm_t": round(cum_waste_bcm / max(1.0, cum_rom_t), 3) if cum_rom_t > 0 else 0.0,
+                "measured_tonnes": round(sum(s["measured_tonnes"] for s in seam_results), 1),
+                "indicated_tonnes": round(sum(s["indicated_tonnes"] for s in seam_results), 1),
+                "inferred_tonnes": round(sum(s["inferred_tonnes"] for s in seam_results), 1),
+            },
+            "seams": seam_results,
+        }
+
+        # Persist cache for fast contour generation & polygon reserve evaluation across requests
+        cache_dir = self._cache_dir()
+        with open(cache_dir / f"{site_id}_summary.json", "w", encoding="utf-8") as f_sum:
+            json.dump(summary, f_sum)
+        npz_payload = {
+            "xs": xs,
+            "ys": ys,
+            "topo": topo_grid,
+            "strip_ratio": sr_grid,
+            "any_valid": any_seam_valid,
+        }
+        for sname, sdict in seam_grids_cache.items():
+            safe_k = "".join(c if c.isalnum() else "_" for c in sname)
+            for gk, gval in sdict.items():
+                npz_payload[f"{safe_k}__{gk}"] = gval
+        np.savez_compressed(cache_dir / f"{site_id}_grids.npz", **npz_payload)
+
+        return summary
+
+    def get_stratigraphy_summary(self, site_id: str) -> Optional[Dict[str, Any]]:
+        """Return latest cached stratigraphic model summary for a site if built."""
+        p = self._cache_dir() / f"{site_id}_summary.json"
+        if not p.exists():
+            return None
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _extract_marching_squares_contours(
+        xs: np.ndarray,
+        ys: np.ndarray,
+        field: np.ndarray,
+        z_height: np.ndarray,
+        interval: float,
+    ) -> List[Dict[str, Any]]:
+        """Vector marching-squares contour extractor + greedy polyline chainer."""
+        valid = np.isfinite(field)
+        if not np.any(valid):
+            return []
+        vmin = float(np.nanmin(field))
+        vmax = float(np.nanmax(field))
+        step = max(0.05, float(interval))
+        start_lvl = math.ceil(vmin / step) * step
+        levels = np.arange(start_lvl, vmax, step)
+        if len(levels) > 45:
+            # Auto-coarsen if too many contour intervals requested
+            step = (vmax - vmin) / 30.0
+            start_lvl = math.ceil(vmin / step) * step
+            levels = np.arange(start_lvl, vmax, step)
+
+        ny, nx = field.shape
+        out_contours = []
+
+        # Marching squares edge lookup: (corners bitmask above level) -> list of edge pairs (0=bottom,1=right,2=top,3=left)
+        MS_TABLE = {
+            1: [(3, 0)], 2: [(0, 1)], 3: [(3, 1)], 4: [(1, 2)],
+            5: [(3, 2), (0, 1)], 6: [(0, 2)], 7: [(3, 2)], 8: [(2, 3)],
+            9: [(0, 2)], 10: [(0, 3), (1, 2)], 11: [(1, 2)], 12: [(1, 3)],
+            13: [(0, 1)], 14: [(3, 0)],
+        }
+
+        def interp_edge(ix: int, iy: int, edge: int, lvl: float) -> Optional[Tuple[float, float, float]]:
+            # corners: bl=(iy,ix), br=(iy,ix+1), tr=(iy+1,ix+1), tl=(iy+1,ix)
+            coords = {
+                0: ((ix, iy), (ix + 1, iy)),
+                1: ((ix + 1, iy), (ix + 1, iy + 1)),
+                2: ((ix + 1, iy + 1), (ix, iy + 1)),
+                3: ((ix, iy + 1), (ix, iy)),
+            }
+            (ax, ay), (bx, by) = coords[edge]
+            va, vb = float(field[ay, ax]), float(field[by, bx])
+            if abs(vb - va) < 1e-9:
+                t = 0.5
+            else:
+                t = max(0.0, min(1.0, (lvl - va) / (vb - va)))
+            px = float(xs[ax] + t * (xs[bx] - xs[ax]))
+            py = float(ys[ay] + t * (ys[by] - ys[ay]))
+            za = float(z_height[ay, ax]) if np.isfinite(z_height[ay, ax]) else lvl
+            zb = float(z_height[by, bx]) if np.isfinite(z_height[by, bx]) else lvl
+            pz = za + t * (zb - za)
+            return (round(px, 2), round(py, 2), round(pz, 2))
+
+        for lvl_idx, lvl_raw in enumerate(levels):
+            lvl = round(float(lvl_raw), 3)
+            segs: List[Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = []
+            for iy in range(ny - 1):
+                for ix in range(nx - 1):
+                    v0 = field[iy, ix]
+                    v1 = field[iy, ix + 1]
+                    v2 = field[iy + 1, ix + 1]
+                    v3 = field[iy + 1, ix]
+                    if not (math.isfinite(v0) and math.isfinite(v1) and math.isfinite(v2) and math.isfinite(v3)):
+                        continue
+                    code = (1 if v0 >= lvl else 0) | (2 if v1 >= lvl else 0) | (4 if v2 >= lvl else 0) | (8 if v3 >= lvl else 0)
+                    pairs = MS_TABLE.get(code)
+                    if not pairs:
+                        continue
+                    for e0, e1 in pairs:
+                        p0 = interp_edge(ix, iy, e0, lvl)
+                        p1 = interp_edge(ix, iy, e1, lvl)
+                        if p0 and p1 and p0 != p1:
+                            segs.append((p0, p1))
+
+            # Chain segments into continuous polylines
+            adj: Dict[Tuple[float, float], List[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]] = {}
+            used = [False] * len(segs)
+            for s_i, (a, b) in enumerate(segs):
+                adj.setdefault((a[0], a[1]), []).append((s_i, b))
+                adj.setdefault((b[0], b[1]), []).append((s_i, a))
+
+            polylines: List[List[Tuple[float, float, float]]] = []
+            for s_i, (a, b) in enumerate(segs):
+                if used[s_i]:
+                    continue
+                used[s_i] = True
+                chain = [a, b]
+                # Extend forward
+                for _step in range(len(segs)):
+                    tail = (chain[-1][0], chain[-1][1])
+                    nxt = None
+                    for cand_idx, cand_pt in adj.get(tail, []):
+                        if not used[cand_idx]:
+                            used[cand_idx] = True
+                            nxt = cand_pt
+                            break
+                    if nxt is None:
+                        break
+                    chain.append(nxt)
+                # Extend backward
+                for _step in range(len(segs)):
+                    head = (chain[0][0], chain[0][1])
+                    nxt = None
+                    for cand_idx, cand_pt in adj.get(head, []):
+                        if not used[cand_idx]:
+                            used[cand_idx] = True
+                            nxt = cand_pt
+                            break
+                    if nxt is None:
+                        break
+                    chain.insert(0, nxt)
+                if len(chain) >= 3:
+                    polylines.append(chain)
+
+            is_major = (lvl_idx % 5 == 0)
+            for poly in polylines:
+                out_contours.append({
+                    "level": lvl,
+                    "is_major": is_major,
+                    "points": [list(p) for p in poly],
+                })
+        return out_contours
+
+    def generate_contours(
+        self,
+        site_id: str,
+        attribute: str = "elevation",
+        seam_name: Optional[str] = None,
+        surface_id: Optional[str] = None,
+        interval: float = 10.0,
+        save_as_cad: bool = False,
+    ) -> Dict[str, Any]:
+        """Generate Minex marching-squares contours for elevation or stratigraphic attributes."""
+        cache_dir = self._cache_dir()
+        summary_p = cache_dir / f"{site_id}_summary.json"
+        npz_p = cache_dir / f"{site_id}_grids.npz"
+
+        unit = "mRL"
+        z_height = None
+        field = None
+        xs = ys = None
+
+        if attribute == "elevation" and surface_id:
+            surf_svc = SurfaceService(self.db)
+            tin = surf_svc.load_surface(surface_id)
+            if not tin:
+                raise ValueError("Surface not found")
+            mn, mx = tin.get_extent()
+            xs = np.linspace(mn.x, mx.x, 56)
+            ys = np.linspace(mn.y, mx.y, 48)
+            gx, gy = np.meshgrid(xs, ys)
+            pts_xyz = np.array([[v.x, v.y, v.z] for v in tin.vertices], dtype=float)
+            lin = LinearNDInterpolator(pts_xyz[:, :2], pts_xyz[:, 2])
+            field = lin(gx, gy)
+            z_height = field + 0.35
+        elif npz_p.exists() and summary_p.exists():
+            summary = json.loads(summary_p.read_text(encoding="utf-8"))
+            data = np.load(npz_p)
+            xs = data["xs"]
+            ys = data["ys"]
+            topo = data["topo"]
+            target_seam = seam_name or (summary["seam_order"][0] if summary.get("seam_order") else None)
+            safe_k = "".join(c if c.isalnum() else "_" for c in (target_seam or ""))
+
+            if attribute == "strip_ratio":
+                field = data["strip_ratio"]
+                z_height = topo + 0.4
+                unit = "BCM/t"
+            elif attribute == "elevation":
+                field = topo
+                z_height = topo + 0.4
+            elif safe_k and f"{safe_k}__{attribute}" in data:
+                field = data[f"{safe_k}__{attribute}"]
+                roof_key = f"{safe_k}__roof_rl"
+                z_height = (data[roof_key] + 0.4) if (attribute == "roof_rl" and roof_key in data) else (topo + 0.4)
+                unit = {"roof_rl": "mRL", "floor_rl": "mRL", "thickness_m": "m", "overburden_m": "m", "ash_pct": "%", "cv_mj_kg": "MJ/kg"}.get(attribute, "")
+            else:
+                raise ValueError(f"Attribute '{attribute}' not found in stratigraphic model")
+        else:
+            raise ValueError("Build stratigraphic model or specify surface_id before generating contours")
+
+        valid_vals = field[np.isfinite(field)]
+        if valid_vals.size == 0:
+            return {"attribute": attribute, "unit": unit, "interval": interval, "min_val": 0.0, "max_val": 0.0, "contours": []}
+
+        contours = self._extract_marching_squares_contours(xs, ys, field, z_height, interval)
+
+        if save_as_cad and contours:
+            layer_name = f"CONTOUR_{attribute.upper()}"
+            self.db.query(CADString).filter(CADString.site_id == site_id, CADString.layer == layer_name).delete()
+            for idx, c in enumerate(contours[:120]):
+                self.db.add(
+                    CADString(
+                        site_id=site_id,
+                        name=f"{layer_name}_{c['level']}_{idx+1}",
+                        layer=layer_name,
+                        string_type=StringType.CONTOUR.value,
+                        vertex_data=c["points"],
+                        is_closed=False,
+                        elevation=float(c["level"]),
+                        color="#eab308" if c["is_major"] else "#94a3b8",
+                    )
+                )
+            self.db.commit()
+
+        return {
+            "attribute": attribute,
+            "seam_name": seam_name,
+            "unit": unit,
+            "interval": float(interval),
+            "min_val": round(float(np.min(valid_vals)), 2),
+            "max_val": round(float(np.max(valid_vals)), 2),
+            "contour_count": len(contours),
+            "contours": contours,
+        }
+
+    def evaluate_polygon_reserves(
+        self,
+        site_id: str,
+        vertices: List[List[float]],
+    ) -> Dict[str, Any]:
+        """Clip the modeled stratigraphic grids inside a polygon to compute Minex ROM reserves."""
+        if len(vertices) < 3:
+            raise ValueError("Polygon requires at least 3 vertices")
+        cache_dir = self._cache_dir()
+        summary_p = cache_dir / f"{site_id}_summary.json"
+        npz_p = cache_dir / f"{site_id}_grids.npz"
+        if not summary_p.exists() or not npz_p.exists():
+            raise ValueError("Stratigraphic model has not been built for this site yet")
+
+        summary = json.loads(summary_p.read_text(encoding="utf-8"))
+        data = np.load(npz_p)
+        xs = data["xs"]
+        ys = data["ys"]
+        gx, gy = np.meshgrid(xs, ys)
+        poly = ShapelyPolygon([(float(v[0]), float(v[1])) for v in vertices])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        pp = prep(poly)
+
+        ny, nx = gx.shape
+        in_poly = np.zeros((ny, nx), dtype=bool)
+        for iy in range(ny):
+            for ix in range(nx):
+                in_poly[iy, ix] = pp.covers(ShapelyPoint(float(gx[iy, ix]), float(gy[iy, ix])))
+
+        cell_area = float((xs[1] - xs[0]) * (ys[1] - ys[0]))
+        seam_breakdown = []
+        tot_ins = tot_loss = tot_dil = tot_rom = tot_ob = tot_meas = tot_ind = tot_inf = 0.0
+
+        for sname in summary.get("seam_order", []):
+            safe_k = "".join(c if c.isalnum() else "_" for c in sname)
+            vmask = data[f"{safe_k}__valid_mask"] & in_poly
+            if not np.any(vmask):
+                continue
+            ins_v = float(np.sum(data[f"{safe_k}__insitu_t"][vmask]))
+            los_v = float(np.sum(data[f"{safe_k}__loss_t"][vmask]))
+            dil_v = float(np.sum(data[f"{safe_k}__dil_t"][vmask]))
+            rom_arr = data[f"{safe_k}__rom_t"]
+            rom_v = float(np.sum(rom_arr[vmask]))
+            ob_v = float(np.sum(data[f"{safe_k}__ob_bcm"][vmask]))
+            ash_v = float(np.sum(rom_arr[vmask] * data[f"{safe_k}__ash_pct"][vmask]) / max(1.0, rom_v))
+            cv_v = float(np.sum(rom_arr[vmask] * data[f"{safe_k}__cv_mj_kg"][vmask]) / max(1.0, rom_v))
+            meas_v = float(np.sum(rom_arr[vmask & data[f"{safe_k}__meas_mask"]]))
+            ind_v = float(np.sum(rom_arr[vmask & data[f"{safe_k}__ind_mask"]]))
+            inf_v = float(np.sum(rom_arr[vmask & data[f"{safe_k}__inf_mask"]]))
+
+            tot_ins += ins_v
+            tot_loss += los_v
+            tot_dil += dil_v
+            tot_rom += rom_v
+            tot_ob += ob_v
+            tot_meas += meas_v
+            tot_ind += ind_v
+            tot_inf += inf_v
+
+            seam_breakdown.append({
+                "seam_name": sname,
+                "area_ha": round(float(np.sum(vmask) * cell_area) / 10000.0, 2),
+                "avg_thickness_m": round(float(np.nanmean(data[f"{safe_k}__thickness_m"][vmask])), 2),
+                "insitu_tonnes": round(ins_v, 1),
+                "mining_loss_tonnes": round(los_v, 1),
+                "dilution_tonnes": round(dil_v, 1),
+                "rom_tonnes": round(rom_v, 1),
+                "overburden_bcm": round(ob_v, 1),
+                "rom_ash_pct": round(ash_v, 2),
+                "rom_cv_mj_kg": round(cv_v, 2),
+                "measured_tonnes": round(meas_v, 1),
+                "indicated_tonnes": round(ind_v, 1),
+                "inferred_tonnes": round(inf_v, 1),
+            })
+
+        return {
+            "site_id": site_id,
+            "polygon_area_ha": round(poly.area / 10000.0, 2),
+            "insitu_tonnes": round(tot_ins, 1),
+            "mining_loss_tonnes": round(tot_loss, 1),
+            "dilution_tonnes": round(tot_dil, 1),
+            "rom_tonnes": round(tot_rom, 1),
+            "waste_bcm": round(tot_ob, 1),
+            "strip_ratio_bcm_t": round(tot_ob / max(1.0, tot_rom), 3) if tot_rom > 0 else 0.0,
+            "measured_tonnes": round(tot_meas, 1),
+            "indicated_tonnes": round(tot_ind, 1),
+            "inferred_tonnes": round(tot_inf, 1),
+            "seams": seam_breakdown,
         }
