@@ -27,7 +27,7 @@ from .kriging_service import (
 )
 from ..domain.models_block_model import BlockModelDefinition, Block, BlockModelRun
 from ..domain.models_borehole import BoreholeCollar, BoreholeInterval
-from ..domain.models_resource import ActivityArea, MaterialType
+from ..domain.models_resource import Activity, ActivityArea, MaterialType
 
 
 @dataclass
@@ -615,55 +615,95 @@ class BlockModelService:
             levels[b.k].append(b)
         
         area_ids = []
-        
-        for k_level, level_blocks in levels.items():
-            # Create one activity area per level for now
-            # TODO: Implement proper polygon grouping
-            
-            # Calculate bounding polygon
+        activity = (
+            self.db.query(Activity)
+            .filter(Activity.site_id == model.site_id, Activity.name == activity_type)
+            .first()
+        )
+        for k_level, level_blocks in sorted(levels.items()):
+            primary_field = next(
+                (b.primary_field for b in level_blocks if getattr(b, "primary_field", None)),
+                "grade",
+            )
             xs = [b.centroid_x for b in level_blocks]
             ys = [b.centroid_y for b in level_blocks]
             zs = [b.centroid_z for b in level_blocks]
-            
+
             min_x, max_x = min(xs), max(xs)
             min_y, max_y = min(ys), max(ys)
             avg_z = sum(zs) / len(zs)
-            
-            # Simple bounding box geometry
+            center_x = (min_x + max_x) / 2.0
+            center_y = (min_y + max_y) / 2.0
+            width_x = max(model.block_size_x, (max_x - min_x) + model.block_size_x)
+            depth_y = max(model.block_size_y, (max_y - min_y) + model.block_size_y)
+            height_z = model.block_size_z
+
             vertices = [
-                [min_x - model.block_size_x/2, min_y - model.block_size_y/2, avg_z],
-                [max_x + model.block_size_x/2, min_y - model.block_size_y/2, avg_z],
-                [max_x + model.block_size_x/2, max_y + model.block_size_y/2, avg_z],
-                [min_x - model.block_size_x/2, max_y + model.block_size_y/2, avg_z],
+                [min_x - model.block_size_x / 2, min_y - model.block_size_y / 2, avg_z],
+                [max_x + model.block_size_x / 2, min_y - model.block_size_y / 2, avg_z],
+                [max_x + model.block_size_x / 2, max_y + model.block_size_y / 2, avg_z],
+                [min_x - model.block_size_x / 2, max_y + model.block_size_y / 2, avg_z],
             ]
-            
-            # Calculate totals
-            total_tonnes = sum(b.tonnes or 0 for b in level_blocks)
-            avg_value = sum(b.primary_value or 0 for b in level_blocks) / len(level_blocks)
-            
-            # Create activity area
+
+            total_tonnes = sum(float(b.tonnes or 0.0) for b in level_blocks)
+            weight_sum = sum(float(b.tonnes or 1.0) for b in level_blocks)
+            weighted_quality: Dict[str, float] = {}
+
+            if weight_sum > 0:
+                weighted_primary = sum(
+                    float(b.primary_value or 0.0) * float(b.tonnes or 1.0)
+                    for b in level_blocks
+                ) / weight_sum
+                weighted_quality[primary_field] = round(weighted_primary, 4)
+
+                extra_keys = set()
+                for b in level_blocks:
+                    if isinstance(b.quality_vector, dict):
+                        extra_keys.update(b.quality_vector.keys())
+                for qkey in extra_keys:
+                    num = 0.0
+                    den = 0.0
+                    for b in level_blocks:
+                        qv = (b.quality_vector or {}).get(qkey)
+                        if isinstance(qv, (int, float)):
+                            w = float(b.tonnes or 1.0)
+                            num += float(qv) * w
+                            den += w
+                    if den > 0:
+                        weighted_quality[qkey] = round(num / den, 4)
+
             area = ActivityArea(
                 site_id=model.site_id,
                 name=f"{seam_name or 'Block'}_Level_{k_level}",
-                activity_type=activity_type,
+                activity_id=activity.activity_id if activity else None,
+                bench_level=f"Bench {k_level}",
+                elevation_rl=avg_z,
                 geometry={
+                    "position": [center_x, avg_z, center_y],
+                    "size": [width_x, height_z, depth_y],
                     "vertices": vertices,
                     "source": "block_model",
                     "model_id": model_id,
-                    "k_level": k_level
+                    "k_level": k_level,
                 },
-                total_tonnes=total_tonnes,
-                remaining_tonnes=total_tonnes
+                slice_count=1,
+                slice_states=[
+                    {
+                        "index": 0,
+                        "status": "Available",
+                        "quantity": total_tonnes,
+                        "quality_vector": weighted_quality,
+                    }
+                ],
             )
             self.db.add(area)
             self.db.flush()
-            
-            # Link blocks to area
+
             for b in level_blocks:
                 b.linked_activity_area_id = area.area_id
-            
+
             area_ids.append(area.area_id)
-        
+
         self.db.commit()
         return area_ids
 

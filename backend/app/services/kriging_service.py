@@ -21,8 +21,11 @@ import math
 
 try:
     from pykrige.ok import OrdinaryKriging
+    from pykrige.ok3d import OrdinaryKriging3D
     PYKRIGE_AVAILABLE = True
 except ImportError:
+    OrdinaryKriging = None
+    OrdinaryKriging3D = None
     PYKRIGE_AVAILABLE = False
 
 
@@ -136,20 +139,34 @@ class KrigingService:
             ExperimentalVariogram with lag distances and semivariances
         """
         n = len(samples)
-        
+        if n < 2:
+            return ExperimentalVariogram(
+                lags=np.zeros(num_lags),
+                semivariances=np.zeros(num_lags),
+                pair_counts=np.zeros(num_lags, dtype=int),
+            )
+
         # Extract coordinates and values
-        coords = np.array([[s.x, s.y, s.z] for s in samples])
-        values = np.array([s.value for s in samples])
-        
+        coords = np.array([[s.x, s.y, s.z] for s in samples], dtype=float)
+        values = np.array([s.value for s in samples], dtype=float)
+
         # Calculate pairwise distances
         distances = squareform(pdist(coords))
-        
-        # Auto-calculate lag parameters
+
+        # Auto-calculate lag parameters with coincident-point guard
         if max_lag is None:
-            max_lag = np.max(distances) / 2  # Rule of thumb
-        
+            max_lag = float(np.max(distances)) / 2.0
+        if max_lag <= 0.0:
+            return ExperimentalVariogram(
+                lags=np.zeros(num_lags),
+                semivariances=np.zeros(num_lags),
+                pair_counts=np.zeros(num_lags, dtype=int),
+            )
+
         if lag_size is None:
-            lag_size = max_lag / num_lags
+            lag_size = max_lag / max(num_lags, 1)
+        if lag_size <= 0.0:
+            lag_size = 1.0
         
         # Initialize lag bins
         lags = np.zeros(num_lags)
@@ -371,73 +388,148 @@ class KrigingService:
         min_samples: int,
         search_radius: Optional[float]
     ) -> List[BlockEstimate]:
-        """Use PyKrige for kriging estimation."""
-        estimates = []
-        
-        # Extract sample data - use 2D kriging (x, y only)
-        x = np.array([s.x for s in samples])
-        y = np.array([s.y for s in samples])
-        vals = np.array([s.value for s in samples])
-        
-        # Map our model to PyKrige model names
+        """Use PyKrige 3D (or 2D when coplanar in Z) ordinary kriging estimation."""
+        if not samples or not target_points:
+            return []
+
         model_map = {
             VariogramModel.SPHERICAL: "spherical",
             VariogramModel.EXPONENTIAL: "exponential",
             VariogramModel.GAUSSIAN: "gaussian",
             VariogramModel.LINEAR: "linear",
         }
-        
-        try:
-            # Create kriging object
-            ok = OrdinaryKriging(
-                x, y, vals,
-                variogram_model=model_map.get(params.model, "spherical"),
-                variogram_parameters={
-                    "sill": params.sill,
-                    "range": params.range,
-                    "nugget": params.nugget
-                },
-                nlags=15,
-                verbose=False
+        v_model = model_map.get(params.model, "spherical")
+        sill = max(float(params.sill), 1e-9)
+        nugget = min(max(float(params.nugget), 0.0), sill * 0.99)
+        v_range = max(float(params.range), 1e-3)
+        if v_model == "linear":
+            v_params = {"slope": max((sill - nugget) / v_range, 1e-9), "nugget": nugget}
+        else:
+            v_params = {"sill": sill, "range": v_range, "nugget": nugget}
+
+        def _fit_and_exec(local_samples: List[SamplePoint], tx: float, ty: float, tz: float) -> Tuple[float, float, str]:
+            lx = np.array([s.x for s in local_samples], dtype=float)
+            ly = np.array([s.y for s in local_samples], dtype=float)
+            lz = np.array([s.z for s in local_samples], dtype=float)
+            lv = np.array([s.value for s in local_samples], dtype=float)
+            is_3d = np.ptp(lz) > 1e-6 and OrdinaryKriging3D is not None
+            if is_3d:
+                ok3 = OrdinaryKriging3D(
+                    lx, ly, lz, lv,
+                    variogram_model=v_model,
+                    variogram_parameters=v_params,
+                    nlags=min(15, max(4, len(local_samples))),
+                    verbose=False,
+                    enable_plotting=False,
+                )
+                est_val, est_var = ok3.execute(
+                    "points", np.array([tx]), np.array([ty]), np.array([tz])
+                )
+                return float(est_val[0]), max(0.0, float(est_var[0])), "ordinary_kriging_3d"
+            ok2 = OrdinaryKriging(
+                lx, ly, lv,
+                variogram_model=v_model,
+                variogram_parameters=v_params,
+                nlags=min(15, max(4, len(local_samples))),
+                verbose=False,
+                enable_plotting=False,
             )
-            
-            # Estimate at target points
-            for i, (tx, ty, tz) in enumerate(target_points):
-                try:
-                    est_value, est_var = ok.execute(
-                        "points", 
-                        np.array([tx]), 
-                        np.array([ty])
+            est_val, est_var = ok2.execute("points", np.array([tx]), np.array([ty]))
+            return float(est_val[0]), max(0.0, float(est_var[0])), "ordinary_kriging_2d"
+
+        use_local_search = search_radius is not None or len(samples) > max_samples
+        estimates: List[BlockEstimate] = []
+
+        if not use_local_search and len(samples) >= min_samples:
+            sx = np.array([s.x for s in samples], dtype=float)
+            sy = np.array([s.y for s in samples], dtype=float)
+            sz = np.array([s.z for s in samples], dtype=float)
+            sv = np.array([s.value for s in samples], dtype=float)
+            is_3d = np.ptp(sz) > 1e-6 and OrdinaryKriging3D is not None
+            try:
+                if is_3d:
+                    ok_global = OrdinaryKriging3D(
+                        sx, sy, sz, sv,
+                        variogram_model=v_model,
+                        variogram_parameters=v_params,
+                        nlags=min(15, max(4, len(samples))),
+                        verbose=False,
+                        enable_plotting=False,
                     )
-                    
+                    tx_arr = np.array([p[0] for p in target_points], dtype=float)
+                    ty_arr = np.array([p[1] for p in target_points], dtype=float)
+                    tz_arr = np.array([p[2] for p in target_points], dtype=float)
+                    vals_out, vars_out = ok_global.execute("points", tx_arr, ty_arr, tz_arr)
+                    method_name = "ordinary_kriging_3d"
+                else:
+                    ok_global = OrdinaryKriging(
+                        sx, sy, sv,
+                        variogram_model=v_model,
+                        variogram_parameters=v_params,
+                        nlags=min(15, max(4, len(samples))),
+                        verbose=False,
+                        enable_plotting=False,
+                    )
+                    tx_arr = np.array([p[0] for p in target_points], dtype=float)
+                    ty_arr = np.array([p[1] for p in target_points], dtype=float)
+                    vals_out, vars_out = ok_global.execute("points", tx_arr, ty_arr)
+                    method_name = "ordinary_kriging_2d"
+
+                for i, (tx, ty, tz) in enumerate(target_points):
+                    v_i = float(vals_out[i])
+                    var_i = max(0.0, float(vars_out[i]))
+                    if not (math.isfinite(v_i) and math.isfinite(var_i)):
+                        raise ValueError("Non-finite kriging output")
                     estimates.append(BlockEstimate(
                         block_id=f"block_{i}",
-                        x=tx,
-                        y=ty,
-                        z=tz,
-                        estimated_value=float(est_value[0]),
-                        estimation_variance=float(est_var[0]),
-                        estimation_method="ordinary_kriging",
-                        num_samples=len(samples)
+                        x=tx, y=ty, z=tz,
+                        estimated_value=v_i,
+                        estimation_variance=var_i,
+                        estimation_method=method_name,
+                        num_samples=len(samples),
                     ))
+                return estimates
+            except Exception:
+                pass
+
+        # Local neighborhood kriging or fallback
+        sample_coords = np.array([[s.x, s.y, s.z] for s in samples], dtype=float)
+        for i, (tx, ty, tz) in enumerate(target_points):
+            dists = np.linalg.norm(sample_coords - np.array([tx, ty, tz]), axis=1)
+            order = np.argsort(dists)
+            if search_radius is not None:
+                order = [idx for idx in order if dists[idx] <= search_radius]
+            chosen_idx = list(order)[:max_samples]
+            local_samples = [samples[idx] for idx in chosen_idx]
+
+            if len(local_samples) >= min_samples:
+                try:
+                    est_val, est_var, method = _fit_and_exec(local_samples, tx, ty, tz)
+                    if math.isfinite(est_val) and math.isfinite(est_var):
+                        estimates.append(BlockEstimate(
+                            block_id=f"block_{i}",
+                            x=tx, y=ty, z=tz,
+                            estimated_value=est_val,
+                            estimation_variance=est_var,
+                            estimation_method=method,
+                            num_samples=len(local_samples),
+                        ))
+                        continue
                 except Exception:
-                    # Fall back to IDW for this point
-                    idw_est = self._idw_single_point(samples, tx, ty, tz)
-                    estimates.append(BlockEstimate(
-                        block_id=f"block_{i}",
-                        x=tx,
-                        y=ty,
-                        z=tz,
-                        estimated_value=idw_est,
-                        estimation_variance=0.0,
-                        estimation_method="idw_fallback",
-                        num_samples=len(samples)
-                    ))
-                    
-        except Exception as e:
-            # Fall back to IDW for all points
-            return self.inverse_distance_weighting(samples, target_points)
-        
+                    pass
+
+            idw_est = self._idw_single_point(
+                samples, tx, ty, tz, power=2.0, max_samples=max_samples, search_radius=search_radius
+            )
+            estimates.append(BlockEstimate(
+                block_id=f"block_{i}",
+                x=tx, y=ty, z=tz,
+                estimated_value=idw_est,
+                estimation_variance=0.0,
+                estimation_method="idw_fallback",
+                num_samples=len(local_samples),
+            ))
+
         return estimates
     
     def _kriging_simple(
