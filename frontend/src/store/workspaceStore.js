@@ -69,23 +69,25 @@ export const useWorkspaceStore = create((set) => ({
       }
       return { theme: next };
     }),
-  setActiveMode: (activeMode) => {
-    const modeToStage = {
-      geology: 'geomodel',
-      schedule: 'schedule',
-      haulage: 'schedule',
-      flow: 'ops',
-      shifts: 'ops',
-      reconciliation: 'ops',
-      admin: 'ops',
-    };
-    set({ activeMode, workflowStage: modeToStage[activeMode] || 'geomodel' });
-  },
+  setActiveMode: (activeMode) =>
+    set((state) => {
+      const modeToStage = {
+        geology: state.workflowStage === 'data' ? 'data' : 'geomodel',
+        design: 'design',
+        schedule: 'schedule',
+        haulage: 'schedule',
+        flow: 'ops',
+        shifts: 'ops',
+        reconciliation: 'ops',
+        admin: 'ops',
+      };
+      return { activeMode, workflowStage: modeToStage[activeMode] || 'geomodel' };
+    }),
   setWorkflowStage: (workflowStage) => {
     const stageToMode = {
       data: 'geology',
       geomodel: 'geology',
-      design: 'geology',
+      design: 'design',
       schedule: 'schedule',
       ops: 'flow',
     };

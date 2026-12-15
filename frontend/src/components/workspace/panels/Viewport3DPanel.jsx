@@ -972,6 +972,22 @@ export default function Viewport3DPanel() {
     };
   }, [activeSceneData.boreholePack?.bounds, activeSceneData.surfaces, worldOrigin]);
 
+  const terrainElevRange = useMemo(() => {
+    let min_rl = Infinity;
+    let max_rl = -Infinity;
+    for (const s of activeSceneData.surfaces || []) {
+      if ((s.surface_type || 'terrain') !== 'terrain') continue;
+      for (const v of s.vertices || []) {
+        if (v[2] < min_rl) min_rl = v[2];
+        if (v[2] > max_rl) max_rl = v[2];
+      }
+    }
+    if (Number.isFinite(min_rl) && Number.isFinite(max_rl)) {
+      return { min_rl, max_rl };
+    }
+    return sceneBounds;
+  }, [activeSceneData.surfaces, sceneBounds]);
+
   const snapTargets = useMemo(() => {
     const vertices = [];
     const segments = [];
@@ -1559,7 +1575,7 @@ export default function Viewport3DPanel() {
         azimuthDeg={hudTelemetry.azimuthDeg}
         pxPerMeter={hudTelemetry.pxPerMeter}
         colorBy={colorBy}
-        terrainBounds={sceneBounds}
+        terrainBounds={terrainElevRange}
         activeContours={activeContours}
         vex={verticalExaggeration}
         onSetVex={setVerticalExaggeration}

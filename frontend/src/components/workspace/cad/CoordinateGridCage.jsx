@@ -12,18 +12,18 @@ function pickNiceStep(span, targetTicks = 5) {
   return 10 * mag;
 }
 
-function makeTextSprite(text, color = '#cbd5e1', fontSize = 26) {
+function makeTextSprite(text, color = '#cbd5e1', fontSize = 30) {
   const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 56;
+  canvas.width = 280;
+  canvas.height = 64;
   const ctx = canvas.getContext('2d');
   if (ctx) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
     ctx.beginPath();
     ctx.roundRect(4, 6, canvas.width - 8, canvas.height - 12, 10);
     ctx.fill();
-    ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.font = `700 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     ctx.fillStyle = color;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -120,8 +120,8 @@ export default function CoordinateGridCage({ bounds, origin, visible = true, vex
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(linePts, 3));
 
-    const labelScaleW = Math.max(60, Math.min(750, Math.max(spanE, spanN) * 0.068));
-    const labelScaleH = labelScaleW * 0.22;
+    const labelScaleW = Math.max(70, Math.min(950, Math.max(spanE, spanN) * 0.088));
+    const labelScaleH = labelScaleW * 0.23;
 
     return {
       geometry,
