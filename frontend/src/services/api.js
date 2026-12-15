@@ -213,7 +213,7 @@ export const calendarAPI = {
   createCalendar: async (payload) =>
     (await api.post('/calendar/calendars', payload)).data,
   getPeriods: async (calendarId) =>
-    (await api.get(`/calendar/calendars/${calendarId}/periods`)).data,
+    (await api.get(`/calendar/${calendarId}/periods`)).data,
 };
 
 export const resourcesAPI = {

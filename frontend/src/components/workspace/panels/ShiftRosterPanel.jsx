@@ -390,13 +390,13 @@ export default function ShiftRosterPanel() {
           Coverage:{' '}
           <strong className="text-[var(--text-primary)]">{stats.coveragePct}%</strong>
         </span>
-        <span className="flex items-center gap-1 text-emerald-400">
+        <span className="flex items-center gap-1 text-[var(--status-ok-text)]">
           <CheckCircle2 className="h-3 w-3" /> {stats.manned} manned
         </span>
-        <span className="flex items-center gap-1 text-amber-400">
+        <span className="flex items-center gap-1 text-[var(--status-warn-text)]">
           <Wrench className="h-3 w-3" /> {stats.maint} PM
         </span>
-        <span className="flex items-center gap-1 text-rose-400">
+        <span className="flex items-center gap-1 text-[var(--status-err-text)]">
           <AlertTriangle className="h-3 w-3" /> {stats.unmanned} unmanned
         </span>
         <span className="ml-auto text-[var(--text-muted)]">
@@ -468,7 +468,7 @@ export default function ShiftRosterPanel() {
                           if (first.status === 'Maintenance') {
                             return (
                               <td key={p.period_id} className="py-1.5 px-2">
-                                <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+                                <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn-text)]">
                                   PM
                                 </span>
                               </td>
@@ -479,7 +479,7 @@ export default function ShiftRosterPanel() {
                               <td key={p.period_id} className="py-1.5 px-2">
                                 <span
                                   title={(first.conflict_flags || []).join(', ')}
-                                  className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-400"
+                                  className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-err-text)]"
                                 >
                                   Unmanned
                                 </span>
@@ -494,7 +494,7 @@ export default function ShiftRosterPanel() {
                                   return (
                                     <span
                                       key={a.assignment_id}
-                                      className="inline-flex items-center justify-between gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300 whitespace-nowrap"
+                                      className="inline-flex items-center justify-between gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-ok-text)] whitespace-nowrap"
                                     >
                                       <span>{person ? person.full_name : a.role}</span>
                                       <span className="opacity-70">

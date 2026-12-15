@@ -61,6 +61,14 @@ const MODE_TO_PANEL = {
   shifts: 'panel-roster',
 };
 
+const PANEL_TO_MODE = {
+  'panel-geology': 'geology',
+  'panel-gantt': 'schedule',
+  'panel-flow': 'flow',
+  'panel-roster': 'shifts',
+  'panel-diagnostics': 'diagnostics',
+};
+
 function buildDefaultLayout(api) {
   api.clear();
 
@@ -75,7 +83,9 @@ function buildDefaultLayout(api) {
     component: 'layerTree',
     title: 'Layers',
     position: { referencePanel: viewport, direction: 'left' },
-    initialWidth: 250,
+    initialWidth: 230,
+    minimumWidth: 160,
+    maximumWidth: 320,
   });
 
   api.addPanel({
@@ -83,7 +93,9 @@ function buildDefaultLayout(api) {
     component: 'properties',
     title: 'Properties',
     position: { referencePanel: viewport, direction: 'right' },
-    initialWidth: 280,
+    initialWidth: 260,
+    minimumWidth: 180,
+    maximumWidth: 340,
   });
 
   const geology = api.addPanel({
@@ -91,7 +103,8 @@ function buildDefaultLayout(api) {
     component: 'geology',
     title: 'Geology & Block Model',
     position: { referencePanel: viewport, direction: 'below' },
-    initialHeight: 240,
+    initialHeight: 255,
+    minimumHeight: 160,
   });
 
   const gantt = api.addPanel({
@@ -129,11 +142,20 @@ function buildDefaultLayout(api) {
 export default function WorkspaceDock({ resetSignal }) {
   const dockApiRef = useRef(null);
   const activeMode = useWorkspaceStore((s) => s.activeMode);
+  const setActiveMode = useWorkspaceStore((s) => s.setActiveMode);
 
-  const onReady = useCallback((event) => {
-    dockApiRef.current = event.api;
-    buildDefaultLayout(event.api);
-  }, []);
+  const onReady = useCallback(
+    (event) => {
+      dockApiRef.current = event.api;
+      buildDefaultLayout(event.api);
+      event.api.onDidActivePanelChange((panel) => {
+        if (panel?.id && PANEL_TO_MODE[panel.id]) {
+          setActiveMode(PANEL_TO_MODE[panel.id]);
+        }
+      });
+    },
+    [setActiveMode]
+  );
 
   useEffect(() => {
     const api = dockApiRef.current;

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Background, Controls, ReactFlow } from '@xyflow/react';
 import {
+  AlertTriangle,
   CheckCircle2,
   FlaskConical,
   GitBranch,
@@ -37,6 +38,7 @@ export default function MaterialFlowPanel() {
   const { showToast } = useToast();
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
   const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
+  const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
 
   const [networks, setNetworks] = useState([]);
   const [activeNetworkId, setActiveNetworkId] = useState(null);
@@ -47,6 +49,7 @@ export default function MaterialFlowPanel() {
   const [isOptimizing, setIsOptimizing] = useState(false);
   const [lastOptMeta, setLastOptMeta] = useState(null);
 
+  const [showAddForm, setShowAddForm] = useState(false);
   const [newNodeName, setNewNodeName] = useState('');
   const [newNodeType, setNewNodeType] = useState('Stockpile');
 
@@ -140,7 +143,7 @@ export default function MaterialFlowPanel() {
         border: `1.5px solid ${NODE_BORDER[n.node_type] || 'var(--border-strong)'}`,
         borderRadius: '10px',
         fontSize: '11px',
-        padding: '8px 12px',
+        padding: '6px 10px',
       },
     }));
 
@@ -213,6 +216,7 @@ export default function MaterialFlowPanel() {
       });
       setLastOptMeta(out);
       await refreshResults(activeScheduleVersionId);
+      if (bumpSceneRevision) bumpSceneRevision();
       showToast(
         `Flow & CHPP optimized: ${Math.round(out.total_product_tonnes || 0).toLocaleString()} t product (mass error ${(out.mass_balance_error_tonnes ?? 0).toFixed(4)} t)`,
         out.success ? 'success' : 'warning'
@@ -235,6 +239,7 @@ export default function MaterialFlowPanel() {
         position_y: 120,
       });
       setNewNodeName('');
+      setShowAddForm(false);
       const refreshed = await flowAPI.getNetworkFull(effectiveNetworkId);
       setNetworkFull(refreshed);
       showToast('Added flow node', 'success');
@@ -242,6 +247,8 @@ export default function MaterialFlowPanel() {
       showToast(err?.response?.data?.detail || 'Failed to add node', 'error');
     }
   };
+
+  const massBalanced = kpis.massErr < 1.0;
 
   return (
     <div className="flex h-full flex-col bg-[var(--surface-1)] text-[var(--text-primary)] text-xs">
@@ -283,6 +290,16 @@ export default function MaterialFlowPanel() {
               </button>
             ))}
           </div>
+
+          {effectiveNetworkId && activeSubTab === 'canvas' && (
+            <button
+              type="button"
+              onClick={() => setShowAddForm((v) => !v)}
+              className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]"
+            >
+              <Plus className="h-3 w-3" /> Add Node
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -320,9 +337,17 @@ export default function MaterialFlowPanel() {
           <FlaskConical className="h-3 w-3" /> Avg Yield:{' '}
           <strong className="text-[var(--text-primary)]">{kpis.avgYield}%</strong>
         </span>
-        <span className="flex items-center gap-1 text-emerald-400">
-          <CheckCircle2 className="h-3 w-3" /> Mass Balance Δ:{' '}
-          <strong>{kpis.massErr.toFixed(4)} t</strong>
+        <span
+          className={`flex items-center gap-1 ${
+            massBalanced ? 'text-emerald-400' : 'text-rose-400'
+          }`}
+        >
+          {massBalanced ? (
+            <CheckCircle2 className="h-3 w-3" />
+          ) : (
+            <AlertTriangle className="h-3 w-3" />
+          )}{' '}
+          Mass Balance Δ: <strong>{kpis.massErr.toFixed(4)} t</strong>
         </span>
         <span className="ml-auto text-[var(--text-muted)]">
           {rfGraph.nodes.length} nodes · {rfGraph.edges.length} arcs
@@ -333,10 +358,10 @@ export default function MaterialFlowPanel() {
       <div className="flex-1 min-h-0 flex flex-col">
         {activeSubTab === 'canvas' && (
           <>
-            {effectiveNetworkId && (
+            {showAddForm && effectiveNetworkId && (
               <form
                 onSubmit={handleAddNode}
-                className="flex items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--surface-0)]/30 px-3 py-1"
+                className="flex items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--surface-0)]/40 px-3 py-1"
               >
                 <input
                   type="text"
@@ -358,13 +383,13 @@ export default function MaterialFlowPanel() {
                 </select>
                 <button
                   type="submit"
-                  className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]"
+                  className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-white"
                 >
-                  <Plus className="h-3 w-3" /> Add Node
+                  Save Node
                 </button>
               </form>
             )}
-            <div className="flex-1 min-h-0">
+            <div className="flex-1 min-h-[140px]">
               {rfGraph.nodes.length === 0 ? (
                 <div className="flex h-full items-center justify-center text-[var(--text-muted)]">
                   No flow network nodes configured for this site yet.
@@ -374,6 +399,8 @@ export default function MaterialFlowPanel() {
                   nodes={rfGraph.nodes}
                   edges={rfGraph.edges}
                   fitView
+                  fitViewOptions={{ padding: 0.2 }}
+                  minZoom={0.25}
                   onNodeClick={(_, node) =>
                     setSelectedEntity({
                       type: 'Flow Node',
@@ -384,7 +411,7 @@ export default function MaterialFlowPanel() {
                   }
                 >
                   <Background gap={20} size={1} color="var(--border-hairline)" />
-                  <Controls />
+                  <Controls showInteractive={false} />
                 </ReactFlow>
               )}
             </div>

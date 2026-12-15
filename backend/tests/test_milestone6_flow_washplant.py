@@ -340,3 +340,130 @@ def test_flow_router_crud_and_optimize_api(api_client):
     read_res = client.get("/flow/results/ver-fapi", headers=headers)
     assert read_res.status_code == 200
     assert len(read_res.json()["flows"]) == 1
+
+
+def test_opening_stockpile_inventory_preserves_exact_mass_balance(db_session):
+    """
+    Regression test for opening stockpile inventory bug:
+    Previously `or st.stream_id.startswith("open_")` skipped pass-through conservation
+    on non-stockpile nodes, allowing unconstrained phantom flow from Source on open_* streams.
+    Opening inventory + mined supply must conserve mass strictly (`error < 1e-4`).
+    """
+    site = Site(site_id="site-open", name="Opening Balance Mine")
+    cal = Calendar(calendar_id="cal-open", site_id="site-open", name="2-Period Cal")
+    base_dt = datetime(2026, 9, 10, 6, 0, 0)
+    p1 = Period(
+        period_id="op-p1",
+        calendar_id="cal-open",
+        name="D1 Day",
+        start_datetime=base_dt,
+        end_datetime=base_dt + timedelta(hours=12),
+        duration_hours=12.0,
+        sequence=1,
+    )
+    p2 = Period(
+        period_id="op-p2",
+        calendar_id="cal-open",
+        name="D1 Night",
+        start_datetime=base_dt + timedelta(hours=12),
+        end_datetime=base_dt + timedelta(hours=24),
+        duration_hours=12.0,
+        sequence=2,
+    )
+    mat_coal = MaterialType(
+        material_type_id="op-coal",
+        site_id="site-open",
+        name="ROM Coal",
+        category="Coal",
+    )
+    sv = ScheduleVersion(
+        version_id="ver-open",
+        site_id="site-open",
+        name="Opening Draft",
+        status="Draft",
+    )
+    db_session.add_all([site, cal, p1, p2, mat_coal, sv])
+    db_session.flush()
+
+    net = FlowNetwork(network_id="net-open", site_id="site-open", name="ROM Net")
+    n_src = FlowNode(node_id="op-src", network_id="net-open", name="Pit Face", node_type="Source")
+    n_rom = FlowNode(
+        node_id="op-rom",
+        network_id="net-open",
+        name="ROM Pad",
+        node_type="Stockpile",
+        capacity_tonnes=10000.0,
+    )
+    sc_rom = StockpileConfig(
+        config_id="sc-open-rom",
+        node_id="op-rom",
+        max_capacity_tonnes=10000.0,
+        current_inventory_tonnes=5000.0,
+        current_grade_vector={"Ash": 11.0, "CV": 25.5},
+    )
+    n_sink = FlowNode(
+        node_id="op-sink",
+        network_id="net-open",
+        name="Train Loadout",
+        node_type="ProductSink",
+    )
+    a_src_rom = FlowArc(
+        arc_id="op-a1",
+        network_id="net-open",
+        from_node_id="op-src",
+        to_node_id="op-rom",
+        cost_per_tonne=1.0,
+    )
+    a_src_sink = FlowArc(
+        arc_id="op-a2",
+        network_id="net-open",
+        from_node_id="op-src",
+        to_node_id="op-sink",
+        cost_per_tonne=1.0,
+        benefit_per_tonne=105.0,
+    )
+    a_rom_sink = FlowArc(
+        arc_id="op-a3",
+        network_id="net-open",
+        from_node_id="op-rom",
+        to_node_id="op-sink",
+        cost_per_tonne=2.0,
+        benefit_per_tonne=105.0,
+    )
+
+    t1 = Task(
+        task_id="op-t1",
+        schedule_version_id="ver-open",
+        period_id="op-p1",
+        planned_quantity=500.0,
+        material_type_id="op-coal",
+        task_type="Mining",
+        expected_quality_vector={"Ash": 10.5, "CV": 26.0},
+    )
+    t2 = Task(
+        task_id="op-t2",
+        schedule_version_id="ver-open",
+        period_id="op-p2",
+        planned_quantity=500.0,
+        material_type_id="op-coal",
+        task_type="Mining",
+        expected_quality_vector={"Ash": 10.5, "CV": 26.0},
+    )
+    db_session.add_all(
+        [net, n_src, n_rom, sc_rom, n_sink, a_src_rom, a_src_sink, a_rom_sink, t1, t2]
+    )
+    db_session.commit()
+
+    out = MaterialFlowOptimizer().optimize(
+        db_session,
+        MaterialFlowConfig(
+            site_id="site-open",
+            schedule_version_id="ver-open",
+            mode="schedule_locked",
+        ),
+    )
+
+    assert out["success"] is True
+    assert out["mass_balance_error_tonnes"] < 1e-4
+    # 5,000 t opening inventory + 1,000 t mined = 6,000 t maximum total product
+    assert out["total_product_tonnes"] <= 6000.0 + 1e-3

@@ -14,6 +14,7 @@ const REPORT_OPTIONS = [
 
 export default function DiagnosticsPanel() {
   const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
+  const sceneRevision = useWorkspaceStore((s) => s.sceneRevision);
   const { showToast } = useToast();
   const [readiness, setReadiness] = useState(null);
   const [explanations, setExplanations] = useState([]);
@@ -53,7 +54,7 @@ export default function DiagnosticsPanel() {
     return () => {
       cancelled = true;
     };
-  }, [activeScheduleVersionId]);
+  }, [activeScheduleVersionId, sceneRevision]);
 
   const visibleExplanations = activeScheduleVersionId ? explanations : [];
 

@@ -66,6 +66,23 @@ export function ToastProvider({ children }) {
     [dismissToast]
   );
 
+  const showSuccess = useCallback(
+    (msg, duration = 4500) => showToast(msg, 'success', duration),
+    [showToast]
+  );
+  const showError = useCallback(
+    (msg, duration = 4500) => showToast(msg, 'error', duration),
+    [showToast]
+  );
+  const showWarning = useCallback(
+    (msg, duration = 4500) => showToast(msg, 'warning', duration),
+    [showToast]
+  );
+  const showInfo = useCallback(
+    (msg, duration = 4500) => showToast(msg, 'info', duration),
+    [showToast]
+  );
+
   useEffect(() => {
     const timers = timersRef.current;
     return () => {
@@ -77,7 +94,16 @@ export function ToastProvider({ children }) {
   }, []);
 
   return (
-    <ToastContext.Provider value={{ showToast, dismissToast }}>
+    <ToastContext.Provider
+      value={{
+        showToast,
+        dismissToast,
+        showSuccess,
+        showError,
+        showWarning,
+        showInfo,
+      }}
+    >
       {children}
       <div
         aria-live="polite"
