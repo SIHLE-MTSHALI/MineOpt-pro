@@ -1,18 +1,31 @@
 """
-Settings Router - API endpoints for site settings
+Settings Router — Site & DB-Backed User Preferences API.
 
-Provides endpoints for:
-- GET and PUT site settings
+Replaces process-local preference storage with multi-worker safe
+persistence on the authenticated `User.preferences` column.
 """
 
+from typing import Any, Dict, Optional
+
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
+
 from ..database import get_db
 from ..domain import models_core
-from pydantic import BaseModel
-from typing import Optional, Dict, Any
+from ..services.security import UserContext, get_current_user
 
 router = APIRouter(prefix="/settings", tags=["Settings"])
+
+DEFAULT_PREFS: Dict[str, Any] = {
+    "theme": "dark",
+    "sidebar_collapsed": False,
+    "default_site_id": None,
+    "notifications_enabled": True,
+    "date_format": "DD/MM/YYYY",
+    "number_format": "en-US",
+}
 
 
 class SiteSettingsUpdate(BaseModel):
@@ -24,13 +37,22 @@ class SiteSettingsUpdate(BaseModel):
     default_quality_basis_preferences: Optional[Dict[str, Any]] = None
 
 
+class UserPreferencesUpdate(BaseModel):
+    theme: Optional[str] = None
+    sidebar_collapsed: Optional[bool] = None
+    default_site_id: Optional[str] = None
+    notifications_enabled: Optional[bool] = None
+    date_format: Optional[str] = None
+    number_format: Optional[str] = None
+
+
 @router.get("/site/{site_id}")
 def get_site_settings(site_id: str, db: Session = Depends(get_db)):
     """Get settings for a site."""
     site = db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first()
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")
-    
+
     return {
         "site_id": site.site_id,
         "name": site.name,
@@ -39,82 +61,73 @@ def get_site_settings(site_id: str, db: Session = Depends(get_db)):
         "crs_epsg": site.crs_epsg,
         "crs_name": site.crs_name,
         "crs_wkt": site.crs_wkt,
-        "default_quality_basis_preferences": site.default_quality_basis_preferences
+        "default_quality_basis_preferences": site.default_quality_basis_preferences,
     }
 
 
 @router.put("/site/{site_id}")
-def update_site_settings(site_id: str, updates: SiteSettingsUpdate, db: Session = Depends(get_db)):
+def update_site_settings(
+    site_id: str, updates: SiteSettingsUpdate, db: Session = Depends(get_db)
+):
     """Update settings for a site."""
     site = db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first()
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")
-    
-    update_data = updates.dict(exclude_unset=True)
-    for key, value in update_data.items():
+
+    for key, value in updates.model_dump(exclude_unset=True).items():
         if value is not None:
             setattr(site, key, value)
-    
+
     db.commit()
     db.refresh(site)
-    
+
     return {
         "message": "Settings updated successfully",
         "site_id": site.site_id,
-        "name": site.name
+        "name": site.name,
     }
-
-
-# User Preferences Schema
-class UserPreferencesUpdate(BaseModel):
-    theme: Optional[str] = None  # 'dark' or 'light'
-    sidebar_collapsed: Optional[bool] = None
-    default_site_id: Optional[str] = None
-    notifications_enabled: Optional[bool] = None
-    date_format: Optional[str] = None
-    number_format: Optional[str] = None
-
-
-# Simple in-memory store for demo (would be database in production)
-_user_preferences = {}
 
 
 @router.get("/preferences")
-def get_user_preferences():
-    """Get current user preferences."""
-    # In production, this would get preferences from database based on auth token
-    default_prefs = {
-        "theme": "dark",
-        "sidebar_collapsed": False,
-        "default_site_id": None,
-        "notifications_enabled": True,
-        "date_format": "DD/MM/YYYY",
-        "number_format": "en-US"
-    }
-    
-    # Merge with any stored preferences
-    user_id = "default"  # Would come from auth in production
-    stored = _user_preferences.get(user_id, {})
-    
-    return {**default_prefs, **stored}
+def get_user_preferences(
+    current_user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Get authenticated user's persisted preferences from database."""
+    user = (
+        db.query(models_core.User)
+        .filter(models_core.User.user_id == current_user.user_id)
+        .first()
+    )
+    stored = (user.preferences or {}) if user and isinstance(user.preferences, dict) else {}
+    return {**DEFAULT_PREFS, **stored}
 
 
 @router.put("/preferences")
-def update_user_preferences(updates: UserPreferencesUpdate):
-    """Update current user preferences."""
-    user_id = "default"  # Would come from auth in production
-    
-    update_data = updates.dict(exclude_unset=True)
-    
-    if user_id not in _user_preferences:
-        _user_preferences[user_id] = {}
-    
-    for key, value in update_data.items():
+def update_user_preferences(
+    updates: UserPreferencesUpdate,
+    current_user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Persist authenticated user's preferences in the database."""
+    user = (
+        db.query(models_core.User)
+        .filter(models_core.User.user_id == current_user.user_id)
+        .first()
+    )
+    if not user:
+        raise HTTPException(status_code=404, detail="Authenticated user record not found")
+
+    merged = dict(user.preferences or {}) if isinstance(user.preferences, dict) else {}
+    for key, value in updates.model_dump(exclude_unset=True).items():
         if value is not None:
-            _user_preferences[user_id][key] = value
-    
+            merged[key] = value
+    user.preferences = merged
+    flag_modified(user, "preferences")
+    db.commit()
+    db.refresh(user)
+
     return {
         "message": "Preferences updated successfully",
-        "preferences": _user_preferences[user_id]
+        "preferences": {**DEFAULT_PREFS, **(user.preferences or {})},
     }
-

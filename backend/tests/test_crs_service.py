@@ -193,9 +193,9 @@ class TestCoordinateTransforms:
         """Test transformation to Australian MGA zones."""
         service = get_crs_service()
         
-        # Bowen Basin area (MGA Zone 56)
+        # Bowen Basin area (MGA Zone 55: 144E-150E)
         lon, lat, z = 148.5, -22.5, 250.0
-        tx, ty, tz = service.transform_point(lon, lat, z, 4326, 28356)
+        tx, ty, tz = service.transform_point(lon, lat, z, 4326, 28355)
         
         assert tx is not None
         assert ty is not None

@@ -183,28 +183,55 @@ def get_dashboard_stats(schedule_version_id: str, db: Session = Depends(get_db))
     waste_tons = 0
     
     area_ids = [t.activity_area_id for t in tasks if t.activity_area_id]
-    areas = db.query(models_resource.ActivityArea)\
-        .filter(models_resource.ActivityArea.area_id.in_(area_ids)).all()
+    areas = (
+        db.query(models_resource.ActivityArea)
+        .filter(models_resource.ActivityArea.area_id.in_(area_ids))
+        .all()
+        if area_ids
+        else []
+    )
     area_map = {a.area_id: a for a in areas}
-    
+
+    mat_ids = [t.material_type_id for t in tasks if t.material_type_id]
+    mats = (
+        db.query(models_resource.MaterialType)
+        .filter(models_resource.MaterialType.material_type_id.in_(mat_ids))
+        .all()
+        if mat_ids
+        else []
+    )
+    mat_map = {m.material_type_id: m for m in mats}
+
     period_ids = [t.period_id for t in tasks if t.period_id]
-    periods = db.query(models_calendar.Period)\
-        .filter(models_calendar.Period.period_id.in_(period_ids)).all()
+    periods = (
+        db.query(models_calendar.Period)
+        .filter(models_calendar.Period.period_id.in_(period_ids))
+        .all()
+        if period_ids
+        else []
+    )
     period_map = {p.period_id: p for p in periods}
-    
+
     production_by_period: Dict[str, Dict[str, Any]] = {}
 
     for task in tasks:
         qty = task.planned_quantity or 0
         total_tons += qty
-        
+
         is_coal = False
-        if task.activity_area_id and task.activity_area_id in area_map:
+        if isinstance(task.kpi_tags, dict) and "is_coal" in task.kpi_tags:
+            is_coal = bool(task.kpi_tags["is_coal"])
+        elif task.material_type_id and task.material_type_id in mat_map:
+            m = mat_map[task.material_type_id]
+            cat_name = f"{m.category or ''} {m.name or ''}".lower()
+            is_coal = any(k in cat_name for k in ("coal", "ore", "rom", "seam"))
+        elif task.activity_area_id and task.activity_area_id in area_map:
             area = area_map[task.activity_area_id]
             if area.slice_states and len(area.slice_states) > 0:
-                mat_name = area.slice_states[0].get('material_name', '')
-                if 'Coal' in mat_name:
-                     is_coal = True
+                first_sl = area.slice_states[0] if isinstance(area.slice_states[0], dict) else {}
+                mat_name = str(first_sl.get("material_name", first_sl.get("material_type", ""))).lower()
+                if any(k in mat_name for k in ("coal", "ore", "rom")):
+                    is_coal = True
         
         if is_coal:
             coal_tons += qty
@@ -329,6 +356,25 @@ def generate_report_pack(
 # Export Endpoints
 # =============================================================================
 
+ALLOWED_REPORT_TYPES = {
+    "daily_summary",
+    "shift_plan",
+    "equipment_utilisation",
+    "production_by_material",
+    "haulage_routes",
+    "stockpile_balance",
+    "plant_performance",
+    "quality_compliance",
+    "planned_vs_actual",
+}
+
+
+def _validate_report_type(report_type: str) -> str:
+    if report_type not in ALLOWED_REPORT_TYPES:
+        raise HTTPException(status_code=400, detail="Unsupported report type")
+    return report_type
+
+
 @router.post("/export/json/{report_type}")
 def export_report_json(
     report_type: str,
@@ -336,9 +382,10 @@ def export_report_json(
     db: Session = Depends(get_db)
 ):
     """Export a report as JSON."""
+    safe_type = _validate_report_type(report_type)
     service = ReportGeneratorService(db)
     report = service.generate_report(
-        report_type=report_type,
+        report_type=safe_type,
         schedule_version_id=request.schedule_version_id,
         period_ids=request.period_ids
     )
@@ -347,7 +394,7 @@ def export_report_json(
     return PlainTextResponse(
         content=json_content,
         media_type="application/json",
-        headers={"Content-Disposition": f"attachment; filename={report_type}.json"}
+        headers={"Content-Disposition": f"attachment; filename={safe_type}.json"}
     )
 
 
@@ -358,9 +405,10 @@ def export_report_csv(
     db: Session = Depends(get_db)
 ):
     """Export a report as CSV."""
+    safe_type = _validate_report_type(report_type)
     service = ReportGeneratorService(db)
     report = service.generate_report(
-        report_type=report_type,
+        report_type=safe_type,
         schedule_version_id=request.schedule_version_id,
         period_ids=request.period_ids
     )
@@ -369,7 +417,7 @@ def export_report_csv(
     return PlainTextResponse(
         content=csv_content,
         media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={report_type}.csv"}
+        headers={"Content-Disposition": f"attachment; filename={safe_type}.csv"}
     )
 
 
@@ -380,9 +428,10 @@ def export_report_html(
     db: Session = Depends(get_db)
 ):
     """Export a report as HTML (for PDF conversion)."""
+    safe_type = _validate_report_type(report_type)
     service = ReportGeneratorService(db)
     report = service.generate_report(
-        report_type=report_type,
+        report_type=safe_type,
         schedule_version_id=request.schedule_version_id,
         period_ids=request.period_ids
     )
@@ -405,9 +454,10 @@ def export_report_pdf(
     """
     from fastapi.responses import Response
     
+    safe_type = _validate_report_type(report_type)
     service = ReportGeneratorService(db)
     report = service.generate_report(
-        report_type=report_type,
+        report_type=safe_type,
         schedule_version_id=request.schedule_version_id,
         period_ids=request.period_ids,
         options=request.options
@@ -415,18 +465,19 @@ def export_report_pdf(
     
     try:
         pdf_bytes = service.export_to_pdf(report)
-    except ImportError as e:
+    except ImportError:
         raise HTTPException(
             status_code=501,
             detail="PDF export not available. WeasyPrint is not installed."
         )
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to generate PDF: {str(e)}"
+            detail="Failed to generate PDF report"
         )
     
-    filename = f"{report_type}_{request.schedule_version_id[:8]}.pdf"
+    safe_ver = "".join(c for c in request.schedule_version_id[:8] if c.isalnum() or c in "-_") or "report"
+    filename = f"{safe_type}_{safe_ver}.pdf"
     
     return Response(
         content=pdf_bytes,

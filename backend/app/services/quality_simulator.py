@@ -42,13 +42,13 @@ class QualityDistribution:
             return rng.normal(self.mean, max(self.std_dev, 0.001), n_samples)
         
         elif self.distribution_type == "triangular":
-            left = self.min_val if self.min_val else self.mean - 3 * self.std_dev
-            right = self.max_val if self.max_val else self.mean + 3 * self.std_dev
+            left = self.min_val if self.min_val is not None else self.mean - 3 * self.std_dev
+            right = self.max_val if self.max_val is not None else self.mean + 3 * self.std_dev
             return rng.triangular(left, self.mean, right, n_samples)
         
         elif self.distribution_type == "uniform":
-            low = self.min_val if self.min_val else self.mean - self.std_dev
-            high = self.max_val if self.max_val else self.mean + self.std_dev
+            low = self.min_val if self.min_val is not None else self.mean - self.std_dev
+            high = self.max_val if self.max_val is not None else self.mean + self.std_dev
             return rng.uniform(low, high, n_samples)
         
         else:
@@ -202,20 +202,23 @@ class QualitySimulator:
                 if field in parcel.quality_distributions:
                     parcel_samples[parcel.parcel_id]['quality'][field] = \
                         parcel.quality_distributions[field].sample(self.n_simulations, self.rng)
-                else:
-                    # Default to 0 if field not present
-                    parcel_samples[parcel.parcel_id]['quality'][field] = \
-                        np.zeros(self.n_simulations)
         
-        # Calculate blended quality (tonnage-weighted average)
+        # Calculate blended quality using only parcels that define each field
         total_quantity = sum(p.quantity_tonnes for p in parcels)
         
         blended_quality = {}
         for field in all_fields:
+            field_total_qty = sum(
+                p.quantity_tonnes
+                for p in parcels
+                if field in parcel_samples[p.parcel_id]['quality']
+            )
             weighted_sum = np.zeros(self.n_simulations)
-            for parcel in parcels:
-                weight = parcel.quantity_tonnes / total_quantity if total_quantity > 0 else 0
-                weighted_sum += weight * parcel_samples[parcel.parcel_id]['quality'][field]
+            if field_total_qty > 0:
+                for parcel in parcels:
+                    if field in parcel_samples[parcel.parcel_id]['quality']:
+                        weight = parcel.quantity_tonnes / field_total_qty
+                        weighted_sum += weight * parcel_samples[parcel.parcel_id]['quality'][field]
             blended_quality[field] = weighted_sum
         
         # Calculate statistics

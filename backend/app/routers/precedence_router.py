@@ -62,7 +62,7 @@ class ApplyTemplateRequest(BaseModel):
 # ── Rule endpoints ──────────────────────────────────────────────────────────
 
 @router.post("/rules", response_model=RuleResponse)
-async def create_rule(req: RuleCreate, db: Session = Depends(get_db)):
+def create_rule(req: RuleCreate, db: Session = Depends(get_db)):
     """Create a precedence rule."""
     rule = PrecedenceRule(
         site_id=req.site_id,
@@ -82,7 +82,7 @@ async def create_rule(req: RuleCreate, db: Session = Depends(get_db)):
 
 
 @router.get("/rules/site/{site_id}", response_model=List[RuleResponse])
-async def list_rules(site_id: str, db: Session = Depends(get_db)):
+def list_rules(site_id: str, db: Session = Depends(get_db)):
     """List all precedence rules for a site."""
     rules = (
         db.query(PrecedenceRule)
@@ -93,7 +93,7 @@ async def list_rules(site_id: str, db: Session = Depends(get_db)):
 
 
 @router.delete("/rules/{rule_id}")
-async def delete_rule(rule_id: str, db: Session = Depends(get_db)):
+def delete_rule(rule_id: str, db: Session = Depends(get_db)):
     """Deactivate a precedence rule."""
     rule = db.query(PrecedenceRule).filter(PrecedenceRule.rule_id == rule_id).first()
     if not rule:
@@ -106,7 +106,7 @@ async def delete_rule(rule_id: str, db: Session = Depends(get_db)):
 # ── Validation endpoint ────────────────────────────────────────────────────
 
 @router.get("/validate/site/{site_id}")
-async def validate_precedence(site_id: str, db: Session = Depends(get_db)):
+def validate_precedence(site_id: str, db: Session = Depends(get_db)):
     """
     Check all active precedence rules for a site and report violations.
 
@@ -185,7 +185,7 @@ async def validate_precedence(site_id: str, db: Session = Depends(get_db)):
 # ── Templates ───────────────────────────────────────────────────────────────
 
 @router.get("/templates", response_model=List[TemplateResponse])
-async def list_templates(db: Session = Depends(get_db)):
+def list_templates(db: Session = Depends(get_db)):
     """List available precedence templates."""
     templates = db.query(PrecedenceTemplate).all()
 
@@ -198,7 +198,7 @@ async def list_templates(db: Session = Depends(get_db)):
 
 
 @router.post("/templates/apply")
-async def apply_template(req: ApplyTemplateRequest, db: Session = Depends(get_db)):
+def apply_template(req: ApplyTemplateRequest, db: Session = Depends(get_db)):
     """Apply a precedence template to a site, creating rules from the template."""
     template = (
         db.query(PrecedenceTemplate)

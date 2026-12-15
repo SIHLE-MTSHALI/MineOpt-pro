@@ -11,12 +11,14 @@ Comprehensive stockpile management providing:
 
 from typing import List, Dict, Tuple, Optional
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from dataclasses import dataclass
 from datetime import datetime
 import uuid
 
 from ..domain.models_flow import FlowNode, StockpileConfig
 from ..domain.models_parcel import Parcel
+from ..domain.models_resource import MaterialType
 from ..domain.models_schedule_results import InventoryBalance
 from ..services.quality_service import QualityService, quality_service
 
@@ -128,7 +130,8 @@ class StockpileService:
         quality_vector: Dict[str, float],
         source_reference: str = None,
         period_id: str = None,
-        create_parcel: bool = False
+        create_parcel: bool = False,
+        material_type_id: Optional[str] = None,
     ) -> Tuple[bool, str, Dict]:
         """
         Deposit material onto a stockpile.
@@ -184,22 +187,44 @@ class StockpileService:
         
         # Create parcel if tracked
         if create_parcel or config.inventory_method == "ParcelTracked":
+            site_id = node.network.site_id if node.network else None
+            resolved_mat_id = material_type_id
+            if not resolved_mat_id:
+                mat_q = self.db.query(MaterialType)
+                if site_id:
+                    mat_q = mat_q.filter(MaterialType.site_id == site_id)
+                first_mat = mat_q.first()
+                if first_mat:
+                    resolved_mat_id = first_mat.material_type_id
+                elif site_id:
+                    fallback_mat = MaterialType(
+                        material_type_id=str(uuid.uuid4()),
+                        site_id=site_id,
+                        name="Default ROM",
+                        category="Coal",
+                    )
+                    self.db.add(fallback_mat)
+                    self.db.flush()
+                    resolved_mat_id = fallback_mat.material_type_id
+
             parcel = Parcel(
                 parcel_id=str(uuid.uuid4()),
+                site_id=site_id or "",
                 source_reference=source_reference or f"dump:{node_id}",
                 period_available_from=period_id,
                 quantity_tonnes=quantity_tonnes,
+                material_type_id=resolved_mat_id or "",
                 quality_vector=quality_vector,
                 status="InStockpile",
-                current_location_node_id=node_id,
                 created_at=datetime.utcnow()
             )
             self.db.add(parcel)
             
-            # Track parcel ID
-            parcel_ids = config.parcel_ids or []
+            # Copy-on-write assignment + flag_modified so JSON change persists on commit
+            parcel_ids = list(config.parcel_ids or [])
             parcel_ids.append(parcel.parcel_id)
             config.parcel_ids = parcel_ids
+            flag_modified(config, "parcel_ids")
         
         self.db.commit()
         

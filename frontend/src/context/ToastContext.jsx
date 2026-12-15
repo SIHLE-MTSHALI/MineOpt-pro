@@ -1,126 +1,146 @@
-/**
- * ToastContext.jsx - Toast Notification System
- * 
- * Provides toast notifications throughout the app.
- */
-
-import React, { createContext, useContext, useState, useCallback, useRef } from 'react';
-import { CheckCircle, XCircle, AlertTriangle, Info, X } from 'lucide-react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
 
 const ToastContext = createContext(null);
 
-export const useToast = () => {
-    const context = useContext(ToastContext);
-    if (!context) {
-        throw new Error('useToast must be used within a ToastProvider');
+const TONE_STYLES = {
+  success: {
+    icon: CheckCircle2,
+    border: 'border-[var(--status-ok)]/40',
+    accent: 'text-[var(--status-ok)]',
+  },
+  error: {
+    icon: AlertCircle,
+    border: 'border-[var(--status-err)]/40',
+    accent: 'text-[var(--status-err)]',
+  },
+  warning: {
+    icon: AlertCircle,
+    border: 'border-[var(--status-warn)]/40',
+    accent: 'text-[var(--status-warn)]',
+  },
+  info: {
+    icon: Info,
+    border: 'border-[var(--accent-primary)]/40',
+    accent: 'text-[var(--accent-primary)]',
+  },
+};
+
+export function ToastProvider({ children }) {
+  const [toasts, setToasts] = useState([]);
+  const timersRef = useRef(new Map());
+  const idRef = useRef(0);
+
+  const dismissToast = useCallback((id) => {
+    const timer = timersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      timersRef.current.delete(id);
     }
-    return context;
-};
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
-const TOAST_ICONS = {
-    success: CheckCircle,
-    error: XCircle,
-    warning: AlertTriangle,
-    info: Info
-};
+  const showToast = useCallback(
+    (arg1, arg2 = 'info', arg3 = 4500) => {
+      let message = '';
+      let type = arg2;
+      let duration = arg3;
 
-const TOAST_COLORS = {
-    success: 'bg-emerald-500/20 border-emerald-500/50 text-emerald-400',
-    error: 'bg-red-500/20 border-red-500/50 text-red-400',
-    warning: 'bg-amber-500/20 border-amber-500/50 text-amber-400',
-    info: 'bg-blue-500/20 border-blue-500/50 text-blue-400'
-};
+      if (arg1 && typeof arg1 === 'object' && !React.isValidElement(arg1)) {
+        message = String(arg1.message ?? arg1.title ?? 'Notification');
+        type = arg1.type || 'info';
+        duration = typeof arg1.duration === 'number' ? arg1.duration : 4500;
+      } else {
+        message = String(arg1 ?? '');
+      }
 
-const Toast = ({ id, message, type, onDismiss }) => {
-    const Icon = TOAST_ICONS[type] || Info;
+      const id = ++idRef.current;
+      setToasts((prev) => [...prev.slice(-3), { id, message, type }]);
 
-    return (
-        <div
-            className={`flex items-center gap-3 px-4 py-3 rounded-lg border backdrop-blur-sm shadow-lg ${TOAST_COLORS[type]} animate-slide-in`}
-            role="alert"
-        >
-            <Icon size={20} className="flex-shrink-0" />
-            <span className="text-sm font-medium flex-1">{message}</span>
-            <button
-                onClick={() => onDismiss(id)}
-                className="p-1 hover:bg-white/10 rounded transition-colors"
-            >
-                <X size={16} />
-            </button>
-        </div>
-    );
-};
+      if (duration > 0) {
+        const timer = setTimeout(() => dismissToast(id), duration);
+        timersRef.current.set(id, timer);
+      }
+      return id;
+    },
+    [dismissToast]
+  );
 
-export const ToastProvider = ({ children }) => {
-    const [toasts, setToasts] = useState([]);
-    const toastIdRef = useRef(0);
+  const showSuccess = useCallback(
+    (msg, duration = 4500) => showToast(msg, 'success', duration),
+    [showToast]
+  );
+  const showError = useCallback(
+    (msg, duration = 4500) => showToast(msg, 'error', duration),
+    [showToast]
+  );
+  const showWarning = useCallback(
+    (msg, duration = 4500) => showToast(msg, 'warning', duration),
+    [showToast]
+  );
+  const showInfo = useCallback(
+    (msg, duration = 4500) => showToast(msg, 'info', duration),
+    [showToast]
+  );
 
-    const showToast = useCallback((message, type = 'info', duration = 5000) => {
-        const id = ++toastIdRef.current;
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
-        setToasts(prev => [...prev, { id, message, type }]);
-
-        if (duration > 0) {
-            setTimeout(() => {
-                dismissToast(id);
-            }, duration);
-        }
-
-        return id;
-    }, []);
-
-    const dismissToast = useCallback((id) => {
-        setToasts(prev => prev.filter(t => t.id !== id));
-    }, []);
-
-    const success = useCallback((message, duration) => showToast(message, 'success', duration), [showToast]);
-    const error = useCallback((message, duration) => showToast(message, 'error', duration), [showToast]);
-    const warning = useCallback((message, duration) => showToast(message, 'warning', duration), [showToast]);
-    const info = useCallback((message, duration) => showToast(message, 'info', duration), [showToast]);
-
-    const value = {
+  return (
+    <ToastContext.Provider
+      value={{
         showToast,
         dismissToast,
-        success,
-        error,
-        warning,
-        info
-    };
-
-    return (
-        <ToastContext.Provider value={value}>
-            {children}
-
-            {/* Toast Container */}
-            <div className="fixed bottom-4 right-4 z-[100] flex flex-col gap-2 max-w-sm w-full pointer-events-none">
-                <style>{`
-                    @keyframes slide-in {
-                        from {
-                            transform: translateX(100%);
-                            opacity: 0;
-                        }
-                        to {
-                            transform: translateX(0);
-                            opacity: 1;
-                        }
-                    }
-                    .animate-slide-in {
-                        animation: slide-in 0.3s ease-out forwards;
-                    }
-                `}</style>
-                {toasts.map(toast => (
-                    <div key={toast.id} className="pointer-events-auto">
-                        <Toast
-                            id={toast.id}
-                            message={toast.message}
-                            type={toast.type}
-                            onDismiss={dismissToast}
-                        />
-                    </div>
-                ))}
+        showSuccess,
+        showError,
+        showWarning,
+        showInfo,
+      }}
+    >
+      {children}
+      <div
+        aria-live="polite"
+        className="pointer-events-none fixed bottom-10 right-4 z-50 flex flex-col gap-2 max-w-sm"
+      >
+        {toasts.map((t) => {
+          const style = TONE_STYLES[t.type] || TONE_STYLES.info;
+          const Icon = style.icon;
+          return (
+            <div
+              key={t.id}
+              role="status"
+              className={`pointer-events-auto flex items-center gap-2.5 rounded-xl border ${style.border} bg-[var(--surface-2)]/95 backdrop-blur-md px-3.5 py-2.5 text-xs text-[var(--text-primary)] shadow-lg`}
+            >
+              <Icon className={`h-4 w-4 shrink-0 ${style.accent}`} />
+              <span className="flex-1 leading-snug">{t.message}</span>
+              <button
+                type="button"
+                onClick={() => dismissToast(t.id)}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+                aria-label="Dismiss notification"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
-        </ToastContext.Provider>
-    );
-};
+          );
+        })}
+      </div>
+    </ToastContext.Provider>
+  );
+}
 
-export default ToastContext;
+// eslint-disable-next-line react-refresh/only-export-components
+export function useToast() {
+  const ctx = useContext(ToastContext);
+  if (!ctx) {
+    throw new Error('useToast must be used inside a ToastProvider');
+  }
+  return ctx;
+}

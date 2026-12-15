@@ -1,39 +1,28 @@
+import os
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from ..database import get_db, engine, Base
+from ..database import get_db
 from ..domain import models_core, models_calendar, models_resource, models_flow, models_scheduling
-# from ..schemas import site_schemas
 from ..services import seed_service
-
-# Note: Database tables are now created in main.py lifespan
-
+from ..services.security import UserContext, require_role
 
 router = APIRouter(prefix="/config", tags=["Configuration"])
 
 @router.post("/seed-demo-data")
-def seed_data(db: Session = Depends(get_db)):
+def seed_data(
+    db: Session = Depends(get_db),
+    _admin: UserContext = Depends(require_role("admin")),
+):
+    if os.environ.get("ENVIRONMENT", "development").lower() == "production":
+        raise HTTPException(
+            status_code=403,
+            detail="Demo seeding endpoint is disabled in production",
+        )
     result = seed_service.seed_enterprise_data(db)
-    # Result is now {"site_id": x, "version_id": y}
     return {
-        "message": "Enterprise Demo data seeded", 
+        "message": "Enterprise Demo data seeded",
         "site": {"name": "Enterprise Coal Mine", "site_id": result["site_id"]},
-        "version": {"version_id": result["version_id"]}
-    }
-
-
-@router.post("/seed-comprehensive-demo")
-def seed_comprehensive_data(db: Session = Depends(get_db)):
-    """
-    Seed comprehensive demo data with 3 coal mining sites,
-    50+ equipment pieces, and 90 days of historical data.
-    
-    This creates realistic operational data for full app demonstration.
-    """
-    from ..services import comprehensive_seed_service
-    result = comprehensive_seed_service.seed_all(db)
-    return {
-        "message": "Comprehensive demo data seeded successfully",
-        **result
+        "version": {"version_id": result["version_id"]},
     }
 
 @router.get("/sites")

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..services.optimization_service import optimizer
 from ..services.schedule_engine import ScheduleEngine, ScheduleRunConfig
+from ..domain.models_scheduling import ScheduleVersion
 from ..domain.models_schedule_results import ScheduleRunRequest, DecisionExplanation
 from pydantic import BaseModel
 from typing import Optional, List
@@ -65,17 +66,21 @@ def run_optimization_legacy(request: OptimizationRequest, db: Session = Depends(
 @router.post("/run-fast", response_model=OptimizationResponse)
 def run_fast_pass(request: OptimizationRequest, db: Session = Depends(get_db)):
     """
-    Quick schedule generation for interactive editing.
-    
-    Target response time: <5 seconds
-    
-    Stages executed:
-    - Basic validation
-    - Resource assignment
-    - Greedy routing
-    
-    Skips full optimization, quality penalties, and explanations.
+    Quick schedule generation for interactive editing (<5s time limit).
     """
+    version = (
+        db.query(ScheduleVersion)
+        .filter(ScheduleVersion.version_id == request.schedule_version_id)
+        .first()
+    )
+    if not version:
+        raise HTTPException(status_code=404, detail="Schedule version not found")
+    if (version.status or "").strip().lower() == "published":
+        raise HTTPException(
+            status_code=409,
+            detail="Published schedule versions are immutable. Fork a Draft version instead.",
+        )
+
     config = ScheduleRunConfig(
         site_id=request.site_id,
         schedule_version_id=request.schedule_version_id,
@@ -130,21 +135,20 @@ def run_full_pass(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
-    """
-    Full optimization run with all constraints.
-    
-    Runs asynchronously. Returns run_id for status polling.
-    
-    All 8 stages executed:
-    - Full validation
-    - Candidate building
-    - Resource assignment
-    - Material generation
-    - Flow optimization
-    - Quality constraint evaluation
-    - Iterative adjustment
-    - Finalization with explanations
-    """
+    """Full OR-Tools MILP optimization run with all constraints."""
+    version = (
+        db.query(ScheduleVersion)
+        .filter(ScheduleVersion.version_id == request.schedule_version_id)
+        .first()
+    )
+    if not version:
+        raise HTTPException(status_code=404, detail="Schedule version not found")
+    if (version.status or "").strip().lower() == "published":
+        raise HTTPException(
+            status_code=409,
+            detail="Published schedule versions are immutable. Fork a Draft version instead.",
+        )
+
     config = ScheduleRunConfig(
         site_id=request.site_id,
         schedule_version_id=request.schedule_version_id,
@@ -155,19 +159,26 @@ def run_full_pass(
     
     engine = ScheduleEngine(db)
     run_request = engine.create_run_request(config, "FullPass")
-    
-    # For synchronous execution (can be made async with BackgroundTasks)
-    # For now, run synchronously for simplicity
     result = engine.run_full_pass(config)
     engine.update_run_status(
         run_request.request_id, 
         "Complete" if result.success else "Failed",
-        100.0
+        100.0,
+        stage="Done",
+        summary_stats={
+            "tasks_created": result.tasks_created,
+            "flows_created": result.flows_created,
+            "total_tonnes": result.total_tonnes,
+            "diagnostics": result.diagnostics,
+        },
     )
     
     return {
         "run_id": run_request.request_id,
         "status": "Complete" if result.success else "Failed",
+        "tasks_created": result.tasks_created,
+        "total_tonnes": result.total_tonnes,
+        "diagnostics": result.diagnostics,
         "result": {
             "tasks_created": result.tasks_created,
             "flows_created": result.flows_created,
@@ -199,6 +210,7 @@ def get_run_status(run_id: str, db: Session = Depends(get_db)):
     )
 
 
+@router.get("/explanations/{schedule_version_id}")
 @router.get("/explain/{schedule_version_id}")
 def get_explanations(
     schedule_version_id: str, 

@@ -1,64 +1,66 @@
-"""
-health_router.py — Issue #108
+"""Health check endpoints for liveness, DB readiness, and admin diagnostics."""
 
-Health check endpoints for Docker/K8s:
- - /health — basic liveness check
- - /health/ready — readiness (DB connection check)
- - /health/detailed — full system status
-"""
+from datetime import datetime, timezone
+import os
+import platform
+import sys
 
 from fastapi import APIRouter, Depends
-from datetime import datetime
-import os
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+from ..database import SessionLocal
+from ..services.security import UserContext, require_role
 
 router = APIRouter(prefix="/health", tags=["Health"])
+
+APP_VERSION = os.getenv("APP_VERSION", "2.0.0-rc.1")
 
 
 @router.get("")
 @router.get("/")
-async def health_check():
-    """Basic liveness probe — always returns 200 if the app is running."""
+def health_check():
+    """Basic liveness probe."""
     return {
         "status": "healthy",
-        "timestamp": datetime.utcnow().isoformat(),
-        "version": os.getenv("APP_VERSION", "1.0.0"),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "version": APP_VERSION,
     }
 
 
 @router.get("/ready")
-async def readiness_check():
-    """Readiness probe — checks DB and essential services."""
+def readiness_check():
+    """Readiness probe verifying database connectivity."""
     checks = {}
-
-    # DB check
+    db = SessionLocal()
     try:
-        from ..database import SessionLocal
-        db = SessionLocal()
-        db.execute("SELECT 1")
-        db.close()
+        db.execute(text("SELECT 1"))
         checks["database"] = "ok"
-    except Exception as e:
-        checks["database"] = f"error: {str(e)}"
+    except Exception:
+        checks["database"] = "error"
+    finally:
+        db.close()
 
     all_ok = all(v == "ok" for v in checks.values())
-    return {
+    payload = {
         "status": "ready" if all_ok else "not_ready",
         "checks": checks,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    if not all_ok:
+        return JSONResponse(content=payload, status_code=503)
+    return payload
 
 
 @router.get("/detailed")
-async def detailed_health():
-    """Detailed health with system metrics."""
-    import platform
-    import sys
-
+def detailed_health(_admin: UserContext = Depends(require_role("admin"))):
+    """Detailed health metrics (admin only)."""
     try:
         import psutil
+
         cpu_pct = psutil.cpu_percent(interval=0.1)
         mem = psutil.virtual_memory()
-        disk = psutil.disk_usage('/')
+        disk = psutil.disk_usage("/")
         system_info = {
             "cpu_percent": cpu_pct,
             "memory_total_gb": round(mem.total / (1024**3), 2),
@@ -71,8 +73,8 @@ async def detailed_health():
 
     return {
         "status": "healthy",
-        "timestamp": datetime.utcnow().isoformat(),
-        "version": os.getenv("APP_VERSION", "1.0.0"),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "version": APP_VERSION,
         "python_version": sys.version,
         "platform": platform.platform(),
         "environment": os.getenv("ENVIRONMENT", "development"),

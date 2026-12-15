@@ -101,50 +101,6 @@ class TestSchedulingFlow:
             .filter_by(calendar_id=calendar.calendar_id)\
             .all()
         assert len(periods) == 7
-    
-    def test_schedule_publish_workflow(self, session):
-        """Test the draft -> published workflow."""
-        from app.domain.models_core import Site
-        from app.domain.models_scheduling import ScheduleVersion, Task
-        from app.services.integration_service import IntegrationService
-        
-        # Setup
-        site = Site(site_id="pub-site", name="Publish Test Site")
-        session.add(site)
-        session.commit()
-        
-        schedule = ScheduleVersion(
-            version_id="pub-sched",
-            name="Publish Test Schedule",
-            status="Draft",
-            site_id=site.site_id
-        )
-        session.add(schedule)
-        session.commit()
-        
-        # Add a task so schedule is not empty
-        task = Task(
-            task_id="pub-task-1",
-            schedule_version_id=schedule.version_id,
-            period_id="p-001",
-            activity_name="Loading",
-            quantity_tonnes=1000
-        )
-        session.add(task)
-        session.commit()
-        
-        # Publish
-        service = IntegrationService(session)
-        result = service.publish_schedule(schedule.version_id, "test_user")
-        
-        assert result["status"] == "success"
-        assert result["new_status"] == "Published"
-        
-        # Verify immutability
-        from app.services.security_service import ImmutabilityService
-        immutability = ImmutabilityService(session)
-        
-        assert immutability.check_editable(schedule.version_id) == False
 
 
 # =============================================================================

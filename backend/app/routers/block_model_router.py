@@ -102,7 +102,7 @@ class EstimationResultResponse(BaseModel):
 # Endpoints
 
 @router.post("", response_model=Dict[str, Any])
-async def create_block_model(
+def create_block_model(
     request: CreateBlockModelRequest,
     db: Session = Depends(get_db)
 ):
@@ -142,7 +142,7 @@ async def create_block_model(
 
 
 @router.get("/site/{site_id}", response_model=List[BlockModelSummary])
-async def list_block_models(
+def list_block_models(
     site_id: str,
     db: Session = Depends(get_db)
 ):
@@ -189,7 +189,7 @@ async def list_block_models(
 
 
 @router.get("/{model_id}")
-async def get_block_model(
+def get_block_model(
     model_id: str,
     db: Session = Depends(get_db)
 ):
@@ -235,7 +235,7 @@ async def get_block_model(
 
 
 @router.post("/{model_id}/estimate", response_model=EstimationResultResponse)
-async def estimate_grades(
+def estimate_grades(
     model_id: str,
     request: EstimateGradesRequest,
     db: Session = Depends(get_db)
@@ -286,7 +286,7 @@ async def estimate_grades(
 
 
 @router.get("/{model_id}/blocks", response_model=List[BlockVisualizationData])
-async def get_blocks_for_visualization(
+def get_blocks_for_visualization(
     model_id: str,
     quality_field: Optional[str] = Query(None),
     k_level: Optional[int] = Query(None, description="Filter to specific Z level"),
@@ -312,7 +312,7 @@ async def get_blocks_for_visualization(
 
 
 @router.post("/{model_id}/activity-areas")
-async def create_activity_areas(
+def create_activity_areas(
     model_id: str,
     min_value: float = Query(..., description="Minimum quality value"),
     max_value: Optional[float] = Query(None),
@@ -341,7 +341,7 @@ async def create_activity_areas(
 
 
 @router.delete("/{model_id}")
-async def delete_block_model(
+def delete_block_model(
     model_id: str,
     db: Session = Depends(get_db)
 ):

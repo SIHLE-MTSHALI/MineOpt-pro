@@ -1,84 +1,84 @@
-/**
- * SiteContext.jsx - Site Selection Context
- * 
- * Provides site selection state across all components.
- * Replaces hardcoded "site-001" values throughout the app.
- */
-
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { configAPI } from '../services/api';
+import { useAuth } from './AuthContext';
 
 const SiteContext = createContext(null);
 
-export const useSite = () => {
-    const context = useContext(SiteContext);
-    if (!context) {
-        throw new Error('useSite must be used within a SiteProvider');
+export function SiteProvider({ children }) {
+  const { isAuthenticated } = useAuth();
+  const [sites, setSites] = useState([]);
+  const [currentSiteId, setCurrentSiteId] = useState(
+    () => localStorage.getItem('mineopt_site_id') || null
+  );
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  const loadSites = useCallback(async () => {
+    if (!isAuthenticated) {
+      setSites([]);
+      setError(null);
+      return;
     }
-    return context;
-};
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await configAPI.getSites();
+      const normalized = Array.isArray(list) ? list : [];
+      setSites(normalized);
+      if (normalized.length > 0) {
+        const storedId = localStorage.getItem('mineopt_site_id');
+        const exists = normalized.some((s) => s.site_id === storedId);
+        const nextId = exists ? storedId : normalized[0].site_id;
+        setCurrentSiteId(nextId);
+        localStorage.setItem('mineopt_site_id', nextId);
+      } else {
+        setCurrentSiteId(null);
+      }
+    } catch (err) {
+      setError(err?.response?.data?.detail || err?.message || 'Failed to load mine sites');
+      setSites([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [isAuthenticated]);
 
-export const SiteProvider = ({ children }) => {
-    const [sites, setSites] = useState([]);
-    const [currentSiteId, setCurrentSiteId] = useState(null);
-    const [currentSite, setCurrentSite] = useState(null);
-    const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    loadSites();
+  }, [loadSites]);
 
-    // Fetch sites on mount
-    useEffect(() => {
-        fetchSites();
-    }, []);
+  const selectSite = useCallback((siteId) => {
+    setCurrentSiteId(siteId);
+    if (siteId) {
+      localStorage.setItem('mineopt_site_id', siteId);
+    } else {
+      localStorage.removeItem('mineopt_site_id');
+    }
+  }, []);
 
-    // Update currentSite when currentSiteId changes
-    useEffect(() => {
-        if (currentSiteId && sites.length > 0) {
-            const site = sites.find(s => s.site_id === currentSiteId);
-            setCurrentSite(site || null);
-        }
-    }, [currentSiteId, sites]);
+  const currentSite = sites.find((s) => s.site_id === currentSiteId) || null;
 
-    const fetchSites = async () => {
-        try {
-            setLoading(true);
-            const data = await configAPI.getSites();
-            const siteList = Array.isArray(data) ? data : [data];
-            setSites(siteList);
-
-            // Auto-select first site if none selected
-            if (siteList.length > 0 && !currentSiteId) {
-                setCurrentSiteId(siteList[0].site_id);
-                setCurrentSite(siteList[0]);
-            }
-        } catch (error) {
-            console.error('Failed to fetch sites:', error);
-            // Set demo fallback if API fails
-            const fallback = { site_id: 'demo-site', name: 'Demo Mine Site' };
-            setSites([fallback]);
-            setCurrentSiteId('demo-site');
-            setCurrentSite(fallback);
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const selectSite = (siteId) => {
-        setCurrentSiteId(siteId);
-    };
-
-    const value = {
+  return (
+    <SiteContext.Provider
+      value={{
         sites,
-        currentSiteId,
         currentSite,
+        currentSiteId,
         loading,
+        error,
         selectSite,
-        refreshSites: fetchSites
-    };
+        reloadSites: loadSites,
+      }}
+    >
+      {children}
+    </SiteContext.Provider>
+  );
+}
 
-    return (
-        <SiteContext.Provider value={value}>
-            {children}
-        </SiteContext.Provider>
-    );
-};
-
-export default SiteContext;
+// eslint-disable-next-line react-refresh/only-export-components
+export function useSite() {
+  const ctx = useContext(SiteContext);
+  if (!ctx) {
+    throw new Error('useSite must be used inside a SiteProvider');
+  }
+  return ctx;
+}

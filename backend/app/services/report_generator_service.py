@@ -14,6 +14,7 @@ from dataclasses import dataclass, asdict
 from datetime import datetime, date
 import json
 import csv
+import html
 import io
 import uuid
 
@@ -23,6 +24,18 @@ from ..domain.models_flow import FlowNode, FlowNetwork
 from ..domain.models_resource import Resource, Activity, ActivityArea
 from ..domain.models_schedule_results import FlowResult, InventoryBalance
 from ..domain.models_wash_table import WashPlantOperatingPoint
+
+
+def _esc(val: Any) -> str:
+    """HTML-escape dynamic strings before embedding in HTML/CSS templates."""
+    if val is None:
+        return ""
+    return html.escape(str(val), quote=True)
+
+
+def _safe_weasyprint_url_fetcher(url: str, *args, **kwargs):
+    """Block all external/local URL resolution (file://, http://, https://) in WeasyPrint."""
+    raise ValueError(f"Blocked external or local URL fetch during PDF export: {url}")
 
 
 @dataclass
@@ -169,7 +182,7 @@ class ReportGeneratorService:
         total_tonnes = 0
         
         for task in tasks:
-            activity_name = task.activity_name or 'Unknown'
+            activity_name = (task.activity.name if task.activity else None) or task.task_type or 'Unknown'
             if activity_name not in activity_summary:
                 activity_summary[activity_name] = {
                     'activity': activity_name,
@@ -177,11 +190,11 @@ class ReportGeneratorService:
                     'task_count': 0,
                     'resources': set()
                 }
-            activity_summary[activity_name]['total_tonnes'] += task.quantity_tonnes or 0
+            activity_summary[activity_name]['total_tonnes'] += task.planned_quantity or 0
             activity_summary[activity_name]['task_count'] += 1
             if task.resource_id:
                 activity_summary[activity_name]['resources'].add(task.resource_id)
-            total_tonnes += task.quantity_tonnes or 0
+            total_tonnes += task.planned_quantity or 0
         
         # Convert sets to counts
         activity_data = []
@@ -229,7 +242,7 @@ class ReportGeneratorService:
         """Generate shift-level plan document."""
         task_query = self.db.query(Task)\
             .filter(Task.schedule_version_id == schedule_version_id)\
-            .order_by(Task.period_id, Task.start_offset_hours)
+            .order_by(Task.period_id, Task.start_datetime)
         
         if period_ids:
             task_query = task_query.filter(Task.period_id.in_(period_ids))
@@ -244,11 +257,11 @@ class ReportGeneratorService:
                 shifts[period_id] = []
             shifts[period_id].append({
                 'resource': task.resource_id,
-                'activity': task.activity_name,
+                'activity': (task.activity.name if task.activity else None) or task.task_type,
                 'area': task.activity_area_id,
-                'destination': task.destination_node_id,
-                'tonnes': round(task.quantity_tonnes or 0, 0),
-                'start_hour': task.start_offset_hours,
+                'destination': task.to_node_id,
+                'tonnes': round(task.planned_quantity or 0, 0),
+                'start_time': task.start_datetime.isoformat() if task.start_datetime else None,
                 'duration': task.duration_hours
             })
         
@@ -301,7 +314,7 @@ class ReportGeneratorService:
                     'task_count': 0
                 }
             resource_stats[rid]['scheduled_hours'] += task.duration_hours or 0
-            resource_stats[rid]['total_tonnes'] += task.quantity_tonnes or 0
+            resource_stats[rid]['total_tonnes'] += task.planned_quantity or 0
             resource_stats[rid]['task_count'] += 1
         
         # Calculate utilisation (assume 12hr shifts)
@@ -605,14 +618,14 @@ class ReportGeneratorService:
             pid = task.period_id
             if pid not in planned_by_period:
                 planned_by_period[pid] = {'tonnes': 0, 'tasks': 0}
-            planned_by_period[pid]['tonnes'] += task.scheduled_quantity or 0
+            planned_by_period[pid]['tonnes'] += task.planned_quantity or 0
             planned_by_period[pid]['tasks'] += 1
         
         for flow in flows:
             pid = flow.period_id
             if pid not in actual_by_period:
                 actual_by_period[pid] = {'tonnes': 0, 'flows': 0}
-            actual_by_period[pid]['tonnes'] += flow.quantity_tonnes or 0
+            actual_by_period[pid]['tonnes'] += flow.tonnes or 0
             actual_by_period[pid]['flows'] += 1
         
         # Build variance table
@@ -767,14 +780,17 @@ class ReportGeneratorService:
             writer.writerow([k, v])
         
         return output.getvalue()
-    
+
     def export_to_html(self, report: GeneratedReport) -> str:
-        """Export report to HTML format (for PDF conversion)."""
-        html = f"""
+        """Export report to HTML format (XSS-escaped)."""
+        title_esc = _esc(report.metadata.title)
+        gen_esc = _esc(report.metadata.generated_at)
+        doc = f"""
 <!DOCTYPE html>
 <html>
 <head>
-    <title>{report.metadata.title}</title>
+    <meta charset="utf-8">
+    <title>{title_esc}</title>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 20px; }}
         h1 {{ color: #333; }}
@@ -787,74 +803,73 @@ class ReportGeneratorService:
     </style>
 </head>
 <body>
-    <h1>{report.metadata.title}</h1>
-    <p class="meta">Generated: {report.metadata.generated_at}</p>
+    <h1>{title_esc}</h1>
+    <p class="meta">Generated: {gen_esc}</p>
 """
         for section in report.sections:
-            html += f"<h2>{section.title}</h2>"
+            doc += f"<h2>{_esc(section.title)}</h2>"
             if section.content_type == 'table' and section.data:
-                html += "<table><tr>"
+                doc += "<table><tr>"
                 headers = list(section.data[0].keys())
                 for h in headers:
-                    html += f"<th>{h}</th>"
-                html += "</tr>"
+                    doc += f"<th>{_esc(h)}</th>"
+                doc += "</tr>"
                 for row in section.data:
-                    html += "<tr>"
+                    doc += "<tr>"
                     for h in headers:
                         val = row.get(h, '')
                         if isinstance(val, dict):
                             val = json.dumps(val)
-                        html += f"<td>{val}</td>"
-                    html += "</tr>"
-                html += "</table>"
+                        doc += f"<td>{_esc(val)}</td>"
+                    doc += "</tr>"
+                doc += "</table>"
             elif section.content_type == 'summary':
-                html += f"<p>{section.data}</p>"
+                doc += f"<p>{_esc(section.data)}</p>"
         
-        html += '<div class="summary"><h2>Summary</h2><ul>'
+        doc += '<div class="summary"><h2>Summary</h2><ul>'
         for k, v in report.summary.items():
-            html += f"<li><strong>{k}:</strong> {v}</li>"
-        html += "</ul></div></body></html>"
+            doc += f"<li><strong>{_esc(k)}:</strong> {_esc(v)}</li>"
+        doc += "</ul></div></body></html>"
         
-        return html
+        return doc
     
     def export_to_pdf(self, report: GeneratedReport) -> bytes:
         """
         Export report to PDF format.
         
-        Uses WeasyPrint to convert HTML to a styled PDF document.
-        Returns PDF as bytes for streaming or saving.
+        Uses WeasyPrint with an SSRF/LFI-blocking url_fetcher.
         """
         try:
-            from weasyprint import HTML, CSS
+            from weasyprint import HTML
         except ImportError:
             raise ImportError(
                 "WeasyPrint is required for PDF export. "
                 "Install with: pip install weasyprint"
             )
         
-        # Generate enhanced HTML for print
         html_content = self._generate_print_html(report)
-        
-        # Convert to PDF
-        html_doc = HTML(string=html_content)
-        pdf_bytes = html_doc.write_pdf()
-        
-        return pdf_bytes
+        html_doc = HTML(string=html_content, url_fetcher=_safe_weasyprint_url_fetcher)
+        return html_doc.write_pdf()
     
     def _generate_print_html(self, report: GeneratedReport) -> str:
-        """Generate HTML optimized for PDF printing."""
-        html = f"""
+        """Generate HTML optimized for PDF printing (XSS-escaped)."""
+        title_esc = _esc(report.metadata.title)
+        css_title_esc = title_esc.replace("\\", "\\\\").replace('"', '\\"')
+        gen_esc = _esc(report.metadata.generated_at)
+        ver_esc = _esc(report.metadata.schedule_version_id or 'N/A')
+        site_esc = _esc(report.metadata.site_name or 'N/A')
+        doc = f"""
 <!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
-    <title>{report.metadata.title}</title>
+    <title>{title_esc}</title>
     <style>
         @page {{
             size: A4;
             margin: 2cm;
             @top-center {{
-                content: "{report.metadata.title}";
+                content: "{css_title_esc}";
                 font-size: 10pt;
                 color: #666;
             }}
@@ -1004,16 +1019,15 @@ class ReportGeneratorService:
 </head>
 <body>
     <div class="header">
-        <h1>{report.metadata.title}</h1>
+        <h1>{title_esc}</h1>
         <p class="meta">
-            Generated: {report.metadata.generated_at}<br>
-            Schedule Version: {report.metadata.schedule_version_id or 'N/A'}<br>
-            Site: {report.metadata.site_name or 'N/A'}
+            Generated: {gen_esc}<br>
+            Schedule Version: {ver_esc}<br>
+            Site: {site_esc}
         </p>
     </div>
 """
         
-        # Render KPI summary if available
         if report.summary:
             kpi_items = []
             for key, value in report.summary.items():
@@ -1028,68 +1042,65 @@ class ReportGeneratorService:
                         kpi_items.append((key, f"{value:,.2f}"))
             
             if kpi_items:
-                html += '<div class="kpi-grid">'
-                for label, value in kpi_items[:6]:  # Max 6 KPIs
-                    html += f'''
+                doc += '<div class="kpi-grid">'
+                for label, value in kpi_items[:6]:
+                    doc += f'''
                     <div class="kpi-card">
-                        <div class="kpi-value">{value}</div>
-                        <div class="kpi-label">{label.replace("_", " ").title()}</div>
+                        <div class="kpi-value">{_esc(value)}</div>
+                        <div class="kpi-label">{_esc(label.replace("_", " ").title())}</div>
                     </div>'''
-                html += '</div>'
+                doc += '</div>'
         
-        # Render sections
         for section in report.sections:
-            html += f'<h2>{section.title}</h2>'
+            doc += f'<h2>{_esc(section.title)}</h2>'
             
             if section.content_type == 'table' and section.data:
-                html += '<table><thead><tr>'
+                doc += '<table><thead><tr>'
                 headers = list(section.data[0].keys())
                 for h in headers:
-                    html += f'<th>{h.replace("_", " ").title()}</th>'
-                html += '</tr></thead><tbody>'
+                    doc += f'<th>{_esc(h.replace("_", " ").title())}</th>'
+                doc += '</tr></thead><tbody>'
                 
                 for row in section.data:
-                    html += '<tr>'
+                    doc += '<tr>'
                     for h in headers:
                         val = row.get(h, '')
                         if isinstance(val, dict):
                             val = json.dumps(val)
                         elif isinstance(val, float):
                             val = f"{val:,.2f}"
-                        html += f'<td>{val}</td>'
-                    html += '</tr>'
-                html += '</tbody></table>'
+                        doc += f'<td>{_esc(val)}</td>'
+                    doc += '</tr>'
+                doc += '</tbody></table>'
                 
             elif section.content_type == 'summary':
-                html += f'<p>{section.data}</p>'
+                doc += f'<p>{_esc(section.data)}</p>'
                 
             elif section.content_type == 'kpi':
-                html += '<div class="kpi-grid">'
+                doc += '<div class="kpi-grid">'
                 if isinstance(section.data, dict):
                     for k, v in section.data.items():
-                        html += f'''
+                        doc += f'''
                         <div class="kpi-card">
-                            <div class="kpi-value">{v}</div>
-                            <div class="kpi-label">{k}</div>
+                            <div class="kpi-value">{_esc(v)}</div>
+                            <div class="kpi-label">{_esc(k)}</div>
                         </div>'''
-                html += '</div>'
+                doc += '</div>'
         
-        # Summary box
         if report.summary:
-            html += '''
+            doc += '''
             <div class="summary-box">
                 <h2>Summary</h2>
                 <ul>'''
             for k, v in report.summary.items():
                 if isinstance(v, float):
                     v = f"{v:,.2f}"
-                html += f'<li><strong>{k.replace("_", " ").title()}:</strong> {v}</li>'
-            html += '''
+                doc += f'<li><strong>{_esc(k.replace("_", " ").title())}:</strong> {_esc(v)}</li>'
+            doc += '''
                 </ul>
             </div>'''
         
-        # Footer
-        html += f'''
+        doc += f'''
     <div class="footer">
         <p>
             Report generated by MineOpt Pro Enterprise | 
@@ -1099,7 +1110,7 @@ class ReportGeneratorService:
 </body>
 </html>'''
         
-        return html
+        return doc
     
     # -------------------------------------------------------------------------
     # Helper Methods

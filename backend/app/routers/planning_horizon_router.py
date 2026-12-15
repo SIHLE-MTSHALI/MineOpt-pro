@@ -81,7 +81,7 @@ class TargetResponse(BaseModel):
 # ── Endpoints ───────────────────────────────────────────────────────────────
 
 @router.post("/", response_model=HorizonResponse)
-async def create_horizon(req: HorizonCreate, db: Session = Depends(get_db)):
+def create_horizon(req: HorizonCreate, db: Session = Depends(get_db)):
     """Create a planning horizon with auto-generated target periods."""
     svc = get_planning_horizon_service(db)
     try:
@@ -102,14 +102,14 @@ async def create_horizon(req: HorizonCreate, db: Session = Depends(get_db)):
 
 
 @router.get("/site/{site_id}", response_model=List[HorizonResponse])
-async def list_horizons(site_id: str, db: Session = Depends(get_db)):
+def list_horizons(site_id: str, db: Session = Depends(get_db)):
     """List all planning horizons for a site."""
     svc = get_planning_horizon_service(db)
     return [_horizon_to_response(h) for h in svc.list_horizons(site_id)]
 
 
 @router.get("/{horizon_id}", response_model=HorizonResponse)
-async def get_horizon(horizon_id: str, db: Session = Depends(get_db)):
+def get_horizon(horizon_id: str, db: Session = Depends(get_db)):
     """Get a single planning horizon."""
     svc = get_planning_horizon_service(db)
     h = svc.get_horizon(horizon_id)
@@ -119,7 +119,7 @@ async def get_horizon(horizon_id: str, db: Session = Depends(get_db)):
 
 
 @router.delete("/{horizon_id}")
-async def delete_horizon(horizon_id: str, db: Session = Depends(get_db)):
+def delete_horizon(horizon_id: str, db: Session = Depends(get_db)):
     """Delete a planning horizon and all its targets."""
     svc = get_planning_horizon_service(db)
     ok = svc.delete_horizon(horizon_id)
@@ -131,7 +131,7 @@ async def delete_horizon(horizon_id: str, db: Session = Depends(get_db)):
 # ── Targets ─────────────────────────────────────────────────────────────────
 
 @router.get("/{horizon_id}/targets", response_model=List[TargetResponse])
-async def get_targets(horizon_id: str, db: Session = Depends(get_db)):
+def get_targets(horizon_id: str, db: Session = Depends(get_db)):
     """Get all targets for a horizon."""
     from ..domain.models_planning_horizon import HorizonTarget
 
@@ -145,7 +145,7 @@ async def get_targets(horizon_id: str, db: Session = Depends(get_db)):
 
 
 @router.put("/targets/{target_id}", response_model=TargetResponse)
-async def update_target(
+def update_target(
     target_id: str, body: TargetUpdate, db: Session = Depends(get_db)
 ):
     """Set planned targets for a single horizon period."""
@@ -164,7 +164,7 @@ async def update_target(
 
 
 @router.put("/targets/{target_id}/actuals", response_model=TargetResponse)
-async def update_target_actuals(
+def update_target_actuals(
     target_id: str, body: TargetActualsUpdate, db: Session = Depends(get_db)
 ):
     """Record actual values for a horizon target (for variance reporting)."""
@@ -185,7 +185,7 @@ async def update_target_actuals(
 # ── Propagation & Variance ──────────────────────────────────────────────────
 
 @router.post("/{horizon_id}/propagate")
-async def propagate_targets(horizon_id: str, db: Session = Depends(get_db)):
+def propagate_targets(horizon_id: str, db: Session = Depends(get_db)):
     """Propagate parent horizon targets into child horizons."""
     svc = get_planning_horizon_service(db)
     try:
@@ -196,7 +196,7 @@ async def propagate_targets(horizon_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{horizon_id}/variance")
-async def variance_report(horizon_id: str, db: Session = Depends(get_db)):
+def variance_report(horizon_id: str, db: Session = Depends(get_db)):
     """Calculate planned-vs-actual variance for a horizon."""
     svc = get_planning_horizon_service(db)
     h = svc.get_horizon(horizon_id)
