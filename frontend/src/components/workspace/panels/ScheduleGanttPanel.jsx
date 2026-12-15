@@ -435,10 +435,10 @@ export default function ScheduleGanttPanel() {
         <span>
           Total: <strong>{kpis.totalTonnes.toLocaleString()} t</strong>
         </span>
-        <span className="text-emerald-400">
+        <span className="text-[var(--status-ok-text)]">
           Coal: <strong>{kpis.coalTonnes.toLocaleString()} t</strong>
         </span>
-        <span className="text-slate-400">
+        <span className="text-[var(--text-secondary)]">
           Waste: <strong>{kpis.wasteTonnes.toLocaleString()} t</strong>
         </span>
         <span className="ml-auto text-[var(--text-muted)]">
@@ -541,16 +541,25 @@ export default function ScheduleGanttPanel() {
                                           data: t,
                                         });
                                       }}
-                                      style={{ width: `${pct}%` }}
                                       className={`block w-full rounded px-1.5 py-0.5 text-left text-[10px] font-medium transition-all ${
                                         isCoal
-                                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
-                                          : 'bg-slate-500/25 text-slate-200 border border-slate-500/35'
+                                          ? 'bg-emerald-500/15 text-[var(--status-ok-text)] border border-emerald-500/40'
+                                          : 'bg-[var(--surface-2)] text-[var(--text-primary)] border border-[var(--border-strong)]'
                                       } ${isSel ? 'ring-1 ring-[var(--accent-primary)]' : ''}`}
                                     >
-                                      <div className="truncate">{areaName}</div>
-                                      <div className="opacity-75">
-                                        {Math.round(t.planned_quantity || 0).toLocaleString()} t
+                                      <div className="flex items-center justify-between gap-1">
+                                        <span className="truncate">{areaName}</span>
+                                        <span className="shrink-0 opacity-80">
+                                          {Math.round(t.planned_quantity || 0).toLocaleString()}t
+                                        </span>
+                                      </div>
+                                      <div className="mt-0.5 h-1 w-full rounded-full bg-black/15 overflow-hidden">
+                                        <div
+                                          style={{ width: `${pct}%` }}
+                                          className={`h-full rounded-full ${
+                                            isCoal ? 'bg-[var(--status-ok)]' : 'bg-[var(--text-muted)]'
+                                          }`}
+                                        />
                                       </div>
                                     </button>
                                   );

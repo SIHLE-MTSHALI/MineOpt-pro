@@ -456,7 +456,7 @@ class MaterialFlowOptimizer:
                 # Source / Crusher / Conveyor pass-through nodes
                 for t in range(num_periods):
                     for s_idx, st in enumerate(streams):
-                        if t < st.period_idx or st.stream_id.startswith("open_"):
+                        if t < st.period_idx:
                             continue
                         sup = st.tonnes if (st.source_node_id == n.node_id and t == st.period_idx) else 0.0
                         in_s = [

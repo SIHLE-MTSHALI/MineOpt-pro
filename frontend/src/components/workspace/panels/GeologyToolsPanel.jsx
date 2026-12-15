@@ -214,7 +214,7 @@ export default function GeologyToolsPanel() {
               type="button"
               onClick={handleEstimate3D}
               disabled={!selectedModelId || activeBoreholes.length === 0 || busy}
-              className="inline-flex h-6 flex-1 items-center justify-center gap-1 rounded bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+              className="inline-flex h-6 flex-1 items-center justify-center gap-1 whitespace-nowrap shrink-0 rounded bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
             >
               <Play className="h-3 w-3" /> Run 3D Kriging
             </button>

@@ -17,8 +17,11 @@
   --accent-primary: #0a84ff;
   --accent-hover: #409cff;
   --status-ok: #30d158;
+  --status-ok-text: #6ee7b7;
   --status-warn: #ff9f0a;
+  --status-warn-text: #fcd34d;
   --status-err: #ff453a;
+  --status-err-text: #fda4af;
   --viewport-bg: #090b0e;
   --grid-major: #262b36;
   --grid-minor: #171b22;
@@ -37,8 +40,11 @@
   --accent-primary: #0071e3;
   --accent-hover: #0077ed;
   --status-ok: #28cd41;
+  --status-ok-text: #047857;
   --status-warn: #ff9500;
+  --status-warn-text: #b45309;
   --status-err: #ff3b30;
+  --status-err-text: #be123c;
   --viewport-bg: #ebedf0;
   --grid-major: #c9ced6;
   --grid-minor: #dcdfe5;
@@ -63,8 +69,12 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Precision Dockview overrides */
-.mineopt-dockview {
+/* Precision Dockview overrides (beat default .dockview-theme-* inner specificity) */
+.mineopt-dockview,
+.mineopt-dockview .dv-dockview,
+.mineopt-dockview .dockview-theme-abyss,
+.mineopt-dockview .dockview-theme-dark,
+.mineopt-dockview .dockview-theme-light {
   --dv-paneview-header-border-color: var(--border-hairline);
   --dv-tabs-and-actions-container-background-color: var(--surface-1);
   --dv-tabs-and-actions-container-height: 30px;
@@ -82,6 +92,40 @@ body,
   --dv-sash-color: var(--border-hairline);
   --dv-active-sash-color: var(--accent-primary);
   --dv-tab-divider-color: var(--border-hairline);
+}
+
+/* Precision ReactFlow dark/light Controls & Edges */
+.react-flow__controls {
+  background: var(--surface-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+.react-flow__controls-button {
+  background: var(--surface-2) !important;
+  color: var(--text-primary) !important;
+  border-bottom: 1px solid var(--border-hairline) !important;
+  width: 22px !important;
+  height: 22px !important;
+}
+
+.react-flow__controls-button:hover {
+  background: var(--surface-3) !important;
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor !important;
+}
+
+.react-flow__edge-textbg {
+  fill: var(--surface-1) !important;
+}
+
+.react-flow__edge-text {
+  fill: var(--text-primary) !important;
+  font-size: 10px !important;
 }
 
 .mineopt-dockview .dv-tab {
