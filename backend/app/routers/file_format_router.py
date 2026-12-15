@@ -244,7 +244,7 @@ def _transform_points_list(
 # =============================================================================
 
 @router.get("/formats", response_model=List[FormatInfo])
-async def list_formats():
+def list_formats():
     """List all supported file formats."""
     return [
         FormatInfo(
@@ -283,7 +283,7 @@ async def list_formats():
 
 
 @router.post("/parse/dxf", response_model=DXFParseResponse)
-async def parse_dxf(
+def parse_dxf(
     file: UploadFile = File(...),
     source_crs: Optional[int] = Query(None, description="Source EPSG code of the DXF coordinates"),
     target_crs: Optional[int] = Query(None, description="Target EPSG code to transform coordinates to")
@@ -297,7 +297,7 @@ async def parse_dxf(
     if not file.filename.lower().endswith('.dxf'):
         raise HTTPException(400, "File must have .dxf extension")
     
-    content = await file.read()
+    content = read_upload_bounded(file)
     
     try:
         service = get_dxf_service()
@@ -367,7 +367,7 @@ async def parse_dxf(
 
 
 @router.post("/parse/surpac", response_model=SurpacParseResponse)
-async def parse_surpac(
+def parse_surpac(
     file: UploadFile = File(...),
     source_crs: Optional[int] = Query(None, description="Source EPSG code of the Surpac coordinates"),
     target_crs: Optional[int] = Query(None, description="Target EPSG code to transform coordinates to")
@@ -381,7 +381,7 @@ async def parse_surpac(
     if not file.filename.lower().endswith('.str'):
         raise HTTPException(400, "File must have .str extension")
     
-    content = await file.read()
+    content = read_upload_bounded(file)
     
     try:
         parser = get_surpac_parser()
@@ -449,7 +449,7 @@ async def parse_surpac(
 
 
 @router.post("/parse/tabular", response_model=TabularParseResponse)
-async def parse_tabular(
+def parse_tabular(
     file: UploadFile = File(...),
     delimiter: Optional[str] = Query(None, description="Delimiter (comma, tab, etc). Auto-detect if not specified."),
     has_header: bool = Query(True, description="Whether file has header row"),
@@ -466,7 +466,7 @@ async def parse_tabular(
     Returns column info and data preview.
     Optionally transforms coordinate columns from source_crs to target_crs.
     """
-    content = await file.read()
+    content = read_upload_bounded(file)
     
     try:
         parser = get_tabular_parser()
@@ -568,7 +568,7 @@ async def parse_tabular(
 
 
 @router.get("/templates", response_model=List[TemplateResponse])
-async def list_templates():
+def list_templates():
     """List available import templates."""
     parser = get_tabular_parser()
     templates = []
@@ -589,7 +589,7 @@ async def list_templates():
 
 
 @router.get("/templates/{template_key}", response_model=TemplateResponse)
-async def get_template(template_key: str):
+def get_template(template_key: str):
     """Get a specific import template."""
     parser = get_tabular_parser()
     t = parser.get_template(template_key)
@@ -608,7 +608,7 @@ async def get_template(template_key: str):
 
 
 @router.post("/export/dxf")
-async def export_dxf(request: ExportRequest):
+def export_dxf(request: ExportRequest):
     """
     Export data to DXF format.
     
@@ -642,7 +642,7 @@ async def export_dxf(request: ExportRequest):
 
 
 @router.post("/export/dxf/contours")
-async def export_dxf_contours(
+def export_dxf_contours(
     contours: List[Dict[str, Any]] = [],
     major_interval: float = Query(10.0, description="Major contour interval in Z units"),
     version: str = Query("R2018", description="DXF version", pattern="^(R12|R2000|R2004|R2007|R2010|R2013|R2018)$"),
@@ -686,7 +686,7 @@ class DXFContourExportBody(BaseModel):
 
 
 @router.post("/export/dxf/contours-body")
-async def export_dxf_contours_body(request: DXFContourExportBody):
+def export_dxf_contours_body(request: DXFContourExportBody):
     """
     Export contour lines to DXF from a JSON body.
     """
@@ -713,7 +713,7 @@ async def export_dxf_contours_body(request: DXFContourExportBody):
 
 
 @router.post("/parse/dxf/preview")
-async def parse_dxf_preview(file: UploadFile = File(...)):
+def parse_dxf_preview(file: UploadFile = File(...)):
     """
     Parse a DXF and return layer summary for import previewing.
     
@@ -723,7 +723,7 @@ async def parse_dxf_preview(file: UploadFile = File(...)):
     if not file.filename.lower().endswith('.dxf'):
         raise HTTPException(400, "File must have .dxf extension")
 
-    content = await file.read()
+    content = read_upload_bounded(file)
 
     try:
         service = get_dxf_service()
@@ -760,7 +760,7 @@ async def parse_dxf_preview(file: UploadFile = File(...)):
 
 
 @router.post("/export/surpac")
-async def export_surpac(request: ExportRequest):
+def export_surpac(request: ExportRequest):
     """
     Export data to Surpac .str format.
     
@@ -803,7 +803,7 @@ async def export_surpac(request: ExportRequest):
 
 
 @router.post("/export/csv")
-async def export_csv(request: ExportRequest):
+def export_csv(request: ExportRequest):
     """
     Export data to CSV format.
     """

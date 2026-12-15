@@ -10,6 +10,7 @@ from typing import List, Dict, Optional, Any, Tuple
 from datetime import datetime
 
 from ..database import get_db
+from ._upload_utils import read_upload_bounded
 from sqlalchemy.orm import Session
 from ..services.surface_service import get_surface_service, TINSurface, Point3D, VolumeResult, SeamTonnage
 from ..services.ascii_grid_service import get_ascii_grid_service
@@ -135,7 +136,7 @@ class ElevationQueryResponse(BaseModel):
 # =============================================================================
 
 @router.post("/create-from-points", response_model=SurfaceResponse)
-async def create_surface_from_points(
+def create_surface_from_points(
     request: CreateFromPointsRequest,
     db: Session = Depends(get_db)
 ):
@@ -186,7 +187,7 @@ async def create_surface_from_points(
 
 
 @router.post("/create-from-file")
-async def create_surface_from_file(
+def create_surface_from_file(
     site_id: str = Query(...),
     name: str = Query(...),
     surface_type: str = Query("terrain"),
@@ -199,7 +200,7 @@ async def create_surface_from_file(
     service = get_surface_service(db)
     grid_service = get_ascii_grid_service()
     
-    content = await file.read()
+    content = read_upload_bounded(file)
     filename = file.filename.lower()
     
     try:
@@ -247,7 +248,7 @@ async def create_surface_from_file(
 
 
 @router.get("/{surface_id}", response_model=SurfaceDetailResponse)
-async def get_surface(
+def get_surface(
     surface_id: str,
     db: Session = Depends(get_db)
 ):
@@ -276,7 +277,7 @@ async def get_surface(
 
 
 @router.get("/site/{site_id}", response_model=List[SurfaceResponse])
-async def list_surfaces_for_site(
+def list_surfaces_for_site(
     site_id: str,
     surface_type: Optional[str] = None,
     db: Session = Depends(get_db)
@@ -309,7 +310,7 @@ async def list_surfaces_for_site(
 
 
 @router.get("/{surface_id}/query")
-async def query_elevation(
+def query_elevation(
     surface_id: str,
     x: float = Query(...),
     y: float = Query(...),
@@ -333,7 +334,7 @@ async def query_elevation(
 
 
 @router.post("/volume-between", response_model=VolumeResponse)
-async def calculate_volume_between(
+def calculate_volume_between(
     request: VolumeRequest,
     db: Session = Depends(get_db)
 ):
@@ -376,7 +377,7 @@ async def calculate_volume_between(
 
 
 @router.post("/seam-tonnage", response_model=SeamTonnageResponse)
-async def calculate_seam_tonnage(
+def calculate_seam_tonnage(
     request: SeamTonnageRequest,
     db: Session = Depends(get_db)
 ):
@@ -419,7 +420,7 @@ async def calculate_seam_tonnage(
 
 
 @router.get("/{surface_id}/contours", response_model=List[ContourResponse])
-async def generate_contours(
+def generate_contours(
     surface_id: str,
     interval: float = Query(5.0, description="Contour interval in meters"),
     db: Session = Depends(get_db)
@@ -444,7 +445,7 @@ async def generate_contours(
 
 
 @router.get("/{surface_id}/export")
-async def export_surface(
+def export_surface(
     surface_id: str,
     format: str = Query("dxf", pattern="^(dxf|xyz|asc)$"),
     db: Session = Depends(get_db)
@@ -481,7 +482,7 @@ async def export_surface(
 
 
 @router.delete("/{surface_id}")
-async def delete_surface(
+def delete_surface(
     surface_id: str,
     db: Session = Depends(get_db)
 ):
@@ -536,7 +537,7 @@ class CreateFromGridRequest(BaseModel):
 
 
 @router.post("/create-with-breaklines", response_model=SurfaceResponse)
-async def create_surface_with_breaklines(
+def create_surface_with_breaklines(
     request: CreateWithBreaklinesRequest,
     db: Session = Depends(get_db),
 ):
@@ -585,7 +586,7 @@ async def create_surface_with_breaklines(
 
 
 @router.post("/create-from-contours", response_model=SurfaceResponse)
-async def create_surface_from_contours(
+def create_surface_from_contours(
     request: CreateFromContoursRequest,
     db: Session = Depends(get_db),
 ):
@@ -628,7 +629,7 @@ async def create_surface_from_contours(
 
 
 @router.post("/create-from-grid", response_model=SurfaceResponse)
-async def create_surface_from_grid(
+def create_surface_from_grid(
     request: CreateFromGridRequest,
     db: Session = Depends(get_db),
 ):
@@ -677,7 +678,7 @@ async def create_surface_from_grid(
 
 
 @router.get("/{surface_id}/validate")
-async def validate_surface(
+def validate_surface(
     surface_id: str,
     db: Session = Depends(get_db),
 ):

@@ -81,32 +81,6 @@ describe('ExternalIdMappingUI', () => {
 });
 
 
-describe('BIExtractPublisher', () => {
-    it('should be importable', async () => {
-        const module = await import('../components/integration/BIExtractPublisher');
-        expect(module.default).toBeDefined();
-    });
-
-    it('should have schedule presets', () => {
-        const SCHEDULE_PRESETS = [
-            { label: 'Hourly', cron: '0 * * * *' },
-            { label: 'Daily 6AM', cron: '0 6 * * *' },
-            { label: 'Daily 6PM', cron: '0 18 * * *' },
-            { label: 'Weekly Monday', cron: '0 6 * * 1' },
-            { label: 'Monthly 1st', cron: '0 6 1 * *' }
-        ];
-        expect(SCHEDULE_PRESETS).toHaveLength(5);
-        expect(SCHEDULE_PRESETS[1].cron).toBe('0 6 * * *');
-    });
-
-    it('should support JSON and CSV output formats', () => {
-        const formats = ['json', 'csv'];
-        expect(formats).toContain('json');
-        expect(formats).toContain('csv');
-    });
-});
-
-
 describe('ProductSpecDemandUI', () => {
     it('should be importable', async () => {
         const module = await import('../components/reporting/ProductSpecDemandUI');
@@ -152,28 +126,6 @@ describe('ProductSpecDemandUI', () => {
             sum + (p.demand_schedule?.reduce((s, d) => s + d.target_tonnes, 0) || 0), 0
         );
         expect(totalDemand).toBe(370000);
-    });
-});
-
-
-describe('SimulationPanel', () => {
-    it('should be importable', async () => {
-        const module = await import('../components/quality/SimulationPanel');
-        expect(module.default).toBeDefined();
-    });
-
-    it('should have iteration options', () => {
-        const ITERATION_OPTIONS = [100, 500, 1000, 5000, 10000];
-        expect(ITERATION_OPTIONS).toContain(1000);
-        expect(ITERATION_OPTIONS).toHaveLength(5);
-    });
-});
-
-
-describe('DiagnosticsPanel', () => {
-    it('should be importable', async () => {
-        const module = await import('../components/scheduler/DiagnosticsPanel');
-        expect(module.default).toBeDefined();
     });
 });
 

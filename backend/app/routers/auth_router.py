@@ -1,219 +1,344 @@
+"""Authentication, token refresh, session management, and admin audit endpoints."""
+
+from datetime import datetime, timezone
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from fastapi.security import OAuth2PasswordRequestForm
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+
 from ..database import get_db
 from ..domain import models_core
 from ..services.auth_service import AuthService
 from ..services.security import (
-    session_manager, audit_logger, site_access_checker,
-    get_current_user, UserContext
+    UserContext,
+    audit_logger,
+    get_current_user,
+    require_role,
+    session_manager,
+    site_access_checker,
 )
-from datetime import datetime
-import uuid
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
 
-from pydantic import BaseModel
-from typing import Optional, List
 
 class UserCreate(BaseModel):
-    username: str
-    password: str
-    email: str = None
+    """Public user registration payload."""
+
+    username: str = Field(..., min_length=3, max_length=64)
+    password: str = Field(..., min_length=8, max_length=128)
+    email: Optional[str] = None
+    display_name: Optional[str] = None
 
 
 class TokenRefreshRequest(BaseModel):
+    """Refresh token payload."""
+
     refresh_token: str
 
 
-@router.post("/register")
-def register_user(user: UserCreate, request: Request, db: Session = Depends(get_db)):
-    # Check existing
-    existing = db.query(models_core.User).filter(models_core.User.username == user.username).first()
+def _get_or_create_role(db: Session, name: str, permissions: list[str]) -> models_core.Role:
+    role = db.query(models_core.Role).filter(models_core.Role.name == name).first()
+    if not role:
+        role = models_core.Role(name=name, permissions=permissions)
+        db.add(role)
+        db.commit()
+        db.refresh(role)
+    return role
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED)
+def register_user(
+    user: UserCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Register a standard planner account (never auto-grants admin)."""
+    existing = (
+        db.query(models_core.User)
+        .filter(models_core.User.username == user.username)
+        .first()
+    )
     if existing:
         raise HTTPException(status_code=400, detail="Username already registered")
-        
-    # Handle empty strings for email to allow multiple users without emails (if DB unique constraint allows NULLs)
-    email_value = user.email
-    if not email_value or not email_value.strip():
-        email_value = None
+
+    email_value = user.email.strip() if user.email and user.email.strip() else None
+    if email_value:
+        existing_email = (
+            db.query(models_core.User)
+            .filter(models_core.User.email == email_value)
+            .first()
+        )
+        if existing_email:
+            raise HTTPException(status_code=400, detail="Email already registered")
+
+    planner_role = _get_or_create_role(
+        db,
+        "planner",
+        ["SITE_READ", "SCHEDULE_EDIT", "FLOW_EDIT", "GEOLOGY_EDIT", "SHIFT_EDIT"],
+    )
 
     new_user = models_core.User(
         username=user.username,
+        display_name=user.display_name or user.username,
         email=email_value,
-        password_hash=AuthService.get_password_hash(user.password)
+        password_hash=AuthService.get_password_hash(user.password),
+        is_active=True,
     )
+    new_user.roles.append(planner_role)
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
-    
-    # Audit log
+
     audit_logger.log_auth_event(
-        "register", user.username, True,
-        ip_address=request.client.host if request.client else None
+        db=db,
+        event_type="register",
+        username=new_user.username,
+        user_id=new_user.user_id,
+        success=True,
+        ip_address=request.client.host if request.client else None,
     )
-    
-    return {"message": "User created successfully", "username": new_user.username}
+
+    return {
+        "message": "User created successfully",
+        "user_id": new_user.user_id,
+        "username": new_user.username,
+        "roles": [r.name for r in new_user.roles],
+    }
 
 
 @router.post("/token")
 def login_for_access_token(
     request: Request,
-    form_data: OAuth2PasswordRequestForm = Depends(), 
-    db: Session = Depends(get_db)
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
 ):
+    """Authenticate user credentials against bcrypt hashes and issue JWTs."""
     ip_address = request.client.host if request.client else "unknown"
     user_agent = request.headers.get("user-agent", "")
-    
-    # 1. Find User (or create default admin if not exists for demo)
-    user = db.query(models_core.User).filter(models_core.User.username == form_data.username).first()
-    
-    if not user:
-        if form_data.username == "admin" and form_data.password == "admin":
-            # Auto-create admin
-            user = models_core.User(
-                username="admin", 
-                email="admin@mineopt.com",
-                password_hash=AuthService.get_password_hash("admin")
-            )
-            db.add(user)
-            db.commit()
-            db.refresh(user)
-        else:
-            audit_logger.log_auth_event(
-                "failed_login", form_data.username, False,
-                ip_address=ip_address, details={"reason": "user_not_found"}
-            )
-            raise HTTPException(status_code=401, detail="Incorrect username or password")
-            
-    # 2. Verify Password
+
+    user = (
+        db.query(models_core.User)
+        .filter(models_core.User.username == form_data.username)
+        .first()
+    )
+
+    if not user or not user.is_active:
+        audit_logger.log_auth_event(
+            db=db,
+            event_type="failed_login",
+            username=form_data.username,
+            success=False,
+            ip_address=ip_address,
+            details={"reason": "user_not_found_or_inactive"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     if not AuthService.verify_password(form_data.password, user.password_hash):
         audit_logger.log_auth_event(
-            "failed_login", form_data.username, False,
-            ip_address=ip_address, details={"reason": "invalid_password"}
+            db=db,
+            event_type="failed_login",
+            username=form_data.username,
+            user_id=user.user_id,
+            success=False,
+            ip_address=ip_address,
+            details={"reason": "invalid_password"},
         )
-        raise HTTPException(status_code=401, detail="Incorrect username or password")
-    
-    # 3. Create Session
-    session = session_manager.create_session(user.username, ip_address, user_agent)
-    
-    # 4. Create Token with session info
-    access_token = AuthService.create_access_token(data={
-        "sub": user.username,
-        "session_id": session.session_id,
-        "roles": ["admin"] if user.username == "admin" else ["user"],
-        "sites": ["*"]  # In production, query from user_site_access table
-    })
-    
-    # 5. Audit log
-    audit_logger.log_auth_event(
-        "login", user.username, True,
-        ip_address=ip_address, details={"session_id": session.session_id}
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    roles = [r.name.lower() for r in (user.roles or [])] or ["viewer"]
+    sites = site_access_checker.get_user_sites(db, user)
+
+    session = session_manager.create_session(
+        db=db,
+        user_id=user.user_id,
+        ip_address=ip_address,
+        user_agent=user_agent,
     )
-    
+
+    claims = {
+        "sub": user.username,
+        "user_id": user.user_id,
+        "session_id": session.session_id,
+        "roles": roles,
+        "sites": sites,
+    }
+    access_token = AuthService.create_access_token(claims)
+    refresh_token, refresh_jti = AuthService.create_refresh_token(claims)
+
+    session.refresh_token_jti = refresh_jti
+    user.last_login_at = datetime.now(timezone.utc)
+    db.commit()
+
+    audit_logger.log_auth_event(
+        db=db,
+        event_type="login",
+        username=user.username,
+        user_id=user.user_id,
+        success=True,
+        ip_address=ip_address,
+        details={"session_id": session.session_id},
+    )
+
     return {
-        "access_token": access_token, 
+        "access_token": access_token,
+        "refresh_token": refresh_token,
         "token_type": "bearer",
-        "session_id": session.session_id
+        "session_id": session.session_id,
     }
 
 
 @router.post("/token/refresh")
 def refresh_token(
     request: Request,
-    user: UserContext = Depends(get_current_user)
+    body: Optional[TokenRefreshRequest] = None,
+    db: Session = Depends(get_db),
 ):
-    """Refresh access token for an active session."""
+    """Issue a new access + refresh token pair for a valid refresh token."""
     ip_address = request.client.host if request.client else "unknown"
-    
-    # Validate session is still active
-    session = session_manager.validate_session(user.session_id)
-    if not session:
-        raise HTTPException(status_code=401, detail="Session expired")
-    
-    # Create new token with same session
-    new_token = AuthService.create_access_token(data={
-        "sub": user.username,
-        "session_id": user.session_id,
-        "roles": user.roles,
-        "sites": user.site_access
-    })
-    
-    audit_logger.log_auth_event(
-        "token_refresh", user.username, True,
-        ip_address=ip_address
+
+    if not body or not body.refresh_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token required",
+        )
+
+    payload = AuthService.decode_token(body.refresh_token, expected_type="refresh")
+    if not payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
+
+    session_id = payload.get("session_id")
+    jti = payload.get("jti")
+    session = session_manager.validate_session(db, session_id)
+    if not session or session.refresh_token_jti != jti:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired or refresh token revoked",
+        )
+
+    user = (
+        db.query(models_core.User)
+        .filter(models_core.User.user_id == session.user_id)
+        .first()
     )
-    
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="User inactive")
+
+    roles = [r.name.lower() for r in (user.roles or [])] or ["viewer"]
+    sites = site_access_checker.get_user_sites(db, user)
+    claims = {
+        "sub": user.username,
+        "user_id": user.user_id,
+        "session_id": session.session_id,
+        "roles": roles,
+        "sites": sites,
+    }
+    new_access = AuthService.create_access_token(claims)
+    new_refresh, new_jti = AuthService.create_refresh_token(claims)
+    session.refresh_token_jti = new_jti
+    db.commit()
+
+    audit_logger.log_auth_event(
+        db=db,
+        event_type="token_refresh",
+        username=user.username,
+        user_id=user.user_id,
+        success=True,
+        ip_address=ip_address,
+    )
+
     return {
-        "access_token": new_token,
+        "access_token": new_access,
+        "refresh_token": new_refresh,
         "token_type": "bearer",
-        "session_id": user.session_id
+        "session_id": session.session_id,
     }
 
 
 @router.post("/logout")
 def logout(
     request: Request,
-    user: UserContext = Depends(get_current_user)
+    user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """Logout - invalidate current session."""
-    session_manager.invalidate_session(user.session_id)
-    
+    """Invalidate current session."""
+    session_manager.invalidate_session(db, user.session_id)
     audit_logger.log_auth_event(
-        "logout", user.username, True,
-        ip_address=request.client.host if request.client else None
+        db=db,
+        event_type="logout",
+        username=user.username,
+        user_id=user.user_id,
+        success=True,
+        ip_address=request.client.host if request.client else None,
     )
-    
     return {"message": "Logged out successfully"}
 
 
 @router.post("/logout/all")
 def logout_all_sessions(
     request: Request,
-    user: UserContext = Depends(get_current_user)
+    user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """Force logout - invalidate all sessions for current user."""
-    session_manager.invalidate_user_sessions(user.user_id)
-    
+    """Invalidate all sessions for current user."""
+    session_manager.invalidate_user_sessions(db, user.user_id)
     audit_logger.log_auth_event(
-        "force_logout_all", user.username, True,
-        ip_address=request.client.host if request.client else None
+        db=db,
+        event_type="force_logout_all",
+        username=user.username,
+        user_id=user.user_id,
+        success=True,
+        ip_address=request.client.host if request.client else None,
     )
-    
     return {"message": "All sessions logged out"}
 
 
 @router.get("/users/me")
 def read_users_me(user: UserContext = Depends(get_current_user)):
+    """Return authenticated user profile and permissions."""
     return {
+        "user_id": user.user_id,
         "username": user.username,
         "email": user.email,
         "roles": user.roles,
         "site_access": user.site_access,
         "session_id": user.session_id,
-        "is_admin": user.is_admin
+        "is_admin": user.is_admin,
     }
 
 
 @router.get("/sessions")
-def get_user_sessions(user: UserContext = Depends(get_current_user)):
-    """Get all active sessions for current user."""
-    sessions = session_manager.get_user_sessions(user.user_id)
-    
+def get_user_sessions(
+    user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List active sessions for the current user."""
+    sessions = session_manager.get_user_sessions(db, user.user_id)
     return {
         "user_id": user.user_id,
         "sessions": [
             {
                 "session_id": s.session_id,
-                "created_at": s.created_at.isoformat(),
-                "last_activity": s.last_activity.isoformat(),
+                "created_at": s.created_at.isoformat() if s.created_at else None,
+                "last_activity": s.last_activity_at.isoformat() if s.last_activity_at else None,
                 "ip_address": s.ip_address,
-                "user_agent": s.user_agent[:50] if s.user_agent else "",
-                "is_current": s.session_id == user.session_id
+                "user_agent": (s.user_agent or "")[:50],
+                "is_current": s.session_id == user.session_id,
             }
             for s in sessions
-        ]
+        ],
     }
 
 
@@ -221,28 +346,26 @@ def get_user_sessions(user: UserContext = Depends(get_current_user)):
 def invalidate_session(
     session_id: str,
     request: Request,
-    user: UserContext = Depends(get_current_user)
+    user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """Invalidate a specific session."""
-    # Verify the session belongs to the current user
-    sessions = session_manager.get_user_sessions(user.user_id)
+    """Invalidate a specific session belonging to the current user."""
+    sessions = session_manager.get_user_sessions(db, user.user_id)
     if not any(s.session_id == session_id for s in sessions):
         raise HTTPException(status_code=404, detail="Session not found")
-    
-    session_manager.invalidate_session(session_id)
-    
+
+    session_manager.invalidate_session(db, session_id)
     audit_logger.log_auth_event(
-        "session_invalidated", user.username, True,
+        db=db,
+        event_type="session_invalidated",
+        username=user.username,
+        user_id=user.user_id,
+        success=True,
         ip_address=request.client.host if request.client else None,
-        details={"invalidated_session": session_id}
+        details={"invalidated_session": session_id},
     )
-    
     return {"message": "Session invalidated"}
 
-
-# =============================================================================
-# Audit Log Endpoints (Admin Only)
-# =============================================================================
 
 @router.get("/audit")
 def get_audit_log(
@@ -251,21 +374,16 @@ def get_audit_log(
     action: Optional[str] = None,
     resource_type: Optional[str] = None,
     limit: int = 100,
-    current_user: UserContext = Depends(get_current_user)
+    current_user: UserContext = Depends(require_role("admin")),
+    db: Session = Depends(get_db),
 ):
-    """Get audit log entries (admin only)."""
-    if not current_user.is_admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
-    
+    """Query persistent security audit logs (admin only)."""
     entries = audit_logger.get_entries(
+        db=db,
         user_id=user_id,
         site_id=site_id,
         action=action,
         resource_type=resource_type,
-        limit=limit
+        limit=limit,
     )
-    
-    return {
-        "count": len(entries),
-        "entries": entries
-    }
+    return {"count": len(entries), "entries": entries}

@@ -1,7 +1,4 @@
-version: '3.8'
-
 services:
-  # PostgreSQL Database
   postgres:
     image: postgres:15-alpine
     container_name: mineopt-db
@@ -12,25 +9,29 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U mineopt -d mineopt_pro"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 10s
       timeout: 5s
       retries: 5
     networks:
       - mineopt-network
+    restart: unless-stopped
 
-  # Backend API
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
     container_name: mineopt-backend
     environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
       DATABASE_URL: postgresql://${POSTGRES_USER:-mineopt}:${POSTGRES_PASSWORD:-mineopt_secret}@postgres:5432/${POSTGRES_DB:-mineopt_pro}
-      SECRET_KEY: ${SECRET_KEY:-your-super-secret-key-change-in-production}
+      SECRET_KEY: ${SECRET_KEY:-dev-only-change-in-production}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      RASTER_STORAGE_DIR: /app/storage/rasters
+    volumes:
+      - raster_storage:/app/storage/rasters
     ports:
       - "8000:8000"
     depends_on:
@@ -40,7 +41,6 @@ services:
       - mineopt-network
     restart: unless-stopped
 
-  # Frontend
   frontend:
     build:
       context: ./frontend
@@ -49,13 +49,15 @@ services:
     ports:
       - "3000:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     networks:
       - mineopt-network
     restart: unless-stopped
 
 volumes:
   postgres_data:
+  raster_storage:
 
 networks:
   mineopt-network:

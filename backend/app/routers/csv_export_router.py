@@ -126,12 +126,19 @@ class BatchExportRequest(BaseModel):
 # Helpers
 # =============================================================================
 
+def _sanitize_csv_cell(val: Any) -> Any:
+    """Neutralize spreadsheet formula injection in string CSV cells."""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{val}"
+    return val
+
+
 def _rows_to_csv_stream(columns: List[str], rows: List[List[Any]]) -> io.BytesIO:
     """Convert column headers + row data to a CSV byte stream."""
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(columns)
-    writer.writerows(rows)
+    writer.writerow([_sanitize_csv_cell(c) for c in columns])
+    writer.writerows([[_sanitize_csv_cell(v) for v in row] for row in rows])
     out = io.BytesIO(buf.getvalue().encode("utf-8"))
     out.seek(0)
     return out
@@ -152,7 +159,7 @@ def _streaming_csv(columns: List[str], rows: List[List[Any]], filename: str) -> 
 # =============================================================================
 
 @router.get("/templates", response_model=List[TemplateInfo])
-async def list_templates():
+def list_templates():
     """List all available CSV templates for data entry."""
     return [
         TemplateInfo(key=k, name=v["name"], description=v["description"], columns=v["columns"])
@@ -161,7 +168,7 @@ async def list_templates():
 
 
 @router.get("/templates/{template_key}")
-async def download_template(
+def download_template(
     template_key: str,
     include_samples: bool = Query(True, description="Include sample data rows"),
 ):
@@ -184,7 +191,7 @@ async def download_template(
 # =============================================================================
 
 @router.get("/export/flows/{version_id}")
-async def export_flows(
+def export_flows(
     version_id: str,
     period_id: Optional[str] = Query(None, description="Filter to specific period"),
     db: Session = Depends(get_db),
@@ -216,7 +223,7 @@ async def export_flows(
 
 
 @router.get("/export/inventory/{version_id}")
-async def export_inventory(
+def export_inventory(
     version_id: str,
     period_id: Optional[str] = Query(None, description="Filter to specific period"),
     db: Session = Depends(get_db),
@@ -253,7 +260,7 @@ async def export_inventory(
 
 
 @router.get("/export/decisions/{version_id}")
-async def export_decisions(
+def export_decisions(
     version_id: str,
     db: Session = Depends(get_db),
 ):
@@ -289,7 +296,7 @@ async def export_decisions(
 # =============================================================================
 
 @router.get("/export/surface/{surface_id}")
-async def export_surface_points(
+def export_surface_points(
     surface_id: str,
     db: Session = Depends(get_db),
 ):
@@ -310,7 +317,7 @@ async def export_surface_points(
 
 
 @router.get("/export/string/{string_id}")
-async def export_string_points(
+def export_string_points(
     string_id: str,
     db: Session = Depends(get_db),
 ):
@@ -335,7 +342,7 @@ async def export_string_points(
 # =============================================================================
 
 @router.post("/export/batch")
-async def batch_export(
+def batch_export(
     request: BatchExportRequest,
     db: Session = Depends(get_db),
 ):

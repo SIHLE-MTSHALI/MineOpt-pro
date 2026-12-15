@@ -25,6 +25,7 @@ from ..services.crs_service import (
     CRSCategory, 
     TransformResult
 )
+from ._upload_utils import read_upload_bounded
 
 
 router = APIRouter(prefix="/crs", tags=["Coordinate Reference Systems"])
@@ -339,7 +340,7 @@ def validate_crs(
 
 
 @router.post("/transform-file")
-async def transform_file(
+def transform_file(
     file: UploadFile = File(...),
     from_epsg: int = Query(..., description="Source EPSG code"),
     to_epsg: int = Query(..., description="Target EPSG code"),
@@ -369,7 +370,7 @@ async def transform_file(
     
     # Read file
     try:
-        content = await file.read()
+        content = read_upload_bounded(file)
         df = pd.read_csv(
             io.BytesIO(content),
             delimiter=delimiter,
