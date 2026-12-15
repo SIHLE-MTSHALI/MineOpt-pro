@@ -423,6 +423,7 @@ export const pitDesignAPI = {
 };
 
 export const geologyStudioAPI = {
+  listSeams: async (siteId) => (await api.get(`/geology/site/${siteId}/seams`)).data,
   composite: async (payload) => (await api.post('/geology/composite', payload)).data,
   buildSeamSurfaces: async (payload) => (await api.post('/geology/seams/build', payload)).data,
 };

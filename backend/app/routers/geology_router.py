@@ -5,12 +5,77 @@ Provides endpoints for:
 - Geology blocks by site
 """
 
-from fastapi import APIRouter, Depends
+from typing import Dict, List, Optional
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from ..database import get_db
-from ..domain import models_resource
+from ..domain import models_core, models_resource
+from ..services.compositing_service import CompositingService
+from ..services.seam_modeling_service import SeamModelingService
 
 router = APIRouter(prefix="/geology", tags=["Geology"])
+
+
+class CompositeRequest(BaseModel):
+    site_id: str
+    mode: str = "seam"
+    seam_name: Optional[str] = None
+    composite_length_m: float = Field(5.0, gt=0.2, le=50.0)
+    quality_fields: Optional[List[str]] = None
+    default_density: float = Field(1.45, gt=0.5, le=6.0)
+    top_cuts: Optional[Dict[str, float]] = None
+
+
+class BuildSeamRequest(BaseModel):
+    site_id: str
+    seam_name: str
+    grid_spacing_m: float = Field(25.0, gt=1.0, le=500.0)
+    top_surface_id: Optional[str] = None
+    bow_depth_m: float = Field(0.0, ge=0.0, le=100.0)
+    density_t_m3: float = Field(1.45, gt=0.5, le=6.0)
+    quality_fields: Optional[List[str]] = None
+
+
+@router.get("/site/{site_id}/seams")
+def list_site_seams(site_id: str, db: Session = Depends(get_db)):
+    """List distinct geological seams discovered across imported drillhole intervals."""
+    return SeamModelingService(db).list_seams(site_id)
+
+
+@router.post("/composite")
+def composite_boreholes(payload: CompositeRequest, db: Session = Depends(get_db)):
+    """Run seam or fixed-length mass-weighted borehole compositing."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    return CompositingService(db).composite_boreholes(
+        site_id=payload.site_id,
+        mode=payload.mode,
+        seam_name=payload.seam_name,
+        composite_length_m=payload.composite_length_m,
+        quality_fields=payload.quality_fields,
+        default_density=payload.default_density,
+        top_cuts=payload.top_cuts,
+    )
+
+
+@router.post("/seams/build")
+def build_seam_surfaces(payload: BuildSeamRequest, db: Session = Depends(get_db)):
+    """Interpolate BOW-clipped Seam Roof/Floor TINs and compute insitu seam reserves."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    try:
+        return SeamModelingService(db).build_seam_surfaces(
+            site_id=payload.site_id,
+            seam_name=payload.seam_name,
+            grid_spacing_m=payload.grid_spacing_m,
+            top_surface_id=payload.top_surface_id,
+            bow_depth_m=payload.bow_depth_m,
+            density_t_m3=payload.density_t_m3,
+            quality_fields=payload.quality_fields,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/site/{site_id}/blocks")
