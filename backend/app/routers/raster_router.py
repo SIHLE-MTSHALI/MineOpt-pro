@@ -10,10 +10,15 @@ from typing import List, Optional
 import io
 import os
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
+from ..database import get_db
+from ..domain.models_core import Site
+from ..domain.models_surface import RasterOverlay
+from ._upload_utils import read_upload_bounded
 from ..services.raster_service import HillshadeParams, get_raster_service
 
 router = APIRouter(prefix="/raster", tags=["Raster/DEM"])
@@ -21,7 +26,7 @@ router = APIRouter(prefix="/raster", tags=["Raster/DEM"])
 _DEFAULT_STORAGE_DIR = (
     Path(__file__).resolve().parents[2] / "storage" / "rasters"
 )
-_ALLOWED_RASTER_EXTS = {".tif", ".tiff", ".asc", ".dem", ".img", ".ecw"}
+_ALLOWED_RASTER_EXTS = {".tif", ".tiff", ".asc", ".dem", ".img", ".ecw", ".png", ".jpg", ".jpeg", ".jp2"}
 
 
 def get_raster_storage_dir() -> Path:
@@ -443,3 +448,116 @@ def convert_ecw_to_geotiff(request: ECWConvertRequest):
         raise HTTPException(status_code=501, detail="Raster dependency unavailable") from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Failed to convert ECW file") from exc
+
+
+@router.get("/capabilities")
+def raster_capabilities():
+    """Report supported raster formats plus native/OSGeo4W ECW read status."""
+    return get_raster_service().detect_raster_capabilities()
+
+
+@router.post("/upload", status_code=201)
+def upload_raster_overlay(
+    site_id: str = Form(...),
+    file: UploadFile = File(...),
+    world_file: Optional[UploadFile] = File(None),
+    name: Optional[str] = Form(None),
+    is_dem: bool = Form(False),
+    db: Session = Depends(get_db),
+):
+    """Upload a GeoTIFF/COG/PNG/JPEG/ASC or read-only ECW orthophoto overlay."""
+    if not db.query(Site).filter(Site.site_id == site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    filename = file.filename or "overlay.tif"
+    ext = Path(filename).suffix.lower()
+    if ext not in _ALLOWED_RASTER_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported raster extension: {ext}")
+
+    raw_bytes = read_upload_bounded(file, max_bytes=100 * 1024 * 1024)
+    wf_bytes = read_upload_bounded(world_file) if world_file else None
+    wf_ext = Path(world_file.filename).suffix.lower() if (world_file and world_file.filename) else None
+
+    try:
+        ov = get_raster_service(db).ingest_raster_overlay(
+            db=db,
+            site_id=site_id,
+            storage_root=get_raster_storage_dir(),
+            filename=filename,
+            raw_bytes=raw_bytes,
+            worldfile_bytes=wf_bytes,
+            worldfile_ext=wf_ext,
+            name=name,
+            is_dem=is_dem,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to ingest raster: {exc}") from exc
+
+    return {
+        "raster_id": ov.raster_id,
+        "site_id": ov.site_id,
+        "name": ov.name,
+        "source_format": ov.source_format,
+        "crs_epsg": ov.crs_epsg,
+        "width": ov.width,
+        "height": ov.height,
+        "band_count": ov.band_count,
+        "bounds": [ov.min_x, ov.min_y, ov.max_x, ov.max_y],
+        "is_dem": ov.is_dem,
+        "image_url": f"/raster/{ov.raster_id}/image",
+    }
+
+
+@router.get("/site/{site_id}")
+def list_site_rasters(site_id: str, db: Session = Depends(get_db)):
+    """List persisted aerial imagery / DEM overlays for a site."""
+    rows = (
+        db.query(RasterOverlay)
+        .filter(RasterOverlay.site_id == site_id, RasterOverlay.is_active == True)
+        .order_by(RasterOverlay.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "raster_id": r.raster_id,
+            "site_id": r.site_id,
+            "name": r.name,
+            "source_format": r.source_format,
+            "crs_epsg": r.crs_epsg,
+            "width": r.width,
+            "height": r.height,
+            "band_count": r.band_count,
+            "bounds": [r.min_x, r.min_y, r.max_x, r.max_y],
+            "is_dem": r.is_dem,
+            "image_url": f"/raster/{r.raster_id}/image",
+        }
+        for r in rows
+    ]
+
+
+@router.get("/{raster_id}/image")
+def get_raster_preview_image(raster_id: str, db: Session = Depends(get_db)):
+    """Serve cached WebGL-ready PNG preview for a site raster overlay."""
+    ov = db.query(RasterOverlay).filter(RasterOverlay.raster_id == raster_id).first()
+    if not ov or not ov.preview_path:
+        raise HTTPException(status_code=404, detail="Raster preview not found")
+    safe_preview = _resolve_safe_raster_path(ov.preview_path, must_exist=True)
+    with open(safe_preview, "rb") as fh:
+        data = fh.read()
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@router.delete("/{raster_id}")
+def delete_raster_overlay(raster_id: str, db: Session = Depends(get_db)):
+    """Delete a raster overlay record."""
+    ov = db.query(RasterOverlay).filter(RasterOverlay.raster_id == raster_id).first()
+    if not ov:
+        raise HTTPException(status_code=404, detail="Raster overlay not found")
+    db.delete(ov)
+    db.commit()
+    return {"deleted": True, "raster_id": raster_id}

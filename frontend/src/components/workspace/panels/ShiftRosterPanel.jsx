@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Play,
   Plus,
+  Printer,
   Trash2,
   Users,
   Wrench,
@@ -205,6 +206,52 @@ export default function ShiftRosterPanel() {
     }
   };
 
+  const handleReassignOperator = async (assignmentId, newPersonnelId) => {
+    if (!newPersonnelId || !shiftSchedulingAPI?.reassignAssignment) return;
+    try {
+      const res = await shiftSchedulingAPI.reassignAssignment(assignmentId, {
+        personnel_id: newPersonnelId,
+      });
+      await loadRoster(currentSiteId, activeCalId);
+      if (res?.warnings?.length) {
+        showError(`Reassigned ${res.personnel_name}: ${res.warnings.join('; ')}`);
+      } else {
+        showSuccess(`Reassigned shift operator to ${res.personnel_name}`);
+      }
+    } catch (err) {
+      showError(err?.response?.data?.detail || 'Operator reassignment failed');
+    }
+  };
+
+  const handleExportHandoverSheet = () => {
+    const unitMap = {};
+    for (const u of equipmentUnits) unitMap[u.unit_id] = `${u.unit_code} (${u.name})`;
+    const perMap = {};
+    for (const p of periods) perMap[p.period_id] = p.name;
+
+    const rowsHtml = assignments
+      .map((a) => {
+        const op = personnelById[a.personnel_id]?.full_name || a.status || 'Unmanned';
+        return `<tr><td>${perMap[a.period_id] || a.period_id}</td><td>${unitMap[a.equipment_unit_id] || a.equipment_unit_id}</td><td>${op}</td><td>${a.planned_productive_hours || 0}h</td><td>${a.status}</td></tr>`;
+      })
+      .join('');
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Shift Handover Sheet</title>
+<style>body{font-family:system-ui,sans-serif;padding:24px;color:#0f172a}table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border:1px solid #cbd5e1;padding:6px 8px;text-align:left}th{background:#f1f5f9}</style></head>
+<body><h1>MineOpt Pro — Shift Supervisor Handover Sheet</h1>
+<p>Coverage: ${stats.coveragePct}% · Manned: ${stats.manned} · PM: ${stats.maint} · Unmanned: ${stats.unmanned}</p>
+<table><thead><tr><th>Period</th><th>Equipment Unit</th><th>Assigned Operator</th><th>Hours</th><th>Status</th></tr></thead>
+<tbody>${rowsHtml || '<tr><td colspan="5">No shift assignments generated</td></tr>'}</tbody></table></body></html>`;
+
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `shift_handover_${(currentSiteId || 'site').slice(0, 8)}.html`;
+    link.click();
+    URL.revokeObjectURL(url);
+    showSuccess('Exported printable shift handover sheet');
+  };
+
   const handleCreateTemplate = async (e) => {
     e.preventDefault();
     if (!currentSiteId || !tplName.trim()) return;
@@ -381,6 +428,15 @@ export default function ShiftRosterPanel() {
             <Play className="h-3 w-3" />
             {isSolving ? 'Solving…' : 'Solve Shift Roster'}
           </button>
+
+          <button
+            type="button"
+            onClick={handleExportHandoverSheet}
+            title="Download printable shift handover sheet"
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 py-1 text-[11px] hover:bg-[var(--surface-3)]"
+          >
+            <Printer className="h-3 w-3" /> Handover Sheet
+          </button>
         </div>
       </div>
 
@@ -487,7 +543,7 @@ export default function ShiftRosterPanel() {
                             );
                           }
                           return (
-                            <td key={p.period_id} className="py-1.5 px-2">
+                            <td key={p.period_id} className="py-1.5 px-2" onClick={(e) => e.stopPropagation()}>
                               <div className="flex flex-col gap-0.5">
                                 {cellRows.map((a) => {
                                   const person = personnelById[a.personnel_id];
@@ -496,7 +552,28 @@ export default function ShiftRosterPanel() {
                                       key={a.assignment_id}
                                       className="inline-flex items-center justify-between gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-ok-text)] whitespace-nowrap"
                                     >
-                                      <span>{person ? person.full_name : a.role}</span>
+                                      {personnel.length > 0 && shiftSchedulingAPI?.reassignAssignment ? (
+                                        <select
+                                          aria-label={`Operator for ${unit.unit_code} ${p.name}`}
+                                          value={a.personnel_id || ''}
+                                          onChange={(e) =>
+                                            handleReassignOperator(a.assignment_id, e.target.value)
+                                          }
+                                          className="bg-transparent text-[10px] font-medium focus:outline-none cursor-pointer"
+                                        >
+                                          {personnel.map((op) => (
+                                            <option
+                                              key={op.personnel_id}
+                                              value={op.personnel_id}
+                                              className="bg-[var(--surface-1)] text-[var(--text-primary)]"
+                                            >
+                                              {op.full_name}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      ) : (
+                                        <span>{person ? person.full_name : a.role}</span>
+                                      )}
                                       <span className="opacity-70">
                                         {a.planned_productive_hours}h
                                       </span>
@@ -693,21 +770,33 @@ export default function ShiftRosterPanel() {
                 </button>
               </form>
               <div className="space-y-1">
-                {personnel.map((p) => (
-                  <div
-                    key={p.personnel_id}
-                    className="flex items-center justify-between rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/50 px-2 py-1"
-                  >
-                    <span>
-                      <strong>{p.employee_code}</strong> · {p.full_name}
-                    </span>
-                    <span className="text-[10px] text-[var(--text-muted)]">
-                      {(p.qualifications || [])
-                        .map((q) => qualById[q.qualification_id]?.code || 'CERT')
-                        .join(', ') || 'No cert'}
-                    </span>
-                  </div>
-                ))}
+                {personnel.map((p) => {
+                  const nowMs = Date.now();
+                  const soonMs = 30 * 24 * 3600 * 1000;
+                  const expiringSoon = (p.qualifications || []).some(
+                    (q) => q.expiry_date && new Date(q.expiry_date).getTime() - nowMs < soonMs
+                  );
+                  return (
+                    <div
+                      key={p.personnel_id}
+                      className="flex items-center justify-between rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/50 px-2 py-1"
+                    >
+                      <span>
+                        <strong>{p.employee_code}</strong> · {p.full_name}
+                        {expiringSoon && (
+                          <span className="ml-1.5 rounded bg-amber-500/20 px-1 py-0.5 text-[9px] text-amber-300">
+                            Cert Expiring
+                          </span>
+                        )}
+                      </span>
+                      <span className="text-[10px] text-[var(--text-muted)]">
+                        {(p.qualifications || [])
+                          .map((q) => qualById[q.qualification_id]?.code || 'CERT')
+                          .join(', ') || 'No cert'}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 

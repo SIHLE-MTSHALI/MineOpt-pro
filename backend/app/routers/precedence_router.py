@@ -59,6 +59,15 @@ class ApplyTemplateRequest(BaseModel):
     template_id: str
 
 
+class AutoPrecedenceRequest(BaseModel):
+    site_id: str
+    advance_azimuth_deg: Optional[float] = None
+    vertical_xy_tolerance: float = 50.0
+    strip_step_distance: float = 250.0
+    lag_periods: int = 0
+    clear_existing: bool = False
+
+
 # ── Rule endpoints ──────────────────────────────────────────────────────────
 
 @router.post("/rules", response_model=RuleResponse)
@@ -236,6 +245,176 @@ def apply_template(req: ApplyTemplateRequest, db: Session = Depends(get_db)):
 
     db.commit()
     return {"template": template.name, "rules_created": created}
+
+
+@router.post("/auto-generate")
+def auto_generate_precedence(req: AutoPrecedenceRequest, db: Session = Depends(get_db)):
+    """Automatically generate vertical top-down bench rules and optional strip-advance rules from ActivityAreas."""
+    import math
+    from ..domain.models_resource import ActivityArea
+
+    if req.clear_existing:
+        db.query(PrecedenceRule).filter(PrecedenceRule.site_id == req.site_id).delete(
+            synchronize_session=False
+        )
+        db.flush()
+
+    areas = (
+        db.query(ActivityArea)
+        .filter(ActivityArea.site_id == req.site_id)
+        .all()
+    )
+    if len(areas) < 2:
+        return {"rules_created": 0, "vertical_rules": 0, "strip_rules": 0, "rules": []}
+
+    def _area_bounds(area: ActivityArea):
+        geom = area.geometry or {}
+        pts = []
+        if isinstance(geom, dict):
+            if isinstance(geom.get("vertices"), list) and geom["vertices"]:
+                for v in geom["vertices"]:
+                    if isinstance(v, (list, tuple)) and len(v) >= 2:
+                        pts.append((float(v[0]), float(v[1]), float(v[2]) if len(v) > 2 else 0.0))
+            elif isinstance(geom.get("coordinates"), list) and geom["coordinates"]:
+                ring = geom["coordinates"][0] if isinstance(geom["coordinates"][0], list) and isinstance(geom["coordinates"][0][0], (list, tuple)) else geom["coordinates"]
+                for v in ring:
+                    if isinstance(v, (list, tuple)) and len(v) >= 2:
+                        pts.append((float(v[0]), float(v[1]), float(v[2]) if len(v) > 2 else 0.0))
+            elif isinstance(geom.get("position"), (list, tuple)) and len(geom["position"]) >= 2:
+                pos = geom["position"]
+                size = geom.get("size") or [0.0, 0.0, 0.0]
+                hx = float(size[0] or 0.0) * 0.5
+                hy = float(size[1] or 0.0) * 0.5
+                cx0, cy0 = float(pos[0]), float(pos[1])
+                z0 = float(pos[2]) if len(pos) > 2 else 0.0
+                pts = [
+                    (cx0 - hx, cy0 - hy, z0),
+                    (cx0 + hx, cy0 + hy, z0),
+                ]
+        if pts:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            zs = [p[2] for p in pts]
+            cx = sum(xs) / len(xs)
+            cy = sum(ys) / len(ys)
+            min_x, max_x = min(xs), max(xs)
+            min_y, max_y = min(ys), max(ys)
+            z_geom = sum(zs) / len(zs)
+        else:
+            cx = cy = min_x = max_x = min_y = max_y = z_geom = 0.0
+        z = float(area.elevation_rl) if area.elevation_rl is not None else z_geom
+        return {
+            "area": area,
+            "cx": cx,
+            "cy": cy,
+            "min_x": min_x,
+            "max_x": max_x,
+            "min_y": min_y,
+            "max_y": max_y,
+            "z": z,
+        }
+
+    meta = [_area_bounds(a) for a in areas]
+    existing_pairs = {
+        (r.predecessor_area_id, r.successor_area_id)
+        for r in db.query(PrecedenceRule)
+        .filter(PrecedenceRule.site_id == req.site_id, PrecedenceRule.is_active.is_(True))
+        .all()
+        if r.predecessor_area_id and r.successor_area_id
+    }
+
+    created_rules: List[PrecedenceRule] = []
+    vertical_count = 0
+    strip_count = 0
+
+    def _xy_close(a, b) -> bool:
+        overlap_x = (a["min_x"] <= b["max_x"] + req.vertical_xy_tolerance) and (
+            b["min_x"] <= a["max_x"] + req.vertical_xy_tolerance
+        )
+        overlap_y = (a["min_y"] <= b["max_y"] + req.vertical_xy_tolerance) and (
+            b["min_y"] <= a["max_y"] + req.vertical_xy_tolerance
+        )
+        if overlap_x and overlap_y:
+            return True
+        dist = math.hypot(a["cx"] - b["cx"], a["cy"] - b["cy"])
+        return dist <= req.vertical_xy_tolerance
+
+    # 1. Vertical bench rules: connect each lower block to the nearest overlying bench block(s)
+    for lower in meta:
+        overlying = [
+            upper
+            for upper in meta
+            if upper["area"].area_id != lower["area"].area_id
+            and upper["z"] > lower["z"] + 0.5
+            and _xy_close(upper, lower)
+        ]
+        if not overlying:
+            continue
+        min_dz = min(u["z"] - lower["z"] for u in overlying)
+        nearest_upper = [u for u in overlying if (u["z"] - lower["z"]) <= min_dz + 2.0]
+        for upper in nearest_upper:
+            pair = (upper["area"].area_id, lower["area"].area_id)
+            if pair in existing_pairs:
+                continue
+            rule = PrecedenceRule(
+                site_id=req.site_id,
+                rule_type="bench_sequence",
+                name=f"{upper['area'].name} -> {lower['area'].name} (Top-Down)",
+                predecessor_area_id=pair[0],
+                successor_area_id=pair[1],
+                lag_periods=req.lag_periods,
+                min_completion_pct=100.0,
+            )
+            db.add(rule)
+            existing_pairs.add(pair)
+            created_rules.append(rule)
+            vertical_count += 1
+
+    # 2. Optional horizontal strip advance along azimuth (0 = +Y North, 90 = +X East)
+    if req.advance_azimuth_deg is not None:
+        rad = math.radians(req.advance_azimuth_deg)
+        ux, uy = math.sin(rad), math.cos(rad)
+        bench_groups: Dict[int, List[Dict[str, Any]]] = {}
+        for m in meta:
+            b_key = int(round(m["z"] / 2.0))
+            bench_groups.setdefault(b_key, []).append(m)
+        for group in bench_groups.values():
+            if len(group) < 2:
+                continue
+            ordered = sorted(group, key=lambda m: m["cx"] * ux + m["cy"] * uy)
+            for idx in range(len(ordered) - 1):
+                pred = ordered[idx]
+                succ = ordered[idx + 1]
+                proj_delta = (succ["cx"] - pred["cx"]) * ux + (succ["cy"] - pred["cy"]) * uy
+                dist = math.hypot(succ["cx"] - pred["cx"], succ["cy"] - pred["cy"])
+                if proj_delta > 1.0 and dist <= max(req.strip_step_distance, 1.0):
+                    pair = (pred["area"].area_id, succ["area"].area_id)
+                    if pair in existing_pairs:
+                        continue
+                    rule = PrecedenceRule(
+                        site_id=req.site_id,
+                        rule_type="custom",
+                        name=f"{pred['area'].name} -> {succ['area'].name} (Strip {req.advance_azimuth_deg:.0f}°)",
+                        predecessor_area_id=pair[0],
+                        successor_area_id=pair[1],
+                        lag_periods=req.lag_periods,
+                        min_completion_pct=100.0,
+                    )
+                    db.add(rule)
+                    existing_pairs.add(pair)
+                    created_rules.append(rule)
+                    strip_count += 1
+
+    db.commit()
+    for r in created_rules:
+        db.refresh(r)
+
+    return {
+        "rules_created": len(created_rules),
+        "vertical_rules": vertical_count,
+        "strip_rules": strip_count,
+        "rules": [_rule_resp(r) for r in created_rules],
+    }
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────

@@ -1,0 +1,291 @@
+"""
+Multi-Stage CHPP (Coal Handling & Preparation Plant) Circuit Simulator (Phase 6).
+
+Models industrial size-fraction washing circuits:
+- Coarse Dense Medium Cyclone / Bath (e.g., 50x16 mm)
+- Fine Spirals / Teetered Bed Separator (e.g., 16x0.5 mm)
+- Ultrafine Flotation (<0.5 mm)
+- Raw Coal Bypass stream
+
+Enforces exact dry mass conservation (product_dry + reject_dry == feed_dry),
+applies Tromp Ep imperfection / organic efficiency across float-sink washability
+data (when available), blends dry product streams with stage moistures, and computes
+as-received yield, Ash %, CV (MJ/kg), Total Moisture %, and Reject tonnage.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Dict, List, Optional
+
+
+@dataclass
+class CircuitStageInput:
+    stage_name: str
+    stream_type: str = "dmc"  # dmc | spirals | flotation | bypass
+    feed_fraction: float = 0.25
+    cutpoint_rd: Optional[float] = 1.50
+    tromp_ep: float = 0.035
+    product_moisture_pct: float = 8.5
+    bypass_ash_pct: Optional[float] = None
+    bypass_cv_mj_kg: Optional[float] = None
+
+
+DEFAULT_CIRCUIT_STAGES: List[Dict[str, Any]] = [
+    {
+        "stage_name": "Coarse DMC (50x16mm)",
+        "stream_type": "dmc",
+        "feed_fraction": 0.48,
+        "cutpoint_rd": 1.50,
+        "tromp_ep": 0.025,
+        "product_moisture_pct": 7.0,
+    },
+    {
+        "stage_name": "Middlings / Spirals (16x0.5mm)",
+        "stream_type": "spirals",
+        "feed_fraction": 0.30,
+        "cutpoint_rd": 1.62,
+        "tromp_ep": 0.060,
+        "product_moisture_pct": 10.5,
+    },
+    {
+        "stage_name": "Ultrafine Flotation (<0.5mm)",
+        "stream_type": "flotation",
+        "feed_fraction": 0.12,
+        "cutpoint_rd": 1.45,
+        "tromp_ep": 0.085,
+        "product_moisture_pct": 18.0,
+    },
+    {
+        "stage_name": "Raw Coal Bypass",
+        "stream_type": "bypass",
+        "feed_fraction": 0.10,
+        "cutpoint_rd": None,
+        "tromp_ep": 0.0,
+        "product_moisture_pct": 6.5,
+    },
+]
+
+
+def _tromp_partition_to_product(rd_slice: float, cutpoint: float, ep: float) -> float:
+    """Logistic Tromp partition coefficient to clean coal (float)."""
+    ep_eff = max(0.005, float(ep))
+    exponent = max(-40.0, min(40.0, (1.09861228867 / ep_eff) * (rd_slice - cutpoint)))
+    return 1.0 / (1.0 + math.exp(exponent))
+
+
+def _washability_at_cutpoint(
+    wash_rows: Optional[List[Dict[str, Any]]],
+    feed_ash: float,
+    feed_cv: float,
+    cutpoint_rd: float,
+    ep: float,
+    stream_type: str,
+) -> Dict[str, float]:
+    """Compute stage dry yield, product ash, reject ash, and product CV."""
+    if wash_rows and len(wash_rows) >= 2:
+        sorted_rows = sorted(wash_rows, key=lambda r: float(r["rd_cutpoint"]))
+        prev_cum = 0.0
+        total_yield = 0.0
+        weighted_ash = 0.0
+        weighted_cv = 0.0
+        prev_prod_ash = float((sorted_rows[0].get("product_quality") or {}).get("Ash", feed_ash * 0.5))
+        prev_prod_cv = float((sorted_rows[0].get("product_quality") or {}).get("CV", feed_cv * 1.1))
+
+        for i, row in enumerate(sorted_rows):
+            cum_y = max(prev_cum, min(1.0, float(row.get("cumulative_yield", 0.0))))
+            inc_y = max(0.0, cum_y - prev_cum)
+            rd = float(row["rd_cutpoint"])
+            mid_rd = rd if i == 0 else 0.5 * (float(sorted_rows[i - 1]["rd_cutpoint"]) + rd)
+            pq = row.get("product_quality") or {}
+            cur_cum_ash = float(pq.get("Ash", feed_ash * 0.7))
+            cur_cum_cv = float(pq.get("CV", feed_cv * 1.05))
+            if inc_y > 1e-6:
+                inc_ash = max(
+                    2.0,
+                    min(85.0, (cur_cum_ash * cum_y - prev_prod_ash * prev_cum) / inc_y),
+                )
+                inc_cv = max(
+                    4.0,
+                    min(36.0, (cur_cum_cv * cum_y - prev_prod_cv * prev_cum) / inc_y),
+                )
+            else:
+                inc_ash = cur_cum_ash
+                inc_cv = cur_cum_cv
+
+            p_clean = _tromp_partition_to_product(mid_rd, cutpoint_rd, ep)
+            mass_clean = inc_y * p_clean
+            total_yield += mass_clean
+            weighted_ash += mass_clean * inc_ash
+            weighted_cv += mass_clean * inc_cv
+
+            prev_cum = cum_y
+            prev_prod_ash = cur_cum_ash
+            prev_prod_cv = cur_cum_cv
+
+        tail_mass = max(0.0, 1.0 - prev_cum)
+        if tail_mass > 1e-6:
+            tail_rd = float(sorted_rows[-1]["rd_cutpoint"]) + 0.25
+            p_clean_tail = _tromp_partition_to_product(tail_rd, cutpoint_rd, ep)
+            mass_clean_tail = tail_mass * p_clean_tail
+            rq_last = sorted_rows[-1].get("reject_quality") or {}
+            tail_ash = float(rq_last.get("Ash", min(85.0, feed_ash * 2.2)))
+            tail_cv = max(3.0, feed_cv * (1.0 - min(0.75, tail_ash / 100.0)))
+            total_yield += mass_clean_tail
+            weighted_ash += mass_clean_tail * tail_ash
+            weighted_cv += mass_clean_tail * tail_cv
+
+        total_yield = max(0.01, min(0.99, total_yield))
+        prod_ash = weighted_ash / total_yield
+        prod_cv = weighted_cv / total_yield
+    else:
+        # Calibrated empirical coal washability curve when no lab float-sink table is linked
+        rd_norm = max(1.25, min(2.0, float(cutpoint_rd)))
+        stream_penalty = {"dmc": 0.0, "spirals": 0.035, "flotation": 0.06}.get(
+            stream_type.lower(), 0.02
+        )
+        ep_loss = max(0.0, (ep - 0.02) * 0.45)
+        raw_yield = 0.52 + 0.50 * (1.0 - math.exp(-3.4 * (rd_norm - 1.22)))
+        total_yield = max(0.15, min(0.96, raw_yield - stream_penalty - ep_loss))
+        ash_reduction = max(0.28, min(0.85, 0.34 + 0.58 * (rd_norm - 1.25)))
+        prod_ash = max(4.0, min(feed_ash * 1.05, feed_ash * ash_reduction + ep * 22.0))
+        ash_delta = max(0.0, feed_ash - prod_ash)
+        prod_cv = min(33.5, feed_cv + ash_delta * 0.36)
+
+    reject_yield = max(1e-6, 1.0 - total_yield)
+    reject_ash = max(prod_ash, min(92.0, (feed_ash - total_yield * prod_ash) / reject_yield))
+    return {
+        "yield_fraction": total_yield,
+        "product_ash": prod_ash,
+        "product_cv": prod_cv,
+        "reject_ash": reject_ash,
+    }
+
+
+def simulate_chpp_circuit(
+    feed_tonnes: float,
+    feed_ash: float = 24.0,
+    feed_cv: float = 21.5,
+    feed_moisture_pct: float = 8.0,
+    wash_rows: Optional[List[Dict[str, Any]]] = None,
+    stages: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Simulate a multi-stage CHPP size-fraction & bypass circuit with strict dry mass balance."""
+    if feed_tonnes <= 0:
+        raise ValueError("feed_tonnes must be positive")
+
+    raw_stages = stages if stages else DEFAULT_CIRCUIT_STAGES
+    parsed: List[CircuitStageInput] = []
+    for item in raw_stages:
+        frac = float(item.get("feed_fraction", 0.0))
+        if frac < 0:
+            raise ValueError("Stage feed_fraction cannot be negative")
+        parsed.append(
+            CircuitStageInput(
+                stage_name=str(item.get("stage_name") or "Stage"),
+                stream_type=str(item.get("stream_type") or "dmc").lower(),
+                feed_fraction=frac,
+                cutpoint_rd=item.get("cutpoint_rd"),
+                tromp_ep=float(item.get("tromp_ep", 0.035) or 0.0),
+                product_moisture_pct=float(item.get("product_moisture_pct", 8.5) or 0.0),
+                bypass_ash_pct=item.get("bypass_ash_pct"),
+                bypass_cv_mj_kg=item.get("bypass_cv_mj_kg"),
+            )
+        )
+
+    total_frac = sum(s.feed_fraction for s in parsed)
+    if total_frac <= 1e-6:
+        raise ValueError("Sum of stage feed_fraction values must be positive")
+
+    feed_dry_tonnes = feed_tonnes * max(0.01, 1.0 - feed_moisture_pct / 100.0)
+
+    stage_results: List[Dict[str, Any]] = []
+    total_prod_dry = 0.0
+    total_rej_dry = 0.0
+    total_prod_ar = 0.0
+    weighted_ash_num = 0.0
+    weighted_cv_num = 0.0
+    weighted_moist_num = 0.0
+
+    for st in parsed:
+        norm_frac = st.feed_fraction / total_frac
+        st_feed_ar = feed_tonnes * norm_frac
+        st_feed_dry = feed_dry_tonnes * norm_frac
+
+        if st.stream_type == "bypass":
+            y_frac = 1.0
+            p_ash = float(st.bypass_ash_pct if st.bypass_ash_pct is not None else feed_ash)
+            p_cv = float(st.bypass_cv_mj_kg if st.bypass_cv_mj_kg is not None else feed_cv)
+            r_ash = 0.0
+        else:
+            cut_rd = float(st.cutpoint_rd if st.cutpoint_rd is not None else 1.50)
+            res = _washability_at_cutpoint(
+                wash_rows=wash_rows,
+                feed_ash=feed_ash,
+                feed_cv=feed_cv,
+                cutpoint_rd=cut_rd,
+                ep=st.tromp_ep,
+                stream_type=st.stream_type,
+            )
+            y_frac = res["yield_fraction"]
+            p_ash = res["product_ash"]
+            p_cv = res["product_cv"]
+            r_ash = res["reject_ash"]
+
+        prod_dry = st_feed_dry * y_frac
+        rej_dry = max(0.0, st_feed_dry - prod_dry)
+        moist_frac = max(0.0, min(0.45, st.product_moisture_pct / 100.0))
+        prod_ar = prod_dry / max(0.05, 1.0 - moist_frac)
+
+        total_prod_dry += prod_dry
+        total_rej_dry += rej_dry
+        total_prod_ar += prod_ar
+        weighted_ash_num += prod_dry * p_ash
+        weighted_cv_num += prod_dry * p_cv
+        weighted_moist_num += prod_ar * st.product_moisture_pct
+
+        stage_results.append(
+            {
+                "stage_name": st.stage_name,
+                "stream_type": st.stream_type,
+                "feed_share_pct": round(norm_frac * 100.0, 2),
+                "feed_tonnes_ar": round(st_feed_ar, 2),
+                "feed_tonnes_dry": round(st_feed_dry, 2),
+                "cutpoint_rd": st.cutpoint_rd,
+                "tromp_ep": st.tromp_ep,
+                "yield_dry_pct": round(y_frac * 100.0, 2),
+                "product_tonnes_dry": round(prod_dry, 2),
+                "product_tonnes_ar": round(prod_ar, 2),
+                "reject_tonnes_dry": round(rej_dry, 2),
+                "product_ash_pct": round(p_ash, 2),
+                "product_cv_mj_kg": round(p_cv, 2),
+                "product_moisture_pct": round(st.product_moisture_pct, 2),
+                "reject_ash_pct": round(r_ash, 2),
+            }
+        )
+
+    blended_ash = weighted_ash_num / max(1e-6, total_prod_dry)
+    blended_cv = weighted_cv_num / max(1e-6, total_prod_dry)
+    blended_moist = weighted_moist_num / max(1e-6, total_prod_ar)
+    dry_yield_pct = (total_prod_dry / max(1e-6, feed_dry_tonnes)) * 100.0
+    ar_yield_pct = (total_prod_ar / max(1e-6, feed_tonnes)) * 100.0
+    mass_balance_error = abs((total_prod_dry + total_rej_dry) - feed_dry_tonnes)
+
+    return {
+        "feed_tonnes_ar": round(feed_tonnes, 2),
+        "feed_tonnes_dry": round(feed_dry_tonnes, 2),
+        "feed_ash_pct": round(feed_ash, 2),
+        "feed_cv_mj_kg": round(feed_cv, 2),
+        "feed_moisture_pct": round(feed_moisture_pct, 2),
+        "product_tonnes_dry": round(total_prod_dry, 2),
+        "product_tonnes_ar": round(total_prod_ar, 2),
+        "reject_tonnes_dry": round(total_rej_dry, 2),
+        "overall_dry_yield_pct": round(dry_yield_pct, 2),
+        "overall_ar_yield_pct": round(ar_yield_pct, 2),
+        "blended_product_ash_pct": round(blended_ash, 2),
+        "blended_product_cv_mj_kg": round(blended_cv, 2),
+        "blended_product_moisture_pct": round(blended_moist, 2),
+        "dry_mass_balance_error_tonnes": round(mass_balance_error, 6),
+        "stages": stage_results,
+    }

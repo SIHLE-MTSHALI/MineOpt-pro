@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from ortools.linear_solver import pywraplp
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..domain.models_calendar import Calendar, Period
@@ -340,7 +341,135 @@ class ProductionOptimizer:
                 )
                 area_slice_indices[area.area_id].append(global_idx)
 
+        # 3b. Account for Pinned tasks (lock capacity & deduct slice tonnage)
+        all_version_tasks: List[Task] = (
+            db.query(Task)
+            .filter(Task.schedule_version_id == config.schedule_version_id)
+            .all()
+        )
+        pinned_tasks = [
+            t for t in all_version_tasks if (t.status or "").strip().lower() == "pinned"
+        ]
+        res_idx_by_id = {r.resource_id: idx for idx, r in enumerate(mining_resources)}
+        period_idx_by_id = {p.period_id: idx for idx, p in enumerate(periods)}
+        res_cost_by_id = {r.resource_id: float(r.cost_per_tonne or 0.0) for r in all_resources}
+
+        pinned_count = len(pinned_tasks)
+        pinned_total_tonnes = 0.0
+        pinned_coal_tonnes = 0.0
+        pinned_waste_tonnes = 0.0
+        pinned_cost = 0.0
+        pinned_benefit = 0.0
+        pinned_by_period_total: Dict[int, float] = defaultdict(float)
+        pinned_by_period_coal: Dict[int, float] = defaultdict(float)
+
+        for pt in pinned_tasks:
+            qty = max(0.0, float(pt.planned_quantity or 0.0))
+            if qty <= 1e-6:
+                continue
+            r_idx = res_idx_by_id.get(pt.resource_id) if pt.resource_id else None
+            t_idx = period_idx_by_id.get(pt.period_id) if pt.period_id else None
+            if r_idx is not None and t_idx is not None and (r_idx, t_idx) in cap:
+                cap[(r_idx, t_idx)] = max(0.0, cap[(r_idx, t_idx)] - qty)
+
+            tags = pt.kpi_tags if isinstance(pt.kpi_tags, dict) else {}
+            inferred_is_coal = tags.get("is_coal")
+            rem = qty
+            if pt.activity_area_id and pt.activity_area_id in area_slice_indices:
+                cand_indices = list(area_slice_indices[pt.activity_area_id])
+                pref_sl = tags.get("slice_index")
+                if pref_sl is not None:
+                    cand_indices.sort(
+                        key=lambda s_i: 0 if slices[s_i].slice_index == pref_sl else 1
+                    )
+                for s_i in cand_indices:
+                    if rem <= 1e-6:
+                        break
+                    avail_sl = slices[s_i].tonnes
+                    if avail_sl <= 1e-6:
+                        continue
+                    if inferred_is_coal is None:
+                        inferred_is_coal = slices[s_i].is_coal
+                    take = min(avail_sl, rem)
+                    slices[s_i].tonnes = max(0.0, avail_sl - take)
+                    rem -= take
+
+            is_coal_pt = bool(inferred_is_coal)
+            pinned_total_tonnes += qty
+            if is_coal_pt:
+                pinned_coal_tonnes += qty
+            else:
+                pinned_waste_tonnes += qty
+            unit_c = res_cost_by_id.get(pt.resource_id or "", 0.0)
+            unit_v = 50.0 if is_coal_pt else 15.0
+            pinned_cost += qty * unit_c
+            pinned_benefit += qty * unit_v
+            if t_idx is not None:
+                pinned_by_period_total[t_idx] += qty
+                if is_coal_pt:
+                    pinned_by_period_coal[t_idx] += qty
+
+        if pinned_tasks:
+            remaining_slices: List[_SliceItem] = []
+            area_slice_indices = defaultdict(list)
+            for s_item in slices:
+                if s_item.tonnes <= 1e-6:
+                    continue
+                s_item.idx = len(remaining_slices)
+                remaining_slices.append(s_item)
+                area_slice_indices[s_item.area_id].append(s_item.idx)
+            slices = remaining_slices
+
         if not slices:
+            if pinned_tasks:
+                db.query(DecisionExplanation).filter(
+                    DecisionExplanation.schedule_version_id == config.schedule_version_id
+                ).delete(synchronize_session=False)
+                sr_pin = round(pinned_waste_tonnes / pinned_coal_tonnes, 3) if pinned_coal_tonnes > 0 else None
+                msg = (
+                    f"Retained {pinned_count} pinned task(s) ({pinned_total_tonnes:,.1f} t total); "
+                    "no remaining unscheduled slices."
+                )
+                db.add(
+                    DecisionExplanation(
+                        explanation_id=str(uuid.uuid4()),
+                        schedule_version_id=config.schedule_version_id,
+                        period_id=periods[0].period_id,
+                        decision_type="ResourceAssignment",
+                        summary_text=msg,
+                        binding_constraints=[],
+                        penalty_breakdown=[],
+                        total_penalty=0.0,
+                        sensitivity_notes=f"{pinned_count} pinned tasks preserved.",
+                    )
+                )
+                version.run_diagnostics_summary = {
+                    "solver": "PINNED_ONLY",
+                    "status": "OPTIMAL",
+                    "tasks_created": pinned_count,
+                    "pinned_tasks_preserved": pinned_count,
+                    "total_tonnes": round(pinned_total_tonnes, 2),
+                    "coal_tonnes": round(pinned_coal_tonnes, 2),
+                    "waste_tonnes": round(pinned_waste_tonnes, 2),
+                    "stripping_ratio": sr_pin,
+                    "warnings": [],
+                }
+                db.commit()
+                return ProductionScheduleResult(
+                    success=True,
+                    solver_status="PINNED_ONLY",
+                    schedule_version_id=config.schedule_version_id,
+                    tasks_created=pinned_count,
+                    flows_created=0,
+                    total_tonnes=round(pinned_total_tonnes, 2),
+                    coal_tonnes=round(pinned_coal_tonnes, 2),
+                    waste_tonnes=round(pinned_waste_tonnes, 2),
+                    total_cost=round(pinned_cost, 2),
+                    total_benefit=round(pinned_benefit, 2),
+                    total_penalty=0.0,
+                    explanation_count=1,
+                    diagnostics=[msg],
+                )
             return ProductionScheduleResult(
                 success=False,
                 solver_status="NO_MINING_SLICES",
@@ -520,6 +649,12 @@ class ProductionOptimizer:
             target_val = ht.target_total_tonnes or ht.target_ore_tonnes
             if target_val is None or target_val <= 0:
                 continue
+            pinned_contrib = (
+                pinned_by_period_total.get(t_idx, 0.0)
+                if ht.target_total_tonnes
+                else pinned_by_period_coal.get(t_idx, 0.0)
+            )
+            rem_target = max(0.0, float(target_val) - pinned_contrib)
             relevant_slices = (
                 [s.idx for s in slices]
                 if ht.target_total_tonnes
@@ -531,11 +666,11 @@ class ProductionOptimizer:
                 for r_idx in range(num_res)
                 if (s_i, r_idx, t_idx) in x
             ]
-            sf = solver.NumVar(0.0, float(target_val), f"shortfall_t{t_idx}")
+            sf = solver.NumVar(0.0, rem_target, f"shortfall_t{t_idx}")
             ex = solver.NumVar(0.0, 1e9, f"excess_t{t_idx}")
             shortfall_vars[t_idx] = sf
             excess_vars[t_idx] = ex
-            solver.Add((sum(vars_t) if vars_t else 0.0) + sf - ex == float(target_val))
+            solver.Add((sum(vars_t) if vars_t else 0.0) + sf - ex == rem_target)
             target_penalties = target_penalties + 80.0 * sf + 20.0 * ex
 
         # Objective: maximize discounted value - mining cost - target deviation penalties
@@ -574,20 +709,21 @@ class ProductionOptimizer:
                 diagnostics=[f"OR-Tools {solver_name} returned {status_name}"],
             )
 
-        # 6. Clear existing tasks & explanations and persist optimized plan
+        # 6. Clear existing unpinned tasks & explanations and persist optimized plan
         db.query(Task).filter(
-            Task.schedule_version_id == config.schedule_version_id
+            Task.schedule_version_id == config.schedule_version_id,
+            or_(Task.status.is_(None), Task.status != "Pinned"),
         ).delete(synchronize_session=False)
         db.query(DecisionExplanation).filter(
             DecisionExplanation.schedule_version_id == config.schedule_version_id
         ).delete(synchronize_session=False)
 
         tasks_created = 0
-        total_tonnes = 0.0
-        coal_tonnes = 0.0
-        waste_tonnes = 0.0
-        total_cost = 0.0
-        total_benefit = 0.0
+        total_tonnes = pinned_total_tonnes
+        coal_tonnes = pinned_coal_tonnes
+        waste_tonnes = pinned_waste_tonnes
+        total_cost = pinned_cost
+        total_benefit = pinned_benefit
         total_penalty = 0.0
         explanations_added = 0
         binding_constraints: List[Dict[str, Any]] = []
@@ -724,6 +860,7 @@ class ProductionOptimizer:
             "solver": f"OR-Tools {solver_name}",
             "status": status_name,
             "tasks_created": tasks_created,
+            "pinned_tasks_preserved": pinned_count,
             "total_tonnes": round(total_tonnes, 2),
             "coal_tonnes": round(coal_tonnes, 2),
             "waste_tonnes": round(waste_tonnes, 2),

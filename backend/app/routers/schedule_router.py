@@ -7,7 +7,7 @@ decision diagnostics.
 """
 
 from datetime import datetime
-from typing import Optional
+from typing import List, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -158,6 +158,98 @@ def get_versions_by_site(site_id: str, db: Session = Depends(get_db)):
         .order_by(models_scheduling.ScheduleVersion.created_at.desc())
         .all()
     )
+
+
+@router.get("/versions/compare")
+def compare_versions(version_ids: str, db: Session = Depends(get_db)):
+    """Compare KPI metrics across two or more schedule versions side by side."""
+    ids = [vid.strip() for vid in version_ids.split(",") if vid.strip()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="Provide at least one version_id")
+
+    versions = (
+        db.query(models_scheduling.ScheduleVersion)
+        .filter(models_scheduling.ScheduleVersion.version_id.in_(ids))
+        .all()
+    )
+    by_id = {v.version_id: v for v in versions}
+    missing = [vid for vid in ids if vid not in by_id]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"Schedule version(s) not found: {', '.join(missing)}")
+
+    summaries: List[dict] = []
+    for vid in ids:
+        v = by_id[vid]
+        tasks = (
+            db.query(models_scheduling.Task)
+            .filter(models_scheduling.Task.schedule_version_id == vid)
+            .all()
+        )
+        total_t = 0.0
+        coal_t = 0.0
+        waste_t = 0.0
+        pinned_cnt = 0
+        ash_num = 0.0
+        ash_den = 0.0
+        cv_num = 0.0
+        cv_den = 0.0
+        period_totals: dict = {}
+
+        for t in tasks:
+            qty = float(t.planned_quantity or 0.0)
+            total_t += qty
+            if (t.status or "").strip().lower() == "pinned":
+                pinned_cnt += 1
+            tags = t.kpi_tags or {}
+            is_coal = bool(tags.get("is_coal"))
+            if is_coal:
+                coal_t += qty
+            else:
+                waste_t += qty
+            qv = t.expected_quality_vector or {}
+            if isinstance(qv, dict):
+                if qv.get("Ash") is not None:
+                    ash_num += qty * float(qv["Ash"])
+                    ash_den += qty
+                if qv.get("CV") is not None:
+                    cv_num += qty * float(qv["CV"])
+                    cv_den += qty
+            if t.period_id:
+                period_totals[t.period_id] = round(period_totals.get(t.period_id, 0.0) + qty, 2)
+
+        sr = round(waste_t / coal_t, 3) if coal_t > 0 else None
+        summaries.append(
+            {
+                "version_id": v.version_id,
+                "name": v.name,
+                "status": v.status,
+                "schedule_type": v.schedule_type,
+                "task_count": len(tasks),
+                "pinned_count": pinned_cnt,
+                "total_tonnes": round(total_t, 2),
+                "coal_tonnes": round(coal_t, 2),
+                "waste_tonnes": round(waste_t, 2),
+                "stripping_ratio": sr,
+                "weighted_ash": round(ash_num / ash_den, 2) if ash_den > 0 else None,
+                "weighted_cv": round(cv_num / cv_den, 2) if cv_den > 0 else None,
+                "period_totals": period_totals,
+            }
+        )
+
+    baseline = summaries[0]
+    for s in summaries:
+        s["delta_vs_baseline"] = {
+            "total_tonnes": round(s["total_tonnes"] - baseline["total_tonnes"], 2),
+            "coal_tonnes": round(s["coal_tonnes"] - baseline["coal_tonnes"], 2),
+            "waste_tonnes": round(s["waste_tonnes"] - baseline["waste_tonnes"], 2),
+            "stripping_ratio": (
+                round(s["stripping_ratio"] - baseline["stripping_ratio"], 3)
+                if s["stripping_ratio"] is not None and baseline["stripping_ratio"] is not None
+                else None
+            ),
+        }
+
+    return {"baseline_version_id": baseline["version_id"], "versions": summaries}
 
 
 @router.get("/versions/{version_id}")

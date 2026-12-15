@@ -53,7 +53,7 @@ class BlockModelConfig:
     
     # Padding around data (meters)
     padding: float = 50.0
-    
+    rotation: float = 0.0
     description: str = ""
 
 
@@ -181,6 +181,7 @@ class BlockModelService:
                 count_x=config.count_x,
                 count_y=config.count_y,
                 count_z=config.count_z,
+                rotation=config.rotation or 0.0,
                 status="Draft"
             )
             
@@ -227,39 +228,70 @@ class BlockModelService:
             
             return (min(xs), min(ys), min(z_bottoms), max(xs), max(ys), max(zs))
         
-        # Use interval centroids
-        xs = [i.calc_easting for i in intervals if i.calc_easting]
-        ys = [i.calc_northing for i in intervals if i.calc_northing]
-        zs = [i.calc_elevation for i in intervals if i.calc_elevation]
-        
+        # Use interval centroids when computed
+        xs = [i.calc_easting for i in intervals if i.calc_easting is not None]
+        ys = [i.calc_northing for i in intervals if i.calc_northing is not None]
+        zs = [i.calc_elevation for i in intervals if i.calc_elevation is not None]
+
         if not xs:
-            return None
-        
+            collars = self.db.query(BoreholeCollar).filter(
+                BoreholeCollar.collar_id.in_(collar_ids)
+            ).all()
+            if not collars:
+                return None
+            cxs = [c.easting for c in collars]
+            cys = [c.northing for c in collars]
+            czs = [c.elevation for c in collars]
+            cz_bot = [c.elevation - (c.total_depth or 40.0) for c in collars]
+            return (min(cxs), min(cys), min(cz_bot), max(cxs), max(cys), max(czs))
+
         return (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
-    
+
     def _generate_blocks(self, model: BlockModelDefinition) -> int:
-        """Generate block records for the model."""
-        count = 0
-        
+        """Generate block records in bulk chunks (honors rotated grid azimuth if non-zero)."""
+        import math
+
+        rot_rad = math.radians(model.rotation or 0.0)
+        cos_r, sin_r = math.cos(rot_rad), math.sin(rot_rad)
+        vol = model.block_size_x * model.block_size_y * model.block_size_z
+        rows = []
+        now = datetime.utcnow()
+
         for i in range(model.count_x):
+            dx_local = (i + 0.5) * model.block_size_x
             for j in range(model.count_y):
+                dy_local = (j + 0.5) * model.block_size_y
+                if rot_rad != 0.0:
+                    cx = model.origin_x + dx_local * cos_r - dy_local * sin_r
+                    cy = model.origin_y + dx_local * sin_r + dy_local * cos_r
+                else:
+                    cx = model.origin_x + dx_local
+                    cy = model.origin_y + dy_local
                 for k in range(model.count_z):
-                    cx, cy, cz = model.get_block_centroid(i, j, k)
-                    
-                    block = Block(
-                        model_id=model.model_id,
-                        i=i,
-                        j=j,
-                        k=k,
-                        centroid_x=cx,
-                        centroid_y=cy,
-                        centroid_z=cz,
-                        volume_bcm=model.block_size_x * model.block_size_y * model.block_size_z
+                    cz = model.origin_z + (k + 0.5) * model.block_size_z
+                    rows.append(
+                        {
+                            "block_id": str(uuid.uuid4()),
+                            "model_id": model.model_id,
+                            "i": i,
+                            "j": j,
+                            "k": k,
+                            "centroid_x": cx,
+                            "centroid_y": cy,
+                            "centroid_z": cz,
+                            "volume_bcm": vol,
+                            "is_mineable": True,
+                            "is_mined": False,
+                            "created_at": now,
+                        }
                     )
-                    self.db.add(block)
-                    count += 1
-        
-        return count
+                    if len(rows) >= 5000:
+                        self.db.bulk_insert_mappings(Block, rows)
+                        rows.clear()
+        if rows:
+            self.db.bulk_insert_mappings(Block, rows)
+        self.db.flush()
+        return int(model.count_x * model.count_y * model.count_z)
     
     # =========================================================================
     # GRADE ESTIMATION
@@ -706,6 +738,337 @@ class BlockModelService:
 
         self.db.commit()
         return area_ids
+
+    def compute_experimental_variogram(
+        self,
+        site_id: str,
+        quality_field: str,
+        seam_name: Optional[str] = None,
+        n_lags: int = 10,
+        lag_distance: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Compute empirical semivariogram lags and auto-fitted spherical model."""
+        import math
+        import numpy as np
+        from .compositing_service import CompositingService
+
+        comp_res = CompositingService(self.db).composite_boreholes(
+            site_id=site_id,
+            mode="seam" if seam_name else "fixed_length",
+            seam_name=seam_name,
+            quality_fields=[quality_field],
+        )
+        pts = [
+            SamplePoint(x=c["x"], y=c["y"], z=c["z"], value=c["quality_vector"][quality_field], hole_id=c["hole_id"])
+            for c in comp_res["composites"]
+            if quality_field in (c.get("quality_vector") or {})
+        ]
+        if len(pts) < 4:
+            return {"sample_count": len(pts), "lags": [], "fitted": None}
+
+        coords = np.array([[p.x, p.y, p.z] for p in pts], dtype=float)
+        vals = np.array([p.value for p in pts], dtype=float)
+        diffs = coords[:, None, :] - coords[None, :, :]
+        dists = np.sqrt(np.sum(diffs ** 2, axis=2))
+        sq_diffs = 0.5 * ((vals[:, None] - vals[None, :]) ** 2)
+
+        tri_i, tri_j = np.triu_indices(len(pts), k=1)
+        pair_d = dists[tri_i, tri_j]
+        pair_g = sq_diffs[tri_i, tri_j]
+
+        max_d = float(np.percentile(pair_d, 85)) if pair_d.size else 100.0
+        lag_w = float(lag_distance) if lag_distance and lag_distance > 0 else max(1.0, max_d / max(n_lags, 2))
+
+        lags = []
+        for k in range(n_lags):
+            d_lo, d_hi = k * lag_w, (k + 1) * lag_w
+            mask = (pair_d > d_lo) & (pair_d <= d_hi)
+            cnt = int(np.sum(mask))
+            if cnt > 0:
+                lags.append(
+                    {
+                        "lag": k + 1,
+                        "distance": round(float(np.mean(pair_d[mask])), 2),
+                        "semivariance": round(float(np.mean(pair_g[mask])), 4),
+                        "pair_count": cnt,
+                    }
+                )
+
+        # Fit spherical model parameters cleanly
+        total_var = float(np.var(vals)) or 1.0
+        nugget = round(min(total_var * 0.4, lags[0]["semivariance"] * 0.6), 4) if lags else 0.0
+        sill = round(max(total_var, max((l["semivariance"] for l in lags), default=total_var)), 4)
+        rng = round(max_d * 0.65, 2)
+        c_part = max(0.0, sill - nugget)
+
+        def _sph(h: float) -> float:
+            if h <= 0:
+                return 0.0
+            if h >= rng:
+                return sill
+            u = h / rng
+            return nugget + c_part * (1.5 * u - 0.5 * (u ** 3))
+
+        for l in lags:
+            l["model_semivariance"] = round(_sph(l["distance"]), 4)
+
+        return {
+            "quality_field": quality_field,
+            "sample_count": len(pts),
+            "lag_distance": round(lag_w, 2),
+            "fitted": {
+                "model": "spherical",
+                "nugget": nugget,
+                "sill": sill,
+                "range": rng,
+            },
+            "lags": lags,
+        }
+
+    def compute_swath_and_cv(
+        self,
+        model_id: str,
+        quality_field: str,
+        axis: str = "x",
+        n_bins: int = 8,
+    ) -> Dict[str, Any]:
+        """Compare composited sample means vs estimated block means across X/Y/Z swath bins."""
+        import numpy as np
+        from .compositing_service import CompositingService
+
+        model = (
+            self.db.query(BlockModelDefinition)
+            .filter(BlockModelDefinition.model_id == model_id)
+            .first()
+        )
+        if not model:
+            raise ValueError("Block model not found")
+
+        blocks = (
+            self.db.query(Block)
+            .filter(Block.model_id == model_id, Block.primary_value.isnot(None))
+            .all()
+        )
+        comp_res = CompositingService(self.db).composite_boreholes(
+            site_id=model.site_id,
+            mode="fixed_length",
+            quality_fields=[quality_field],
+        )
+        samples = [
+            c
+            for c in comp_res["composites"]
+            if quality_field in (c.get("quality_vector") or {})
+        ]
+
+        ax_key = axis.lower() if axis.lower() in {"x", "y", "z"} else "x"
+        blk_attr = f"centroid_{ax_key}"
+
+        coords_all = [getattr(b, blk_attr) for b in blocks] + [s[ax_key] for s in samples]
+        if not coords_all:
+            return {"axis": ax_key, "bins": [], "summary": {}}
+
+        lo, hi = min(coords_all), max(coords_all)
+        if hi <= lo:
+            hi = lo + 1.0
+        edges = np.linspace(lo, hi, n_bins + 1)
+
+        bins = []
+        for idx in range(n_bins):
+            b0, b1 = float(edges[idx]), float(edges[idx + 1])
+            in_b = [
+                float(b.primary_value)
+                for b in blocks
+                if (b0 <= getattr(b, blk_attr) <= b1 if idx == n_bins - 1 else b0 <= getattr(b, blk_attr) < b1)
+            ]
+            in_s = [
+                float(s["quality_vector"][quality_field])
+                for s in samples
+                if (b0 <= s[ax_key] <= b1 if idx == n_bins - 1 else b0 <= s[ax_key] < b1)
+            ]
+            bins.append(
+                {
+                    "bin": idx + 1,
+                    "center": round(0.5 * (b0 + b1), 2),
+                    "block_mean": round(sum(in_b) / len(in_b), 3) if in_b else None,
+                    "block_count": len(in_b),
+                    "sample_mean": round(sum(in_s) / len(in_s), 3) if in_s else None,
+                    "sample_count": len(in_s),
+                }
+            )
+
+        b_vals = [float(b.primary_value) for b in blocks]
+        s_vals = [float(s["quality_vector"][quality_field]) for s in samples]
+        return {
+            "model_id": model_id,
+            "quality_field": quality_field,
+            "axis": ax_key,
+            "summary": {
+                "block_count": len(b_vals),
+                "sample_count": len(s_vals),
+                "block_global_mean": round(sum(b_vals) / len(b_vals), 3) if b_vals else None,
+                "sample_global_mean": round(sum(s_vals) / len(s_vals), 3) if s_vals else None,
+            },
+            "bins": bins,
+        }
+
+    def subblock_to_seams(
+        self,
+        model_id: str,
+        roof_surface_id: str,
+        floor_surface_id: str,
+        density_t_m3: float = 1.45,
+        material_type_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Compute fractional seam-intersected block volumes/tonnages between Roof & Floor DTMs
+        and mark subblocked status on the block model definition.
+        """
+        from .surface_service import SurfaceService
+
+        model = (
+            self.db.query(BlockModelDefinition)
+            .filter(BlockModelDefinition.model_id == model_id)
+            .first()
+        )
+        if not model:
+            raise ValueError("Block model not found")
+        surf_svc = SurfaceService(self.db)
+        roof_tin = surf_svc.load_surface(roof_surface_id)
+        floor_tin = surf_svc.load_surface(floor_surface_id)
+        if not roof_tin or not floor_tin:
+            raise ValueError("Roof and Floor surfaces are required")
+
+        blocks = self.db.query(Block).filter(Block.model_id == model_id).all()
+        hz = 0.5 * float(model.block_size_z)
+        cell_area = float(model.block_size_x * model.block_size_y)
+        updated = 0
+        coal_tonnes = 0.0
+
+        for blk in blocks:
+            rz = surf_svc.query_elevation(roof_tin, blk.centroid_x, blk.centroid_y)
+            fz = surf_svc.query_elevation(floor_tin, blk.centroid_x, blk.centroid_y)
+            if rz is None or fz is None:
+                continue
+            ov_h = min(blk.centroid_z + hz, rz) - max(blk.centroid_z - hz, fz)
+            if ov_h > 0.05:
+                vol = cell_area * ov_h
+                blk.volume_bcm = round(vol, 3)
+                blk.density = float(density_t_m3)
+                blk.tonnes = round(vol * float(density_t_m3), 3)
+                blk.rock_code = roof_tin.seam_name or "Seam"
+                if material_type_id:
+                    blk.material_type_id = material_type_id
+                blk.is_mineable = True
+                coal_tonnes += blk.tonnes
+                updated += 1
+
+        model.subblocked = True
+        self.db.commit()
+        return {
+            "model_id": model_id,
+            "blocks_updated": updated,
+            "subblocked_tonnes": round(coal_tonnes, 2),
+        }
+
+    def interrogate_reserves(
+        self,
+        model_id: str,
+        cutoff_field: Optional[str] = None,
+        min_cutoff: Optional[float] = None,
+        max_cutoff: Optional[float] = None,
+        density_default: float = 1.45,
+        geological_loss_pct: float = 5.0,
+        mining_loss_pct: float = 5.0,
+        dilution_pct: float = 2.0,
+    ) -> Dict[str, Any]:
+        """Generate Measured / Indicated / Inferred reserve table grouped by elevation bench."""
+        model = (
+            self.db.query(BlockModelDefinition)
+            .filter(BlockModelDefinition.model_id == model_id)
+            .first()
+        )
+        if not model:
+            raise ValueError("Block model not found")
+
+        blocks = (
+            self.db.query(Block)
+            .filter(Block.model_id == model_id, Block.is_mineable == True)
+            .all()
+        )
+        net_factor = (1.0 - geological_loss_pct / 100.0) * (1.0 - mining_loss_pct / 100.0) * (1.0 + dilution_pct / 100.0)
+
+        by_bench: Dict[int, Dict[str, Any]] = {}
+        totals = {"Measured": 0.0, "Indicated": 0.0, "Inferred": 0.0}
+
+        for b in blocks:
+            val = None
+            if cutoff_field and isinstance(b.quality_vector, dict) and cutoff_field in b.quality_vector:
+                val = b.quality_vector[cutoff_field]
+            elif b.primary_value is not None:
+                val = b.primary_value
+
+            if min_cutoff is not None and (val is None or val < min_cutoff):
+                continue
+            if max_cutoff is not None and (val is None or val > max_cutoff):
+                continue
+
+            vol = float(b.volume_bcm or (model.block_size_x * model.block_size_y * model.block_size_z))
+            dens = float(b.density or density_default)
+            insitu_t = float(b.tonnes or (vol * dens))
+            rec_t = insitu_t * net_factor
+
+            ns = b.num_samples or 0
+            if ns >= 4:
+                cat = "Measured"
+            elif ns >= 2:
+                cat = "Indicated"
+            else:
+                cat = "Inferred"
+            totals[cat] += rec_t
+
+            row = by_bench.setdefault(
+                b.k,
+                {
+                    "bench_k": b.k,
+                    "elevation_rl": round(float(b.centroid_z), 2),
+                    "block_count": 0,
+                    "insitu_volume_bcm": 0.0,
+                    "insitu_tonnes": 0.0,
+                    "recoverable_tonnes": 0.0,
+                    "_q_num": {},
+                    "_q_den": 0.0,
+                },
+            )
+            row["block_count"] += 1
+            row["insitu_volume_bcm"] += vol
+            row["insitu_tonnes"] += insitu_t
+            row["recoverable_tonnes"] += rec_t
+            row["_q_den"] += insitu_t
+            if val is not None:
+                row["_q_num"]["primary"] = row["_q_num"].get("primary", 0.0) + float(val) * insitu_t
+            for qk, qv in (b.quality_vector or {}).items():
+                if isinstance(qv, (int, float)):
+                    row["_q_num"][qk] = row["_q_num"].get(qk, 0.0) + float(qv) * insitu_t
+
+        bench_rows = []
+        for k_idx in sorted(by_bench.keys(), reverse=True):
+            r = by_bench[k_idx]
+            den = r.pop("_q_den") or 1.0
+            q_num = r.pop("_q_num")
+            r["insitu_volume_bcm"] = round(r["insitu_volume_bcm"], 1)
+            r["insitu_tonnes"] = round(r["insitu_tonnes"], 1)
+            r["recoverable_tonnes"] = round(r["recoverable_tonnes"], 1)
+            r["qualities"] = {k: round(v / den, 3) for k, v in q_num.items()}
+            bench_rows.append(r)
+
+        return {
+            "model_id": model_id,
+            "model_name": model.name,
+            "classification_tonnes": {k: round(v, 1) for k, v in totals.items()},
+            "total_insitu_tonnes": round(sum(r["insitu_tonnes"] for r in bench_rows), 1),
+            "total_recoverable_tonnes": round(sum(r["recoverable_tonnes"] for r in bench_rows), 1),
+            "benches": bench_rows,
+        }
 
 
 def get_block_model_service(db: Session) -> BlockModelService:

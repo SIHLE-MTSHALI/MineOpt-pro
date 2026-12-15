@@ -9,10 +9,11 @@ Provides endpoints for:
 """
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from ..database import get_db
 from ..services.optimization_service import optimizer
 from ..services.schedule_engine import ScheduleEngine, ScheduleRunConfig
+from ..services.job_manager import job_manager
 from ..domain.models_scheduling import ScheduleVersion
 from ..domain.models_schedule_results import ScheduleRunRequest, DecisionExplanation
 from pydantic import BaseModel
@@ -50,6 +51,13 @@ class RunStatusResponse(BaseModel):
     status: str
     progress_percent: float
     schedule_type: str
+
+
+class AsyncJobRequest(BaseModel):
+    """Request to launch an asynchronous OR-Tools optimization job."""
+    site_id: str
+    schedule_version_id: str
+    mode: str = "full"
 
 
 # Legacy endpoint for backwards compatibility
@@ -255,6 +263,50 @@ def get_explanations(
             for e in explanations
         ]
     }
+
+
+@router.post("/jobs")
+def submit_optimization_job(request: AsyncJobRequest, db: Session = Depends(get_db)):
+    """Submit a non-blocking OR-Tools optimization job to the background worker pool."""
+    version = (
+        db.query(ScheduleVersion)
+        .filter(ScheduleVersion.version_id == request.schedule_version_id)
+        .first()
+    )
+    if not version:
+        raise HTTPException(status_code=404, detail="Schedule version not found")
+    if (version.status or "").strip().lower() == "published":
+        raise HTTPException(
+            status_code=409,
+            detail="Published schedule versions are immutable. Fork a Draft version instead.",
+        )
+
+    bound_factory = sessionmaker(autocommit=False, autoflush=False, bind=db.get_bind())
+    state = job_manager.submit_production_job(
+        site_id=request.site_id,
+        schedule_version_id=request.schedule_version_id,
+        mode=request.mode if request.mode in ("fast", "full") else "full",
+        session_factory=bound_factory,
+    )
+    return state.to_dict()
+
+
+@router.get("/jobs/{job_id}")
+def get_optimization_job(job_id: str):
+    """Get progress, status, and result of an async optimization job."""
+    job = job_manager.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Optimization job not found")
+    return job
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_optimization_job(job_id: str):
+    """Cancel an in-flight or queued optimization job."""
+    job = job_manager.cancel_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Optimization job not found")
+    return job
 
 
 @router.get("/diagnostics/{schedule_version_id}")

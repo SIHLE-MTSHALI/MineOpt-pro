@@ -9,6 +9,10 @@ import MaterialFlowPanel from './panels/MaterialFlowPanel';
 import ShiftRosterPanel from './panels/ShiftRosterPanel';
 import DiagnosticsPanel from './panels/DiagnosticsPanel';
 import GeologyToolsPanel from './panels/GeologyToolsPanel';
+import SectionViewerPanel from './panels/SectionViewerPanel';
+import HaulagePanel from './panels/HaulagePanel';
+import ReconciliationPanel from './panels/ReconciliationPanel';
+import AdminPanel from './panels/AdminPanel';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 
 const PANEL_COMPONENTS = {
@@ -52,20 +56,46 @@ const PANEL_COMPONENTS = {
       <DiagnosticsPanel />
     </ErrorBoundary>
   ),
+  sectionViewer: () => (
+    <ErrorBoundary fallbackTitle="2D Section Viewer Error">
+      <SectionViewerPanel />
+    </ErrorBoundary>
+  ),
+  haulage: () => (
+    <ErrorBoundary fallbackTitle="3D Haulage & Fleet Error">
+      <HaulagePanel />
+    </ErrorBoundary>
+  ),
+  reconciliation: () => (
+    <ErrorBoundary fallbackTitle="Reconciliation Error">
+      <ReconciliationPanel />
+    </ErrorBoundary>
+  ),
+  admin: () => (
+    <ErrorBoundary fallbackTitle="Admin & Governance Error">
+      <AdminPanel />
+    </ErrorBoundary>
+  ),
 };
 
 const MODE_TO_PANEL = {
   geology: 'panel-geology',
   schedule: 'panel-gantt',
+  haulage: 'panel-haulage',
   flow: 'panel-flow',
   shifts: 'panel-roster',
+  reconciliation: 'panel-reconciliation',
+  admin: 'panel-admin',
 };
 
 const PANEL_TO_MODE = {
   'panel-geology': 'geology',
   'panel-gantt': 'schedule',
+  'panel-haulage': 'haulage',
   'panel-flow': 'flow',
   'panel-roster': 'shifts',
+  'panel-reconciliation': 'reconciliation',
+  'panel-admin': 'admin',
   'panel-diagnostics': 'diagnostics',
 };
 
@@ -103,7 +133,7 @@ function buildDefaultLayout(api) {
     component: 'geology',
     title: 'Geology & Block Model',
     position: { referencePanel: viewport, direction: 'below' },
-    initialHeight: 255,
+    initialHeight: 300,
     minimumHeight: 160,
   });
 
@@ -132,6 +162,34 @@ function buildDefaultLayout(api) {
     id: 'panel-diagnostics',
     component: 'diagnostics',
     title: 'Diagnostics',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-section',
+    component: 'sectionViewer',
+    title: '2D Cross-Section',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-haulage',
+    component: 'haulage',
+    title: '3D Haulage & Fleet',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-reconciliation',
+    component: 'reconciliation',
+    title: 'Reconciliation',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-admin',
+    component: 'admin',
+    title: 'Admin & Reports',
     position: { referencePanel: gantt, direction: 'within' },
   });
 
@@ -168,14 +226,15 @@ export default function WorkspaceDock({ resetSignal }) {
   }, [activeMode]);
 
   useEffect(() => {
-    if (resetSignal > 0 && dockApiRef.current) {
-      buildDefaultLayout(dockApiRef.current);
+    if (resetSignal > 0) {
+      useWorkspaceStore.getState().bumpSceneRevision();
     }
   }, [resetSignal]);
 
   return (
     <div className="flex-1 min-h-0 w-full mineopt-dockview">
       <DockviewReact
+        key={resetSignal}
         className="h-full w-full"
         components={PANEL_COMPONENTS}
         onReady={onReady}

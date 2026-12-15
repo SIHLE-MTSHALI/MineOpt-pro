@@ -44,6 +44,7 @@ class CreateBlockModelRequest(BaseModel):
     count_x: Optional[int] = None
     count_y: Optional[int] = None
     count_z: Optional[int] = None
+    rotation: float = 0.0
     description: str = ""
 
 
@@ -126,6 +127,7 @@ def create_block_model(
         count_x=request.count_x,
         count_y=request.count_y,
         count_z=request.count_z,
+        rotation=request.rotation,
         description=request.description
     )
     
@@ -357,3 +359,101 @@ def delete_block_model(
     db.commit()
     
     return {"message": f"Block model {model.name} deleted"}
+
+
+class VariogramRequest(BaseModel):
+    site_id: str
+    quality_field: str
+    seam_name: Optional[str] = None
+    n_lags: int = Field(10, ge=3, le=30)
+    lag_distance: Optional[float] = None
+
+
+class SubblockSeamRequest(BaseModel):
+    roof_surface_id: str
+    floor_surface_id: str
+    density_t_m3: float = Field(1.45, gt=0.5, le=6.0)
+    material_type_id: Optional[str] = None
+
+
+class ReserveStatementRequest(BaseModel):
+    cutoff_field: Optional[str] = None
+    min_cutoff: Optional[float] = None
+    max_cutoff: Optional[float] = None
+    density_default: float = Field(1.45, gt=0.5, le=6.0)
+    geological_loss_pct: float = Field(5.0, ge=0.0, le=50.0)
+    mining_loss_pct: float = Field(5.0, ge=0.0, le=50.0)
+    dilution_pct: float = Field(2.0, ge=0.0, le=50.0)
+
+
+@router.post("/variogram")
+def compute_variogram(payload: VariogramRequest, db: Session = Depends(get_db)):
+    """Compute experimental variogram lags and fitted spherical curve."""
+    return get_block_model_service(db).compute_experimental_variogram(
+        site_id=payload.site_id,
+        quality_field=payload.quality_field,
+        seam_name=payload.seam_name,
+        n_lags=payload.n_lags,
+        lag_distance=payload.lag_distance,
+    )
+
+
+@router.get("/{model_id}/swath-validation")
+def get_swath_validation(
+    model_id: str,
+    quality_field: str = Query(...),
+    axis: str = Query("x"),
+    n_bins: int = Query(8, ge=3, le=30),
+    db: Session = Depends(get_db),
+):
+    """Compare borehole composite means vs estimated block means across spatial swath slices."""
+    try:
+        return get_block_model_service(db).compute_swath_and_cv(
+            model_id=model_id,
+            quality_field=quality_field,
+            axis=axis,
+            n_bins=n_bins,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/{model_id}/subblock-seams")
+def subblock_model_to_seams(
+    model_id: str,
+    payload: SubblockSeamRequest,
+    db: Session = Depends(get_db),
+):
+    """Sub-block model cells to fractional Seam Roof/Floor heights and update tonnages."""
+    try:
+        return get_block_model_service(db).subblock_to_seams(
+            model_id=model_id,
+            roof_surface_id=payload.roof_surface_id,
+            floor_surface_id=payload.floor_surface_id,
+            density_t_m3=payload.density_t_m3,
+            material_type_id=payload.material_type_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{model_id}/reserves")
+def interrogate_reserves(
+    model_id: str,
+    payload: ReserveStatementRequest,
+    db: Session = Depends(get_db),
+):
+    """Produce a Measured / Indicated / Inferred bench reserve statement with loss/dilution."""
+    try:
+        return get_block_model_service(db).interrogate_reserves(
+            model_id=model_id,
+            cutoff_field=payload.cutoff_field,
+            min_cutoff=payload.min_cutoff,
+            max_cutoff=payload.max_cutoff,
+            density_default=payload.density_default,
+            geological_loss_pct=payload.geological_loss_pct,
+            mining_loss_pct=payload.mining_loss_pct,
+            dilution_pct=payload.dilution_pct,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

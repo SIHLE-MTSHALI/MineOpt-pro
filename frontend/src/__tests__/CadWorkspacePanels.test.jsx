@@ -36,10 +36,10 @@ describe('CAD Workspace Panels', () => {
   test('LayerTreePanel toggles visibility and active layer', () => {
     render(<LayerTreePanel />);
     expect(screen.getByText('Layer Control')).toBeInTheDocument();
-    expect(screen.getByText('6/6 on')).toBeInTheDocument();
+    expect(screen.getByText('7/7 on')).toBeInTheDocument();
 
     fireEvent.click(screen.getByLabelText(/Toggle 3D Block Model visibility/i));
-    expect(screen.getByText('5/6 on')).toBeInTheDocument();
+    expect(screen.getByText('6/7 on')).toBeInTheDocument();
   });
 
   test('PropertiesInspectorPanel renders site context and selected entity attributes', () => {

@@ -177,10 +177,35 @@ export const healthAPI = {
 
 export const configAPI = {
   getSites: async () => (await api.get('/config/sites')).data,
+  createSite: async (payload) => {
+    const res = await api.post('/config/sites', payload);
+    clearCache();
+    return res.data;
+  },
+  updateSite: async (siteId, payload) => {
+    const res = await api.put(`/config/sites/${siteId}`, payload);
+    clearCache();
+    return res.data;
+  },
+  deleteSite: async (siteId) => {
+    const res = await api.delete(`/config/sites/${siteId}`);
+    clearCache();
+    return res.data;
+  },
   getResources: async (siteId = null) =>
     (await api.get('/config/resources', { params: siteId ? { site_id: siteId } : {} })).data,
   getMaterialTypes: async (siteId = null) =>
     (await api.get('/config/material-types', { params: siteId ? { site_id: siteId } : {} })).data,
+  createMaterialType: async (payload) => (await api.post('/config/material-types', payload)).data,
+  updateMaterialType: async (id, payload) =>
+    (await api.put(`/config/material-types/${id}`, payload)).data,
+  deleteMaterialType: async (id) => (await api.delete(`/config/material-types/${id}`)).data,
+  getQualityFields: async (siteId = null) =>
+    (await api.get('/config/quality-fields', { params: siteId ? { site_id: siteId } : {} })).data,
+  createQualityField: async (payload) => (await api.post('/config/quality-fields', payload)).data,
+  updateQualityField: async (id, payload) =>
+    (await api.put(`/config/quality-fields/${id}`, payload)).data,
+  deleteQualityField: async (id) => (await api.delete(`/config/quality-fields/${id}`)).data,
   getActivityAreas: async (siteId = null) =>
     (await api.get('/config/activity-areas', { params: siteId ? { site_id: siteId } : {} })).data,
   getNetworkNodes: async (siteId = null) =>
@@ -212,15 +237,17 @@ export const calendarAPI = {
     (await api.get('/calendar/calendars', { params: siteId ? { site_id: siteId } : {} })).data,
   createCalendar: async (payload) =>
     (await api.post('/calendar/calendars', payload)).data,
+  generateCalendar: async (payload) =>
+    (await api.post('/calendar/generate', payload)).data,
   getPeriods: async (calendarId) =>
     (await api.get(`/calendar/${calendarId}/periods`)).data,
 };
 
 export const resourcesAPI = {
   listBySite: async (siteId) =>
-    (await api.get('/config/resources', { params: siteId ? { site_id: siteId } : {} })).data,
+    (await api.get('/resources/', { params: siteId ? { site_id: siteId } : {} })).data,
   create: async (siteId, payload) =>
-    (await api.post(`/resources/site/${siteId}`, payload)).data,
+    (await api.post('/resources/', { site_id: siteId, ...payload })).data,
   update: async (resourceId, payload) =>
     (await api.put(`/resources/${resourceId}`, payload)).data,
   remove: async (resourceId) => (await api.delete(`/resources/${resourceId}`)).data,
@@ -270,6 +297,8 @@ export const shiftSchedulingAPI = {
   createWindow: async (payload) => (await api.post('/shift-scheduling/windows', payload)).data,
   removeWindow: async (windowId) =>
     (await api.delete(`/shift-scheduling/windows/${windowId}`)).data,
+  reassignAssignment: async (assignmentId, payload) =>
+    (await api.put(`/shift-scheduling/assignments/${assignmentId}/reassign`, payload)).data,
 };
 
 // =============================================================================
@@ -281,16 +310,29 @@ export const geologyAPI = {
 };
 
 export const boreholeAPI = {
-  list: async (siteId) => (await api.get(`/boreholes/site/${siteId}`)).data,
+  list: async (siteId, params = {}) =>
+    (await api.get(`/boreholes/site/${siteId}`, { params })).data,
+  listPaged: async (siteId, params = {}) =>
+    (await api.get(`/boreholes/${siteId}/paged`, { params })).data,
+  getScenePack: async (siteId) =>
+    (await api.get(`/boreholes/${siteId}/scene-pack`)).data,
+  getQaqc: async (siteId, dtmSurfaceId = null) =>
+    (
+      await api.get(`/boreholes/${siteId}/qaqc`, {
+        params: dtmSurfaceId ? { dtm_surface_id: dtmSurfaceId } : {},
+      })
+    ).data,
   getDetails: async (collarId) => (await api.get(`/boreholes/${collarId}`)).data,
   getTrace: async (collarId) => (await api.get(`/boreholes/${collarId}/trace`)).data,
-  getAssays: async (collarId) => (await api.get(`/boreholes/${collarId}/assays`)).data,
+  getAssays: async (collarId, field = 'Ash_ADB') =>
+    (await api.get(`/boreholes/${collarId}/assays/${field}`)).data,
   getQualitySummary: async (siteId) =>
     (await api.get(`/boreholes/site/${siteId}/quality-summary`)).data,
   importFiles: async (formData) =>
     (
       await api.post('/boreholes/import', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
       })
     ).data,
 };
@@ -300,11 +342,23 @@ export const blockModelAPI = {
   getModel: async (modelId) => (await api.get(`/blockmodels/${modelId}`)).data,
   create: async (payload) => (await api.post('/blockmodels', payload)).data,
   estimate: async (modelId, payload) =>
-    (await api.post(`/blockmodels/${modelId}/estimate`, payload)).data,
+    (await api.post(`/blockmodels/${modelId}/estimate`, payload, { timeout: 120000 })).data,
   getVisualization: async (modelId, params = {}) =>
     (await api.get(`/blockmodels/${modelId}/blocks`, { params })).data,
   createActivityAreas: async (modelId, params) =>
     (await api.post(`/blockmodels/${modelId}/activity-areas`, null, { params })).data,
+  computeVariogram: async (payload) =>
+    (await api.post('/blockmodels/variogram', payload)).data,
+  subblockSeams: async (modelId, payload) =>
+    (await api.post(`/blockmodels/${modelId}/subblock-seams`, payload)).data,
+  getSwathValidation: async (modelId, qualityField, axis = 'x', nBins = 10) =>
+    (
+      await api.get(`/blockmodels/${modelId}/swath-validation`, {
+        params: { quality_field: qualityField, axis, n_bins: nBins },
+      })
+    ).data,
+  interrogateReserves: async (modelId, payload) =>
+    (await api.post(`/blockmodels/${modelId}/reserves`, payload)).data,
 };
 
 export const surfaceAPI = {
@@ -312,6 +366,15 @@ export const surfaceAPI = {
   get: async (surfaceId) => (await api.get(`/surfaces/${surfaceId}`)).data,
   createFromPoints: async (payload) =>
     (await api.post('/surfaces/create-from-points', payload)).data,
+  importFile: async (formData) =>
+    (
+      await api.post('/surfaces/import/file', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
+      })
+    ).data,
+  exportUrl: (surfaceId, format = 'dxf') =>
+    `${API_BASE_URL}/surfaces/${surfaceId}/export?format=${encodeURIComponent(format)}`,
   queryElevation: async (surfaceId, x, y) =>
     (await api.get(`/surfaces/${surfaceId}/query`, { params: { x, y } })).data,
   generateContours: async (surfaceId, interval = 5) =>
@@ -332,9 +395,39 @@ export const surfaceToolsAPI = {
 export const cadStringAPI = {
   listBySite: async (siteId) => (await api.get(`/strings/site/${siteId}`)).data,
   getTypes: async () => (await api.get('/strings/types')).data,
-  create: async (payload) => (await api.post('/strings', payload)).data,
+  create: async (payload) => (await api.post('/strings/', payload)).data,
   update: async (stringId, payload) => (await api.put(`/strings/${stringId}`, payload)).data,
+  setVertices: async (stringId, vertices) =>
+    (await api.put(`/strings/${stringId}/vertices`, { vertices })).data,
+  offset: async (stringId, distance, side = 'left') =>
+    (
+      await api.post(`/strings/${stringId}/buffer`, null, {
+        params: { distance, side },
+      })
+    ).data,
   remove: async (stringId) => (await api.delete(`/strings/${stringId}`)).data,
+  importFile: async (formData) =>
+    (
+      await api.post('/strings/import/file', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
+      })
+    ).data,
+  exportSiteUrl: (siteId, format = 'dxf') =>
+    `${API_BASE_URL}/strings/site/${siteId}/export?format=${encodeURIComponent(format)}`,
+};
+
+export const pitDesignAPI = {
+  projectPit: async (payload) => (await api.post('/design/project-pit', payload)).data,
+  sliceBlocks: async (payload) => (await api.post('/design/slice-blocks', payload)).data,
+  designDump: async (payload) => (await api.post('/design/dump-lifts', payload)).data,
+  sectionSlice: async (payload) => (await api.post('/design/section-slice', payload)).data,
+};
+
+export const geologyStudioAPI = {
+  listSeams: async (siteId) => (await api.get(`/geology/site/${siteId}/seams`)).data,
+  composite: async (payload) => (await api.post('/geology/composite', payload)).data,
+  buildSeamSurfaces: async (payload) => (await api.post('/geology/seams/build', payload)).data,
 };
 
 export const annotationAPI = {
@@ -364,6 +457,17 @@ export const fileFormatAPI = {
 
 export const rasterAPI = {
   getFormats: async () => (await api.get('/raster/formats')).data,
+  getCapabilities: async () => (await api.get('/raster/capabilities')).data,
+  listBySite: async (siteId) => (await api.get(`/raster/site/${siteId}`)).data,
+  upload: async (formData) =>
+    (
+      await api.post('/raster/upload', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
+      })
+    ).data,
+  imageUrl: (rasterId) => `${API_BASE_URL}/raster/${rasterId}/image`,
+  remove: async (rasterId) => (await api.delete(`/raster/${rasterId}`)).data,
   getMetadata: async (filePath) =>
     (await api.get('/raster/metadata', { params: { file_path: filePath } })).data,
 };
@@ -395,13 +499,30 @@ export const scheduleAPI = {
   updateTask: async (taskId, payload) =>
     (await api.put(`/schedule/tasks/${taskId}`, payload)).data,
   deleteTask: async (taskId) => (await api.delete(`/schedule/tasks/${taskId}`)).data,
+  compareVersions: async (versionIds) =>
+    (
+      await api.get('/schedule/versions/compare', {
+        params: {
+          version_ids: Array.isArray(versionIds) ? versionIds.join(',') : versionIds,
+        },
+      })
+    ).data,
   getDiagnostics: async (versionId) =>
     (await api.get(`/schedule/versions/${versionId}/diagnostics`)).data,
+};
+
+export const haulageAPI = {
+  listTrucks: async () => (await api.get('/haulage/trucks')).data,
+  evaluateRoute: async (payload) => (await api.post('/haulage/evaluate-route', payload)).data,
+  fleetSizing: async (payload) => (await api.post('/haulage/fleet-sizing', payload)).data,
 };
 
 export const optimizationAPI = {
   runFast: async (payload) => (await api.post('/optimization/run-fast', payload)).data,
   runFull: async (payload) => (await api.post('/optimization/run-full', payload)).data,
+  submitJob: async (payload) => (await api.post('/optimization/jobs', payload)).data,
+  getJob: async (jobId) => (await api.get(`/optimization/jobs/${jobId}`)).data,
+  cancelJob: async (jobId) => (await api.post(`/optimization/jobs/${jobId}/cancel`)).data,
   getStatus: async (requestId) =>
     (await api.get(`/optimization/status/${requestId}`)).data,
   getExplanations: async (versionId) =>
@@ -421,6 +542,7 @@ export const planningHorizonAPI = {
 export const precedenceAPI = {
   listBySite: async (siteId) => (await api.get(`/precedence/site/${siteId}`)).data,
   create: async (payload) => (await api.post('/precedence/rules', payload)).data,
+  autoGenerate: async (payload) => (await api.post('/precedence/auto-generate', payload)).data,
   validate: async (siteId) => (await api.get(`/precedence/validate/${siteId}`)).data,
 };
 
@@ -442,6 +564,22 @@ export const flowAPI = {
     (await api.post(`/flow/networks/${networkId}/nodes`, payload)).data,
   addArc: async (networkId, payload) =>
     (await api.post(`/flow/networks/${networkId}/arcs`, payload)).data,
+  createArc: async (networkId, payload) =>
+    (await api.post(`/flow/networks/${networkId}/arcs`, payload)).data,
+  updateArc: async (arcId, payload) => (await api.put(`/flow/arcs/${arcId}`, payload)).data,
+  deleteArc: async (arcId) => (await api.delete(`/flow/arcs/${arcId}`)).data,
+  getArcObjectives: async (arcId) => (await api.get(`/flow/arcs/${arcId}/objectives`)).data,
+  addArcObjective: async (arcId, payload) =>
+    (await api.post(`/flow/arcs/${arcId}/objectives`, payload)).data,
+  deleteObjective: async (objectiveId) =>
+    (await api.delete(`/flow/objectives/${objectiveId}`)).data,
+  simulateCircuit: async (payload, nodeId = null) =>
+    (
+      await api.post(
+        nodeId ? `/flow/wash-plants/${nodeId}/simulate-circuit` : '/flow/wash-plants/simulate-circuit',
+        payload
+      )
+    ).data,
   saveLayout: async (networkId, layout) =>
     (await api.put(`/flow/networks/${networkId}/layout`, layout)).data,
   optimizeFlow: async (payload) => (await api.post('/flow/optimize', payload)).data,
@@ -477,7 +615,15 @@ export const qualityAPI = {
 };
 
 export const washTableAPI = {
-  listBySite: async (siteId) => (await api.get(`/wash-plants/site/${siteId}`)).data,
+  listBySite: async (siteId) => (await api.get(`/wash-plants/tables/site/${siteId}`)).data,
+  getTable: async (tableId) => (await api.get(`/wash-plants/tables/${tableId}`)).data,
+  createTable: async (payload) => (await api.post('/wash-plants/tables', payload)).data,
+  importCsv: async (tableId, formData) =>
+    (
+      await api.post(`/wash-plants/tables/${tableId}/import-csv`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      })
+    ).data,
   getWashTables: async (siteId) =>
     (await api.get(`/wash-tables/site/${siteId}`)).data,
 };
@@ -503,6 +649,46 @@ export const reportingAPI = {
         responseType: format === 'pdf' ? 'blob' : 'text',
       })
     ).data,
+  getExecutivePack: async (siteId, scheduleVersionId = null, format = 'json') =>
+    (
+      await api.get(`/reporting/site/${siteId}/executive-pack`, {
+        params: {
+          ...(scheduleVersionId ? { schedule_version_id: scheduleVersionId } : {}),
+          format,
+        },
+        responseType: format === 'json' ? 'json' : 'text',
+      })
+    ).data,
+};
+
+export const reconciliationAPI = {
+  surveyDeplete: async (payload) =>
+    (await api.post('/reconciliation/survey-deplete', payload)).data,
+  importActualsCsv: async (siteId, formData) =>
+    (
+      await api.post('/reconciliation/actuals-import', formData, {
+        params: { site_id: siteId },
+        headers: { 'Content-Type': 'multipart/form-data' },
+      })
+    ).data,
+  getKpis: async (siteId, scheduleVersionId = null) =>
+    (
+      await api.get(`/reconciliation/site/${siteId}/kpis`, {
+        params: scheduleVersionId ? { schedule_version_id: scheduleVersionId } : {},
+      })
+    ).data,
+  adjustStockpile: async (payload) =>
+    (await api.post('/reconciliation/stockpile-adjust', payload)).data,
+};
+
+export const adminAPI = {
+  listUsers: async () => (await api.get('/admin/users')).data,
+  createUser: async (payload) => (await api.post('/admin/users', payload)).data,
+  updateUserRole: async (userId, role) =>
+    (await api.put(`/admin/users/${userId}/role`, { role })).data,
+  getAuditLogs: async (limit = 50) =>
+    (await api.get('/admin/audit-logs', { params: { limit } })).data,
+  getSystemHealth: async () => (await api.get('/admin/system-health')).data,
 };
 
 export const csvExportAPI = {

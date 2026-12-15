@@ -10,12 +10,14 @@ Endpoints cover:
 - Analysis (length, area, gradient, intersections)
 """
 
-from fastapi import APIRouter, HTTPException, Query, Depends
+from fastapi import APIRouter, HTTPException, Query, Depends, UploadFile, File, Form
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from typing import List, Dict, Optional, Any
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ._upload_utils import read_upload_bounded
 from ..services.cad_string_service import CADStringService, GradientInfo
 
 
@@ -624,3 +626,154 @@ def export_string_dxf(string_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="String not found")
     
     return data
+
+
+@router.post("/import/file")
+def import_strings_file(
+    site_id: str = Form(...),
+    default_string_type: str = Form("pit_boundary"),
+    source_crs: Optional[int] = Form(None),
+    target_crs: Optional[int] = Form(None),
+    layer_filter: Optional[str] = Form(None),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """Import CAD strings from DXF or Surpac .str directly into persistent site CADStrings."""
+    import os
+    from ..services.dxf_service import get_dxf_service
+    from ..services.surpac_parser import get_surpac_parser
+    from ..services.crs_service import get_crs_service
+
+    filename = file.filename or "strings.dxf"
+    ext = os.path.splitext(filename)[1].lower()
+    raw = read_upload_bounded(file, max_bytes=50 * 1024 * 1024)
+    allowed_layers = (
+        {x.strip() for x in layer_filter.split(",") if x.strip()} if layer_filter else None
+    )
+
+    crs_svc = get_crs_service() if (source_crs and target_crs and source_crs != target_crs) else None
+
+    def _xform_pts(pts):
+        out = []
+        for pt in pts:
+            x, y = float(pt[0]), float(pt[1])
+            z = float(pt[2]) if len(pt) > 2 else 0.0
+            if crs_svc:
+                x, y, z = crs_svc.transform_point(x, y, z, source_crs, target_crs)
+            out.append((x, y, z))
+        return out
+
+    cad_svc = CADStringService(db)
+    created = []
+
+    if ext == ".str":
+        parsed = get_surpac_parser().parse_bytes(raw, filename)
+        for s in getattr(parsed, "strings", []) or []:
+            verts = [(float(p.x), float(p.y), float(p.z)) for p in getattr(s, "points", [])]
+            if len(verts) < 2:
+                continue
+            verts = _xform_pts(verts)
+            str_num = getattr(s, "string_number", 1)
+            st = cad_svc.create_string(
+                site_id=site_id,
+                name=f"STR-{str_num}",
+                vertices=verts,
+                string_type=default_string_type,
+                is_closed=bool(getattr(s, "is_closed", False)),
+                layer=f"STR_{str_num}",
+            )
+            created.append(string_to_response(st))
+    elif ext == ".dxf":
+        from ..services.dxf_service import DXFEntityType
+
+        parsed = get_dxf_service().parse_bytes(raw, filename)
+        poly_types = {DXFEntityType.POLYLINE, DXFEntityType.LWPOLYLINE, DXFEntityType.LINE}
+        for idx, ent in enumerate(getattr(parsed, "entities", []) or []):
+            if ent.entity_type not in poly_types:
+                continue
+            layer_name = getattr(ent, "layer", "DEFAULT") or "DEFAULT"
+            if allowed_layers and layer_name not in allowed_layers:
+                continue
+            verts = [(float(p.x), float(p.y), float(p.z)) for p in (getattr(ent, "points", []) or [])]
+            if len(verts) < 2:
+                continue
+            verts = _xform_pts(verts)
+            inferred_type = default_string_type
+            low = layer_name.lower()
+            if "crest" in low:
+                inferred_type = "bench_crest"
+            elif "toe" in low:
+                inferred_type = "bench_toe"
+            elif "road" in low or "haul" in low:
+                inferred_type = "haul_road"
+            elif "ramp" in low:
+                inferred_type = "ramp"
+            elif "fault" in low:
+                inferred_type = "fault"
+            elif "contour" in low:
+                inferred_type = "contour"
+            st = cad_svc.create_string(
+                site_id=site_id,
+                name=f"{layer_name}_{idx + 1}",
+                vertices=verts,
+                string_type=inferred_type,
+                is_closed=bool(getattr(ent, "is_closed", False)),
+                layer=layer_name,
+            )
+            created.append(string_to_response(st))
+    else:
+        raise HTTPException(status_code=400, detail="Only .dxf and .str files are supported")
+
+    return {"imported_count": len(created), "strings": created}
+
+
+@router.get("/site/{site_id}/export")
+def export_site_strings(
+    site_id: str,
+    format: str = Query("dxf", description="dxf | str"),
+    db: Session = Depends(get_db),
+):
+    """Export all CAD strings for a site as downloadable DXF or Surpac .str."""
+    import io
+    cad_svc = CADStringService(db)
+    strings = cad_svc.list_strings(site_id=site_id)
+    fmt = format.lower().strip()
+
+    if fmt == "str":
+        lines = [f"MINEOPT_EXPORT, , , , "]
+        for idx, st in enumerate(strings, start=1):
+            verts = st.vertices
+            for vx, vy, vz in verts:
+                lines.append(f"{idx}, {vy:.4f}, {vx:.4f}, {vz:.4f}, {st.name}")
+            if st.is_closed and verts:
+                vx, vy, vz = verts[0]
+                lines.append(f"{idx}, {vy:.4f}, {vx:.4f}, {vz:.4f}, {st.name}")
+            lines.append("0, 0.0, 0.0, 0.0, ")
+        lines.append("0, 0.0, 0.0, 0.0, END")
+        return Response(
+            content="\n".join(lines).encode("utf-8"),
+            media_type="text/plain",
+            headers={"Content-Disposition": 'attachment; filename="mineopt_strings.str"'},
+        )
+
+    import ezdxf
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    for st in strings:
+        layer = (st.layer or "DEFAULT")[:31]
+        if layer not in doc.layers:
+            doc.layers.add(layer)
+        verts = st.vertices
+        if len(verts) >= 2:
+            msp.add_polyline3d(
+                [(float(x), float(y), float(z)) for x, y, z in verts],
+                close=bool(st.is_closed),
+                dxfattribs={"layer": layer},
+            )
+    buf = io.StringIO()
+    doc.write(buf)
+    return Response(
+        content=buf.getvalue().encode("utf-8"),
+        media_type="application/dxf",
+        headers={"Content-Disposition": 'attachment; filename="mineopt_strings.dxf"'},
+    )

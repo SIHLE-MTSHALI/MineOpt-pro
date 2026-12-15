@@ -24,7 +24,8 @@ from ..domain.models_flow import (
     WashPlantConfig,
 )
 from ..domain.models_schedule_results import FlowResult, InventoryBalance
-from ..domain.models_wash_table import WashPlantOperatingPoint
+from ..domain.models_wash_table import WashPlantOperatingPoint, WashTable, WashTableRow
+from ..services.chpp_circuit_service import DEFAULT_CIRCUIT_STAGES, simulate_chpp_circuit
 from ..services.material_flow_optimizer import (
     MaterialFlowConfig,
     material_flow_optimizer,
@@ -104,6 +105,26 @@ class FlowOptimizeRequest(BaseModel):
     mode: str = Field("schedule_locked", pattern="^(schedule_locked|co_optimized)$")
     tromp_ep: float = Field(0.04, ge=0.0, le=0.5)
     rd_candidates: Optional[List[float]] = None
+
+
+class CircuitStagePayload(BaseModel):
+    stage_name: str
+    stream_type: str = "dmc"
+    feed_fraction: float = 0.25
+    cutpoint_rd: Optional[float] = 1.50
+    tromp_ep: float = 0.035
+    product_moisture_pct: float = 8.5
+    bypass_ash_pct: Optional[float] = None
+    bypass_cv_mj_kg: Optional[float] = None
+
+
+class CircuitSimulationRequest(BaseModel):
+    feed_tonnes: float = Field(..., gt=0)
+    feed_ash: float = 24.0
+    feed_cv: float = 21.5
+    feed_moisture_pct: float = 8.0
+    wash_table_id: Optional[str] = None
+    stages: Optional[List[CircuitStagePayload]] = None
 
 
 # =============================================================================
@@ -784,3 +805,87 @@ def get_flow_optimization_results(
             for op in wp_ops
         ],
     }
+
+
+def _load_wash_table_rows(db: Session, wash_table_id: Optional[str]) -> Optional[List[Dict[str, Any]]]:
+    if not wash_table_id:
+        return None
+    rows = (
+        db.query(WashTableRow)
+        .filter(WashTableRow.wash_table_id == wash_table_id)
+        .order_by(WashTableRow.rd_cutpoint.asc())
+        .all()
+    )
+    if not rows:
+        return None
+    return [
+        {
+            "rd_cutpoint": r.rd_cutpoint,
+            "cumulative_yield": r.cumulative_yield_fraction,
+            "product_quality": r.product_quality_vector or {},
+            "reject_quality": r.reject_quality_vector or {},
+        }
+        for r in rows
+    ]
+
+
+@router.post("/wash-plants/simulate-circuit")
+def simulate_generic_chpp_circuit(
+    req: CircuitSimulationRequest, db: Session = Depends(get_db)
+):
+    """Simulate a multi-stage CHPP circuit (Coarse DMC + Spirals + Flotation + Bypass)."""
+    wash_rows = _load_wash_table_rows(db, req.wash_table_id)
+    stages = (
+        [s.model_dump() for s in req.stages]
+        if req.stages
+        else list(DEFAULT_CIRCUIT_STAGES)
+    )
+    try:
+        res = simulate_chpp_circuit(
+            feed_tonnes=req.feed_tonnes,
+            feed_ash=req.feed_ash,
+            feed_cv=req.feed_cv,
+            feed_moisture_pct=req.feed_moisture_pct,
+            wash_rows=wash_rows,
+            stages=stages,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    res["wash_table_id"] = req.wash_table_id
+    res["washability_curve"] = wash_rows or []
+    return res
+
+
+@router.post("/wash-plants/{node_id}/simulate-circuit")
+def simulate_node_chpp_circuit(
+    node_id: str, req: CircuitSimulationRequest, db: Session = Depends(get_db)
+):
+    """Simulate a multi-stage CHPP circuit bound to a WashPlant FlowNode."""
+    node = db.query(FlowNode).filter(FlowNode.node_id == node_id).first()
+    if not node:
+        raise HTTPException(status_code=404, detail="Wash plant node not found")
+    table_id = req.wash_table_id or (
+        node.wash_plant_config.wash_table_id if node.wash_plant_config else None
+    )
+    wash_rows = _load_wash_table_rows(db, table_id)
+    stages = (
+        [s.model_dump() for s in req.stages]
+        if req.stages
+        else list(DEFAULT_CIRCUIT_STAGES)
+    )
+    try:
+        res = simulate_chpp_circuit(
+            feed_tonnes=req.feed_tonnes,
+            feed_ash=req.feed_ash,
+            feed_cv=req.feed_cv,
+            feed_moisture_pct=req.feed_moisture_pct,
+            wash_rows=wash_rows,
+            stages=stages,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    res["node_id"] = node_id
+    res["node_name"] = node.name
+    res["wash_table_id"] = table_id
+    res["washability_curve"] = wash_rows or []
+    return res

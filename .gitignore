@@ -32,6 +32,8 @@ coverage/
 /data/
 *.log
 backend/mineopt_pro.db
+backend/storage/
+sample_mine_data/mpumalanga_colliery/
 *.db
 
 README_part1.md
