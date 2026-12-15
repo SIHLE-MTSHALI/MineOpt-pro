@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { Canvas } from '@react-three/fiber';
+import { Canvas, useThree } from '@react-three/fiber';
 import { Grid, OrbitControls } from '@react-three/drei';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
 import {
   Layers,
+  Maximize2,
   Pause,
   Play,
   RefreshCw,
@@ -28,7 +29,12 @@ import {
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
-import { computeWorldOrigin, sceneToWorld, worldToScene } from '../../../cad/worldOrigin';
+import {
+  computeSceneRadius,
+  computeWorldOrigin,
+  sceneToWorld,
+  worldToScene,
+} from '../../../cad/worldOrigin';
 import { computeSegmentMetrics, findBestSnap } from '../../../cad/snapEngine';
 import CadCommandBar from '../CadCommandBar';
 
@@ -37,12 +43,29 @@ THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
-const CAMERA_PRESETS = {
-  iso: { position: [90, 70, 90], target: [0, 0, 0] },
-  plan: { position: [0, 140, 0.01], target: [0, 0, 0] },
-  north: { position: [0, 25, 130], target: [0, 0, 0] },
-  east: { position: [130, 25, 0], target: [0, 0, 0] },
-};
+function CameraRig({ cameraPreset, fitSignal, sceneRadius, controlsRef }) {
+  const { camera } = useThree();
+
+  useEffect(() => {
+    const dist = Math.max(120, sceneRadius * 1.45);
+    const dirMap = {
+      iso: [dist * 0.78, dist * 0.62, dist * 0.78],
+      plan: [0, dist * 1.55, 0.01],
+      north: [0, dist * 0.35, dist * 1.35],
+      east: [dist * 1.35, dist * 0.35, 0],
+    };
+    const pos = dirMap[cameraPreset] || dirMap.iso;
+    camera.position.set(...pos);
+    camera.updateProjectionMatrix();
+    const ctrl = controlsRef.current;
+    if (ctrl) {
+      ctrl.target.set(0, 0, 0);
+      ctrl.update();
+    }
+  }, [camera, cameraPreset, fitSignal, sceneRadius, controlsRef]);
+
+  return null;
+}
 
 function valueToRampColor(val, minVal, maxVal, colorBy) {
   const span = maxVal - minVal || 1;
@@ -145,12 +168,40 @@ function TinSurfaceMesh({ surface, origin, wireframe, opacity, onSelect, onScene
     const tris = surface?.triangles || [];
     if (verts.length < 3 || tris.length < 1) return null;
 
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < verts.length; i++) {
+      const z = Number(verts[i][2] ?? 0);
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const zSpan = maxZ - minZ || 1;
+
     const positions = new Float32Array(verts.length * 3);
+    const colors = new Float32Array(verts.length * 3);
+    const tmpCol = new THREE.Color();
+    const sType = surface.surface_type || 'terrain';
+
     for (let i = 0; i < verts.length; i++) {
       const [lx, ly, lz] = worldToScene(verts[i], origin);
       positions[i * 3] = lx;
       positions[i * 3 + 1] = ly;
       positions[i * 3 + 2] = lz;
+
+      const t = Math.max(0, Math.min(1, ((verts[i][2] ?? minZ) - minZ) / zSpan));
+      if (sType === 'pit_design') {
+        tmpCol.setHSL(0.56, 0.45, 0.28 + t * 0.28);
+      } else if (sType === 'seam_roof' || sType === 'seam_floor') {
+        tmpCol.setHSL(0.09 + t * 0.04, 0.78, 0.36 + t * 0.2);
+      } else if (sType === 'dump_design') {
+        tmpCol.setHSL(0.75, 0.35, 0.35 + t * 0.2);
+      } else {
+        // Natural Highveld hypsometric ramp (valley olive -> grassland sage -> ridge ochre)
+        tmpCol.setHSL(0.28 - t * 0.16, 0.28 + t * 0.12, 0.26 + t * 0.26);
+      }
+      colors[i * 3] = tmpCol.r;
+      colors[i * 3 + 1] = tmpCol.g;
+      colors[i * 3 + 2] = tmpCol.b;
     }
     const indices = new Uint32Array(tris.length * 3);
     for (let i = 0; i < tris.length; i++) {
@@ -160,6 +211,7 @@ function TinSurfaceMesh({ surface, origin, wireframe, opacity, onSelect, onScene
     }
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     geom.setIndex(new THREE.BufferAttribute(indices, 1));
     geom.computeVertexNormals();
     return geom;
@@ -172,17 +224,6 @@ function TinSurfaceMesh({ surface, origin, wireframe, opacity, onSelect, onScene
   }, [geometry]);
 
   if (!geometry) return null;
-
-  const surfColor =
-    surface.surface_type === 'pit_design'
-      ? '#38bdf8'
-      : surface.surface_type === 'seam_roof'
-        ? '#f59e0b'
-        : surface.surface_type === 'seam_floor'
-          ? '#fb923c'
-          : surface.surface_type === 'dump_design'
-            ? '#a855f7'
-            : '#5e6b58';
 
   return (
     <mesh
@@ -208,7 +249,8 @@ function TinSurfaceMesh({ surface, origin, wireframe, opacity, onSelect, onScene
       }}
     >
       <meshStandardMaterial
-        color={surfColor}
+        color="#ffffff"
+        vertexColors
         wireframe={wireframe}
         transparent={opacity < 1}
         opacity={opacity}
@@ -219,7 +261,7 @@ function TinSurfaceMesh({ surface, origin, wireframe, opacity, onSelect, onScene
   );
 }
 
-function AerialRasterMesh({ raster, origin, opacity, onHover, onSceneClick }) {
+function AerialRasterMesh({ raster, origin, terrainZ, opacity, onHover, onSceneClick }) {
   const [texture, setTexture] = useState(null);
 
   useEffect(() => {
@@ -257,11 +299,12 @@ function AerialRasterMesh({ raster, origin, opacity, onHover, onSceneClick }) {
   const h = Math.max(1, maxY - minY);
   const cx = 0.5 * (minX + maxX) - origin.x;
   const cz = 0.5 * (minY + maxY) - origin.y;
+  const yLocal = Number.isFinite(terrainZ) ? terrainZ - origin.z + 0.8 : 0.8;
 
   return (
     <mesh
       rotation={[-Math.PI / 2, 0, 0]}
-      position={[cx, 0.08, cz]}
+      position={[cx, yLocal, cz]}
       onPointerMove={(e) => onHover && onHover(e.point)}
       onClick={(e) => {
         e.stopPropagation();
@@ -269,12 +312,20 @@ function AerialRasterMesh({ raster, origin, opacity, onHover, onSceneClick }) {
       }}
     >
       <planeGeometry args={[w, h]} />
-      <meshBasicMaterial map={texture} transparent opacity={opacity} side={THREE.DoubleSide} />
+      <meshBasicMaterial
+        map={texture}
+        transparent
+        opacity={opacity}
+        depthWrite={false}
+        polygonOffset
+        polygonOffsetFactor={-1}
+        side={THREE.DoubleSide}
+      />
     </mesh>
   );
 }
 
-function InstancedBoreholePack({ pack, origin, selectedId, opacity, onSelect }) {
+function InstancedBoreholePack({ pack, origin, selectedId, collarRadius = 1.5, opacity, onSelect }) {
   const collarRef = useRef(null);
 
   const lineGeom = useMemo(() => {
@@ -347,7 +398,7 @@ function InstancedBoreholePack({ pack, origin, selectedId, opacity, onSelect }) 
           });
         }}
       >
-        <sphereGeometry args={[1.15, 10, 10]} />
+        <sphereGeometry args={[collarRadius, 10, 10]} />
         <meshStandardMaterial transparent={opacity < 1} opacity={opacity} />
       </instancedMesh>
       {lineGeom && (
@@ -403,6 +454,12 @@ function MiningBlockMesh({
     };
   }, [extrudeGeom]);
 
+  const isCoalBlock =
+    /seam|coal/i.test(area.name || '') ||
+    /seam|coal/i.test(area.bench_level || '') ||
+    (Array.isArray(area.slice_states) &&
+      area.slice_states.some((s) => /coal/i.test(s?.material || '') || s?.is_coal));
+
   const meshColor = selected
     ? '#0a84ff'
     : playbackState === 'active'
@@ -411,9 +468,9 @@ function MiningBlockMesh({
         ? '#475569'
         : area.is_locked
           ? '#6e7482'
-          : idx % 3 === 0
-            ? '#2d3748'
-            : '#7c6f64';
+          : isCoalBlock
+            ? '#1e293b'
+            : '#a1887f';
 
   const effectiveOpacity = playbackState === 'mined' ? opacity * 0.25 : opacity;
   const botLocalY = (typeof geom.bottom_rl === 'number' ? geom.bottom_rl : elev - size[1] * 0.5) - origin.z;
@@ -457,8 +514,9 @@ function MiningBlockMesh({
     );
   }
 
+  const worldNorthing = Math.abs(pos[1]) > 10000 ? pos[1] : pos[2];
   return (
-    <mesh position={[pos[0] - origin.x, elev - origin.z, pos[2] - origin.y]} {...commonHandlers}>
+    <mesh position={[pos[0] - origin.x, elev - origin.z, worldNorthing - origin.y]} {...commonHandlers}>
       <boxGeometry args={[size[0], size[1], size[2]]} />
       <meshStandardMaterial
         color={meshColor}
@@ -472,12 +530,16 @@ function MiningBlockMesh({
   );
 }
 
-function StockpileMesh({ pile, idx, origin, selected, wireframe, opacity, onSelect }) {
-  const x = -65 + idx * 24 - origin.x;
-  const z = 55 - origin.y;
+function StockpileMesh({ pile, idx, origin, sceneRadius = 120, selected, wireframe, opacity, onSelect }) {
+  const geomPos = pile.location_geometry?.position;
+  const scale = Math.max(1, Math.min(3.2, sceneRadius / 450));
+  const [x, y, z] =
+    Array.isArray(geomPos) && geomPos.length >= 2
+      ? worldToScene([geomPos[0], geomPos[1], geomPos[2] ?? origin.z + 5], origin)
+      : [-(sceneRadius * 0.42) + idx * 42 * scale, 4 * scale, sceneRadius * 0.35];
   return (
     <mesh
-      position={[x, 4, z]}
+      position={[x, y, z]}
       onClick={(e) => {
         e.stopPropagation();
         onSelect({
@@ -492,7 +554,7 @@ function StockpileMesh({ pile, idx, origin, selected, wireframe, opacity, onSele
         });
       }}
     >
-      <coneGeometry args={[10, 8, 16]} />
+      <coneGeometry args={[12 * scale, 9 * scale, 16]} />
       <meshStandardMaterial
         color={selected ? '#0a84ff' : '#ff9f0a'}
         wireframe={wireframe}
@@ -705,6 +767,7 @@ export default function Viewport3DPanel() {
   const [batterDeg, setBatterDeg] = useState(70);
   const [bermWidth, setBermWidth] = useState(6);
   const [sectionClicks, setSectionClicks] = useState([]);
+  const [fitSignal, setFitSignal] = useState(0);
 
   useEffect(() => {
     if (!currentSiteId) return undefined;
@@ -838,14 +901,25 @@ export default function Viewport3DPanel() {
     return { vertices, segments };
   }, [activeSceneData]);
 
-  useEffect(() => {
-    const ctrl = controlsRef.current;
-    const preset = CAMERA_PRESETS[cameraPreset];
-    if (!ctrl || !preset) return;
-    ctrl.object.position.set(...preset.position);
-    ctrl.target.set(...preset.target);
-    ctrl.update();
-  }, [cameraPreset]);
+  const sceneRadius = useMemo(
+    () => computeSceneRadius(activeSceneData, worldOrigin),
+    [activeSceneData, worldOrigin]
+  );
+
+  const terrainMaxZ = useMemo(() => {
+    let top = worldOrigin.z;
+    let found = false;
+    for (const s of activeSceneData.surfaces || []) {
+      if ((s.surface_type || 'terrain') !== 'terrain') continue;
+      for (const v of (s.vertices || []).slice(0, 120)) {
+        if (Number.isFinite(v[2])) {
+          top = found ? Math.max(top, v[2]) : v[2];
+          found = true;
+        }
+      }
+    }
+    return found ? top : worldOrigin.z;
+  }, [activeSceneData.surfaces, worldOrigin.z]);
 
   useEffect(() => {
     if (!isPlaying) return undefined;
@@ -1008,9 +1082,17 @@ export default function Viewport3DPanel() {
         ))}
         <button
           type="button"
+          onClick={() => setFitSignal((s) => s + 1)}
+          title="Fit all mine data in viewport"
+          className="ml-1 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
+        >
+          <Maximize2 className="h-3 w-3" /> Fit All
+        </button>
+        <button
+          type="button"
           onClick={bumpSceneRevision}
           title="Refresh 3D spatial layers"
-          className="ml-1 rounded p-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          className="rounded p-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
         >
           <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
         </button>
@@ -1153,20 +1235,29 @@ export default function Viewport3DPanel() {
       {/* 3D WebGL Canvas */}
       <div className="flex-1 min-h-0">
         <Canvas
-          camera={{ position: CAMERA_PRESETS.iso.position, fov: 45, near: 0.5, far: 8000 }}
+          camera={{ position: [140, 110, 140], fov: 45, near: 0.5, far: 35000 }}
           onPointerMissed={() => setSelectedEntity(null)}
         >
-          <ambientLight intensity={0.65} />
-          <hemisphereLight args={['#e2e8f0', '#1e293b', 0.55]} />
-          <directionalLight position={[120, 200, 90]} intensity={0.95} />
+          <CameraRig
+            cameraPreset={cameraPreset}
+            fitSignal={fitSignal}
+            sceneRadius={sceneRadius}
+            controlsRef={controlsRef}
+          />
+          <ambientLight intensity={0.7} />
+          <hemisphereLight args={['#e2e8f0', '#1e293b', 0.6]} />
+          <directionalLight
+            position={[Math.max(120, sceneRadius), Math.max(200, sceneRadius * 1.4), Math.max(90, sceneRadius * 0.7)]}
+            intensity={0.95}
+          />
 
           <Grid
-            args={[500, 500]}
-            cellSize={10}
+            args={[Math.max(600, Math.round(sceneRadius * 2.6)), Math.max(600, Math.round(sceneRadius * 2.6))]}
+            cellSize={sceneRadius > 500 ? 50 : 10}
             cellThickness={0.5}
-            sectionSize={50}
+            sectionSize={sceneRadius > 500 ? 250 : 50}
             sectionThickness={1}
-            fadeDistance={650}
+            fadeDistance={Math.max(800, sceneRadius * 4.5)}
             cellColor="#2a3140"
             sectionColor="#3f4a5e"
           />
@@ -1179,7 +1270,7 @@ export default function Viewport3DPanel() {
               if (handleScenePointClick(e.point)) e.stopPropagation();
             }}
           >
-            <planeGeometry args={[2000, 2000]} />
+            <planeGeometry args={[Math.max(4000, sceneRadius * 6), Math.max(4000, sceneRadius * 6)]} />
             <meshBasicMaterial transparent opacity={0} depthWrite={false} />
           </mesh>
 
@@ -1203,6 +1294,7 @@ export default function Viewport3DPanel() {
                 key={r.raster_id}
                 raster={r}
                 origin={worldOrigin}
+                terrainZ={terrainMaxZ}
                 opacity={layers.aerialImagery.opacity}
                 onHover={handleScenePointerMove}
                 onSceneClick={handleScenePointClick}
@@ -1257,6 +1349,7 @@ export default function Viewport3DPanel() {
               pack={activeSceneData.boreholePack}
               origin={worldOrigin}
               selectedId={selectedEntity?.id}
+              collarRadius={Math.max(1.2, Math.min(7.0, sceneRadius * 0.0045))}
               opacity={layers.boreholes.opacity}
               onSelect={setSelectedEntity}
             />
@@ -1269,6 +1362,7 @@ export default function Viewport3DPanel() {
                 pile={sp}
                 idx={idx}
                 origin={worldOrigin}
+                sceneRadius={sceneRadius}
                 selected={selectedEntity?.id === (sp.node_id || sp.config_id)}
                 wireframe={wireframe}
                 opacity={layers.stockpiles.opacity}
@@ -1305,6 +1399,14 @@ export default function Viewport3DPanel() {
       </div>
 
       <CadCommandBar onCommitDraft={handleCommitDraft} />
+
+      {/* Bottom-Left Compact Geological & CAD Legend */}
+      <div className="pointer-events-none absolute left-3 bottom-3 z-10 hidden sm:flex items-center gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/85 backdrop-blur-md px-2.5 py-1 text-[10px] text-[var(--text-secondary)]">
+        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#30d158]" /> Active Dig / BH</span>
+        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#1e293b] border border-white/20" /> Coal Seam</span>
+        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#a1887f]" /> Overburden</span>
+        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#ff9f0a]" /> ROM Stockpile</span>
+      </div>
 
       {/* Bottom Floating Period Playback Scrubber */}
       <div className="pointer-events-auto absolute bottom-3 left-1/2 z-10 -translate-x-1/2 flex items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-xs shadow-lg">

@@ -382,3 +382,39 @@ def test_seam_modeling_bow_clip_variogram_swath_and_reserves(blank_client):
     resv = client.post(f"/blockmodels/{bm_id}/reserves", headers=headers, json={"cutoff_field": "Ash_ADB"})
     assert resv.status_code == 200
     assert resv.json()["total_insitu_tonnes"] > 0
+
+
+def test_uppercase_borehole_aliases_and_ecw_bridge_env(blank_client):
+    """Verify uppercase HOLE_ID/FROM/TO/SEAM column auto-mapping and GDAL _gdal_env setup."""
+    from pathlib import Path
+    from app.services.raster_service import RasterService
+
+    client, headers = blank_client
+    site_id = client.post(
+        "/config/sites",
+        json={"name": "Alias Check Pit", "time_zone": "UTC"},
+        headers=headers,
+    ).json()["site_id"]
+
+    collar = "HOLE_ID,EASTING,NORTHING,ELEVATION,TOTAL_DEPTH\nH-1,714000,7125000,1560,30\nH-2,714100,7125000,1561,30\nH-3,714000,7125100,1562,30\n"
+    lith = "HOLE_ID,FROM,TO,SEAM,LITHOLOGY\nH-1,10,14,Seam_Test,Coal\nH-2,10,14,Seam_Test,Coal\nH-3,10,14,Seam_Test,Coal\n"
+    imp = client.post(
+        "/boreholes/import",
+        headers=headers,
+        data={"site_id": site_id},
+        files={
+            "collar_file": ("c.csv", collar.encode("utf-8"), "text/csv"),
+            "lithology_file": ("l.csv", lith.encode("utf-8"), "text/csv"),
+        },
+    )
+    assert imp.status_code == 200
+    assert imp.json()["collars_imported"] == 3
+    assert imp.json()["intervals_imported"] == 3
+
+    seams = client.get(f"/geology/site/{site_id}/seams", headers=headers)
+    assert seams.status_code == 200
+    assert any(s["seam_name"] == "Seam_Test" for s in seams.json())
+
+    env = RasterService()._gdal_env(Path(r"C:\Program Files\GDAL\gdal_translate.exe"))
+    assert r"C:\Program Files\GDAL" in env["PATH"]
+

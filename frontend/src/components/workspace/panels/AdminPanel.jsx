@@ -170,7 +170,10 @@ export default function AdminPanel() {
         <span>Tasks: <strong>{health?.counts?.tasks ?? 0}</strong></span>
         <span>Actuals: <strong>{health?.counts?.actual_records ?? 0}</strong></span>
         <span className="ml-auto text-[var(--text-muted)]">
-          ECW Support: {health?.raster_capabilities?.ecw_readable ? 'Enabled' : 'GeoTIFF Native (OSGeo4W optional)'}
+          ECW Support:{' '}
+          <strong className={health?.raster_capabilities?.ecw_readable ? 'text-emerald-400' : 'text-amber-400'}>
+            {health?.raster_capabilities?.ecw_readable ? 'Read-Only Active (GDAL ECW)' : 'Checking GDAL bridge'}
+          </strong>
         </span>
       </div>
 

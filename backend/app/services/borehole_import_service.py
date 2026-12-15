@@ -271,6 +271,22 @@ class BoreholeImportService:
         
         return (records, errors) if return_errors else records
     
+    @staticmethod
+    def _apply_alias_fallbacks(
+        mappings: Dict[str, str],
+        columns: List[Any],
+        aliases: Dict[str, tuple],
+    ) -> Dict[str, str]:
+        by_lower = {c.name.strip().lower(): c.name for c in columns}
+        for target, keys in aliases.items():
+            if target in mappings:
+                continue
+            for k in keys:
+                if k in by_lower:
+                    mappings[target] = by_lower[k]
+                    break
+        return mappings
+
     def _build_collar_mappings(
         self, 
         result: TabularParseResult,
@@ -289,14 +305,25 @@ class BoreholeImportService:
             for target, source in custom.items():
                 mappings[target] = source
         
-        # Ensure required fields have mappings
-        required = ["HoleID", "Easting", "Northing", "Elevation"]
-        for field in required:
-            if field not in mappings:
-                # Try to find a likely column
+        self._apply_alias_fallbacks(
+            mappings,
+            result.columns,
+            {
+                "HoleID": ("holeid", "hole_id", "bhid", "dhid", "id"),
+                "Easting": ("easting", "east", "x"),
+                "Northing": ("northing", "north", "y"),
+                "Elevation": ("elevation", "elev", "rl", "z", "collar_rl"),
+                "TotalDepth": ("total_depth", "totaldepth", "eoh", "max_depth", "depth"),
+                "Azimuth": ("azimuth", "azi", "brg"),
+                "Dip": ("dip", "inclination"),
+            },
+        )
+        # Ensure required fields have substring fallbacks
+        for field_name in ["HoleID", "Easting", "Northing", "Elevation"]:
+            if field_name not in mappings:
                 for col in result.columns:
-                    if field.upper() in col.name.upper():
-                        mappings[field] = col.name
+                    if field_name.upper() in col.name.upper():
+                        mappings[field_name] = col.name
                         break
         
         return mappings
@@ -316,7 +343,17 @@ class BoreholeImportService:
         if custom:
             for target, source in custom.items():
                 mappings[target] = source
-        
+
+        self._apply_alias_fallbacks(
+            mappings,
+            result.columns,
+            {
+                "HoleID": ("holeid", "hole_id", "bhid", "dhid"),
+                "Depth": ("depth", "at", "md"),
+                "Azimuth": ("azimuth", "azi", "brg"),
+                "Dip": ("dip", "inclination"),
+            },
+        )
         return mappings
     
     def _build_assay_mappings(
@@ -334,7 +371,18 @@ class BoreholeImportService:
         if custom:
             for target, source in custom.items():
                 mappings[target] = source
-        
+
+        self._apply_alias_fallbacks(
+            mappings,
+            result.columns,
+            {
+                "HoleID": ("holeid", "hole_id", "bhid", "dhid"),
+                "From": ("from", "from_depth", "depth_from", "top"),
+                "To": ("to", "to_depth", "depth_to", "bottom"),
+                "Seam": ("seam", "seam_name", "horizon", "unit"),
+                "Lithology": ("lithology", "lith", "rock_type", "lith_code"),
+            },
+        )
         return mappings
     
     def _detect_quality_columns(self, result: TabularParseResult) -> List[str]:
@@ -349,7 +397,11 @@ class BoreholeImportService:
             col_upper = col.name.upper()
             
             # Skip known non-quality columns
-            if col_upper in ["HOLEID", "HOLE_ID", "FROM", "TO", "SEAM", "SAMPLE"]:
+            if col_upper in [
+                "HOLEID", "HOLE_ID", "FROM", "FROM_DEPTH", "DEPTH_FROM",
+                "TO", "TO_DEPTH", "DEPTH_TO", "SEAM", "SEAM_NAME",
+                "LITHOLOGY", "LITH", "ROCK_TYPE", "SAMPLE"
+            ]:
                 continue
             
             # Check if column name contains a quality keyword

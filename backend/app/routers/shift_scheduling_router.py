@@ -785,7 +785,8 @@ def reassign_shift_assignment(
             warnings.append("Operator lacks required equipment certification")
         else:
             for pq in pqs:
-                if pq.expiry_date and pq.expiry_date < date.today():
+                exp_d = pq.expiry_date.date() if hasattr(pq.expiry_date, "date") else pq.expiry_date
+                if exp_d and exp_d < date.today():
                     warnings.append("Operator certification has expired")
 
     assignment.personnel_id = req.personnel_id

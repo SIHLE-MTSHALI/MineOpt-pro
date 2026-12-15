@@ -133,7 +133,7 @@ function buildDefaultLayout(api) {
     component: 'geology',
     title: 'Geology & Block Model',
     position: { referencePanel: viewport, direction: 'below' },
-    initialHeight: 255,
+    initialHeight: 300,
     minimumHeight: 160,
   });
 
@@ -226,14 +226,15 @@ export default function WorkspaceDock({ resetSignal }) {
   }, [activeMode]);
 
   useEffect(() => {
-    if (resetSignal > 0 && dockApiRef.current) {
-      buildDefaultLayout(dockApiRef.current);
+    if (resetSignal > 0) {
+      useWorkspaceStore.getState().bumpSceneRevision();
     }
   }, [resetSignal]);
 
   return (
     <div className="flex-1 min-h-0 w-full mineopt-dockview">
       <DockviewReact
+        key={resetSignal}
         className="h-full w-full"
         components={PANEL_COMPONENTS}
         onReady={onReady}

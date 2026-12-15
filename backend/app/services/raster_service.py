@@ -801,6 +801,23 @@ class RasterService:
         self.logger.info(f"Conversion complete: {output_path}")
         return output_path
 
+    def _gdal_env(self, exe: Path) -> Dict[str, str]:
+        """Build subprocess environment with GDAL_DRIVER_PATH, GDAL_DATA, and PATH."""
+        env = os.environ.copy()
+        bin_dir = exe.parent
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        plugins_dir = bin_dir / "gdalplugins"
+        if plugins_dir.is_dir():
+            env["GDAL_DRIVER_PATH"] = str(plugins_dir)
+        data_dir = bin_dir / "gdal-data"
+        if data_dir.is_dir():
+            env["GDAL_DATA"] = str(data_dir)
+        proj_dir = bin_dir / "projlib"
+        if proj_dir.is_dir():
+            env["PROJ_LIB"] = str(proj_dir)
+            env["PROJ_DATA"] = str(proj_dir)
+        return env
+
     def find_gdal_ecw_bridge(self) -> Optional[str]:
         """Locate an external `gdal_translate` binary whose build includes the ECW driver."""
         candidates: List[Path] = []
@@ -809,15 +826,17 @@ class RasterService:
             candidates.append(Path(env_dir) / "gdal_translate.exe")
             candidates.append(Path(env_dir) / "gdal_translate")
 
-        which_bin = shutil.which("gdal_translate")
-        if which_bin:
-            candidates.append(Path(which_bin))
-
         for fixed in (
+            Path(r"C:\Program Files\GDAL\gdal_translate.exe"),
+            Path(r"C:\Program Files (x86)\GDAL\gdal_translate.exe"),
             Path(r"C:\OSGeo4W\bin\gdal_translate.exe"),
             Path(r"C:\OSGeo4W64\bin\gdal_translate.exe"),
         ):
             candidates.append(fixed)
+
+        which_bin = shutil.which("gdal_translate")
+        if which_bin:
+            candidates.append(Path(which_bin))
 
         qgis_root = Path(r"C:\Program Files")
         if qgis_root.exists():
@@ -838,6 +857,7 @@ class RasterService:
                     [str(gdalinfo), "--format", "ECW"],
                     capture_output=True,
                     text=True,
+                    env=self._gdal_env(exe),
                     timeout=5,
                 )
                 if proc.returncode == 0 and "ECW" in (proc.stdout or ""):
@@ -918,10 +938,12 @@ class RasterService:
                     )
                 digest = hashlib.sha256(raw_bytes[:65536]).hexdigest()[:12]
                 cached_tif = site_dir / f"{raster_id[:8]}_{digest}_ecw.tif"
+                bridge_path = Path(bridge_exe)
                 proc = subprocess.run(
                     [bridge_exe, "-of", "GTiff", "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE", str(raw_path), str(cached_tif)],
                     capture_output=True,
                     text=True,
+                    env=self._gdal_env(bridge_path),
                     timeout=180,
                 )
                 if proc.returncode != 0 or not cached_tif.is_file():

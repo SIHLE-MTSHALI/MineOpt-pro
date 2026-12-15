@@ -390,10 +390,10 @@ export default function ImportExportModal({ isOpen, onClose, initialTab = 'boreh
                   <div className="text-[11px]">
                     <strong>ECW Read Status:</strong>{' '}
                     {capabilities.native_ecw
-                      ? 'Native GDAL ECW driver active.'
+                      ? 'Native GDAL ECW read-only driver active.'
                       : capabilities.external_ecw_bridge
-                        ? `OSGeo4W / QGIS ECW bridge ready (${capabilities.gdal_translate_path}).`
-                        : 'Open-source wheel active (GeoTIFF/COG/PNG/JPEG ready). Install OSGeo4W with free ECW plugin to read .ecw directly.'}
+                        ? `ECW Read-Only Active via GDAL bridge (${capabilities.gdal_translate_path}).`
+                        : 'GDAL ECW read-only bridge missing — install GISInternals.GDAL + GISInternals.GDAL.ECW to read .ecw.'}
                   </div>
                 </div>
               )}
