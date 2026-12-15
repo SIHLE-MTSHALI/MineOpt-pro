@@ -53,7 +53,12 @@ class BlockModelDefinition(Base):
     
     # Coordinate system
     coordinate_system = Column(String, nullable=True)
-    
+
+    # Scalable storage & sub-blocking metadata
+    storage_mode = Column(String, default="relational")  # relational | chunked_binary
+    chunk_file_path = Column(String, nullable=True)
+    subblocked = Column(Boolean, default=False)
+
     # Status
     status = Column(String, default="Draft")  # Draft, Estimated, Active, Archived
     

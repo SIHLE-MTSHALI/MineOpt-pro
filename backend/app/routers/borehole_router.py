@@ -12,6 +12,7 @@ REST API endpoints for borehole data management:
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends, Query
 from pydantic import BaseModel, Field
 from typing import List, Dict, Optional, Any
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -118,50 +119,35 @@ def import_boreholes(
     site_id: str = Form(...),
     collar_file: UploadFile = File(..., description="Collar CSV file"),
     survey_file: Optional[UploadFile] = File(None, description="Optional survey CSV file"),
+    lithology_file: Optional[UploadFile] = File(None, description="Optional lithology/seam CSV file"),
     assay_file: Optional[UploadFile] = File(None, description="Optional assay CSV file"),
+    dtm_surface_id: Optional[str] = Form(None, description="Optional DTM surface ID for collar RL check"),
     source_format: str = Form("CSV"),
     db: Session = Depends(get_db)
 ):
     """
-    Import borehole data from CSV files.
-    
-    Supports Vulcan, Minex, Surpac, and GeoBank CSV formats.
-    
-    Required:
-    - site_id: Target site ID
-    - collar_file: CSV with collar locations (HoleID, Easting, Northing, Elevation)
-    
-    Optional:
-    - survey_file: CSV with deviation surveys (HoleID, Depth, Azimuth, Dip)
-    - assay_file: CSV with quality data (HoleID, From, To, quality columns...)
+    Import borehole data from up to 4 linked CSV/TXT files (Collar, Survey, Lithology, Assay).
+    Uses chunked bulk inserts capable of ingesting 2,500+ boreholes / 30,000+ intervals rapidly.
     """
     service = get_borehole_import_service(db)
-    
-    # Read file contents (bounded)
+
     collar_content = read_upload_bounded(collar_file)
-    
-    survey_content = None
-    survey_filename = None
-    if survey_file:
-        survey_content = read_upload_bounded(survey_file)
-        survey_filename = survey_file.filename
-    
-    assay_content = None
-    assay_filename = None
-    if assay_file:
-        assay_content = read_upload_bounded(assay_file)
-        assay_filename = assay_file.filename
-    
-    # Import
-    result = service.import_boreholes(
+    survey_content = read_upload_bounded(survey_file) if survey_file else None
+    lith_content = read_upload_bounded(lithology_file) if lithology_file else None
+    assay_content = read_upload_bounded(assay_file) if assay_file else None
+
+    result = service.import_boreholes_bulk(
         site_id=site_id,
         collar_content=collar_content,
-        collar_filename=collar_file.filename,
+        collar_filename=collar_file.filename or "collar.csv",
         survey_content=survey_content,
-        survey_filename=survey_filename,
+        survey_filename=survey_file.filename if survey_file else None,
+        lithology_content=lith_content,
+        lithology_filename=lithology_file.filename if lithology_file else None,
         assay_content=assay_content,
-        assay_filename=assay_filename,
-        source_format=source_format
+        assay_filename=assay_file.filename if assay_file else None,
+        source_format=source_format,
+        dtm_surface_id=dtm_surface_id,
     )
     
     # Convert to response
@@ -199,41 +185,250 @@ def list_boreholes(
     site_id: str,
     hole_type: Optional[str] = Query(None, description="Filter by hole type"),
     status: Optional[str] = Query(None, description="Filter by status"),
+    limit: Optional[int] = Query(None, ge=1, le=10000),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db)
 ):
-    """List all boreholes for a site."""
+    """List boreholes for a site using aggregated counts (no N+1 queries)."""
     query = db.query(BoreholeCollar).filter(BoreholeCollar.site_id == site_id)
-    
     if hole_type:
         query = query.filter(BoreholeCollar.hole_type == hole_type)
     if status:
         query = query.filter(BoreholeCollar.status == status)
-    
-    collars = query.order_by(BoreholeCollar.hole_id).all()
-    
-    results = []
-    for collar in collars:
-        interval_count = db.query(BoreholeInterval).filter(
-            BoreholeInterval.collar_id == collar.collar_id
-        ).count()
-        
-        has_surveys = db.query(BoreholeSurvey).filter(
-            BoreholeSurvey.collar_id == collar.collar_id
-        ).first() is not None
-        
-        results.append(CollarSummaryResponse(
-            collar_id=collar.collar_id,
-            hole_id=collar.hole_id,
-            easting=collar.easting,
-            northing=collar.northing,
-            elevation=collar.elevation,
-            total_depth=collar.total_depth,
-            hole_type=collar.hole_type,
-            interval_count=interval_count,
-            has_surveys=has_surveys
-        ))
-    
-    return results
+    query = query.order_by(BoreholeCollar.hole_id)
+    if limit is not None:
+        query = query.offset(offset).limit(limit)
+    collars = query.all()
+    if not collars:
+        return []
+
+    iv_counts = dict(
+        db.query(BoreholeInterval.collar_id, func.count(BoreholeInterval.interval_id))
+        .join(BoreholeCollar, BoreholeCollar.collar_id == BoreholeInterval.collar_id)
+        .filter(BoreholeCollar.site_id == site_id)
+        .group_by(BoreholeInterval.collar_id)
+        .all()
+    )
+    sv_counts = dict(
+        db.query(BoreholeSurvey.collar_id, func.count(BoreholeSurvey.survey_id))
+        .join(BoreholeCollar, BoreholeCollar.collar_id == BoreholeSurvey.collar_id)
+        .filter(BoreholeCollar.site_id == site_id)
+        .group_by(BoreholeSurvey.collar_id)
+        .all()
+    )
+
+    return [
+        CollarSummaryResponse(
+            collar_id=c.collar_id,
+            hole_id=c.hole_id,
+            easting=c.easting,
+            northing=c.northing,
+            elevation=c.elevation,
+            total_depth=c.total_depth,
+            hole_type=c.hole_type,
+            interval_count=int(iv_counts.get(c.collar_id, 0)),
+            has_surveys=int(sv_counts.get(c.collar_id, 0)) > 0,
+        )
+        for c in collars
+    ]
+
+
+@router.get("/{site_id}/paged")
+def list_boreholes_paged(
+    site_id: str,
+    search: Optional[str] = Query(None),
+    hole_type: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    """Server-side paginated borehole table lookup for multi-thousand-hole sites."""
+    query = db.query(BoreholeCollar).filter(BoreholeCollar.site_id == site_id)
+    if search:
+        pattern = f"%{search.strip()}%"
+        query = query.filter(BoreholeCollar.hole_id.ilike(pattern))
+    if hole_type:
+        query = query.filter(BoreholeCollar.hole_type == hole_type)
+    total = query.count()
+    items_raw = query.order_by(BoreholeCollar.hole_id).offset(offset).limit(limit).all()
+
+    iv_counts = {}
+    if items_raw:
+        cids = [c.collar_id for c in items_raw]
+        iv_counts = dict(
+            db.query(BoreholeInterval.collar_id, func.count(BoreholeInterval.interval_id))
+            .filter(BoreholeInterval.collar_id.in_(cids))
+            .group_by(BoreholeInterval.collar_id)
+            .all()
+        )
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [
+            {
+                "collar_id": c.collar_id,
+                "hole_id": c.hole_id,
+                "easting": c.easting,
+                "northing": c.northing,
+                "elevation": c.elevation,
+                "total_depth": c.total_depth,
+                "hole_type": c.hole_type,
+                "interval_count": int(iv_counts.get(c.collar_id, 0)),
+            }
+            for c in items_raw
+        ],
+    }
+
+
+@router.get("/{site_id}/scene-pack")
+def get_borehole_scene_pack(site_id: str, db: Session = Depends(get_db)):
+    """
+    Compact packed geometry payload for high-speed WebGL rendering of 5,000+ boreholes.
+    Returns collars and minimum-curvature trace line segments in 2 bulk DB queries.
+    """
+    collars = (
+        db.query(
+            BoreholeCollar.collar_id,
+            BoreholeCollar.hole_id,
+            BoreholeCollar.easting,
+            BoreholeCollar.northing,
+            BoreholeCollar.elevation,
+            BoreholeCollar.total_depth,
+        )
+        .filter(BoreholeCollar.site_id == site_id)
+        .order_by(BoreholeCollar.hole_id)
+        .all()
+    )
+    if not collars:
+        return {
+            "count": 0,
+            "origin": [0.0, 0.0, 0.0],
+            "collar_ids": [],
+            "hole_ids": [],
+            "collars_xyz": [],
+            "trace_segments_xyz": [],
+            "total_depths": [],
+        }
+
+    ox = sum(c.easting for c in collars) / len(collars)
+    oy = sum(c.northing for c in collars) / len(collars)
+    oz = sum(c.elevation for c in collars) / len(collars)
+
+    traces = (
+        db.query(
+            Borehole3DTrace.collar_id,
+            Borehole3DTrace.sequence,
+            Borehole3DTrace.easting,
+            Borehole3DTrace.northing,
+            Borehole3DTrace.elevation,
+        )
+        .join(BoreholeCollar, BoreholeCollar.collar_id == Borehole3DTrace.collar_id)
+        .filter(BoreholeCollar.site_id == site_id)
+        .order_by(Borehole3DTrace.collar_id, Borehole3DTrace.sequence)
+        .all()
+    )
+
+    by_cid: Dict[str, List[Any]] = {}
+    for cid, _seq, e, n, z in traces:
+        by_cid.setdefault(cid, []).append((e, n, z))
+
+    segments: List[float] = []
+    collars_xyz: List[float] = []
+    collar_ids: List[str] = []
+    hole_ids: List[str] = []
+    total_depths: List[float] = []
+
+    for cid, hid, e, n, z, td in collars:
+        collar_ids.append(cid)
+        hole_ids.append(hid)
+        td_val = float(td or 40.0)
+        total_depths.append(td_val)
+        collars_xyz.extend([float(e), float(n), float(z)])
+        pts = by_cid.get(cid)
+        if pts and len(pts) >= 2:
+            for k in range(len(pts) - 1):
+                p0, p1 = pts[k], pts[k + 1]
+                segments.extend([p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]])
+        else:
+            segments.extend([float(e), float(n), float(z), float(e), float(n), float(z - td_val)])
+
+    return {
+        "count": len(collars),
+        "origin": [round(ox, 4), round(oy, 4), round(oz, 4)],
+        "collar_ids": collar_ids,
+        "hole_ids": hole_ids,
+        "collars_xyz": collars_xyz,
+        "trace_segments_xyz": segments,
+        "total_depths": total_depths,
+    }
+
+
+@router.get("/{site_id}/qaqc")
+def get_borehole_qaqc(
+    site_id: str,
+    dtm_surface_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Run geological QA/QC checks over persisted boreholes for a site."""
+    from ..services.borehole_import_service import CollarRecord, IntervalRecord, SurveyRecord
+
+    collars_db = (
+        db.query(BoreholeCollar).filter(BoreholeCollar.site_id == site_id).all()
+    )
+    if not collars_db:
+        return {"total_holes": 0, "issue_count": 0, "issues": []}
+
+    cid_to_hid = {c.collar_id: c.hole_id for c in collars_db}
+    collars = [
+        CollarRecord(
+            hole_id=c.hole_id,
+            easting=c.easting,
+            northing=c.northing,
+            elevation=c.elevation,
+            total_depth=c.total_depth,
+            azimuth=c.azimuth or 0.0,
+            dip=c.dip if c.dip is not None else -90.0,
+            hole_type=c.hole_type or "Exploration",
+        )
+        for c in collars_db
+    ]
+    surveys = [
+        SurveyRecord(hole_id=cid_to_hid[s.collar_id], depth=s.depth, azimuth=s.azimuth, dip=s.dip)
+        for s in db.query(BoreholeSurvey)
+        .filter(BoreholeSurvey.collar_id.in_(list(cid_to_hid.keys())))
+        .all()
+    ]
+    intervals = [
+        IntervalRecord(
+            hole_id=cid_to_hid[iv.collar_id],
+            from_depth=iv.from_depth,
+            to_depth=iv.to_depth,
+            seam_name=iv.seam_name,
+            lithology_code=iv.lithology_code,
+            quality_values=iv.quality_vector or {},
+        )
+        for iv in db.query(BoreholeInterval)
+        .filter(BoreholeInterval.collar_id.in_(list(cid_to_hid.keys())))
+        .all()
+    ]
+    issues = get_borehole_import_service(db).check_qaqc(
+        collars, surveys, intervals, dtm_surface_id=dtm_surface_id
+    )
+    return {
+        "total_holes": len(collars),
+        "total_intervals": len(intervals),
+        "issue_count": len(issues),
+        "issues": [
+            {
+                "hole_id": i.hole_id,
+                "field": i.field,
+                "message": i.message,
+                "severity": i.severity,
+            }
+            for i in issues[:500]
+        ],
+    }
 
 
 @router.get("/{collar_id}", response_model=BoreholeDetailResponse)

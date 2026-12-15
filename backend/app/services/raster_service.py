@@ -13,9 +13,13 @@ Features:
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Dict, Optional, Any, Tuple
 from enum import Enum
+import hashlib
 import math
+import shutil
+import subprocess
 import uuid
 import datetime
 import logging
@@ -796,6 +800,208 @@ class RasterService:
         
         self.logger.info(f"Conversion complete: {output_path}")
         return output_path
+
+    def find_gdal_ecw_bridge(self) -> Optional[str]:
+        """Locate an external `gdal_translate` binary whose build includes the ECW driver."""
+        candidates: List[Path] = []
+        env_dir = os.environ.get("GDAL_BIN_DIR")
+        if env_dir:
+            candidates.append(Path(env_dir) / "gdal_translate.exe")
+            candidates.append(Path(env_dir) / "gdal_translate")
+
+        which_bin = shutil.which("gdal_translate")
+        if which_bin:
+            candidates.append(Path(which_bin))
+
+        for fixed in (
+            Path(r"C:\OSGeo4W\bin\gdal_translate.exe"),
+            Path(r"C:\OSGeo4W64\bin\gdal_translate.exe"),
+        ):
+            candidates.append(fixed)
+
+        qgis_root = Path(r"C:\Program Files")
+        if qgis_root.exists():
+            for qdir in qgis_root.glob("QGIS*"):
+                candidates.append(qdir / "bin" / "gdal_translate.exe")
+
+        seen = set()
+        for exe in candidates:
+            key = str(exe).lower()
+            if key in seen or not exe.is_file():
+                continue
+            seen.add(key)
+            gdalinfo = exe.parent / ("gdalinfo.exe" if exe.suffix.lower() == ".exe" else "gdalinfo")
+            if not gdalinfo.is_file():
+                continue
+            try:
+                proc = subprocess.run(
+                    [str(gdalinfo), "--format", "ECW"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if proc.returncode == 0 and "ECW" in (proc.stdout or ""):
+                    return str(exe)
+            except Exception:
+                continue
+        return None
+
+    def detect_raster_capabilities(self) -> Dict[str, Any]:
+        """Report native rasterio/GDAL formats and ECW read capability (native or bridge)."""
+        native_ecw = self.check_ecw_driver()
+        bridge_bin = None if native_ecw else self.find_gdal_ecw_bridge()
+        return {
+            "rasterio_available": RASTERIO_AVAILABLE,
+            "native_ecw": native_ecw,
+            "external_ecw_bridge": bridge_bin is not None,
+            "ecw_readable": native_ecw or (bridge_bin is not None),
+            "gdal_translate_path": bridge_bin,
+            "supported_extensions": [".tif", ".tiff", ".png", ".jpg", ".jpeg", ".asc", ".jp2", ".ecw"],
+            "ecw_setup_instructions": self.ECW_SETUP_INSTRUCTIONS,
+        }
+
+    def ingest_raster_overlay(
+        self,
+        db: Session,
+        site_id: str,
+        storage_root: Path,
+        filename: str,
+        raw_bytes: bytes,
+        worldfile_bytes: Optional[bytes] = None,
+        worldfile_ext: Optional[str] = None,
+        name: Optional[str] = None,
+        is_dem: bool = False,
+        max_preview_px: int = 2048,
+    ):
+        """
+        Save an uploaded aerial orthophoto / DEM into jailed storage, generate a WebGL
+        PNG preview (converting ECW read-only via native GDAL or external OSGeo4W bridge),
+        and persist a `RasterOverlay` database row.
+        """
+        from ..domain.models_surface import RasterOverlay
+
+        if not RASTERIO_AVAILABLE:
+            raise RuntimeError("rasterio is required for raster ingestion")
+
+        ext = Path(filename).suffix.lower()
+        site_dir = (storage_root / site_id).resolve()
+        site_dir.mkdir(parents=True, exist_ok=True)
+
+        raster_id = str(uuid.uuid4())
+        safe_stem = "".join(c if (c.isalnum() or c in "-_") else "_" for c in Path(filename).stem)[:64] or "raster"
+        raw_name = f"{raster_id[:8]}_{safe_stem}{ext}"
+        raw_path = site_dir / raw_name
+        raw_path.write_bytes(raw_bytes)
+
+        if worldfile_bytes and worldfile_ext:
+            wf_clean = worldfile_ext if worldfile_ext.startswith(".") else f".{worldfile_ext}"
+            wf_path = raw_path.with_suffix(wf_clean.lower())
+            wf_path.write_bytes(worldfile_bytes)
+
+        read_path = raw_path
+        src_format = self._driver_to_format("ECW" if ext == ".ecw" else "GTiff").value
+        if ext == ".png":
+            src_format = "png"
+        elif ext in {".jpg", ".jpeg"}:
+            src_format = "jpeg"
+        elif ext == ".asc":
+            src_format = "asc"
+        elif ext == ".ecw":
+            src_format = "ecw"
+            if not self.check_ecw_driver():
+                bridge_exe = self.find_gdal_ecw_bridge()
+                if not bridge_exe:
+                    raise RuntimeError(
+                        "ECW driver unavailable on this host. Install OSGeo4W/QGIS with the "
+                        "free Hexagon ECW read-only plugin or convert `.ecw` to GeoTIFF/COG via "
+                        "`gdal_translate -of COG input.ecw output.tif`."
+                    )
+                digest = hashlib.sha256(raw_bytes[:65536]).hexdigest()[:12]
+                cached_tif = site_dir / f"{raster_id[:8]}_{digest}_ecw.tif"
+                proc = subprocess.run(
+                    [bridge_exe, "-of", "GTiff", "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE", str(raw_path), str(cached_tif)],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                if proc.returncode != 0 or not cached_tif.is_file():
+                    raise RuntimeError(f"ECW bridge translation failed: {proc.stderr.strip()}")
+                read_path = cached_tif
+
+        with rasterio.open(str(read_path)) as src:
+            width = int(src.width)
+            height = int(src.height)
+            band_count = int(src.count)
+            epsg = None
+            try:
+                if src.crs:
+                    epsg = src.crs.to_epsg()
+            except Exception:
+                epsg = None
+            b = src.bounds
+            min_x, min_y, max_x, max_y = float(b.left), float(b.bottom), float(b.right), float(b.top)
+            # If non-georeferenced PNG/JPEG without worldfile, fall back to pixel extent centered at 0
+            if src.transform.is_identity and max_x == float(width) and min_y > max_y:
+                min_x, min_y, max_x, max_y = 0.0, 0.0, float(width), float(height)
+            elif min_y > max_y:
+                min_y, max_y = max_y, min_y
+
+            scale = min(1.0, float(max_preview_px) / max(width, height, 1))
+            out_w = max(1, int(round(width * scale)))
+            out_h = max(1, int(round(height * scale)))
+
+            preview_name = f"{raster_id[:8]}_{safe_stem}_preview.png"
+            preview_path = site_dir / preview_name
+
+            if PIL is not None:
+                if band_count >= 3:
+                    arr = src.read([1, 2, 3], out_shape=(3, out_h, out_w), resampling=Resampling.bilinear)
+                    arr = np.transpose(arr, (1, 2, 0))
+                    if arr.dtype != np.uint8:
+                        hi = float(np.nanpercentile(arr, 99.0)) if arr.size else 255.0
+                        lo = float(np.nanpercentile(arr, 1.0)) if arr.size else 0.0
+                        span = (hi - lo) or 1.0
+                        arr = np.clip(((arr.astype(np.float32) - lo) / span) * 255.0, 0, 255).astype(np.uint8)
+                    PIL.Image.fromarray(arr, mode="RGB").save(str(preview_path), format="PNG")
+                else:
+                    arr = src.read(1, out_shape=(out_h, out_w), resampling=Resampling.bilinear).astype(np.float32)
+                    if src.nodata is not None:
+                        arr = np.where(arr == src.nodata, np.nan, arr)
+                    finite = arr[np.isfinite(arr)]
+                    if finite.size:
+                        lo, hi = float(np.percentile(finite, 2.0)), float(np.percentile(finite, 98.0))
+                        span = (hi - lo) or 1.0
+                        norm = np.clip((np.nan_to_num(arr, nan=lo) - lo) / span * 255.0, 0, 255).astype(np.uint8)
+                    else:
+                        norm = np.zeros((out_h, out_w), dtype=np.uint8)
+                    PIL.Image.fromarray(norm, mode="L").save(str(preview_path), format="PNG")
+                rel_preview = str(preview_path.relative_to(storage_root)).replace("\\", "/")
+            else:
+                rel_preview = None
+
+        rel_file = str(raw_path.relative_to(storage_root)).replace("\\", "/")
+        overlay = RasterOverlay(
+            raster_id=raster_id,
+            site_id=site_id,
+            name=(name or Path(filename).stem).strip(),
+            source_format=src_format,
+            file_path=rel_file,
+            preview_path=rel_preview,
+            crs_epsg=epsg,
+            width=width,
+            height=height,
+            band_count=band_count,
+            min_x=min_x,
+            min_y=min_y,
+            max_x=max_x,
+            max_y=max_y,
+            is_dem=is_dem,
+            is_active=True,
+        )
+        db.add(overlay)
+        db.commit()
+        db.refresh(overlay)
+        return overlay
 
 
 # =============================================================================

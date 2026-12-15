@@ -1,8 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Box,
   CalendarClock,
   Compass,
+  FolderPlus,
   GitBranch,
   Layers,
   LogOut,
@@ -16,11 +17,14 @@ import {
   Scissors,
   SlidersHorizontal,
   Sun,
+  Upload,
   Users,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useSite } from '../../context/SiteContext';
 import { useWorkspaceStore } from '../../store/workspaceStore';
+import ProjectSetupModal from './modals/ProjectSetupModal';
+import ImportExportModal from './modals/ImportExportModal';
 
 const PILLAR_MODES = [
   { id: 'geology', label: 'Geology & CAD', icon: Compass },
@@ -54,6 +58,9 @@ export default function WorkspaceRibbon({ onResetLayout }) {
   const setColorBy = useWorkspaceStore((s) => s.setColorBy);
   const theme = useWorkspaceStore((s) => s.theme);
   const toggleTheme = useWorkspaceStore((s) => s.toggleTheme);
+
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
 
   return (
     <header className="flex flex-col border-b border-[var(--border-hairline)] bg-[var(--surface-1)] select-none">
@@ -115,6 +122,26 @@ export default function WorkspaceRibbon({ onResetLayout }) {
 
         {/* Right Controls */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setSetupOpen(true)}
+            title="Create mine site, materials, qualities, calendars & fleets"
+            className="flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-3)] transition-colors"
+          >
+            <FolderPlus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span className="hidden xl:inline">Project Setup</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setImportOpen(true)}
+            title="Import boreholes, DXF/STR strings, DTMs & aerial orthophotos"
+            className="flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-xs text-[var(--text-primary)] hover:bg-[var(--surface-3)] transition-colors"
+          >
+            <Upload className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span className="hidden xl:inline">Import / Export</span>
+          </button>
+
           {onResetLayout && (
             <button
               type="button"
@@ -229,6 +256,9 @@ export default function WorkspaceRibbon({ onResetLayout }) {
           </label>
         </div>
       </div>
+
+      <ProjectSetupModal isOpen={setupOpen} onClose={() => setSetupOpen(false)} />
+      <ImportExportModal isOpen={importOpen} onClose={() => setImportOpen(false)} />
     </header>
   );
 }

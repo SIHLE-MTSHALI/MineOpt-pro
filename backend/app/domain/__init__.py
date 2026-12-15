@@ -48,7 +48,7 @@ from .models_borehole import (
     BoreholeSurvey,
 )
 from .models_block_model import Block, BlockModelDefinition, BlockModelRun
-from .models_surface import CADAnnotation, CADString, Surface, SurfaceProperty
+from .models_surface import CADAnnotation, CADString, RasterOverlay, Surface, SurfaceProperty
 from .models_surface_history import ExcavationProgress, SurfaceComparison, SurfaceVersion
 from .models_demand import CustomerOrder, DemandFulfillment, DemandSchedule
 from .models_planning_horizon import HorizonTarget, PlanningHorizon
@@ -126,6 +126,7 @@ __all__ = [
     "SurfaceProperty",
     "CADString",
     "CADAnnotation",
+    "RasterOverlay",
     "SurfaceVersion",
     "SurfaceComparison",
     "ExcavationProgress",

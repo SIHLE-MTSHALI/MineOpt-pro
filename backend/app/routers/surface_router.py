@@ -4,7 +4,7 @@ Surface Router - Phase 2 TIN Surface Generation API
 REST API endpoints for surface creation, querying, and export.
 """
 
-from fastapi import APIRouter, HTTPException, Query, File, UploadFile, Depends
+from fastapi import APIRouter, HTTPException, Query, File, Form, UploadFile, Depends
 from pydantic import BaseModel, Field
 from typing import List, Dict, Optional, Any, Tuple
 from datetime import datetime
@@ -695,4 +695,242 @@ def validate_surface(
         raise HTTPException(status_code=404, detail="Surface not found")
 
     return service.validate_surface(tin)
+
+
+@router.post("/import/file", response_model=SurfaceResponse)
+def import_surface_file(
+    site_id: str = Form(...),
+    name: Optional[str] = Form(None),
+    surface_type: str = Form("terrain"),
+    max_edge_length: Optional[float] = Form(None),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """
+    Import a DTM / TIN surface from DXF (3DFACE/POLYFACE/POINT), ASCII Grid (.asc/.grd),
+    LandXML (.xml), GeoTIFF DEM (.tif/.tiff), or XYZ/CSV survey points.
+    """
+    import io
+    import os
+    import xml.etree.ElementTree as ET
+    import numpy as np
+
+    filename = file.filename or "surface.csv"
+    ext = os.path.splitext(filename)[1].lower()
+    raw = read_upload_bounded(file, max_bytes=50 * 1024 * 1024)
+    svc = get_surface_service(db)
+    surf_name = (name or os.path.splitext(filename)[0]).strip()
+    tin = None
+
+    if ext == ".dxf":
+        dxf_svc = get_dxf_service()
+        parsed = dxf_svc.parse_dxf(raw, filename)
+        verts: List[Tuple[float, float, float]] = []
+        tris: List[Tuple[int, int, int]] = []
+        v_map: Dict[Tuple[float, float, float], int] = {}
+
+        def _add_v(pt: Tuple[float, float, float]) -> int:
+            key = (round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(pt[2]), 4))
+            if key not in v_map:
+                v_map[key] = len(verts)
+                verts.append((float(pt[0]), float(pt[1]), float(pt[2])))
+            return v_map[key]
+
+        for face in getattr(parsed, "faces", []) or []:
+            f_pts = getattr(face, "vertices", None) or face
+            if len(f_pts) >= 3:
+                idxs = [_add_v(tuple(p[:3])) for p in f_pts]
+                tris.append((idxs[0], idxs[1], idxs[2]))
+                if len(idxs) == 4 and idxs[3] != idxs[2]:
+                    tris.append((idxs[0], idxs[2], idxs[3]))
+
+        if tris:
+            tin = TINSurface(
+                name=surf_name,
+                surface_type=surface_type,
+                vertices=[Point3D(*v) for v in verts],
+                triangles=[],
+            )
+            from ..services.surface_service import Triangle
+            tin.triangles = [Triangle(a, b, c) for a, b, c in tris]
+        else:
+            pts = [tuple(p[:3]) for p in (getattr(parsed, "points", []) or [])]
+            for s in getattr(parsed, "polylines", []) or []:
+                for v in getattr(s, "vertices", []):
+                    pts.append((float(v[0]), float(v[1]), float(v[2]) if len(v) > 2 else 0.0))
+            if len(pts) < 3:
+                raise HTTPException(status_code=400, detail="DXF contains no 3DFACE meshes or >= 3 3D points")
+            tin = svc.create_tin_from_points(pts, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
+
+    elif ext in {".asc", ".grd"}:
+        ascii_svc = get_ascii_grid_service()
+        parsed_grid = ascii_svc.parse_bytes(raw) if hasattr(ascii_svc, "parse_bytes") else ascii_svc.parse_string(raw.decode("utf-8", errors="ignore"))
+        tin = svc.create_tin_from_grid(
+            grid_data=np.array(parsed_grid.data, dtype=float),
+            x_origin=parsed_grid.xllcorner,
+            y_origin=parsed_grid.yllcorner,
+            cell_size=parsed_grid.cellsize,
+            nodata=parsed_grid.nodata_value,
+            name=surf_name,
+            surface_type=surface_type,
+        )
+
+    elif ext == ".xml":
+        root = ET.fromstring(raw.decode("utf-8", errors="ignore"))
+        pts_list: List[Tuple[float, float, float]] = []
+        id_to_idx: Dict[str, int] = {}
+        tris_list: List[Tuple[int, int, int]] = []
+        for elem in root.iter():
+            tag = elem.tag.split("}")[-1]
+            if tag == "P" and elem.text:
+                parts = [float(x) for x in elem.text.strip().split()]
+                if len(parts) >= 3:
+                    # LandXML order is typically Northing Easting Elevation
+                    pid = elem.attrib.get("id", str(len(pts_list)))
+                    id_to_idx[pid] = len(pts_list)
+                    pts_list.append((parts[1], parts[0], parts[2]))
+            elif tag == "F" and elem.text:
+                pids = elem.text.strip().split()
+                if len(pids) == 3 and all(p in id_to_idx for p in pids):
+                    tris_list.append((id_to_idx[pids[0]], id_to_idx[pids[1]], id_to_idx[pids[2]]))
+        if tris_list:
+            from ..services.surface_service import Triangle
+            tin = TINSurface(
+                name=surf_name,
+                surface_type=surface_type,
+                vertices=[Point3D(*v) for v in pts_list],
+                triangles=[Triangle(a, b, c) for a, b, c in tris_list],
+            )
+        elif len(pts_list) >= 3:
+            tin = svc.create_tin_from_points(pts_list, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
+        else:
+            raise HTTPException(status_code=400, detail="LandXML file contains no surface <P>/<F> geometry")
+
+    elif ext in {".tif", ".tiff"}:
+        try:
+            import rasterio
+            from rasterio.io import MemoryFile
+            with MemoryFile(raw) as memfile, memfile.open() as src:
+                step = max(1, max(src.width, src.height) // 160)
+                out_h = max(2, src.height // step)
+                out_w = max(2, src.width // step)
+                arr = src.read(1, out_shape=(out_h, out_w)).astype(float)
+                if src.nodata is not None:
+                    arr = np.where(arr == src.nodata, np.nan, arr)
+                b = src.bounds
+                dx = (b.right - b.left) / max(out_w, 1)
+                tin = svc.create_tin_from_grid(
+                    grid_data=np.flipud(arr),
+                    x_origin=float(b.left),
+                    y_origin=float(b.bottom),
+                    cell_size=float(dx),
+                    nodata=float(-9999.0),
+                    name=surf_name,
+                    surface_type=surface_type,
+                )
+        except ImportError as exc:
+            raise HTTPException(status_code=501, detail="rasterio unavailable for GeoTIFF DEM import") from exc
+
+    else:
+        # CSV / XYZ / TXT survey points
+        text = raw.decode("utf-8", errors="ignore")
+        pts_csv: List[Tuple[float, float, float]] = []
+        for line in io.StringIO(text):
+            line_s = line.strip()
+            if not line_s or line_s.startswith("#"):
+                continue
+            sep = "," if "," in line_s else None
+            toks = [t.strip() for t in (line_s.split(sep) if sep else line_s.split())]
+            if len(toks) < 3:
+                continue
+            try:
+                pts_csv.append((float(toks[0]), float(toks[1]), float(toks[2])))
+            except ValueError:
+                continue
+        if len(pts_csv) < 3:
+            raise HTTPException(status_code=400, detail="CSV/XYZ requires at least 3 valid (X, Y, Z) rows")
+        tin = svc.create_tin_from_points(pts_csv, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
+
+    surface_id = svc.save_surface(tin, site_id, source_type=ext.lstrip("."), source_reference=filename)
+    extent_min, extent_max = tin.get_extent()
+    return SurfaceResponse(
+        surface_id=surface_id,
+        name=tin.name,
+        surface_type=tin.surface_type,
+        seam_name=tin.seam_name,
+        vertex_count=tin.vertex_count,
+        triangle_count=tin.triangle_count,
+        area_m2=svc.calculate_surface_area(tin),
+        extent_min=[extent_min.x, extent_min.y, extent_min.z],
+        extent_max=[extent_max.x, extent_max.y, extent_max.z],
+        created_at=datetime.utcnow(),
+    )
+
+
+@router.get("/{surface_id}/export")
+def export_surface_file(
+    surface_id: str,
+    format: str = Query("dxf", description="dxf | landxml"),
+    db: Session = Depends(get_db),
+):
+    """Export a saved TIN surface to DXF 3DFACE or LandXML."""
+    svc = get_surface_service(db)
+    tin = svc.load_surface(surface_id)
+    if not tin:
+        raise HTTPException(status_code=404, detail="Surface not found")
+
+    fmt = format.lower().strip()
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in (tin.name or "surface"))
+    if fmt == "landxml":
+        pts_xml = "\n".join(
+            f'          <P id="{idx + 1}">{v.y:.4f} {v.x:.4f} {v.z:.4f}</P>'
+            for idx, v in enumerate(tin.vertices)
+        )
+        faces_xml = "\n".join(
+            f'          <F>{t.i + 1} {t.j + 1} {t.k + 1}</F>'
+            for t in tin.triangles
+        )
+        xml_doc = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2">\n'
+            '  <Surfaces>\n'
+            f'    <Surface name="{safe_name}">\n'
+            '      <Definition surfType="TIN">\n'
+            f'        <Pnts>\n{pts_xml}\n        </Pnts>\n'
+            f'        <Faces>\n{faces_xml}\n        </Faces>\n'
+            '      </Definition>\n'
+            '    </Surface>\n'
+            '  </Surfaces>\n'
+            '</LandXML>\n'
+        )
+        return Response(
+            content=xml_doc.encode("utf-8"),
+            media_type="application/xml",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}.xml"'},
+        )
+
+    import ezdxf
+    import io as _io
+
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    layer_name = (tin.surface_type or "SURFACE").upper()[:31]
+    if layer_name not in doc.layers:
+        doc.layers.add(layer_name)
+    verts = tin.vertices
+    for tri in tin.triangles:
+        p0 = verts[tri.i]
+        p1 = verts[tri.j]
+        p2 = verts[tri.k]
+        msp.add_3dface(
+            [(p0.x, p0.y, p0.z), (p1.x, p1.y, p1.z), (p2.x, p2.y, p2.z), (p2.x, p2.y, p2.z)],
+            dxfattribs={"layer": layer_name},
+        )
+    buf = _io.StringIO()
+    doc.write(buf)
+    return Response(
+        content=buf.getvalue().encode("utf-8"),
+        media_type="application/dxf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}.dxf"'},
+    )
 

@@ -164,37 +164,39 @@ class SurfaceService:
         points: List[Tuple[float, float, float]],
         name: str = "Surface",
         surface_type: str = "terrain",
-        site_id: Optional[str] = None
+        site_id: Optional[str] = None,
+        max_edge_length: Optional[float] = None,
     ) -> TINSurface:
         """
         Create a TIN surface from 3D points using Delaunay triangulation.
-        
-        Args:
-            points: List of (x, y, z) coordinates
-            name: Surface name
-            surface_type: Type of surface
-            
-        Returns:
-            TINSurface object with triangulated geometry
+        Optionally prunes boundary triangles whose longest XY edge exceeds `max_edge_length`.
         """
         if len(points) < 3:
             raise ValueError("At least 3 points required for triangulation")
-        
+
         # Convert to numpy array for scipy
         pts_array = np.array(points)
-        
+
         # 2D Delaunay triangulation (on XY plane)
-        # This creates a 2.5D surface (regular in XY, elevation varies)
-        pts_2d = pts_array[:, :2]  # Just X, Y
-        
+        pts_2d = pts_array[:, :2]
         tri = Delaunay(pts_2d)
-        
+
         # Build vertices
         vertices = [Point3D(x=p[0], y=p[1], z=p[2]) for p in points]
-        
-        # Build triangles from Delaunay simplices
-        triangles = [Triangle(i=int(s[0]), j=int(s[1]), k=int(s[2])) 
-                     for s in tri.simplices]
+
+        # Build triangles from Delaunay simplices (with optional max-edge hull pruning)
+        max_len_sq = (max_edge_length ** 2) if (max_edge_length and max_edge_length > 0) else None
+        triangles = []
+        for s in tri.simplices:
+            i, j, k = int(s[0]), int(s[1]), int(s[2])
+            if max_len_sq is not None:
+                p0, p1, p2 = pts_2d[i], pts_2d[j], pts_2d[k]
+                d01 = float((p0[0] - p1[0]) ** 2 + (p0[1] - p1[1]) ** 2)
+                d12 = float((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2)
+                d20 = float((p2[0] - p0[0]) ** 2 + (p2[1] - p0[1]) ** 2)
+                if max(d01, d12, d20) > max_len_sq:
+                    continue
+            triangles.append(Triangle(i=i, j=j, k=k))
         
         tin = TINSurface(
             name=name,

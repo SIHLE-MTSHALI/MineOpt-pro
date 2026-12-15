@@ -262,3 +262,36 @@ class CADAnnotation(Base):
     
     def __repr__(self):
         return f"<CADAnnotation '{self.text}' at ({self.x:.1f}, {self.y:.1f})>"
+
+
+class RasterOverlay(Base):
+    """Georeferenced raster image or DEM draped/viewed in 3D CAD space."""
+
+    __tablename__ = "raster_overlays"
+
+    raster_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    site_id = Column(String, ForeignKey("sites.site_id"), nullable=False, index=True)
+
+    name = Column(String, nullable=False)
+    source_format = Column(String, default="geotiff")  # geotiff, ecw, png, jpeg, asc
+    file_path = Column(String, nullable=False)  # Relative inside jailed raster root
+    preview_path = Column(String, nullable=True)  # Cached WebGL-ready PNG relative path
+
+    crs_epsg = Column(Integer, nullable=True)
+    width = Column(Integer, default=0)
+    height = Column(Integer, default=0)
+    band_count = Column(Integer, default=3)
+
+    min_x = Column(Float, nullable=False)
+    min_y = Column(Float, nullable=False)
+    max_x = Column(Float, nullable=False)
+    max_y = Column(Float, nullable=False)
+
+    is_dem = Column(Boolean, default=False)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+    site = relationship("Site")
+
+    def __repr__(self):
+        return f"<RasterOverlay {self.name} ({self.source_format})>"

@@ -1,10 +1,13 @@
 import os
+from datetime import datetime
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_core, models_calendar, models_resource, models_flow, models_scheduling
 from ..services import seed_service
-from ..services.security import UserContext, require_role
+from ..services.security import UserContext, get_current_user, require_role
 
 router = APIRouter(prefix="/config", tags=["Configuration"])
 
@@ -29,6 +32,90 @@ def seed_data(
 def get_sites(db: Session = Depends(get_db)):
     return db.query(models_core.Site).all()
 
+
+class SiteCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    time_zone: str = "UTC"
+    unit_system: str = "Metric"
+    crs_epsg: Optional[int] = 32735
+    crs_name: Optional[str] = "WGS 84 / UTM zone 35S"
+    crs_wkt: Optional[str] = None
+    default_quality_basis_preferences: Optional[Dict[str, Any]] = None
+
+
+class SiteUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    time_zone: Optional[str] = None
+    unit_system: Optional[str] = None
+    crs_epsg: Optional[int] = None
+    crs_name: Optional[str] = None
+    crs_wkt: Optional[str] = None
+    default_quality_basis_preferences: Optional[Dict[str, Any]] = None
+
+
+@router.post("/sites", status_code=201)
+def create_site(
+    payload: SiteCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Create a blank mine site project and grant creator access."""
+    site = models_core.Site(
+        name=payload.name.strip(),
+        time_zone=payload.time_zone,
+        unit_system=payload.unit_system,
+        crs_epsg=payload.crs_epsg,
+        crs_name=payload.crs_name,
+        crs_wkt=payload.crs_wkt,
+        default_quality_basis_preferences=payload.default_quality_basis_preferences
+        or {"CV": "ARB", "Ash": "ADB"},
+    )
+    db.add(site)
+    db.flush()
+
+    if current_user and current_user.user_id:
+        user_exists = (
+            db.query(models_core.User)
+            .filter(models_core.User.user_id == current_user.user_id)
+            .first()
+        )
+        if user_exists:
+            db.add(
+                models_core.UserSiteAccess(
+                    user_id=current_user.user_id,
+                    site_id=site.site_id,
+                    access_level="admin",
+                )
+            )
+    db.commit()
+    db.refresh(site)
+    return site
+
+
+@router.put("/sites/{site_id}")
+def update_site(site_id: str, payload: SiteUpdateRequest, db: Session = Depends(get_db)):
+    """Update mine site metadata or CRS definition."""
+    site = db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first()
+    if not site:
+        raise HTTPException(status_code=404, detail="Site not found")
+    for k, v in payload.model_dump(exclude_unset=True).items():
+        if v is not None:
+            setattr(site, k, v)
+    db.commit()
+    db.refresh(site)
+    return site
+
+
+@router.delete("/sites/{site_id}")
+def delete_site(site_id: str, db: Session = Depends(get_db)):
+    """Delete a mine site when no blocking references remain."""
+    site = db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first()
+    if not site:
+        raise HTTPException(status_code=404, detail="Site not found")
+    db.delete(site)
+    db.commit()
+    return {"deleted": True, "site_id": site_id}
+
 @router.get("/resources")
 def get_resources(site_id: str = None, db: Session = Depends(get_db)):
     query = db.query(models_resource.Resource)
@@ -44,6 +131,164 @@ def get_material_types(site_id: str = None, db: Session = Depends(get_db)):
     if site_id:
         query = query.filter(models_resource.MaterialType.site_id == site_id)
     return query.all()
+
+
+class MaterialTypeCreateRequest(BaseModel):
+    site_id: str
+    name: str
+    category: str = "Coal"
+    default_density: Optional[float] = 1.45
+    moisture_basis_for_quantity: str = "as-mined"
+    reporting_group: Optional[str] = None
+
+
+class MaterialTypeUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    default_density: Optional[float] = None
+    moisture_basis_for_quantity: Optional[str] = None
+    reporting_group: Optional[str] = None
+
+
+@router.post("/material-types", status_code=201)
+def create_material_type(payload: MaterialTypeCreateRequest, db: Session = Depends(get_db)):
+    """Create a material/lithology type for a site."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    mat = models_resource.MaterialType(
+        site_id=payload.site_id,
+        name=payload.name.strip(),
+        category=payload.category,
+        default_density=payload.default_density,
+        moisture_basis_for_quantity=payload.moisture_basis_for_quantity,
+        reporting_group=payload.reporting_group
+        or ("Waste" if payload.category.lower() in {"waste", "overburden", "interburden"} else "Coal"),
+    )
+    db.add(mat)
+    db.commit()
+    db.refresh(mat)
+    return mat
+
+
+@router.put("/material-types/{material_type_id}")
+def update_material_type(
+    material_type_id: str,
+    payload: MaterialTypeUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    mat = (
+        db.query(models_resource.MaterialType)
+        .filter(models_resource.MaterialType.material_type_id == material_type_id)
+        .first()
+    )
+    if not mat:
+        raise HTTPException(status_code=404, detail="MaterialType not found")
+    for k, v in payload.model_dump(exclude_unset=True).items():
+        if v is not None:
+            setattr(mat, k, v)
+    db.commit()
+    db.refresh(mat)
+    return mat
+
+
+@router.delete("/material-types/{material_type_id}")
+def delete_material_type(material_type_id: str, db: Session = Depends(get_db)):
+    mat = (
+        db.query(models_resource.MaterialType)
+        .filter(models_resource.MaterialType.material_type_id == material_type_id)
+        .first()
+    )
+    if not mat:
+        raise HTTPException(status_code=404, detail="MaterialType not found")
+    db.delete(mat)
+    db.commit()
+    return {"deleted": True, "material_type_id": material_type_id}
+
+
+class QualityFieldCreateRequest(BaseModel):
+    site_id: str
+    name: str
+    description: Optional[str] = None
+    units: Optional[str] = "%"
+    basis: Optional[str] = "ADB"
+    aggregation_rule: str = "WeightedAverage"
+    constraint_direction_default: Optional[str] = "Max"
+    default_value: Optional[float] = None
+
+
+class QualityFieldUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    units: Optional[str] = None
+    basis: Optional[str] = None
+    aggregation_rule: Optional[str] = None
+    constraint_direction_default: Optional[str] = None
+    default_value: Optional[float] = None
+
+
+@router.get("/quality-fields")
+def get_quality_fields(site_id: str = None, db: Session = Depends(get_db)):
+    """Get quality fields, optionally filtered by site."""
+    query = db.query(models_resource.QualityField)
+    if site_id:
+        query = query.filter(models_resource.QualityField.site_id == site_id)
+    return query.all()
+
+
+@router.post("/quality-fields", status_code=201)
+def create_quality_field(payload: QualityFieldCreateRequest, db: Session = Depends(get_db)):
+    """Create a quality parameter definition (e.g., CV_ARB, Ash_ADB, TS_ADB)."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    qf = models_resource.QualityField(
+        site_id=payload.site_id,
+        name=payload.name.strip(),
+        description=payload.description,
+        units=payload.units,
+        basis=payload.basis,
+        aggregation_rule=payload.aggregation_rule,
+        constraint_direction_default=payload.constraint_direction_default,
+        default_value=payload.default_value,
+    )
+    db.add(qf)
+    db.commit()
+    db.refresh(qf)
+    return qf
+
+
+@router.put("/quality-fields/{quality_field_id}")
+def update_quality_field(
+    quality_field_id: str,
+    payload: QualityFieldUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    qf = (
+        db.query(models_resource.QualityField)
+        .filter(models_resource.QualityField.quality_field_id == quality_field_id)
+        .first()
+    )
+    if not qf:
+        raise HTTPException(status_code=404, detail="QualityField not found")
+    for k, v in payload.model_dump(exclude_unset=True).items():
+        if v is not None:
+            setattr(qf, k, v)
+    db.commit()
+    db.refresh(qf)
+    return qf
+
+
+@router.delete("/quality-fields/{quality_field_id}")
+def delete_quality_field(quality_field_id: str, db: Session = Depends(get_db)):
+    qf = (
+        db.query(models_resource.QualityField)
+        .filter(models_resource.QualityField.quality_field_id == quality_field_id)
+        .first()
+    )
+    if not qf:
+        raise HTTPException(status_code=404, detail="QualityField not found")
+    db.delete(qf)
+    db.commit()
+    return {"deleted": True, "quality_field_id": quality_field_id}
 
 @router.get("/activity-areas")
 def get_activity_areas(site_id: str = None, db: Session = Depends(get_db)):
