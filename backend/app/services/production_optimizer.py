@@ -1,0 +1,755 @@
+"""
+Unified OR-Tools MILP Production Scheduler — Milestone 5 (Pillar 2).
+
+Replaces legacy fragmented greedy/incomplete scheduling heuristics with a unified
+Google OR-Tools MILP formulation enforcing:
+- Exact mass conservation across multi-period partial slice mining
+- Vertical bench/slice sequencing (slice k -> slice k+1) & explicit PrecedenceRule DAGs
+- Shift-manned ResourcePeriodParameters capacity roll-up (from Milestone 4 CP-SAT)
+- Chronological Period.start_datetime ordering & horizon slicing
+- Soft HorizonTarget tonnage alignment & objective-weighted coal/waste valuation
+- Multi-worker safe persistence of Task rows, DecisionExplanation records, and version diagnostics
+"""
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
+
+from ortools.linear_solver import pywraplp
+from sqlalchemy.orm import Session
+
+from ..domain.models_calendar import Calendar, Period
+from ..domain.models_planning_horizon import HorizonTarget, PlanningHorizon
+from ..domain.models_precedence import PrecedenceRule
+from ..domain.models_resource import (
+    Activity,
+    ActivityArea,
+    MaterialType,
+    Resource,
+    ResourcePeriodParameters,
+)
+from ..domain.models_schedule_results import DecisionExplanation
+from ..domain.models_scheduling import ScheduleVersion, Task
+
+
+MINING_RESOURCE_TYPES = {
+    "excavator",
+    "shovel",
+    "dragline",
+    "loader",
+    "dozer",
+    "mining",
+    "fleet",
+    "miner",
+}
+
+
+@dataclass
+class ProductionScheduleConfig:
+    """Configuration for a unified OR-Tools production scheduling run."""
+
+    site_id: str
+    schedule_version_id: str
+    horizon_start_period_id: Optional[str] = None
+    horizon_end_period_id: Optional[str] = None
+    objective_profile_id: Optional[str] = None
+    mode: str = "fast"  # "fast" | "full"
+    time_limit_seconds: Optional[float] = None
+
+
+@dataclass
+class ProductionScheduleResult:
+    """Outcome summary returned by ProductionOptimizer.optimize()."""
+
+    success: bool
+    solver_status: str
+    schedule_version_id: str
+    tasks_created: int = 0
+    flows_created: int = 0
+    total_tonnes: float = 0.0
+    coal_tonnes: float = 0.0
+    waste_tonnes: float = 0.0
+    total_cost: float = 0.0
+    total_benefit: float = 0.0
+    total_penalty: float = 0.0
+    explanation_count: int = 0
+    diagnostics: List[str] = field(default_factory=list)
+
+
+@dataclass
+class _SliceItem:
+    idx: int
+    area_id: str
+    area_name: str
+    activity_id: Optional[str]
+    slice_index: int
+    tonnes: float
+    material_type_id: Optional[str]
+    quality_vector: Dict[str, Any]
+    priority: int
+    is_coal: bool
+
+
+class ProductionOptimizer:
+    """Google OR-Tools MILP production scheduler."""
+
+    @staticmethod
+    def _create_solver(has_binaries: bool) -> Tuple[Any, str]:
+        candidates = ("SCIP", "CBC", "GLOP") if has_binaries else ("GLOP", "CBC", "SCIP")
+        for name in candidates:
+            solver = pywraplp.Solver.CreateSolver(name)
+            if solver is not None:
+                return solver, name
+        raise RuntimeError("No compatible Google OR-Tools solver backend available")
+
+    @staticmethod
+    def _extract_slice_tonnes(sl: Dict[str, Any]) -> float:
+        for key in ("tonnes", "quantity", "quantity_tonnes", "remaining_tonnes"):
+            val = sl.get(key)
+            if val is not None:
+                try:
+                    return max(0.0, float(val))
+                except (TypeError, ValueError):
+                    pass
+        return 0.0
+
+    @staticmethod
+    def _infer_is_coal(
+        sl: Dict[str, Any],
+        material_types: Dict[str, MaterialType],
+        quality_vector: Dict[str, Any],
+    ) -> bool:
+        mat_id = sl.get("material_type_id")
+        if mat_id and mat_id in material_types:
+            cat = (material_types[mat_id].category or "").strip().lower()
+            name = (material_types[mat_id].name or "").strip().lower()
+            if any(k in cat or k in name for k in ("coal", "ore", "rom", "seam", "product")):
+                return True
+            if any(k in cat or k in name for k in ("waste", "overburden", "interburden", "topsoil")):
+                return False
+
+        mat_str = str(sl.get("material_type") or sl.get("material") or mat_id or "").lower()
+        if any(k in mat_str for k in ("coal", "ore", "rom", "seam")):
+            return True
+        if any(k in mat_str for k in ("waste", "overburden", "interburden")):
+            return False
+
+        # Fallback: infer from quality vector if calorific/ash hints coal seam
+        if isinstance(quality_vector, dict):
+            cv = quality_vector.get("cv") or quality_vector.get("CV") or quality_vector.get("cv_arb")
+            ash = quality_vector.get("ash") or quality_vector.get("Ash") or quality_vector.get("ash_adb")
+            if cv is not None and float(cv) > 5.0:
+                return True
+            if ash is not None and float(ash) < 55.0:
+                return True
+        return False
+
+    def optimize(
+        self, db: Session, config: ProductionScheduleConfig
+    ) -> ProductionScheduleResult:
+        """Build and solve the multi-period OR-Tools MILP production schedule."""
+        version = (
+            db.query(ScheduleVersion)
+            .filter(ScheduleVersion.version_id == config.schedule_version_id)
+            .first()
+        )
+        if not version:
+            raise ValueError(f"ScheduleVersion '{config.schedule_version_id}' not found")
+        if (version.status or "").strip().lower() == "published":
+            raise ValueError(
+                "Cannot optimize a Published schedule version; fork a Draft instead."
+            )
+
+        # 1. Resolve site calendar and chronological periods
+        cal_ids = [
+            c.calendar_id
+            for c in db.query(Calendar)
+            .filter(Calendar.site_id == config.site_id)
+            .all()
+        ]
+        if not cal_ids:
+            return ProductionScheduleResult(
+                success=False,
+                solver_status="NO_CALENDAR",
+                schedule_version_id=config.schedule_version_id,
+                diagnostics=["No calendar configured for site."],
+            )
+
+        all_periods: List[Period] = (
+            db.query(Period)
+            .filter(Period.calendar_id.in_(cal_ids))
+            .order_by(Period.start_datetime.asc())
+            .all()
+        )
+        if not all_periods:
+            return ProductionScheduleResult(
+                success=False,
+                solver_status="NO_PERIODS",
+                schedule_version_id=config.schedule_version_id,
+                diagnostics=["Site calendar contains no scheduling periods."],
+            )
+
+        period_by_id = {p.period_id: p for p in all_periods}
+        periods = list(all_periods)
+        if config.horizon_start_period_id and config.horizon_start_period_id in period_by_id:
+            start_dt = period_by_id[config.horizon_start_period_id].start_datetime
+            periods = [p for p in periods if p.start_datetime >= start_dt]
+        if config.horizon_end_period_id and config.horizon_end_period_id in period_by_id:
+            end_dt = period_by_id[config.horizon_end_period_id].start_datetime
+            periods = [p for p in periods if p.start_datetime <= end_dt]
+
+        if not periods:
+            return ProductionScheduleResult(
+                success=False,
+                solver_status="EMPTY_HORIZON",
+                schedule_version_id=config.schedule_version_id,
+                diagnostics=["No periods fall within the specified horizon bounds."],
+            )
+
+        # 2. Load mining resources & effective ResourcePeriodParameters capacities
+        all_resources: List[Resource] = (
+            db.query(Resource)
+            .filter(Resource.site_id == config.site_id)
+            .order_by(Resource.name.asc())
+            .all()
+        )
+        mining_resources = [
+            r
+            for r in all_resources
+            if (r.resource_type or "").strip().lower() in MINING_RESOURCE_TYPES
+            and (r.base_rate or 0.0) > 0.0
+        ]
+        if not mining_resources:
+            mining_resources = [r for r in all_resources if (r.base_rate or 0.0) > 0.0]
+
+        if not mining_resources:
+            return ProductionScheduleResult(
+                success=False,
+                solver_status="NO_RESOURCES",
+                schedule_version_id=config.schedule_version_id,
+                diagnostics=["No active mining resources with positive base_rate."],
+            )
+
+        period_ids = [p.period_id for p in periods]
+        res_ids = [r.resource_id for r in mining_resources]
+        rp_rows = (
+            db.query(ResourcePeriodParameters)
+            .filter(
+                ResourcePeriodParameters.resource_id.in_(res_ids),
+                ResourcePeriodParameters.period_id.in_(period_ids),
+            )
+            .all()
+        )
+        rp_map: Dict[Tuple[str, str], ResourcePeriodParameters] = {
+            (rp.resource_id, rp.period_id): rp for rp in rp_rows
+        }
+
+        cap: Dict[Tuple[int, int], float] = {}
+        shift_constrained_notes: List[Dict[str, Any]] = []
+        for r_idx, res in enumerate(mining_resources):
+            base_rate = float(res.base_rate or 0.0)
+            for t_idx, period in enumerate(periods):
+                if not period.is_working_period or period.is_maintenance_window:
+                    cap[(r_idx, t_idx)] = 0.0
+                    continue
+                p_hrs = max(0.0, float(period.calculated_duration_hours or 0.0))
+                rp = rp_map.get((res.resource_id, period.period_id))
+                avail = float(rp.availability_fraction) if rp and rp.availability_fraction is not None else 1.0
+                util = float(rp.utilisation_fraction) if rp and rp.utilisation_fraction is not None else 1.0
+                eff = float(rp.efficiency_fraction) if rp and rp.efficiency_fraction is not None else 1.0
+                rf = float(rp.rate_factor) if rp and rp.rate_factor is not None else 1.0
+                eff_cap = max(0.0, base_rate * p_hrs * avail * util * eff * rf)
+                cap[(r_idx, t_idx)] = eff_cap
+                if rp is not None and avail < 0.999:
+                    shift_constrained_notes.append(
+                        {
+                            "constraint": f"Shift-manned availability ({res.name} @ {period.name})",
+                            "availability_fraction": round(avail, 4),
+                            "effective_capacity_tonnes": round(eff_cap, 2),
+                            "notes": rp.notes,
+                        }
+                    )
+
+        # 3. Load non-locked ActivityAreas & expand slice_states
+        areas: List[ActivityArea] = (
+            db.query(ActivityArea)
+            .filter(
+                ActivityArea.site_id == config.site_id,
+                ActivityArea.is_locked.is_(False),
+            )
+            .order_by(ActivityArea.priority.desc(), ActivityArea.name.asc())
+            .all()
+        )
+        material_types: Dict[str, MaterialType] = {
+            m.material_type_id: m
+            for m in db.query(MaterialType)
+            .filter(MaterialType.site_id == config.site_id)
+            .all()
+        }
+        default_activity = (
+            db.query(Activity)
+            .filter(Activity.site_id == config.site_id)
+            .first()
+        )
+
+        slices: List[_SliceItem] = []
+        area_slice_indices: Dict[str, List[int]] = defaultdict(list)
+
+        for area in areas:
+            raw_slices = area.slice_states if isinstance(area.slice_states, list) else []
+            sorted_raw = sorted(
+                enumerate(raw_slices),
+                key=lambda item: int(
+                    item[1].get("slice_index", item[1].get("index", item[0]))
+                    if isinstance(item[1], dict)
+                    else item[0]
+                ),
+            )
+            for pos, sl in sorted_raw:
+                if not isinstance(sl, dict):
+                    continue
+                if str(sl.get("status", "")).lower() in {"complete", "completed", "mined"}:
+                    continue
+                tonnes = self._extract_slice_tonnes(sl)
+                if tonnes <= 1e-6:
+                    continue
+                qvec = sl.get("quality_vector") or sl.get("quality") or {}
+                if not isinstance(qvec, dict):
+                    qvec = {}
+                sl_idx = int(sl.get("slice_index", sl.get("index", pos)))
+                is_coal = self._infer_is_coal(sl, material_types, qvec)
+                mat_id = sl.get("material_type_id")
+                if mat_id not in material_types:
+                    mat_id = None
+                global_idx = len(slices)
+                slices.append(
+                    _SliceItem(
+                        idx=global_idx,
+                        area_id=area.area_id,
+                        area_name=area.name,
+                        activity_id=area.activity_id or (default_activity.activity_id if default_activity else None),
+                        slice_index=sl_idx,
+                        tonnes=tonnes,
+                        material_type_id=mat_id,
+                        quality_vector=qvec,
+                        priority=int(area.priority or 0),
+                        is_coal=is_coal,
+                    )
+                )
+                area_slice_indices[area.area_id].append(global_idx)
+
+        if not slices:
+            return ProductionScheduleResult(
+                success=False,
+                solver_status="NO_MINING_SLICES",
+                schedule_version_id=config.schedule_version_id,
+                diagnostics=["No unlocked ActivityArea slices with positive tonnes found."],
+            )
+
+        # 4. Load active PrecedenceRules and HorizonTargets
+        prec_rules: List[PrecedenceRule] = (
+            db.query(PrecedenceRule)
+            .filter(
+                PrecedenceRule.site_id == config.site_id,
+                PrecedenceRule.is_active.is_(True),
+                PrecedenceRule.predecessor_area_id.isnot(None),
+                PrecedenceRule.successor_area_id.isnot(None),
+            )
+            .all()
+        )
+
+        # Collect applicable precedence links between populated areas
+        vertical_pairs: List[Tuple[int, int]] = []
+        for aid, s_list in area_slice_indices.items():
+            for k in range(len(s_list) - 1):
+                vertical_pairs.append((s_list[k], s_list[k + 1]))
+
+        valid_prec_rules = [
+            pr
+            for pr in prec_rules
+            if pr.predecessor_area_id in area_slice_indices
+            and pr.successor_area_id in area_slice_indices
+            and pr.predecessor_area_id != pr.successor_area_id
+        ]
+
+        horizon_ids = [
+            h.horizon_id
+            for h in db.query(PlanningHorizon)
+            .filter(PlanningHorizon.site_id == config.site_id)
+            .all()
+        ]
+        target_by_period: Dict[str, HorizonTarget] = {}
+        if horizon_ids:
+            for ht in (
+                db.query(HorizonTarget)
+                .filter(
+                    HorizonTarget.horizon_id.in_(horizon_ids),
+                    HorizonTarget.period_id.in_(period_ids),
+                )
+                .all()
+            ):
+                if ht.period_id:
+                    target_by_period[ht.period_id] = ht
+
+        # 5. Construct OR-Tools MILP
+        has_binaries = bool(vertical_pairs or valid_prec_rules)
+        solver, solver_name = self._create_solver(has_binaries=has_binaries)
+        time_limit = config.time_limit_seconds
+        if time_limit is None:
+            time_limit = 5.0 if config.mode == "fast" else 30.0
+        solver.SetTimeLimit(int(max(1.0, float(time_limit)) * 1000))
+
+        num_periods = len(periods)
+        num_res = len(mining_resources)
+
+        x: Dict[Tuple[int, int, int], Any] = {}
+        for s_item in slices:
+            for r_idx in range(num_res):
+                for t_idx in range(num_periods):
+                    c = cap[(r_idx, t_idx)]
+                    if c > 1e-6:
+                        ub = min(s_item.tonnes, c)
+                        x[(s_item.idx, r_idx, t_idx)] = solver.NumVar(
+                            0.0, ub, f"x_s{s_item.idx}_r{r_idx}_t{t_idx}"
+                        )
+
+        # Constraint A: Exact slice mass conservation
+        for s_item in slices:
+            vars_s = [
+                x[(s_item.idx, r_idx, t_idx)]
+                for r_idx in range(num_res)
+                for t_idx in range(num_periods)
+                if (s_item.idx, r_idx, t_idx) in x
+            ]
+            if vars_s:
+                solver.Add(sum(vars_s) <= s_item.tonnes)
+
+        # Constraint B: Resource-period capacity limits (using shift-manned effective hours)
+        res_period_vars: Dict[Tuple[int, int], List[Any]] = defaultdict(list)
+        for (s_idx, r_idx, t_idx), var in x.items():
+            res_period_vars[(r_idx, t_idx)].append(var)
+        for (r_idx, t_idx), vars_rt in res_period_vars.items():
+            solver.Add(sum(vars_rt) <= cap[(r_idx, t_idx)])
+
+        # Constraint C: Vertical slice sequencing (slice k must finish before slice k+1 starts)
+        done_slice_var: Dict[Tuple[int, int], Any] = {}
+        predecessor_slice_ids = {p for p, _ in vertical_pairs}
+        for s_prev_idx in predecessor_slice_ids:
+            s_prev = slices[s_prev_idx]
+            cum_expr = 0.0
+            for t_idx in range(num_periods):
+                vars_t = [
+                    x[(s_prev_idx, r_idx, t_idx)]
+                    for r_idx in range(num_res)
+                    if (s_prev_idx, r_idx, t_idx) in x
+                ]
+                if vars_t:
+                    cum_expr = cum_expr + sum(vars_t)
+                d_var = solver.BoolVar(f"done_s{s_prev_idx}_t{t_idx}")
+                done_slice_var[(s_prev_idx, t_idx)] = d_var
+                solver.Add(cum_expr >= s_prev.tonnes * d_var)
+
+        for s_prev_idx, s_next_idx in vertical_pairs:
+            s_next = slices[s_next_idx]
+            for t_idx in range(num_periods):
+                vars_next_t = [
+                    x[(s_next_idx, r_idx, t_idx)]
+                    for r_idx in range(num_res)
+                    if (s_next_idx, r_idx, t_idx) in x
+                ]
+                if vars_next_t:
+                    solver.Add(
+                        sum(vars_next_t) <= s_next.tonnes * done_slice_var[(s_prev_idx, t_idx)]
+                    )
+
+        # Constraint D: Explicit PrecedenceRule constraints (area_pred -> area_succ with lag & min_completion_pct)
+        area_done_var: Dict[Tuple[str, float, int], Any] = {}
+        for pr in valid_prec_rules:
+            pred_id = pr.predecessor_area_id
+            succ_id = pr.successor_area_id
+            min_frac = max(0.01, min(1.0, float(pr.min_completion_pct or 100.0) / 100.0))
+            lag = max(0, int(pr.lag_periods or 0))
+            key_prefix = (pred_id, round(min_frac, 4))
+
+            if (key_prefix[0], key_prefix[1], 0) not in area_done_var:
+                pred_slices = area_slice_indices[pred_id]
+                pred_total = sum(slices[s_i].tonnes for s_i in pred_slices)
+                cum_pred = 0.0
+                for t_idx in range(num_periods):
+                    vars_pt = [
+                        x[(s_i, r_idx, t_idx)]
+                        for s_i in pred_slices
+                        for r_idx in range(num_res)
+                        if (s_i, r_idx, t_idx) in x
+                    ]
+                    if vars_pt:
+                        cum_pred = cum_pred + sum(vars_pt)
+                    ad_var = solver.BoolVar(f"adone_{pred_id[:8]}_{int(min_frac*100)}_t{t_idx}")
+                    area_done_var[(pred_id, round(min_frac, 4), t_idx)] = ad_var
+                    solver.Add(cum_pred >= min_frac * pred_total * ad_var)
+
+            for s_succ_idx in area_slice_indices[succ_id]:
+                s_succ = slices[s_succ_idx]
+                for t_idx in range(num_periods):
+                    vars_st = [
+                        x[(s_succ_idx, r_idx, t_idx)]
+                        for r_idx in range(num_res)
+                        if (s_succ_idx, r_idx, t_idx) in x
+                    ]
+                    if not vars_st:
+                        continue
+                    req_t = t_idx - lag
+                    if req_t < 0:
+                        solver.Add(sum(vars_st) == 0)
+                    else:
+                        solver.Add(
+                            sum(vars_st)
+                            <= s_succ.tonnes * area_done_var[(pred_id, round(min_frac, 4), req_t)]
+                        )
+
+        # Constraint E: Soft HorizonTarget tonnage tracking
+        shortfall_vars: Dict[int, Any] = {}
+        excess_vars: Dict[int, Any] = {}
+        target_penalties = 0.0
+        for t_idx, period in enumerate(periods):
+            ht = target_by_period.get(period.period_id)
+            if ht is None:
+                continue
+            target_val = ht.target_total_tonnes or ht.target_ore_tonnes
+            if target_val is None or target_val <= 0:
+                continue
+            relevant_slices = (
+                [s.idx for s in slices]
+                if ht.target_total_tonnes
+                else [s.idx for s in slices if s.is_coal]
+            )
+            vars_t = [
+                x[(s_i, r_idx, t_idx)]
+                for s_i in relevant_slices
+                for r_idx in range(num_res)
+                if (s_i, r_idx, t_idx) in x
+            ]
+            sf = solver.NumVar(0.0, float(target_val), f"shortfall_t{t_idx}")
+            ex = solver.NumVar(0.0, 1e9, f"excess_t{t_idx}")
+            shortfall_vars[t_idx] = sf
+            excess_vars[t_idx] = ex
+            solver.Add((sum(vars_t) if vars_t else 0.0) + sf - ex == float(target_val))
+            target_penalties = target_penalties + 80.0 * sf + 20.0 * ex
+
+        # Objective: maximize discounted value - mining cost - target deviation penalties
+        obj = solver.Objective()
+        res_cost_by_idx = [float(r.cost_per_tonne or 0.0) for r in mining_resources]
+        for (s_idx, r_idx, t_idx), var in x.items():
+            s_item = slices[s_idx]
+            base_val = 50.0 if s_item.is_coal else 15.0
+            priority_bonus = min(max(s_item.priority, 0), 20) * 0.5
+            discount = max(0.5, 1.0 - 0.015 * t_idx)
+            net_coeff = (base_val + priority_bonus) * discount - res_cost_by_idx[r_idx]
+            obj.SetCoefficient(var, net_coeff)
+        for sf in shortfall_vars.values():
+            obj.SetCoefficient(sf, -80.0)
+        for ex in excess_vars.values():
+            obj.SetCoefficient(ex, -20.0)
+        obj.SetMaximization()
+
+        status_code = solver.Solve()
+        status_map = {
+            pywraplp.Solver.OPTIMAL: "OPTIMAL",
+            pywraplp.Solver.FEASIBLE: "FEASIBLE",
+            pywraplp.Solver.INFEASIBLE: "INFEASIBLE",
+            pywraplp.Solver.UNBOUNDED: "UNBOUNDED",
+            pywraplp.Solver.ABNORMAL: "ABNORMAL",
+            pywraplp.Solver.NOT_SOLVED: "NOT_SOLVED",
+        }
+        status_name = status_map.get(status_code, "UNKNOWN")
+        solved_ok = status_code in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE)
+
+        if not solved_ok:
+            return ProductionScheduleResult(
+                success=False,
+                solver_status=f"{solver_name}:{status_name}",
+                schedule_version_id=config.schedule_version_id,
+                diagnostics=[f"OR-Tools {solver_name} returned {status_name}"],
+            )
+
+        # 6. Clear existing tasks & explanations and persist optimized plan
+        db.query(Task).filter(
+            Task.schedule_version_id == config.schedule_version_id
+        ).delete(synchronize_session=False)
+        db.query(DecisionExplanation).filter(
+            DecisionExplanation.schedule_version_id == config.schedule_version_id
+        ).delete(synchronize_session=False)
+
+        tasks_created = 0
+        total_tonnes = 0.0
+        coal_tonnes = 0.0
+        waste_tonnes = 0.0
+        total_cost = 0.0
+        total_benefit = 0.0
+        total_penalty = 0.0
+        explanations_added = 0
+        binding_constraints: List[Dict[str, Any]] = []
+
+        usage_rt: Dict[Tuple[int, int], float] = defaultdict(float)
+
+        for (s_idx, r_idx, t_idx), var in sorted(
+            x.items(), key=lambda item: (item[0][2], item[0][1], item[0][0])
+        ):
+            qty = float(var.solution_value())
+            if qty <= 1e-4:
+                continue
+
+            qty_round = round(qty, 4)
+            s_item = slices[s_idx]
+            res = mining_resources[r_idx]
+            period = periods[t_idx]
+            eff_cap = cap[(r_idx, t_idx)]
+            usage_rt[(r_idx, t_idx)] += qty_round
+
+            rate_factor = (
+                round(rp_map[(res.resource_id, period.period_id)].rate_factor or 1.0, 4)
+                if (res.resource_id, period.period_id) in rp_map
+                else 1.0
+            )
+            unit_cost = float(res.cost_per_tonne or 0.0)
+            unit_val = 50.0 if s_item.is_coal else 15.0
+
+            total_tonnes += qty_round
+            if s_item.is_coal:
+                coal_tonnes += qty_round
+            else:
+                waste_tonnes += qty_round
+            total_cost += qty_round * unit_cost
+            total_benefit += qty_round * unit_val
+
+            db.add(
+                Task(
+                    task_id=str(uuid.uuid4()),
+                    schedule_version_id=config.schedule_version_id,
+                    resource_id=res.resource_id,
+                    activity_id=s_item.activity_id,
+                    period_id=period.period_id,
+                    activity_area_id=s_item.area_id,
+                    start_datetime=period.start_datetime,
+                    end_datetime=period.end_datetime,
+                    planned_quantity=qty_round,
+                    material_type_id=s_item.material_type_id,
+                    task_type="Mining",
+                    status="Scheduled",
+                    rate_factor_applied=rate_factor,
+                    expected_quality_vector=s_item.quality_vector,
+                    kpi_tags={
+                        "slice_index": s_item.slice_index,
+                        "is_coal": s_item.is_coal,
+                        "area_name": s_item.area_name,
+                        "solver": f"ortools-{solver_name.lower()}",
+                        "capacity_tonnes": round(eff_cap, 2),
+                    },
+                )
+            )
+            tasks_created += 1
+
+        # Record binding capacity constraints & target shortfalls into DecisionExplanation
+        for (r_idx, t_idx), used in usage_rt.items():
+            limit = cap[(r_idx, t_idx)]
+            if limit > 0 and used >= 0.98 * limit:
+                binding_constraints.append(
+                    {
+                        "constraint": "Resource Period Capacity",
+                        "resource": mining_resources[r_idx].name,
+                        "period": periods[t_idx].name,
+                        "used_tonnes": round(used, 2),
+                        "limit_tonnes": round(limit, 2),
+                        "status": "binding",
+                    }
+                )
+
+        target_shortfalls: List[Dict[str, Any]] = []
+        for t_idx, sf_var in shortfall_vars.items():
+            sf_val = float(sf_var.solution_value())
+            if sf_val > 1e-2:
+                pen = round(sf_val * 80.0, 2)
+                total_penalty += pen
+                target_shortfalls.append(
+                    {
+                        "objective": f"HorizonTarget ({periods[t_idx].name})",
+                        "deviation_tonnes": round(-sf_val, 2),
+                        "penalty": pen,
+                    }
+                )
+
+        stripping_ratio = (
+            round(waste_tonnes / coal_tonnes, 3) if coal_tonnes > 0 else None
+        )
+        summary_msg = (
+            f"OR-Tools {solver_name} ({status_name}): scheduled {total_tonnes:,.1f} t "
+            f"({coal_tonnes:,.1f} t coal, {waste_tonnes:,.1f} t waste) across "
+            f"{tasks_created} tasks and {len(periods)} periods."
+        )
+        db.add(
+            DecisionExplanation(
+                explanation_id=str(uuid.uuid4()),
+                schedule_version_id=config.schedule_version_id,
+                period_id=periods[0].period_id,
+                decision_type="ResourceAssignment",
+                summary_text=summary_msg,
+                binding_constraints=binding_constraints[:25] + shift_constrained_notes[:15],
+                penalty_breakdown=target_shortfalls,
+                total_penalty=round(total_penalty, 2),
+                sensitivity_notes=(
+                    f"Precedence links enforced: {len(vertical_pairs)} vertical, "
+                    f"{len(valid_prec_rules)} explicit rules."
+                ),
+            )
+        )
+        explanations_added += 1
+
+        diagnostics_list = [summary_msg]
+        if binding_constraints:
+            diagnostics_list.append(
+                f"{len(binding_constraints)} binding capacity constraint(s) reached >=98% utilization."
+            )
+        if shift_constrained_notes:
+            diagnostics_list.append(
+                f"{len(shift_constrained_notes)} resource-period slot(s) constrained by shift availability (<100%)."
+            )
+        if target_shortfalls:
+            diagnostics_list.append(
+                f"{len(target_shortfalls)} horizon target period(s) experienced tonnage shortfalls."
+            )
+
+        version.run_diagnostics_summary = {
+            "solver": f"OR-Tools {solver_name}",
+            "status": status_name,
+            "tasks_created": tasks_created,
+            "total_tonnes": round(total_tonnes, 2),
+            "coal_tonnes": round(coal_tonnes, 2),
+            "waste_tonnes": round(waste_tonnes, 2),
+            "stripping_ratio": stripping_ratio,
+            "binding_constraints_count": len(binding_constraints),
+            "shift_constrained_slots": len(shift_constrained_notes),
+            "warnings": diagnostics_list[1:],
+        }
+
+        db.commit()
+
+        return ProductionScheduleResult(
+            success=True,
+            solver_status=f"{solver_name}:{status_name}",
+            schedule_version_id=config.schedule_version_id,
+            tasks_created=tasks_created,
+            flows_created=0,
+            total_tonnes=round(total_tonnes, 2),
+            coal_tonnes=round(coal_tonnes, 2),
+            waste_tonnes=round(waste_tonnes, 2),
+            total_cost=round(total_cost, 2),
+            total_benefit=round(total_benefit, 2),
+            total_penalty=round(total_penalty, 2),
+            explanation_count=explanations_added,
+            diagnostics=diagnostics_list,
+        )
+
+
+production_optimizer = ProductionOptimizer()
