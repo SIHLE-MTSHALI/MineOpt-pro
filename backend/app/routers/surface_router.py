@@ -447,16 +447,16 @@ def generate_contours(
 @router.get("/{surface_id}/export")
 def export_surface(
     surface_id: str,
-    format: str = Query("dxf", pattern="^(dxf|xyz|asc)$"),
+    format: str = Query("dxf", pattern="^(dxf|xyz|asc|landxml)$"),
     db: Session = Depends(get_db)
 ):
-    """Export a surface to file format (DXF, XYZ, or ASC)."""
+    """Export a surface to file format (DXF, XYZ, LandXML, or ASC)."""
     service = get_surface_service(db)
-    
+
     tin = service.load_surface(surface_id)
     if not tin:
         raise HTTPException(status_code=404, detail="Surface not found")
-    
+
     if format == "dxf":
         content = service.export_to_dxf(tin)
         filename = f"{tin.name}.dxf"
@@ -467,8 +467,32 @@ def export_surface(
             content = content.encode('utf-8')
         filename = f"{tin.name}.xyz"
         media_type = "text/plain"
+    elif format == "landxml":
+        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in (tin.name or "surface"))
+        pts_xml = "\n".join(
+            f'          <P id="{idx + 1}">{v.y:.4f} {v.x:.4f} {v.z:.4f}</P>'
+            for idx, v in enumerate(tin.vertices)
+        )
+        faces_xml = "\n".join(
+            f'          <F>{t.i + 1} {t.j + 1} {t.k + 1}</F>'
+            for t in tin.triangles
+        )
+        content = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2">\n'
+            '  <Surfaces>\n'
+            f'    <Surface name="{safe_name}">\n'
+            '      <Definition surfType="TIN">\n'
+            f'        <Pnts>\n{pts_xml}\n        </Pnts>\n'
+            f'        <Faces>\n{faces_xml}\n        </Faces>\n'
+            '      </Definition>\n'
+            '    </Surface>\n'
+            '  </Surfaces>\n'
+            '</LandXML>\n'
+        ).encode("utf-8")
+        filename = f"{safe_name}.xml"
+        media_type = "application/xml"
     else:
-        # ASC format - would need grid conversion
         raise HTTPException(status_code=400, detail="ASC export not yet supported for TIN")
     
     if not content:
@@ -723,8 +747,10 @@ def import_surface_file(
     tin = None
 
     if ext == ".dxf":
+        from ..services.dxf_service import DXFEntityType
+
         dxf_svc = get_dxf_service()
-        parsed = dxf_svc.parse_dxf(raw, filename)
+        parsed = dxf_svc.parse_bytes(raw, filename)
         verts: List[Tuple[float, float, float]] = []
         tris: List[Tuple[int, int, int]] = []
         v_map: Dict[Tuple[float, float, float], int] = {}
@@ -736,13 +762,16 @@ def import_surface_file(
                 verts.append((float(pt[0]), float(pt[1]), float(pt[2])))
             return v_map[key]
 
-        for face in getattr(parsed, "faces", []) or []:
-            f_pts = getattr(face, "vertices", None) or face
-            if len(f_pts) >= 3:
-                idxs = [_add_v(tuple(p[:3])) for p in f_pts]
+        fallback_pts: List[Tuple[float, float, float]] = []
+        for ent in getattr(parsed, "entities", []) or []:
+            e_pts = [(float(p.x), float(p.y), float(p.z)) for p in (getattr(ent, "points", []) or [])]
+            if ent.entity_type == DXFEntityType.FACE3D and len(e_pts) >= 3:
+                idxs = [_add_v(p) for p in e_pts]
                 tris.append((idxs[0], idxs[1], idxs[2]))
                 if len(idxs) == 4 and idxs[3] != idxs[2]:
                     tris.append((idxs[0], idxs[2], idxs[3]))
+            else:
+                fallback_pts.extend(e_pts)
 
         if tris:
             tin = TINSurface(
@@ -754,13 +783,9 @@ def import_surface_file(
             from ..services.surface_service import Triangle
             tin.triangles = [Triangle(a, b, c) for a, b, c in tris]
         else:
-            pts = [tuple(p[:3]) for p in (getattr(parsed, "points", []) or [])]
-            for s in getattr(parsed, "polylines", []) or []:
-                for v in getattr(s, "vertices", []):
-                    pts.append((float(v[0]), float(v[1]), float(v[2]) if len(v) > 2 else 0.0))
-            if len(pts) < 3:
+            if len(fallback_pts) < 3:
                 raise HTTPException(status_code=400, detail="DXF contains no 3DFACE meshes or >= 3 3D points")
-            tin = svc.create_tin_from_points(pts, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
+            tin = svc.create_tin_from_points(fallback_pts, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
 
     elif ext in {".asc", ".grd"}:
         ascii_svc = get_ascii_grid_service()
@@ -864,73 +889,5 @@ def import_surface_file(
         extent_min=[extent_min.x, extent_min.y, extent_min.z],
         extent_max=[extent_max.x, extent_max.y, extent_max.z],
         created_at=datetime.utcnow(),
-    )
-
-
-@router.get("/{surface_id}/export")
-def export_surface_file(
-    surface_id: str,
-    format: str = Query("dxf", description="dxf | landxml"),
-    db: Session = Depends(get_db),
-):
-    """Export a saved TIN surface to DXF 3DFACE or LandXML."""
-    svc = get_surface_service(db)
-    tin = svc.load_surface(surface_id)
-    if not tin:
-        raise HTTPException(status_code=404, detail="Surface not found")
-
-    fmt = format.lower().strip()
-    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in (tin.name or "surface"))
-    if fmt == "landxml":
-        pts_xml = "\n".join(
-            f'          <P id="{idx + 1}">{v.y:.4f} {v.x:.4f} {v.z:.4f}</P>'
-            for idx, v in enumerate(tin.vertices)
-        )
-        faces_xml = "\n".join(
-            f'          <F>{t.i + 1} {t.j + 1} {t.k + 1}</F>'
-            for t in tin.triangles
-        )
-        xml_doc = (
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2">\n'
-            '  <Surfaces>\n'
-            f'    <Surface name="{safe_name}">\n'
-            '      <Definition surfType="TIN">\n'
-            f'        <Pnts>\n{pts_xml}\n        </Pnts>\n'
-            f'        <Faces>\n{faces_xml}\n        </Faces>\n'
-            '      </Definition>\n'
-            '    </Surface>\n'
-            '  </Surfaces>\n'
-            '</LandXML>\n'
-        )
-        return Response(
-            content=xml_doc.encode("utf-8"),
-            media_type="application/xml",
-            headers={"Content-Disposition": f'attachment; filename="{safe_name}.xml"'},
-        )
-
-    import ezdxf
-    import io as _io
-
-    doc = ezdxf.new("R2010")
-    msp = doc.modelspace()
-    layer_name = (tin.surface_type or "SURFACE").upper()[:31]
-    if layer_name not in doc.layers:
-        doc.layers.add(layer_name)
-    verts = tin.vertices
-    for tri in tin.triangles:
-        p0 = verts[tri.i]
-        p1 = verts[tri.j]
-        p2 = verts[tri.k]
-        msp.add_3dface(
-            [(p0.x, p0.y, p0.z), (p1.x, p1.y, p1.z), (p2.x, p2.y, p2.z), (p2.x, p2.y, p2.z)],
-            dxfattribs={"layer": layer_name},
-        )
-    buf = _io.StringIO()
-    doc.write(buf)
-    return Response(
-        content=buf.getvalue().encode("utf-8"),
-        media_type="application/dxf",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}.dxf"'},
     )
 

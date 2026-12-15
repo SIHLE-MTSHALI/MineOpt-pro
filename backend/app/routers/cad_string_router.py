@@ -667,7 +667,7 @@ def import_strings_file(
     created = []
 
     if ext == ".str":
-        parsed = get_surpac_parser().parse_str_file(raw, filename)
+        parsed = get_surpac_parser().parse_bytes(raw, filename)
         for s in getattr(parsed, "strings", []) or []:
             verts = [(float(p.x), float(p.y), float(p.z)) for p in getattr(s, "points", [])]
             if len(verts) < 2:
@@ -684,12 +684,17 @@ def import_strings_file(
             )
             created.append(string_to_response(st))
     elif ext == ".dxf":
-        parsed = get_dxf_service().parse_dxf(raw, filename)
-        for idx, poly in enumerate(getattr(parsed, "polylines", []) or []):
-            layer_name = getattr(poly, "layer", "DEFAULT") or "DEFAULT"
+        from ..services.dxf_service import DXFEntityType
+
+        parsed = get_dxf_service().parse_bytes(raw, filename)
+        poly_types = {DXFEntityType.POLYLINE, DXFEntityType.LWPOLYLINE, DXFEntityType.LINE}
+        for idx, ent in enumerate(getattr(parsed, "entities", []) or []):
+            if ent.entity_type not in poly_types:
+                continue
+            layer_name = getattr(ent, "layer", "DEFAULT") or "DEFAULT"
             if allowed_layers and layer_name not in allowed_layers:
                 continue
-            verts = [tuple(p[:3]) for p in (getattr(poly, "vertices", []) or [])]
+            verts = [(float(p.x), float(p.y), float(p.z)) for p in (getattr(ent, "points", []) or [])]
             if len(verts) < 2:
                 continue
             verts = _xform_pts(verts)
@@ -712,7 +717,7 @@ def import_strings_file(
                 name=f"{layer_name}_{idx + 1}",
                 vertices=verts,
                 string_type=inferred_type,
-                is_closed=bool(getattr(poly, "is_closed", False)),
+                is_closed=bool(getattr(ent, "is_closed", False)),
                 layer=layer_name,
             )
             created.append(string_to_response(st))

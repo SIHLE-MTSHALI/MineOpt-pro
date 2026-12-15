@@ -945,8 +945,8 @@ class BlockModelService:
         coal_tonnes = 0.0
 
         for blk in blocks:
-            rz = surf_svc.query_elevation_at(roof_tin, blk.centroid_x, blk.centroid_y)
-            fz = surf_svc.query_elevation_at(floor_tin, blk.centroid_x, blk.centroid_y)
+            rz = surf_svc.query_elevation(roof_tin, blk.centroid_x, blk.centroid_y)
+            fz = surf_svc.query_elevation(floor_tin, blk.centroid_x, blk.centroid_y)
             if rz is None or fz is None:
                 continue
             ov_h = min(blk.centroid_z + hz, rz) - max(blk.centroid_z - hz, fz)

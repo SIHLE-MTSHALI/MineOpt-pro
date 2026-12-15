@@ -375,7 +375,11 @@ function MiningBlockMesh({
   const pos = Array.isArray(geom.position)
     ? geom.position
     : [(idx % 4) * 26 - 39, 0, Math.floor(idx / 4) * 26 - 26];
-  const size = Array.isArray(geom.size) ? geom.size : [22, 8, 22];
+  const extrudeDepth = Array.isArray(geom.size) && typeof geom.size[1] === 'number' ? geom.size[1] : 8;
+  const size = useMemo(
+    () => (Array.isArray(geom.size) ? geom.size : [22, 8, 22]),
+    [geom.size]
+  );
   const elev = typeof area.elevation_rl === 'number' ? area.elevation_rl : pos[1];
 
   const extrudeGeom = useMemo(() => {
@@ -388,10 +392,10 @@ function MiningBlockMesh({
       else shape.lineTo(lx, lz);
     });
     shape.closePath();
-    const g = new THREE.ExtrudeGeometry(shape, { depth: size[1], bevelEnabled: false });
+    const g = new THREE.ExtrudeGeometry(shape, { depth: extrudeDepth, bevelEnabled: false });
     g.rotateX(-Math.PI / 2);
     return g;
-  }, [poly, origin.x, origin.y, size]);
+  }, [poly, origin.x, origin.y, extrudeDepth]);
 
   useEffect(() => {
     return () => {
@@ -645,7 +649,6 @@ export default function Viewport3DPanel() {
 
   const layers = useWorkspaceStore((s) => s.layers);
   const cadTool = useWorkspaceStore((s) => s.cadTool);
-  const setCadTool = useWorkspaceStore((s) => s.setCadTool);
   const snapMode = useWorkspaceStore((s) => s.snapMode);
   const displayMode = useWorkspaceStore((s) => s.displayMode);
   const colorBy = useWorkspaceStore((s) => s.colorBy);

@@ -1046,7 +1046,7 @@ class BoreholeImportService:
             tin = surf_svc.load_surface(dtm_surface_id)
             if tin:
                 for c in collars:
-                    z_dtm = surf_svc.query_elevation_at(tin, c.easting, c.northing)
+                    z_dtm = surf_svc.query_elevation(tin, c.easting, c.northing)
                     if z_dtm is not None and abs(c.elevation - z_dtm) > 5.0:
                         issues.append(
                             ImportValidationError(

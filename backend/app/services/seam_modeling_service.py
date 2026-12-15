@@ -223,7 +223,7 @@ class SeamModelingService:
                     for ix in range(nx):
                         if not hull_mask[iy, ix]:
                             continue
-                        tz = surf_svc.query_elevation_at(topo_tin, float(gx[iy, ix]), float(gy[iy, ix]))
+                        tz = surf_svc.query_elevation(topo_tin, float(gx[iy, ix]), float(gy[iy, ix]))
                         if tz is not None:
                             cap = float(tz) - float(bow_depth_m)
                             if grid_roof[iy, ix] > cap:

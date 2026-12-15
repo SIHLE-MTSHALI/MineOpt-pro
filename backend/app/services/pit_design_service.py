@@ -527,7 +527,7 @@ class PitDesignService:
             for k in range(samples_n + 1):
                 ch = (k / samples_n) * length
                 px, py = x0 + ux * ch, y0 + uy * ch
-                z = surf_svc.query_elevation_at(tin, px, py)
+                z = surf_svc.query_elevation(tin, px, py)
                 if z is not None:
                     pts.append({"chainage": round(ch, 2), "z": round(float(z), 2)})
                     z_values.append(float(z))

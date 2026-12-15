@@ -736,23 +736,15 @@ class SurfaceService:
         self,
         surface: TINSurface,
         site_id: str,
-        created_by: Optional[str] = None
+        created_by: Optional[str] = None,
+        source_type: Optional[str] = None,
+        source_reference: Optional[str] = None,
     ) -> str:
-        """
-        Save a TIN surface to the database.
-        
-        Args:
-            surface: TIN surface to save
-            site_id: Site ID
-            created_by: User ID
-            
-        Returns:
-            Surface ID
-        """
+        """Save a TIN surface to the database."""
         from ..domain.models_surface import Surface
-        
+
         surface_id = str(uuid.uuid4())
-        
+
         db_surface = Surface(
             surface_id=surface_id,
             site_id=site_id,
@@ -763,7 +755,9 @@ class SurfaceService:
             triangle_data=[t.as_tuple() for t in surface.triangles],
             vertex_count=surface.vertex_count,
             triangle_count=surface.triangle_count,
-            created_by=created_by
+            source_type=source_type,
+            source_reference=source_reference,
+            created_by=created_by,
         )
         
         # Set geometry (calculates extents)
