@@ -182,7 +182,7 @@ class ReportGeneratorService:
         total_tonnes = 0
         
         for task in tasks:
-            activity_name = task.activity_name or 'Unknown'
+            activity_name = (task.activity.name if task.activity else None) or task.task_type or 'Unknown'
             if activity_name not in activity_summary:
                 activity_summary[activity_name] = {
                     'activity': activity_name,
@@ -190,11 +190,11 @@ class ReportGeneratorService:
                     'task_count': 0,
                     'resources': set()
                 }
-            activity_summary[activity_name]['total_tonnes'] += task.quantity_tonnes or 0
+            activity_summary[activity_name]['total_tonnes'] += task.planned_quantity or 0
             activity_summary[activity_name]['task_count'] += 1
             if task.resource_id:
                 activity_summary[activity_name]['resources'].add(task.resource_id)
-            total_tonnes += task.quantity_tonnes or 0
+            total_tonnes += task.planned_quantity or 0
         
         # Convert sets to counts
         activity_data = []
@@ -242,7 +242,7 @@ class ReportGeneratorService:
         """Generate shift-level plan document."""
         task_query = self.db.query(Task)\
             .filter(Task.schedule_version_id == schedule_version_id)\
-            .order_by(Task.period_id, Task.start_offset_hours)
+            .order_by(Task.period_id, Task.start_datetime)
         
         if period_ids:
             task_query = task_query.filter(Task.period_id.in_(period_ids))
@@ -257,11 +257,11 @@ class ReportGeneratorService:
                 shifts[period_id] = []
             shifts[period_id].append({
                 'resource': task.resource_id,
-                'activity': task.activity_name,
+                'activity': (task.activity.name if task.activity else None) or task.task_type,
                 'area': task.activity_area_id,
-                'destination': task.destination_node_id,
-                'tonnes': round(task.quantity_tonnes or 0, 0),
-                'start_hour': task.start_offset_hours,
+                'destination': task.to_node_id,
+                'tonnes': round(task.planned_quantity or 0, 0),
+                'start_time': task.start_datetime.isoformat() if task.start_datetime else None,
                 'duration': task.duration_hours
             })
         
@@ -314,7 +314,7 @@ class ReportGeneratorService:
                     'task_count': 0
                 }
             resource_stats[rid]['scheduled_hours'] += task.duration_hours or 0
-            resource_stats[rid]['total_tonnes'] += task.quantity_tonnes or 0
+            resource_stats[rid]['total_tonnes'] += task.planned_quantity or 0
             resource_stats[rid]['task_count'] += 1
         
         # Calculate utilisation (assume 12hr shifts)
@@ -618,14 +618,14 @@ class ReportGeneratorService:
             pid = task.period_id
             if pid not in planned_by_period:
                 planned_by_period[pid] = {'tonnes': 0, 'tasks': 0}
-            planned_by_period[pid]['tonnes'] += task.scheduled_quantity or 0
+            planned_by_period[pid]['tonnes'] += task.planned_quantity or 0
             planned_by_period[pid]['tasks'] += 1
         
         for flow in flows:
             pid = flow.period_id
             if pid not in actual_by_period:
                 actual_by_period[pid] = {'tonnes': 0, 'flows': 0}
-            actual_by_period[pid]['tonnes'] += flow.quantity_tonnes or 0
+            actual_by_period[pid]['tonnes'] += flow.tonnes or 0
             actual_by_period[pid]['flows'] += 1
         
         # Build variance table

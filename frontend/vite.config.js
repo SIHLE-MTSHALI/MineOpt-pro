@@ -18,7 +18,8 @@ export default defineConfig({
       output: {
         manualChunks: {
           'vendor-react': ['react', 'react-dom', 'react-router-dom', 'zustand'],
-          'vendor-three': ['three', '@react-three/fiber', '@react-three/drei', 'three-mesh-bvh'],
+          'vendor-three-core': ['three', 'three-mesh-bvh'],
+          'vendor-r3f': ['@react-three/fiber', '@react-three/drei'],
           'vendor-dockview': ['dockview'],
           'vendor-xyflow': ['@xyflow/react'],
           'vendor-charts': ['recharts'],
