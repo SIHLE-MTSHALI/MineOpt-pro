@@ -1,21 +1,96 @@
-/*
- * MineOpt Pro - Main Stylesheet Entry Point
- */
+@import "tailwindcss";
+@import "dockview/dist/styles/dockview.css";
+@import "@xyflow/react/dist/style.css";
 
-/* Tailwind CSS */
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/* Apple-inspired precision CAD surface & semantic token system */
+:root,
+[data-theme="dark"] {
+  --surface-0: #0d0f12;
+  --surface-1: #14171c;
+  --surface-2: #1c2028;
+  --surface-3: #242933;
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a6b3;
+  --text-muted: #6e7482;
+  --accent-primary: #0a84ff;
+  --accent-hover: #409cff;
+  --status-ok: #30d158;
+  --status-warn: #ff9f0a;
+  --status-err: #ff453a;
+  --viewport-bg: #090b0e;
+  --grid-major: #262b36;
+  --grid-minor: #171b22;
+}
 
-/* 
- * Note: design-system.css is imported via main.jsx to avoid 
- * PostCSS/Tailwind @import ordering issues
- */
+[data-theme="light"] {
+  --surface-0: #f5f5f7;
+  --surface-1: #ffffff;
+  --surface-2: #f0f2f5;
+  --surface-3: #e5e8ed;
+  --border-hairline: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.16);
+  --text-primary: #1d1d1f;
+  --text-secondary: #51545c;
+  --text-muted: #86868b;
+  --accent-primary: #0071e3;
+  --accent-hover: #0077ed;
+  --status-ok: #28cd41;
+  --status-warn: #ff9500;
+  --status-err: #ff3b30;
+  --viewport-bg: #ebedf0;
+  --grid-major: #c9ced6;
+  --grid-minor: #dcdfe5;
+}
 
-/* Additional app-level overrides */
-html, body, #root {
+html,
+body,
+#root {
   height: 100%;
   width: 100%;
   margin: 0;
   padding: 0;
+  background-color: var(--surface-0);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision Dockview overrides */
+.mineopt-dockview {
+  --dv-paneview-header-border-color: var(--border-hairline);
+  --dv-tabs-and-actions-container-background-color: var(--surface-1);
+  --dv-tabs-and-actions-container-height: 30px;
+  --dv-activegroup-visiblepanel-tab-background-color: var(--surface-2);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--surface-1);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--surface-1);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--surface-1);
+  --dv-activegroup-visiblepanel-tab-color: var(--text-primary);
+  --dv-activegroup-hiddenpanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-group-view-background-color: var(--surface-1);
+  --dv-tabs-container-scrollbar-color: var(--border-strong);
+  --dv-separator-border: var(--border-hairline);
+  --dv-sash-color: var(--border-hairline);
+  --dv-active-sash-color: var(--accent-primary);
+  --dv-tab-divider-color: var(--border-hairline);
+}
+
+.mineopt-dockview .dv-tab {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  padding: 0 10px;
+}
+
+.mineopt-dockview .dv-sash:hover {
+  background-color: var(--accent-primary);
 }
