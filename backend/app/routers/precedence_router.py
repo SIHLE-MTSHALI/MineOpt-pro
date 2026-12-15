@@ -271,7 +271,11 @@ def auto_generate_precedence(req: AutoPrecedenceRequest, db: Session = Depends(g
         geom = area.geometry or {}
         pts = []
         if isinstance(geom, dict):
-            if isinstance(geom.get("vertices"), list) and geom["vertices"]:
+            if isinstance(geom.get("polygon"), list) and geom["polygon"]:
+                for v in geom["polygon"]:
+                    if isinstance(v, (list, tuple)) and len(v) >= 2:
+                        pts.append((float(v[0]), float(v[1]), float(v[2]) if len(v) > 2 else 0.0))
+            elif isinstance(geom.get("vertices"), list) and geom["vertices"]:
                 for v in geom["vertices"]:
                     if isinstance(v, (list, tuple)) and len(v) >= 2:
                         pts.append((float(v[0]), float(v[1]), float(v[2]) if len(v) > 2 else 0.0))
@@ -283,10 +287,12 @@ def auto_generate_precedence(req: AutoPrecedenceRequest, db: Session = Depends(g
             elif isinstance(geom.get("position"), (list, tuple)) and len(geom["position"]) >= 2:
                 pos = geom["position"]
                 size = geom.get("size") or [0.0, 0.0, 0.0]
+                is_three_pos = len(pos) > 2 and abs(float(pos[2])) > 10000 and abs(float(pos[1])) < 10000
                 hx = float(size[0] or 0.0) * 0.5
-                hy = float(size[1] or 0.0) * 0.5
-                cx0, cy0 = float(pos[0]), float(pos[1])
-                z0 = float(pos[2]) if len(pos) > 2 else 0.0
+                hy = float((size[2] if is_three_pos else size[1]) or 0.0) * 0.5
+                cx0 = float(pos[0])
+                cy0 = float(pos[2] if is_three_pos else pos[1])
+                z0 = float(pos[1] if is_three_pos else (pos[2] if len(pos) > 2 else 0.0))
                 pts = [
                     (cx0 - hx, cy0 - hy, z0),
                     (cx0 + hx, cy0 + hy, z0),
@@ -328,14 +334,12 @@ def auto_generate_precedence(req: AutoPrecedenceRequest, db: Session = Depends(g
     strip_count = 0
 
     def _xy_close(a, b) -> bool:
-        overlap_x = (a["min_x"] <= b["max_x"] + req.vertical_xy_tolerance) and (
-            b["min_x"] <= a["max_x"] + req.vertical_xy_tolerance
-        )
-        overlap_y = (a["min_y"] <= b["max_y"] + req.vertical_xy_tolerance) and (
-            b["min_y"] <= a["max_y"] + req.vertical_xy_tolerance
-        )
-        if overlap_x and overlap_y:
-            return True
+        a_has_box = (a["max_x"] - a["min_x"]) > 1.0 and (a["max_y"] - a["min_y"]) > 1.0
+        b_has_box = (b["max_x"] - b["min_x"]) > 1.0 and (b["max_y"] - b["min_y"]) > 1.0
+        if a_has_box and b_has_box:
+            ox = min(a["max_x"], b["max_x"]) - max(a["min_x"], b["min_x"])
+            oy = min(a["max_y"], b["max_y"]) - max(a["min_y"], b["min_y"])
+            return ox > 1.0 and oy > 1.0
         dist = math.hypot(a["cx"] - b["cx"], a["cy"] - b["cy"])
         return dist <= req.vertical_xy_tolerance
 
@@ -345,13 +349,13 @@ def auto_generate_precedence(req: AutoPrecedenceRequest, db: Session = Depends(g
             upper
             for upper in meta
             if upper["area"].area_id != lower["area"].area_id
-            and upper["z"] > lower["z"] + 0.5
+            and upper["z"] > lower["z"] + 2.0
             and _xy_close(upper, lower)
         ]
         if not overlying:
             continue
         min_dz = min(u["z"] - lower["z"] for u in overlying)
-        nearest_upper = [u for u in overlying if (u["z"] - lower["z"]) <= min_dz + 2.0]
+        nearest_upper = [u for u in overlying if (u["z"] - lower["z"]) <= min_dz + 0.5]
         for upper in nearest_upper:
             pair = (upper["area"].area_id, lower["area"].area_id)
             if pair in existing_pairs:

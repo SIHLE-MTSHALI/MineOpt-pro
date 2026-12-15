@@ -302,15 +302,15 @@ def generate_field_files(out_dir: Path = DEFAULT_PACK_DIR) -> Path:
         ]:
             w.writerow(row)
 
-    # 6. Operational Actuals CSV
+    # 6. Operational Actuals CSV (aligned to ~14-day coal schedule ~360k t)
     with open(out_dir / "operational_actuals_q1.csv", "w", newline="", encoding="utf-8") as f_act:
         w = csv.writer(f_act)
         w.writerow(["record_date", "source_type", "area_or_node", "tonnes", "ash", "cv", "notes"])
         w.writerows([
-            ("2026-01-14", "weighbridge", "S1-P1-S4U", 84200, 15.9, 24.7, "Weighbridge dispatch Strip 1 Panel 1"),
-            ("2026-01-28", "weighbridge", "S1-P2-S4U", 89500, 16.4, 24.4, "Weighbridge dispatch Strip 1 Panel 2"),
-            ("2026-02-12", "plant_feed", "CHPP 1200tph", 166200, 16.1, 24.6, "CV04 weightometer feed into CHPP"),
-            ("2026-02-26", "lab_assay", "RB1 Export Product", 124650, 13.4, 26.2, "RB1 export train composite SABS"),
+            ("2026-01-04", "weighbridge", "S1-P1-S4U", 168500, 15.9, 24.7, "Weighbridge dispatch Strip 1"),
+            ("2026-01-10", "weighbridge", "S2-P1-S4U", 174200, 16.4, 24.4, "Weighbridge dispatch Strip 2"),
+            ("2026-01-12", "plant_feed", "CHPP 1200tph", 329400, 16.1, 24.6, "CV04 weightometer feed into CHPP"),
+            ("2026-01-14", "lab_assay", "RB1 Export Siding", 253600, 13.4, 26.2, "RB1 export train composite SABS"),
         ])
 
     return out_dir
@@ -545,40 +545,43 @@ def populate_real_world_colliery(
             material_type_id=mat_coal_4.material_type_id,
         )
 
-    # 8. Resources, Activities, Calendar (12 monthly periods)
+    # 8. Resources, Activities, 14-Day (28 x 12h Day/Night Shift) Production & Roster Calendar
     act_ob = Activity(site_id=site_id, name="Overburden Stripping", moves_material=True, required_haulage=True)
     act_coal = Activity(site_id=site_id, name="Coal Coaling", moves_material=True, required_haulage=True)
     db.add_all([act_ob, act_coal])
     db.flush()
 
-    res_ob1 = Resource(site_id=site_id, name="SHV-01 Liebherr R9400", resource_type="Excavator", base_rate=1650.0, base_rate_units="t/h", cost_per_tonne=1.85)
-    res_dl = Resource(site_id=site_id, name="DL-01 Marion 8200 Dragline", resource_type="Dragline", base_rate=1400.0, base_rate_units="t/h", cost_per_tonne=1.40)
-    res_coal1 = Resource(site_id=site_id, name="EX-02 CAT 6040 Coal", resource_type="Excavator", base_rate=780.0, base_rate_units="t/h", cost_per_tonne=1.60)
+    res_ob1 = Resource(site_id=site_id, name="SHV-01 Liebherr R9400", resource_type="Excavator", base_rate=2650.0, base_rate_units="t/h", cost_per_tonne=1.85)
+    res_dl = Resource(site_id=site_id, name="DL-01 Marion 8200 Dragline", resource_type="Dragline", base_rate=2200.0, base_rate_units="t/h", cost_per_tonne=1.40)
+    res_coal1 = Resource(site_id=site_id, name="EX-02 CAT 6040 Coal", resource_type="Excavator", base_rate=1350.0, base_rate_units="t/h", cost_per_tonne=1.60)
     db.add_all([res_ob1, res_dl, res_coal1])
 
-    cal = Calendar(site_id=site_id, name="2026 Mine Production Calendar")
+    cal = Calendar(site_id=site_id, name="2026 Q1 14-Day Shift Calendar (28 x 12h)")
     db.add(cal)
     db.flush()
 
     periods = []
-    start_dt = datetime(2026, 1, 1)
-    for m in range(12):
-        p_start = start_dt + timedelta(days=30 * m)
-        p_end = p_start + timedelta(days=30)
-        p = Period(
-            calendar_id=cal.calendar_id,
-            name=f"2026-M{m+1:02d}",
-            start_datetime=p_start,
-            end_datetime=p_end,
-            is_working_period=True,
-            is_maintenance_window=False,
-        )
-        db.add(p)
-        periods.append(p)
+    start_dt = datetime(2026, 1, 1, 6, 0)
+    for d_idx in range(14):
+        for sh_idx, sh_name in enumerate(("Day", "Night")):
+            p_start = start_dt + timedelta(days=d_idx, hours=12 * sh_idx)
+            p_end = p_start + timedelta(hours=12)
+            p = Period(
+                calendar_id=cal.calendar_id,
+                name=f"D{d_idx+1:02d}-{sh_name[0]}",
+                group_day=f"Day {d_idx+1:02d}",
+                group_shift=sh_name,
+                start_datetime=p_start,
+                end_datetime=p_end,
+                is_working_period=True,
+                is_maintenance_window=False,
+            )
+            db.add(p)
+            periods.append(p)
     db.flush()
 
     # 9. Slice 72 Real 3D Mining Strip Blocks (6 Strips x 4 Panels x 3 Benches: OB, S4 Upper, S4 Lower)
-    # Strip geometry: X in [714320..715760] (6 x 240m), Y in [7125320..7126280] (4 x 240m)
+    # Scaled to a crisp ~1.44 Mt 28-shift plan (3.0:1 stripping ratio: ~1.08 Mt OB + ~360k t Coal)
     areas = []
     rng_blk = random.Random(77)
     for s_i in range(6):
@@ -594,12 +597,12 @@ def populate_real_world_colliery(
             area_m2 = 230.0 * 230.0
 
             benches = [
-                ("OB", "Hard Sandstone OB", top_z, max(3.5, top_z - roof_z), mat_ob_hard, act_ob.activity_id, False, 78.0, 2.0, 2.40, 30 - s_i * 2),
-                ("S4U", "Seam 4 Upper", roof_z, 3.1, mat_coal_4, act_coal.activity_id, True, 16.0 + rng_blk.uniform(-1.5, 2.0), 24.7 + rng_blk.uniform(-0.8, 0.8), 1.41, 28 - s_i * 2),
-                ("S4L", "Seam 4 Lower", roof_z - 3.9, 2.4, mat_coal_4, act_coal.activity_id, True, 14.5 + rng_blk.uniform(-1.2, 1.8), 25.4 + rng_blk.uniform(-0.7, 0.7), 1.39, 26 - s_i * 2),
+                ("OB", "Hard Sandstone OB", top_z, max(3.5, top_z - roof_z), mat_ob_hard, act_ob.activity_id, False, 78.0, 2.0, 2.40, 30 - s_i * 2, 45000.0),
+                ("S4U", "Seam 4 Upper", roof_z, 3.1, mat_coal_4, act_coal.activity_id, True, 16.0 + rng_blk.uniform(-1.5, 2.0), 24.7 + rng_blk.uniform(-0.8, 0.8), 1.41, 28 - s_i * 2, 8500.0),
+                ("S4L", "Seam 4 Lower", roof_z - 3.9, 2.4, mat_coal_4, act_coal.activity_id, True, 14.5 + rng_blk.uniform(-1.2, 1.8), 25.4 + rng_blk.uniform(-0.7, 0.7), 1.39, 26 - s_i * 2, 6500.0),
             ]
-            for bcode, bname, b_top, b_h, mat_obj, aid, is_c, ash_v, cv_v, sg, prio in benches:
-                tonnes = round(area_m2 * b_h * sg * 0.28, 1)  # ~120k-240k t per cut block
+            for bcode, bname, b_top, b_h, mat_obj, aid, is_c, ash_v, cv_v, sg, prio, cut_t in benches:
+                tonnes = round(cut_t * rng_blk.uniform(0.92, 1.08), 1)
                 a_name = f"S{s_i+1}-P{p_j+1}-{bcode}"
                 ar = ActivityArea(
                     site_id=site_id,
@@ -634,19 +637,61 @@ def populate_real_world_colliery(
         db=db,
     )
 
-    # 10. Two Production Schedule Versions (Base Published + Operational Draft with Pinned Tasks)
-    sv_base = ScheduleVersion(site_id=site_id, name="2026 Base Life-of-Mine Plan", schedule_type="Authoritative", status="Draft")
+    # 10. Solve 4-Crew 24/7 Continental Shift Roster first so MILP uses real manned ResourcePeriodParameters
+    tpl = RosterTemplate(site_id=site_id, name="Continental 4-Crew (2D-2N-4O)", cycle_length_days=8, shift_duration_hours=12.0, changeover_loss_hours=0.5, pattern_json=["Day", "Day", "Night", "Night", "Off", "Off", "Off", "Off"])
+    fat = FatigueRuleSet(site_id=site_id, name="MHSA 12h Fatigue Policy", max_consecutive_shifts=4, max_consecutive_nights=2, min_rest_hours_between_shifts=12.0)
+    q_shv = Qualification(site_id=site_id, code="SHOVEL-OPS", name="Hydraulic Shovel 400t+", equipment_type="Excavator")
+    q_trk = Qualification(site_id=site_id, code="HAUL-785", name="Rigid Dump Truck 136t", equipment_type="TruckFleet")
+    db.add_all([tpl, fat, q_shv, q_trk])
+    db.flush()
+
+    crews = []
+    for cname, offset in [("Crew Alpha", 0), ("Crew Bravo", 2), ("Crew Charlie", 4), ("Crew Delta", 6)]:
+        c = Crew(site_id=site_id, name=cname, roster_template_id=tpl.template_id, cycle_offset_days=offset)
+        db.add(c)
+        crews.append(c)
+    db.flush()
+
+    names = [
+        "Thabo Mokoena", "Sipho Dlamini", "Lindiwe Nkosi", "Pieter van der Merwe",
+        "Nomsa Khumalo", "Kagiso Molefe", "Bongani Zulu", "Willem Botha",
+        "Zanele Mahlangu", "Jaco Pretorius", "Mpho Ndlovu", "Siyabonga Cele",
+        "Naledi Mbeki", "Hendrik Coetzee", "Lerato Sithole", "Francois Joubert",
+    ]
+    now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+    for idx_op, full_name in enumerate(names):
+        op = Personnel(site_id=site_id, employee_code=f"MP-{101+idx_op}", full_name=full_name, crew_id=crews[idx_op % 4].crew_id)
+        db.add(op)
+        db.flush()
+        exp = now_dt + timedelta(days=12 if idx_op in (2, 7) else 240)
+        db.add(PersonnelQualification(personnel_id=op.personnel_id, qualification_id=q_shv.qualification_id if idx_op % 2 == 0 else q_trk.qualification_id, issued_date=now_dt - timedelta(days=180), expiry_date=exp, is_active=True))
+
+    db.add_all([
+        EquipmentUnit(site_id=site_id, resource_id=res_ob1.resource_id, unit_code="R9400-01", name="Liebherr R9400 Face Shovel", required_qualification_id=q_shv.qualification_id),
+        EquipmentUnit(site_id=site_id, resource_id=res_dl.resource_id, unit_code="M8200-01", name="Marion 8200 Dragline", required_qualification_id=q_shv.qualification_id),
+        EquipmentUnit(site_id=site_id, resource_id=res_coal1.resource_id, unit_code="6040-02", name="CAT 6040 Coal Shovel", required_qualification_id=q_shv.qualification_id),
+        EquipmentUnit(site_id=site_id, resource_id=res_ob1.resource_id, unit_code="785D-11", name="CAT 785D Haul Truck 11", required_qualification_id=q_trk.qualification_id),
+    ])
+    db.add(LeaveAndMaintenanceWindow(site_id=site_id, target_type="equipment", target_id=res_coal1.resource_id, start_datetime=periods[4].start_datetime, end_datetime=periods[4].end_datetime, reason="Planned 2,000hr PM"))
+    db.commit()
+
+    roster_res = shift_scheduling_service.solve_roster(db=db, site_id=site_id, calendar_id=cal.calendar_id, fatigue_rule_set_id=fat.rule_set_id, persist=True, roll_up_capacity=True)
+    assert roster_res["manned_unit_shifts"] > 0, f"Roster solver manned 0 shifts: {roster_res}"
+
+    # 11. Two Production Schedule Versions (Base Published + Operational Draft with Pinned Tasks)
+    sv_base = ScheduleVersion(site_id=site_id, name="2026 Q1 Base Horizon Plan", schedule_type="Authoritative", status="Draft")
     db.add(sv_base)
     db.flush()
-    production_optimizer.optimize(db, ProductionScheduleConfig(site_id=site_id, schedule_version_id=sv_base.version_id, mode="fast", time_limit_seconds=8.0))
+    res_b = production_optimizer.optimize(db, ProductionScheduleConfig(site_id=site_id, schedule_version_id=sv_base.version_id, mode="fast", time_limit_seconds=12.0))
+    assert res_b.success and res_b.total_tonnes > 0, f"Base schedule produced 0t: {res_b}"
     sv_base.status = "Published"
     sv_base.published_at = datetime.now(timezone.utc)
 
     sv_draft = ScheduleVersion(site_id=site_id, name="2026 Q1 Operational Draft", schedule_type="Operational", status="Draft")
     db.add(sv_draft)
     db.flush()
-    production_optimizer.optimize(db, ProductionScheduleConfig(site_id=site_id, schedule_version_id=sv_draft.version_id, mode="fast", time_limit_seconds=8.0))
-    # Pin first two coal tasks in Draft to showcase interactive lock preservation
+    res_d = production_optimizer.optimize(db, ProductionScheduleConfig(site_id=site_id, schedule_version_id=sv_draft.version_id, mode="fast", time_limit_seconds=12.0))
+    assert res_d.success and res_d.total_tonnes > 0, f"Draft schedule produced 0t: {res_d}"
     draft_coal_tasks = db.query(Task).filter(Task.schedule_version_id == sv_draft.version_id).limit(2).all()
     for dt in draft_coal_tasks:
         dt.status = "Pinned"
@@ -705,44 +750,7 @@ def populate_real_world_colliery(
 
     material_flow_optimizer.optimize(db, MaterialFlowConfig(site_id=site_id, schedule_version_id=sv_draft.version_id, network_id=net.network_id))
 
-    # 12. 4-Crew 24/7 Continental Shift Roster + Expiring Certs + Solve
-    tpl = RosterTemplate(site_id=site_id, name="Continental 4-Crew (2D-2N-4O)", cycle_length_days=8, shift_duration_hours=12.0, changeover_loss_hours=0.5, pattern_json=["Day", "Day", "Night", "Night", "Off", "Off", "Off", "Off"])
-    fat = FatigueRuleSet(site_id=site_id, name="MHSA 12h Fatigue Policy", max_consecutive_shifts=4, max_consecutive_nights=2, min_rest_hours_between_shifts=12.0)
-    q_shv = Qualification(site_id=site_id, code="SHOVEL-OPS", name="Hydraulic Shovel 400t+", equipment_type="Excavator")
-    q_trk = Qualification(site_id=site_id, code="HAUL-785", name="Rigid Dump Truck 136t", equipment_type="TruckFleet")
-    db.add_all([tpl, fat, q_shv, q_trk])
-    db.flush()
-
-    crews = []
-    for cname, offset in [("Crew Alpha", 0), ("Crew Bravo", 2), ("Crew Charlie", 4), ("Crew Delta", 6)]:
-        c = Crew(site_id=site_id, name=cname, roster_template_id=tpl.template_id, cycle_offset_days=offset)
-        db.add(c)
-        crews.append(c)
-    db.flush()
-
-    names = [
-        "Thabo Mokoena", "Sipho Dlamini", "Lindiwe Nkosi", "Pieter van der Merwe",
-        "Nomsa Khumalo", "Kagiso Molefe", "Bongani Zulu", "Willem Botha",
-        "Zanele Mahlangu", "Jaco Pretorius", "Mpho Ndlovu", "Siyabonga Cele",
-    ]
-    now_dt = datetime.utcnow()
-    for idx_op, full_name in enumerate(names):
-        op = Personnel(site_id=site_id, employee_code=f"MP-{101+idx_op}", full_name=full_name, crew_id=crews[idx_op % 4].crew_id)
-        db.add(op)
-        db.flush()
-        exp = now_dt + timedelta(days=12 if idx_op in (2, 7) else 240)
-        db.add(PersonnelQualification(personnel_id=op.personnel_id, qualification_id=q_shv.qualification_id if idx_op % 2 == 0 else q_trk.qualification_id, issued_date=now_dt - timedelta(days=180), expiry_date=exp, is_active=True))
-
-    db.add_all([
-        EquipmentUnit(site_id=site_id, resource_id=res_ob1.resource_id, unit_code="R9400-01", name="Liebherr R9400 Face Shovel", required_qualification_id=q_shv.qualification_id),
-        EquipmentUnit(site_id=site_id, resource_id=res_dl.resource_id, unit_code="M8200-01", name="Marion 8200 Dragline", required_qualification_id=q_shv.qualification_id),
-        EquipmentUnit(site_id=site_id, resource_id=res_coal1.resource_id, unit_code="6040-02", name="CAT 6040 Coal Shovel", required_qualification_id=q_shv.qualification_id),
-        EquipmentUnit(site_id=site_id, resource_id=res_ob1.resource_id, unit_code="785D-11", name="CAT 785D Haul Truck 11", required_qualification_id=q_trk.qualification_id),
-    ])
-    db.add(LeaveAndMaintenanceWindow(site_id=site_id, target_type="equipment", target_id=res_coal1.resource_id, start_datetime=periods[2].start_datetime, end_datetime=periods[2].end_datetime, reason="Planned 2,000hr PM"))
-    db.commit()
-
-    shift_scheduling_service.solve_roster(db=db, site_id=site_id, calendar_id=cal.calendar_id, fatigue_rule_set_id=fat.rule_set_id, persist=True, roll_up_capacity=True)
+    # 11b. Seed Flow & CHPP Network + Reconciliation once schedule & roster exist
 
     # 13. Seed Real Reconciliation (Survey Auto-Depletion + Q1 Actuals + Audited Stockpile Adjust)
     recon = ReconciliationService(db)
