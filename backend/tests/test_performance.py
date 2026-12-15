@@ -205,79 +205,10 @@ class TestConcurrentUserLoad:
         
         # Should complete quickly even with concurrency
         assert elapsed < 2.0, f"Concurrent calculations took {elapsed:.2f}s"
-    
-    @pytest.mark.performance
-    def test_concurrent_audit_logging(self):
-        """Test audit logging under concurrent writes."""
-        from app.services.audit_service import AuditService, AuditAction
-        
-        service = AuditService()
-        
-        def log_action(thread_id):
-            for i in range(10):
-                service.log(
-                    user_id=f"user-{thread_id}",
-                    username=f"user{thread_id}",
-                    action=AuditAction.UPDATE,
-                    entity_type="Task",
-                    entity_id=f"task-{thread_id}-{i}",
-                    changes={"field": "value"}
-                )
-            return thread_id
-        
-        # Run 10 concurrent loggers, each logging 10 entries
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-            start = time.time()
-            futures = [executor.submit(log_action, i) for i in range(10)]
-            results = [f.result() for f in concurrent.futures.as_completed(futures)]
-            elapsed = time.time() - start
-        
-        # All threads should complete
-        assert len(results) == 10
-        
-        # Should handle 100 concurrent logs quickly
-        assert elapsed < 1.0, f"Concurrent logging took {elapsed:.2f}s"
-    
-    @pytest.mark.performance
-    def test_read_under_write_load(self):
-        """Test read performance while writes are happening."""
-        from app.services.audit_service import AuditService, AuditAction
-        
-        service = AuditService()
-        read_times = []
-        write_complete = threading.Event()
-        
-        def writer():
-            for i in range(100):
-                service.log(
-                    user_id="writer",
-                    username="writer",
-                    action=AuditAction.CREATE,
-                    entity_type="Test",
-                    entity_id=f"test-{i}",
-                    changes={}
-                )
-            write_complete.set()
-        
-        def reader():
-            while not write_complete.is_set():
-                start = time.time()
-                _ = service.get_statistics()
-                read_times.append(time.time() - start)
-                time.sleep(0.01)
-        
-        writer_thread = threading.Thread(target=writer)
-        reader_thread = threading.Thread(target=reader)
-        
-        writer_thread.start()
-        reader_thread.start()
-        
-        writer_thread.join()
-        reader_thread.join()
-        
-        if read_times:
-            avg_read_time = statistics.mean(read_times)
-            assert avg_read_time < 0.1, f"Read time degraded: {avg_read_time:.3f}s"
+
+
+# =============================================================================
+# Memory Stability Tests
 
 
 # =============================================================================

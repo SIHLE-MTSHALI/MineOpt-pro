@@ -262,168 +262,196 @@ class TestWashPlantEnhancements:
 # =============================================================================
 
 class TestSessionManager:
-    """Tests for session management."""
-    
-    def test_create_session_success(self):
+    """Tests for DB-backed session management."""
+
+    @pytest.fixture()
+    def db_session(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app.database import Base
+        from app.domain.models_core import User
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        SessionLocal = sessionmaker(bind=engine)
+        db = SessionLocal()
+        db.add(User(user_id="user1", username="user1", password_hash="x"))
+        db.commit()
+        yield db
+        db.close()
+        engine.dispose()
+
+    def test_create_session_success(self, db_session):
         """Test session creation."""
         from app.services.security import SessionManager
-        
+
         manager = SessionManager(max_sessions_per_user=3)
-        
-        session = manager.create_session("user1", "127.0.0.1", "Chrome")
-        
+        session = manager.create_session(db_session, "user1", "127.0.0.1", "Chrome")
+
         assert session.user_id == "user1"
         assert session.ip_address == "127.0.0.1"
-        assert session.is_active
-    
-    def test_session_limit_enforced(self):
+        assert session.revoked_at is None
+
+    def test_session_limit_enforced(self, db_session):
         """Test concurrent session limit."""
         from app.services.security import SessionManager
-        
+
         manager = SessionManager(max_sessions_per_user=2)
-        
-        # Create 3 sessions
-        s1 = manager.create_session("user1", "1.1.1.1", "Browser1")
-        s2 = manager.create_session("user1", "2.2.2.2", "Browser2")
-        s3 = manager.create_session("user1", "3.3.3.3", "Browser3")
-        
-        # Should only have 2 active
-        active = manager.get_user_sessions("user1")
+
+        s1 = manager.create_session(db_session, "user1", "1.1.1.1", "Browser1")
+        manager.create_session(db_session, "user1", "2.2.2.2", "Browser2")
+        manager.create_session(db_session, "user1", "3.3.3.3", "Browser3")
+
+        active = manager.get_user_sessions(db_session, "user1")
         assert len(active) == 2
-        
-        # Oldest should be expired
-        assert manager.validate_session(s1.session_id) is None
-    
-    def test_invalidate_session(self):
+        assert manager.validate_session(db_session, s1.session_id) is None
+
+    def test_invalidate_session(self, db_session):
         """Test session invalidation."""
         from app.services.security import SessionManager
-        
+
         manager = SessionManager()
-        
-        session = manager.create_session("user1", "127.0.0.1", "Chrome")
-        assert manager.validate_session(session.session_id) is not None
-        
-        manager.invalidate_session(session.session_id)
-        assert manager.validate_session(session.session_id) is None
-    
-    def test_invalidate_all_user_sessions(self):
+        session = manager.create_session(db_session, "user1", "127.0.0.1", "Chrome")
+        assert manager.validate_session(db_session, session.session_id) is not None
+
+        manager.invalidate_session(db_session, session.session_id)
+        assert manager.validate_session(db_session, session.session_id) is None
+
+    def test_invalidate_all_user_sessions(self, db_session):
         """Test force logout all sessions."""
         from app.services.security import SessionManager
-        
+
         manager = SessionManager()
-        
-        manager.create_session("user1", "1.1.1.1", "B1")
-        manager.create_session("user1", "2.2.2.2", "B2")
-        
-        assert len(manager.get_user_sessions("user1")) == 2
-        
-        manager.invalidate_user_sessions("user1")
-        
-        assert len(manager.get_user_sessions("user1")) == 0
+        manager.create_session(db_session, "user1", "1.1.1.1", "B1")
+        manager.create_session(db_session, "user1", "2.2.2.2", "B2")
+
+        assert len(manager.get_user_sessions(db_session, "user1")) == 2
+        manager.invalidate_user_sessions(db_session, "user1")
+        assert len(manager.get_user_sessions(db_session, "user1")) == 0
 
 
 class TestAuditLogger:
-    """Tests for audit logging."""
-    
-    def test_log_entry_created(self):
+    """Tests for DB-backed audit logging."""
+
+    @pytest.fixture()
+    def db_session(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from app.database import Base
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=engine)
+        SessionLocal = sessionmaker(bind=engine)
+        db = SessionLocal()
+        yield db
+        db.close()
+        engine.dispose()
+
+    def test_log_entry_created(self, db_session):
         """Test audit entry creation."""
         from app.services.security import AuditLogger
-        
+
         logger = AuditLogger()
-        
         logger.log(
+            db=db_session,
             user_id="user1",
             username="testuser",
             action="create",
             resource_type="schedule",
             resource_id="sched1",
-            site_id="site1"
+            site_id="site1",
         )
-        
-        entries = logger.get_entries(user_id="user1")
-        
+
+        entries = logger.get_entries(db_session, user_id="user1")
         assert len(entries) == 1
         assert entries[0]["action"] == "create"
         assert entries[0]["resource_type"] == "schedule"
-    
-    def test_log_auth_event(self):
+
+    def test_log_auth_event(self, db_session):
         """Test authentication event logging."""
         from app.services.security import AuditLogger
-        
+
         logger = AuditLogger()
-        
         logger.log_auth_event(
+            db=db_session,
             event_type="login",
             username="testuser",
             success=True,
-            ip_address="127.0.0.1"
+            ip_address="127.0.0.1",
         )
-        
-        entries = logger.get_entries(action="login")
-        
+
+        entries = logger.get_entries(db_session, action="login")
         assert len(entries) == 1
-        assert entries[0]["details"]["success"] is True
-    
-    def test_log_filtering(self):
+        assert entries[0]["success"] is True
+
+    def test_log_filtering(self, db_session):
         """Test log entry filtering."""
         from app.services.security import AuditLogger
-        
+
         logger = AuditLogger()
-        
-        # Add mixed entries
-        logger.log("user1", "u1", "create", "schedule", "s1", "site1")
-        logger.log("user2", "u2", "update", "schedule", "s2", "site2")
-        logger.log("user1", "u1", "delete", "task", "t1", "site1")
-        
-        # Filter by user
-        entries = logger.get_entries(user_id="user1")
-        assert len(entries) == 2
-        
-        # Filter by site
-        entries = logger.get_entries(site_id="site2")
-        assert len(entries) == 1
-        
-        # Filter by action
-        entries = logger.get_entries(action="update")
-        assert len(entries) == 1
-    
-    def test_log_max_entries(self):
-        """Test log trimming."""
+        logger.log(db_session, "user1", "u1", "create", "schedule", "s1", "site1")
+        logger.log(db_session, "user2", "u2", "update", "schedule", "s2", "site2")
+        logger.log(db_session, "user1", "u1", "delete", "task", "t1", "site1")
+
+        assert len(logger.get_entries(db_session, user_id="user1")) == 2
+        assert len(logger.get_entries(db_session, site_id="site2")) == 1
+        assert len(logger.get_entries(db_session, action="update")) == 1
+
+    def test_log_max_entries(self, db_session):
+        """Test query limit cap."""
         from app.services.security import AuditLogger
-        
-        logger = AuditLogger(max_entries=100)
-        
-        # Add more than max
-        for i in range(150):
-            logger.log(f"user{i}", f"u{i}", "read", "resource", f"r{i}")
-        
-        entries = logger.get_entries(limit=1000)
-        assert len(entries) <= 100
+
+        logger = AuditLogger()
+        for i in range(25):
+            logger.log(db_session, f"user{i}", f"u{i}", "read", "resource", f"r{i}")
+
+        entries = logger.get_entries(db_session, limit=10)
+        assert len(entries) == 10
 
 
 class TestSiteAccessChecker:
-    """Tests for site access control."""
-    
+    """Tests for DB-backed site access control."""
+
     def test_wildcard_access(self):
-        """Test wildcard site access."""
-        from app.services.security import SiteAccessChecker
-        
+        """Test admin wildcard site access."""
+        from datetime import datetime, timezone
+        from app.services.security import SiteAccessChecker, UserContext
+
         checker = SiteAccessChecker()
-        checker._cache["admin"] = ["*"]
-        
-        assert checker.can_access_site("admin", "site1")
-        assert checker.can_access_site("admin", "any_site")
-    
+        admin_ctx = UserContext(
+            user_id="admin",
+            username="admin",
+            email=None,
+            roles=["admin"],
+            site_access=["*"],
+            session_id="s1",
+            token_exp=datetime.now(timezone.utc),
+            is_admin=True,
+        )
+
+        assert checker.can_access_site(admin_ctx, "site1")
+        assert checker.can_access_site(admin_ctx, "any_site")
+
     def test_specific_site_access(self):
         """Test specific site access."""
-        from app.services.security import SiteAccessChecker
-        
+        from datetime import datetime, timezone
+        from app.services.security import SiteAccessChecker, UserContext
+
         checker = SiteAccessChecker()
-        checker._cache["user1"] = ["site1", "site2"]
-        
-        assert checker.can_access_site("user1", "site1")
-        assert checker.can_access_site("user1", "site2")
-        assert not checker.can_access_site("user1", "site3")
+        user_ctx = UserContext(
+            user_id="user1",
+            username="user1",
+            email=None,
+            roles=["planner"],
+            site_access=["site1", "site2"],
+            session_id="s2",
+            token_exp=datetime.now(timezone.utc),
+            is_admin=False,
+        )
+
+        assert checker.can_access_site(user_ctx, "site1")
+        assert checker.can_access_site(user_ctx, "site2")
+        assert not checker.can_access_site(user_ctx, "site3")
 
 
 # =============================================================================

@@ -1,109 +1,129 @@
 """
 Domain Model Package
 
-This package contains all SQLAlchemy entity definitions for MineOpt Pro.
-These models represent the enterprise specification domain objects.
-
-Sections:
-- Core: User, Role, Site
-- Calendar: Calendar, Period
-- Resource: MaterialType, QualityField, Activity, ActivityArea, Resource
-- Flow: FlowNetwork, FlowNode, FlowArc, StockpileConfig, WashPlantConfig
-- Parcel: Parcel, ParcelMovement
-- WashTable: WashTable, WashTableRow, WashPlantOperatingPoint
-- StagedStockpile: StagedStockpileConfig, BuildSpec, StagedPileState
-- Scheduling: ScheduleVersion, Task
-- ScheduleResults: ScheduleRunRequest, FlowResult, InventoryBalance, DecisionExplanation
+Exports all active Release Candidate SQLAlchemy entity definitions so that
+Base.metadata contains 100% of schema tables upon package import.
 """
 
-# Core entities
-from .models_core import User, Role, Site
-
-# Calendar/Time entities
+from .models_core import AuditLog, Role, Site, User, UserSession, UserSiteAccess, user_roles
 from .models_calendar import Calendar, Period
-
-# Resource and activity entities
 from .models_resource import (
-    MaterialType,
-    QualityField,
     Activity,
     ActivityArea,
+    MaterialType,
+    QualityField,
     Resource,
-    ResourcePeriodParameters
+    ResourcePeriodParameters,
 )
-
-# Flow network entities
 from .models_flow import (
+    ArcQualityObjective,
+    FlowArc,
     FlowNetwork,
     FlowNode,
-    FlowArc,
-    ArcQualityObjective,
-    TransportTimeModel,
     StockpileConfig,
-    WashPlantConfig
+    TransportTimeModel,
+    WashPlantConfig,
 )
-
-# Material tracking entities
 from .models_parcel import Parcel, ParcelMovement
-
-# Wash table entities
-from .models_wash_table import (
-    WashTable,
-    WashTableRow,
-    WashPlantOperatingPoint
-)
-
-# Staged stockpile entities
+from .models_wash_table import WashPlantOperatingPoint, WashTable, WashTableRow
 from .models_staged_stockpile import (
-    StagedStockpileConfig,
     BuildSpec,
     StagedPileState,
-    StagedPileTransaction
+    StagedPileTransaction,
+    StagedStockpileConfig,
 )
-
-# Scheduling entities
 from .models_scheduling import ScheduleVersion, Task
-
-# Schedule results entities
 from .models_schedule_results import (
-    ScheduleRunRequest,
+    DecisionExplanation,
     FlowResult,
     InventoryBalance,
-    DecisionExplanation,
-    ObjectiveProfile
+    ObjectiveProfile,
+    ScheduleRunRequest,
 )
-
-# Surface and CAD entities
-from .models_surface import (
-    Surface,
-    SurfaceProperty,
-    CADString,
-    CADAnnotation
+from .models_borehole import (
+    Borehole3DTrace,
+    BoreholeAssay,
+    BoreholeCollar,
+    BoreholeInterval,
+    BoreholeSurvey,
 )
+from .models_block_model import Block, BlockModelDefinition, BlockModelRun
+from .models_surface import CADAnnotation, CADString, Surface, SurfaceProperty
+from .models_surface_history import ExcavationProgress, SurfaceComparison, SurfaceVersion
+from .models_demand import CustomerOrder, DemandFulfillment, DemandSchedule
+from .models_planning_horizon import HorizonTarget, PlanningHorizon
+from .models_precedence import PrecedenceRule, PrecedenceTemplate
 
-# Export all models for easy import
 __all__ = [
-    # Core
-    'User', 'Role', 'Site',
+    # Core & Security
+    "User",
+    "Role",
+    "UserSession",
+    "UserSiteAccess",
+    "AuditLog",
+    "Site",
+    "user_roles",
     # Calendar
-    'Calendar', 'Period',
+    "Calendar",
+    "Period",
     # Resource
-    'MaterialType', 'QualityField', 'Activity', 'ActivityArea', 
-    'Resource', 'ResourcePeriodParameters',
+    "MaterialType",
+    "QualityField",
+    "Activity",
+    "ActivityArea",
+    "Resource",
+    "ResourcePeriodParameters",
     # Flow
-    'FlowNetwork', 'FlowNode', 'FlowArc', 'ArcQualityObjective',
-    'TransportTimeModel', 'StockpileConfig', 'WashPlantConfig',
+    "FlowNetwork",
+    "FlowNode",
+    "FlowArc",
+    "ArcQualityObjective",
+    "TransportTimeModel",
+    "StockpileConfig",
+    "WashPlantConfig",
     # Parcel
-    'Parcel', 'ParcelMovement',
+    "Parcel",
+    "ParcelMovement",
     # Wash Table
-    'WashTable', 'WashTableRow', 'WashPlantOperatingPoint',
+    "WashTable",
+    "WashTableRow",
+    "WashPlantOperatingPoint",
     # Staged Stockpile
-    'StagedStockpileConfig', 'BuildSpec', 'StagedPileState', 'StagedPileTransaction',
+    "StagedStockpileConfig",
+    "BuildSpec",
+    "StagedPileState",
+    "StagedPileTransaction",
     # Scheduling
-    'ScheduleVersion', 'Task',
+    "ScheduleVersion",
+    "Task",
     # Schedule Results
-    'ScheduleRunRequest', 'FlowResult', 'InventoryBalance', 
-    'DecisionExplanation', 'ObjectiveProfile',
-    # Surface and CAD
-    'Surface', 'SurfaceProperty', 'CADString', 'CADAnnotation',
+    "ScheduleRunRequest",
+    "FlowResult",
+    "InventoryBalance",
+    "DecisionExplanation",
+    "ObjectiveProfile",
+    # Geology & Spatial
+    "BoreholeCollar",
+    "BoreholeSurvey",
+    "BoreholeInterval",
+    "BoreholeAssay",
+    "Borehole3DTrace",
+    "BlockModelDefinition",
+    "Block",
+    "BlockModelRun",
+    "Surface",
+    "SurfaceProperty",
+    "CADString",
+    "CADAnnotation",
+    "SurfaceVersion",
+    "SurfaceComparison",
+    "ExcavationProgress",
+    # Demand, Horizons & Precedence
+    "DemandSchedule",
+    "CustomerOrder",
+    "DemandFulfillment",
+    "PlanningHorizon",
+    "HorizonTarget",
+    "PrecedenceRule",
+    "PrecedenceTemplate",
 ]

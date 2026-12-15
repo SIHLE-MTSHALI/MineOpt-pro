@@ -200,6 +200,20 @@ def create_annotation(
     return annotation_to_response(annotation)
 
 
+@router.get("/types")
+def get_annotation_types(db: Session = Depends(get_db)):
+    """Get available annotation types."""
+    service = get_annotation_service(db)
+    return {"types": service.get_annotation_types()}
+
+
+@router.get("/style/{annotation_type}")
+def get_default_style(annotation_type: str, db: Session = Depends(get_db)):
+    """Get default style for an annotation type."""
+    service = get_annotation_service(db)
+    return service.get_default_style(annotation_type)
+
+
 @router.get("/{annotation_id}", response_model=AnnotationResponse)
 def get_annotation(annotation_id: str, db: Session = Depends(get_db)):
     """Get an annotation by ID."""
@@ -495,18 +509,5 @@ def create_borehole_labels(
 
 
 # =============================================================================
-# Utility Endpoints
+# Utility Endpoints (static routes registered before /{annotation_id})
 # =============================================================================
-
-@router.get("/types")
-def get_annotation_types(db: Session = Depends(get_db)):
-    """Get available annotation types."""
-    service = get_annotation_service(db)
-    return {"types": service.get_annotation_types()}
-
-
-@router.get("/style/{annotation_type}")
-def get_default_style(annotation_type: str, db: Session = Depends(get_db)):
-    """Get default style for an annotation type."""
-    service = get_annotation_service(db)
-    return service.get_default_style(annotation_type)

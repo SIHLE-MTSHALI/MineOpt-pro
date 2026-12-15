@@ -15,6 +15,7 @@ from typing import List, Dict, Optional, Any
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ._upload_utils import read_upload_bounded
 from ..services.borehole_import_service import get_borehole_import_service, BoreholeImportResult
 from ..domain.models_borehole import (
     BoreholeCollar, BoreholeSurvey, BoreholeInterval, 
@@ -113,7 +114,7 @@ class BoreholeDetailResponse(BaseModel):
 # Endpoints
 
 @router.post("/import", response_model=BoreholeImportResponse)
-async def import_boreholes(
+def import_boreholes(
     site_id: str = Form(...),
     collar_file: UploadFile = File(..., description="Collar CSV file"),
     survey_file: Optional[UploadFile] = File(None, description="Optional survey CSV file"),
@@ -136,19 +137,19 @@ async def import_boreholes(
     """
     service = get_borehole_import_service(db)
     
-    # Read file contents
-    collar_content = await collar_file.read()
+    # Read file contents (bounded)
+    collar_content = read_upload_bounded(collar_file)
     
     survey_content = None
     survey_filename = None
     if survey_file:
-        survey_content = await survey_file.read()
+        survey_content = read_upload_bounded(survey_file)
         survey_filename = survey_file.filename
     
     assay_content = None
     assay_filename = None
     if assay_file:
-        assay_content = await assay_file.read()
+        assay_content = read_upload_bounded(assay_file)
         assay_filename = assay_file.filename
     
     # Import
@@ -194,7 +195,7 @@ async def import_boreholes(
 
 
 @router.get("/site/{site_id}", response_model=List[CollarSummaryResponse])
-async def list_boreholes(
+def list_boreholes(
     site_id: str,
     hole_type: Optional[str] = Query(None, description="Filter by hole type"),
     status: Optional[str] = Query(None, description="Filter by status"),
@@ -236,7 +237,7 @@ async def list_boreholes(
 
 
 @router.get("/{collar_id}", response_model=BoreholeDetailResponse)
-async def get_borehole_details(
+def get_borehole_details(
     collar_id: str,
     db: Session = Depends(get_db)
 ):
@@ -301,7 +302,7 @@ async def get_borehole_details(
 
 
 @router.get("/{collar_id}/trace", response_model=List[TracePointResponse])
-async def get_borehole_trace(
+def get_borehole_trace(
     collar_id: str,
     db: Session = Depends(get_db)
 ):
@@ -329,7 +330,7 @@ async def get_borehole_trace(
 
 
 @router.get("/{collar_id}/assays/{quality_field}")
-async def get_borehole_assays(
+def get_borehole_assays(
     collar_id: str,
     quality_field: str,
     db: Session = Depends(get_db)
@@ -369,7 +370,7 @@ async def get_borehole_assays(
 
 
 @router.delete("/{collar_id}")
-async def delete_borehole(
+def delete_borehole(
     collar_id: str,
     db: Session = Depends(get_db)
 ):
@@ -394,7 +395,7 @@ async def delete_borehole(
 
 
 @router.get("/site/{site_id}/quality-summary")
-async def get_quality_summary(
+def get_quality_summary(
     site_id: str,
     db: Session = Depends(get_db)
 ):

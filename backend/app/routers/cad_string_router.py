@@ -182,6 +182,36 @@ def create_string(request: CreateStringRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@router.get("/intersections")
+def find_intersections(
+    string_id_1: str = Query(...),
+    string_id_2: str = Query(...),
+    db: Session = Depends(get_db)
+):
+    """Find intersection points between two strings."""
+    service = CADStringService(db)
+    
+    try:
+        intersections = service.find_intersections(string_id_1, string_id_2)
+        
+        return {
+            "count": len(intersections),
+            "intersections": [
+                {"x": i.x, "y": i.y, "z": i.z}
+                for i in intersections
+            ]
+        }
+    except ImportError as e:
+        raise HTTPException(status_code=501, detail=str(e))
+
+
+@router.get("/types", response_model=StringTypesResponse)
+def get_string_types(db: Session = Depends(get_db)):
+    """Get list of available string types."""
+    service = CADStringService(db)
+    return StringTypesResponse(types=service.get_string_types())
+
+
 @router.get("/{string_id}", response_model=StringResponse)
 def get_string(string_id: str, db: Session = Depends(get_db)):
     """Get a CAD string by ID."""
@@ -579,38 +609,8 @@ def get_string_gradient(string_id: str, db: Session = Depends(get_db)):
     )
 
 
-@router.get("/intersections")
-def find_intersections(
-    string_id_1: str = Query(...),
-    string_id_2: str = Query(...),
-    db: Session = Depends(get_db)
-):
-    """Find intersection points between two strings."""
-    service = CADStringService(db)
-    
-    try:
-        intersections = service.find_intersections(string_id_1, string_id_2)
-        
-        return {
-            "count": len(intersections),
-            "intersections": [
-                {"x": i.x, "y": i.y, "z": i.z}
-                for i in intersections
-            ]
-        }
-    except ImportError as e:
-        raise HTTPException(status_code=501, detail=str(e))
-
-
+# Utility Endpoints (static routes registered before /{string_id})
 # =============================================================================
-# Utility Endpoints
-# =============================================================================
-
-@router.get("/types", response_model=StringTypesResponse)
-def get_string_types(db: Session = Depends(get_db)):
-    """Get list of available string types."""
-    service = CADStringService(db)
-    return StringTypesResponse(types=service.get_string_types())
 
 
 @router.get("/{string_id}/export/dxf")

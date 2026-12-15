@@ -1,0 +1,62 @@
+name: MineOpt Pro CI
+
+on:
+  push:
+    branches: [main, rebuild/v2-rc]
+  pull_request:
+    branches: [main, rebuild/v2-rc]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install system and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev shared-mime-info
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Verify Alembic migration parity
+        run: |
+          rm -f /tmp/ci_alembic_check.db
+          DATABASE_URL=sqlite:////tmp/ci_alembic_check.db alembic upgrade head
+          DATABASE_URL=sqlite:////tmp/ci_alembic_check.db python -c "
+          import sqlite3
+          from app.database import Base
+          conn = sqlite3.connect('/tmp/ci_alembic_check.db')
+          db_tables = {r[0] for r in conn.execute(\"SELECT name FROM sqlite_master WHERE type='table'\").fetchall()} - {'alembic_version', 'sqlite_sequence'}
+          model_tables = set(Base.metadata.tables.keys())
+          assert db_tables == model_tables, f'Missing: {model_tables - db_tables}, Extra: {db_tables - model_tables}'
+          print(f'Alembic parity OK: {len(model_tables)} tables')
+          "
+      - name: Run backend test suite
+        run: pytest
+      - name: Run root module resolution test
+        working-directory: .
+        run: python -m pytest tests/test_root_app_module_resolution.py
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Build production bundle
+        run: npm run build
+      - name: Run tests
+        run: npm test -- --watchAll=false

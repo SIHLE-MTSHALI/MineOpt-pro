@@ -1,507 +1,375 @@
 """
-Security Middleware and Utilities
-
-Provides:
-- Site-level access enforcement
-- Session management with JWT refresh
-- Audit logging
-- Rate limiting helpers
+Security, RBAC, DB-backed Session Management, and Persistent Audit Logging.
 """
 
-from fastapi import Depends, HTTPException, Request, status
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+from typing import Any, Dict, List, Optional
+import uuid
+
+from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
-from datetime import datetime, timedelta
-from typing import Optional, List, Dict, Set, Any
-from dataclasses import dataclass, field
-import logging
-import json
-import hashlib
+
+from ..database import get_db
+from ..domain import models_core
+from .auth_service import AuthService, REFRESH_TOKEN_EXPIRE_DAYS
 
 logger = logging.getLogger(__name__)
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
 
-# =============================================================================
-# Data Classes
-# =============================================================================
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
 
 @dataclass
 class UserContext:
-    """Current user context with site access."""
+    """Authenticated user context populated from verified JWT + DB."""
+
     user_id: str
     username: str
     email: Optional[str]
     roles: List[str]
-    site_access: List[str]  # Site IDs user can access
+    site_access: List[str]
     session_id: str
     token_exp: datetime
     is_admin: bool = False
 
 
-@dataclass
-class AuditEntry:
-    """Audit log entry."""
-    timestamp: datetime
-    user_id: str
-    username: str
-    action: str  # create, read, update, delete
-    resource_type: str  # schedule, task, flow, etc
-    resource_id: str
-    site_id: Optional[str]
-    details: Dict[str, Any] = field(default_factory=dict)
-    ip_address: Optional[str] = None
-    user_agent: Optional[str] = None
-
-
-@dataclass 
-class SessionInfo:
-    """Active session information."""
-    session_id: str
-    user_id: str
-    created_at: datetime
-    last_activity: datetime
-    ip_address: str
-    user_agent: str
-    is_active: bool = True
-    created_seq: int = 0
-
-
-# =============================================================================
-# Session Manager
-# =============================================================================
-
 class SessionManager:
-    """
-    Manages user sessions with:
-    - Concurrent session limits
-    - Session tracking
-    - Force logout capability
-    """
-    
-    def __init__(self, max_sessions_per_user: int = 3):
+    """Database-backed session lifecycle manager (multi-worker safe)."""
+
+    def __init__(self, max_sessions_per_user: int = 5):
         self.max_sessions = max_sessions_per_user
-        self._sessions: Dict[str, SessionInfo] = {}  # session_id -> SessionInfo
-        self._user_sessions: Dict[str, Set[str]] = {}  # user_id -> set of session_ids
-        self._session_seq = 0
-    
+
     def create_session(
         self,
+        db: Session,
         user_id: str,
         ip_address: str = "",
-        user_agent: str = ""
-    ) -> SessionInfo:
-        """Create a new session, potentially expiring old ones."""
-        import uuid
-        
-        # Check concurrent session limit
-        user_sessions = self._user_sessions.get(user_id, set())
-        
-        while len(user_sessions) >= self.max_sessions:
-            # Remove oldest session
-            oldest_id = min(
-                user_sessions,
-                key=lambda sid: (
-                    self._sessions[sid].created_at if sid in self._sessions else datetime.max,
-                    self._sessions[sid].created_seq if sid in self._sessions else float("inf"),
-                )
+        user_agent: str = "",
+        refresh_token_jti: Optional[str] = None,
+    ) -> models_core.UserSession:
+        """Create a new DB-persisted session, revoking oldest if limit exceeded."""
+        active = (
+            db.query(models_core.UserSession)
+            .filter(
+                models_core.UserSession.user_id == user_id,
+                models_core.UserSession.revoked_at.is_(None),
             )
-            self.invalidate_session(oldest_id)
-            user_sessions = self._user_sessions.get(user_id, set())
-        
-        session_id = str(uuid.uuid4())
-        now = datetime.utcnow()
-        self._session_seq += 1
-        
-        session = SessionInfo(
-            session_id=session_id,
-            user_id=user_id,
-            created_at=now,
-            last_activity=now,
-            ip_address=ip_address,
-            user_agent=user_agent,
-            is_active=True,
-            created_seq=self._session_seq
+            .order_by(models_core.UserSession.created_at.asc())
+            .all()
         )
-        
-        self._sessions[session_id] = session
-        
-        if user_id not in self._user_sessions:
-            self._user_sessions[user_id] = set()
-        self._user_sessions[user_id].add(session_id)
-        
-        logger.info(f"Session created for user {user_id}: {session_id}")
+        now = _utcnow()
+        while len(active) >= self.max_sessions:
+            oldest = active.pop(0)
+            oldest.revoked_at = now
+
+        session = models_core.UserSession(
+            session_id=str(uuid.uuid4()),
+            user_id=user_id,
+            refresh_token_jti=refresh_token_jti,
+            ip_address=ip_address,
+            user_agent=user_agent[:255] if user_agent else "",
+            created_at=now,
+            last_activity_at=now,
+            expires_at=now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
+        )
+        db.add(session)
+        db.commit()
+        db.refresh(session)
         return session
-    
-    def validate_session(self, session_id: str) -> Optional[SessionInfo]:
-        """Check if session is valid and update activity."""
-        session = self._sessions.get(session_id)
-        if session and session.is_active:
-            session.last_activity = datetime.utcnow()
-            return session
-        return None
-    
-    def invalidate_session(self, session_id: str):
-        """Invalidate a specific session."""
-        if session_id in self._sessions:
-            session = self._sessions[session_id]
-            session.is_active = False
-            
-            if session.user_id in self._user_sessions:
-                self._user_sessions[session.user_id].discard(session_id)
-            
-            del self._sessions[session_id]
-            logger.info(f"Session invalidated: {session_id}")
-    
-    def invalidate_user_sessions(self, user_id: str):
-        """Force logout - invalidate all sessions for a user."""
-        session_ids = list(self._user_sessions.get(user_id, set()))
-        for session_id in session_ids:
-            self.invalidate_session(session_id)
-        logger.info(f"All sessions invalidated for user {user_id}")
-    
-    def get_user_sessions(self, user_id: str) -> List[SessionInfo]:
-        """Get all active sessions for a user."""
-        session_ids = self._user_sessions.get(user_id, set())
-        return [
-            self._sessions[sid] for sid in session_ids
-            if sid in self._sessions and self._sessions[sid].is_active
-        ]
-    
-    def cleanup_expired(self, max_age_hours: int = 24):
-        """Clean up sessions older than max_age."""
-        cutoff = datetime.utcnow() - timedelta(hours=max_age_hours)
-        expired = [
-            sid for sid, session in self._sessions.items()
-            if session.last_activity < cutoff
-        ]
-        for sid in expired:
-            self.invalidate_session(sid)
+
+    def validate_session(
+        self, db: Session, session_id: str
+    ) -> Optional[models_core.UserSession]:
+        """Verify session exists, is not revoked, and has not expired."""
+        if not session_id:
+            return None
+        session = (
+            db.query(models_core.UserSession)
+            .filter(models_core.UserSession.session_id == session_id)
+            .first()
+        )
+        if not session or session.revoked_at is not None:
+            return None
+        now = _utcnow()
+        exp = _as_utc(session.expires_at)
+        if exp is None or exp <= now:
+            return None
+        session.last_activity_at = now
+        db.commit()
+        return session
+
+    def invalidate_session(self, db: Session, session_id: str) -> None:
+        """Revoke a specific session."""
+        session = (
+            db.query(models_core.UserSession)
+            .filter(models_core.UserSession.session_id == session_id)
+            .first()
+        )
+        if session and session.revoked_at is None:
+            session.revoked_at = _utcnow()
+            db.commit()
+
+    def invalidate_user_sessions(self, db: Session, user_id: str) -> None:
+        """Revoke all active sessions for a user."""
+        now = _utcnow()
+        (
+            db.query(models_core.UserSession)
+            .filter(
+                models_core.UserSession.user_id == user_id,
+                models_core.UserSession.revoked_at.is_(None),
+            )
+            .update({"revoked_at": now}, synchronize_session=False)
+        )
+        db.commit()
+
+    def get_user_sessions(
+        self, db: Session, user_id: str
+    ) -> List[models_core.UserSession]:
+        """List active non-expired sessions for a user."""
+        now = _utcnow()
+        sessions = (
+            db.query(models_core.UserSession)
+            .filter(
+                models_core.UserSession.user_id == user_id,
+                models_core.UserSession.revoked_at.is_(None),
+            )
+            .order_by(models_core.UserSession.created_at.desc())
+            .all()
+        )
+        return [s for s in sessions if _as_utc(s.expires_at) and _as_utc(s.expires_at) > now]
 
 
-# Global session manager
 session_manager = SessionManager()
 
 
-# =============================================================================
-# Audit Logger
-# =============================================================================
-
 class AuditLogger:
-    """
-    Audit logging for security compliance.
-    
-    Logs:
-    - User actions (CRUD operations)
-    - Authentication events
-    - Authorization failures
-    """
-    
-    def __init__(self, max_entries: int = 10000):
-        self.max_entries = max_entries
-        self._entries: List[AuditEntry] = []
-    
+    """Database-backed audit logger."""
+
     def log(
         self,
-        user_id: str,
+        db: Session,
+        user_id: Optional[str],
         username: str,
         action: str,
         resource_type: str,
         resource_id: str,
-        site_id: str = None,
-        details: Dict = None,
-        ip_address: str = None,
-        user_agent: str = None
-    ):
-        """Log an audit entry."""
-        entry = AuditEntry(
-            timestamp=datetime.utcnow(),
+        site_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+        ip_address: Optional[str] = None,
+        success: bool = True,
+    ) -> None:
+        entry = models_core.AuditLog(
+            timestamp=_utcnow(),
             user_id=user_id,
             username=username,
             action=action,
             resource_type=resource_type,
             resource_id=resource_id,
             site_id=site_id,
-            details=details or {},
             ip_address=ip_address,
-            user_agent=user_agent
+            success=success,
+            details=json.dumps(details or {}),
         )
-        
-        self._entries.append(entry)
-        
-        # Trim old entries
-        if len(self._entries) > self.max_entries:
-            self._entries = self._entries[-self.max_entries:]
-        
-        # Also log to logger
-        logger.info(
-            f"AUDIT: {action} {resource_type}/{resource_id} by {username} "
-            f"(site: {site_id}, ip: {ip_address})"
-        )
-    
+        db.add(entry)
+        db.commit()
+
     def log_auth_event(
         self,
-        event_type: str,  # login, logout, failed_login, token_refresh
+        db: Session,
+        event_type: str,
         username: str,
         success: bool,
-        ip_address: str = None,
-        details: Dict = None
-    ):
-        """Log authentication event."""
+        ip_address: Optional[str] = None,
+        user_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self.log(
-            user_id="auth",
+            db=db,
+            user_id=user_id,
             username=username,
             action=event_type,
             resource_type="authentication",
             resource_id=event_type,
-            details={"success": success, **(details or {})},
-            ip_address=ip_address
+            details=details,
+            ip_address=ip_address,
+            success=success,
         )
-    
+
     def get_entries(
         self,
-        user_id: str = None,
-        site_id: str = None,
-        action: str = None,
-        resource_type: str = None,
-        since: datetime = None,
-        limit: int = 100
-    ) -> List[Dict]:
-        """Query audit entries."""
-        entries = self._entries
-        
+        db: Session,
+        user_id: Optional[str] = None,
+        site_id: Optional[str] = None,
+        action: Optional[str] = None,
+        resource_type: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        query = db.query(models_core.AuditLog)
         if user_id:
-            entries = [e for e in entries if e.user_id == user_id]
+            query = query.filter(models_core.AuditLog.user_id == user_id)
         if site_id:
-            entries = [e for e in entries if e.site_id == site_id]
+            query = query.filter(models_core.AuditLog.site_id == site_id)
         if action:
-            entries = [e for e in entries if e.action == action]
+            query = query.filter(models_core.AuditLog.action == action)
         if resource_type:
-            entries = [e for e in entries if e.resource_type == resource_type]
-        if since:
-            entries = [e for e in entries if e.timestamp >= since]
-        
-        # Sort by timestamp desc and limit
-        entries = sorted(entries, key=lambda e: e.timestamp, reverse=True)[:limit]
-        
-        return [{
-            "timestamp": e.timestamp.isoformat(),
-            "user_id": e.user_id,
-            "username": e.username,
-            "action": e.action,
-            "resource_type": e.resource_type,
-            "resource_id": e.resource_id,
-            "site_id": e.site_id,
-            "details": e.details,
-            "ip_address": e.ip_address
-        } for e in entries]
+            query = query.filter(models_core.AuditLog.resource_type == resource_type)
+        rows = (
+            query.order_by(models_core.AuditLog.timestamp.desc())
+            .limit(min(limit, 500))
+            .all()
+        )
+        return [
+            {
+                "log_id": r.log_id,
+                "timestamp": r.timestamp.isoformat() if r.timestamp else None,
+                "user_id": r.user_id,
+                "username": r.username,
+                "action": r.action,
+                "resource_type": r.resource_type,
+                "resource_id": r.resource_id,
+                "site_id": r.site_id,
+                "ip_address": r.ip_address,
+                "success": r.success,
+                "details": json.loads(r.details) if r.details else {},
+            }
+            for r in rows
+        ]
 
 
-# Global audit logger
 audit_logger = AuditLogger()
 
 
-# =============================================================================
-# Site Access Enforcement
-# =============================================================================
-
 class SiteAccessChecker:
-    """
-    Enforces site-level access control.
-    
-    Users can only access resources within their allowed sites.
-    """
-    
-    def __init__(self, db=None):
-        self.db = db
-        # Cache user site access (in production, use Redis)
-        self._cache: Dict[str, List[str]] = {}
-    
-    def get_user_sites(self, user_id: str) -> List[str]:
-        """Get list of sites a user can access."""
-        if user_id in self._cache:
-            return self._cache[user_id]
-        
-        # In production, query from database
-        # For now, return all sites (admin access)
-        return ["*"]  # Wildcard = all sites
-    
-    def can_access_site(self, user_id: str, site_id: str) -> bool:
-        """Check if user can access a specific site."""
-        allowed = self.get_user_sites(user_id)
-        return "*" in allowed or site_id in allowed
-    
-    def filter_by_site_access(
-        self,
-        user_id: str,
-        query,  # SQLAlchemy query
-        site_column  # Column to filter
-    ):
-        """Apply site filter to a database query."""
-        allowed_sites = self.get_user_sites(user_id)
-        
-        if "*" in allowed_sites:
-            return query  # Admin - no filter
-        
-        return query.filter(site_column.in_(allowed_sites))
+    """Enforces DB-backed site-level access control."""
+
+    def get_user_sites(self, db: Session, user: models_core.User) -> List[str]:
+        role_names = {r.name.lower() for r in (user.roles or [])}
+        if "admin" in role_names:
+            return ["*"]
+        entries = (
+            db.query(models_core.UserSiteAccess)
+            .filter(models_core.UserSiteAccess.user_id == user.user_id)
+            .all()
+        )
+        return [e.site_id for e in entries]
+
+    def can_access_site(self, user_ctx: UserContext, site_id: str) -> bool:
+        return user_ctx.is_admin or "*" in user_ctx.site_access or site_id in user_ctx.site_access
 
 
-# Global site access checker
 site_access_checker = SiteAccessChecker()
 
 
-# =============================================================================
-# Dependency Functions
-# =============================================================================
-
 def get_current_user(
     token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db),
 ) -> UserContext:
-    """
-    FastAPI dependency to get current user with site access.
-    
-    Usage in endpoints:
-        @router.get("/resources")
-        def get_resources(user: UserContext = Depends(get_current_user)):
-            if not site_access_checker.can_access_site(user.user_id, site_id):
-                raise HTTPException(403, "Access denied to this site")
-    """
-    from ..services.auth_service import AuthService
-    
-    payload = AuthService.decode_token(token)
+    """Authenticate Bearer JWT, verify active DB session, and load RBAC claims."""
+    payload = AuthService.decode_token(token, expected_type="access")
     if not payload:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
-            headers={"WWW-Authenticate": "Bearer"}
+            headers={"WWW-Authenticate": "Bearer"},
         )
-    
+
     username = payload.get("sub")
-    session_id = payload.get("session_id", "")
-    
-    # Validate session if present
-    if session_id:
-        session = session_manager.validate_session(session_id)
-        if not session:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Session expired or invalidated"
-            )
-    
-    # Build user context
+    session_id = payload.get("session_id")
+    if not username or not session_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token claims",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    session = session_manager.validate_session(db, session_id)
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired or invalidated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    user = (
+        db.query(models_core.User)
+        .filter(models_core.User.username == username)
+        .first()
+    )
+    if not user or not user.is_active or user.user_id != session.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account inactive or invalid",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    roles = [r.name.lower() for r in (user.roles or [])] or ["viewer"]
+    is_admin = "admin" in roles
+    sites = site_access_checker.get_user_sites(db, user)
+
     return UserContext(
-        user_id=payload.get("user_id", username),
-        username=username,
-        email=payload.get("email"),
-        roles=payload.get("roles", ["user"]),
-        site_access=payload.get("sites", ["*"]),
-        session_id=session_id,
-        token_exp=datetime.fromtimestamp(payload.get("exp", 0)) if "exp" in payload else datetime.utcnow(),
-        is_admin="admin" in payload.get("roles", [])
+        user_id=user.user_id,
+        username=user.username,
+        email=user.email,
+        roles=roles,
+        site_access=sites,
+        session_id=session.session_id,
+        token_exp=datetime.fromtimestamp(payload["exp"], tz=timezone.utc),
+        is_admin=is_admin,
     )
 
 
-def require_site_access(site_id: str):
-    """
-    Dependency that requires access to a specific site.
-    
-    Usage:
-        @router.get("/sites/{site_id}/resources")
-        def get_resources(
-            site_id: str,
-            _: None = Depends(require_site_access(site_id))
-        ):
-    """
-    def check_access(user: UserContext = Depends(get_current_user)):
-        if not site_access_checker.can_access_site(user.user_id, site_id):
-            audit_logger.log(
-                user.user_id, user.username,
-                "access_denied", "site", site_id
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied to site {site_id}"
-            )
-        return user
-    return check_access
-
-
 def require_role(role: str):
-    """
-    Dependency that requires a specific role.
-    """
-    def check_role(user: UserContext = Depends(get_current_user)):
-        if role not in user.roles and not user.is_admin:
+    """Require the authenticated user to hold a given role (or admin)."""
+    required = role.lower()
+
+    def check_role(user: UserContext = Depends(get_current_user)) -> UserContext:
+        if required not in user.roles and not user.is_admin:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Role '{role}' required"
+                detail=f"Role '{role}' required",
             )
         return user
+
     return check_role
 
 
-# =============================================================================
-# Audit Middleware
-# =============================================================================
+def require_site_access(site_id: str):
+    """Require authenticated user to have access to `site_id`."""
 
-def create_audit_middleware():
-    """
-    Create FastAPI middleware for automatic audit logging.
-    
-    Usage in main.py:
-        app.middleware("http")(create_audit_middleware())
-    """
-    async def audit_middleware(request: Request, call_next):
-        # Get request info
-        ip = request.client.host if request.client else "unknown"
-        user_agent = request.headers.get("user-agent", "")
-        method = request.method
-        path = request.url.path
-        
-        # Skip health checks and static files
-        if path in ["/", "/health", "/docs", "/openapi.json"]:
-            return await call_next(request)
-        
-        # Log the request
-        start_time = datetime.utcnow()
-        response = await call_next(request)
-        duration_ms = (datetime.utcnow() - start_time).total_seconds() * 1000
-        
-        # Log modifying operations
-        if method in ["POST", "PUT", "PATCH", "DELETE"] and response.status_code < 400:
-            # Extract resource from path
-            parts = path.strip("/").split("/")
-            resource_type = parts[0] if parts else "unknown"
-            resource_id = parts[1] if len(parts) > 1 else ""
-            
-            # Get user from token (simplified)
-            auth_header = request.headers.get("authorization", "")
-            username = "anonymous"
-            if auth_header.startswith("Bearer "):
-                from ..services.auth_service import AuthService
-                payload = AuthService.decode_token(auth_header[7:])
-                if payload:
-                    username = payload.get("sub", "anonymous")
-            
-            action = {
-                "POST": "create",
-                "PUT": "update", 
-                "PATCH": "update",
-                "DELETE": "delete"
-            }.get(method, "unknown")
-            
+    def check_access(
+        user: UserContext = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> UserContext:
+        if not site_access_checker.can_access_site(user, site_id):
             audit_logger.log(
-                user_id=username,
-                username=username,
-                action=action,
-                resource_type=resource_type,
-                resource_id=resource_id,
-                ip_address=ip,
-                user_agent=user_agent,
-                details={"duration_ms": duration_ms, "status": response.status_code}
+                db=db,
+                user_id=user.user_id,
+                username=user.username,
+                action="access_denied",
+                resource_type="site",
+                resource_id=site_id,
+                site_id=site_id,
+                success=False,
             )
-        
-        return response
-    
-    return audit_middleware
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to site {site_id}",
+            )
+        return user
+
+    return check_access
