@@ -12,6 +12,7 @@ from typing import Dict, List, Tuple, Optional
 from sqlalchemy.orm import Session
 from dataclasses import dataclass
 from datetime import datetime
+import math
 import uuid
 
 from ..domain import models_flow
@@ -134,8 +135,105 @@ class WashPlantService:
         if not self.db:
             return None
         return self.db.query(WashTable)\
-            .filter(WashTable.table_id == table_id)\
+            .filter(WashTable.wash_table_id == table_id)\
             .first()
+
+    @staticmethod
+    def evaluate_tromp_cutpoint(
+        table: WashTable,
+        rd_cutpoint: float,
+        ep: float = 0.04,
+        yield_adjustment: float = 1.0,
+    ) -> Tuple[float, Dict[str, float], Dict[str, float]]:
+        """
+        Evaluate washability using incremental density bands and a logistic Tromp
+        partition curve P_float(rho) = 1 / (1 + exp(ln(3) * (rho - rd_cutpoint) / Ep)).
+
+        When `ep <= 0`, falls back to sharp step separation on incremental bands.
+        Conserves total feed component mass across product + reject streams.
+        """
+        if not table or not table.rows:
+            return 0.0, {}, {}
+
+        sorted_rows = sorted(table.rows, key=lambda r: float(r.rd_cutpoint))
+        if ep is not None and ep <= 0:
+            y_frac, pq, rq = table.get_yield_at_rd(rd_cutpoint)
+            adj = max(0.0, min(1.0, y_frac * float(yield_adjustment or 1.0)))
+            return adj, pq, rq
+
+        bands: List[Tuple[float, float, Dict[str, float]]] = []
+        prev_y = 0.0
+        prev_pq: Dict[str, float] = {}
+        prev_rho = float(sorted_rows[0].rd_cutpoint) - 0.15
+
+        all_fields = set()
+        for row in sorted_rows:
+            if row.product_quality_vector:
+                all_fields.update(row.product_quality_vector.keys())
+            if row.reject_quality_vector:
+                all_fields.update(row.reject_quality_vector.keys())
+
+        for row in sorted_rows:
+            cur_y = max(prev_y, min(1.0, float(row.cumulative_yield_fraction)))
+            cur_rho = float(row.rd_cutpoint)
+            cur_pq = row.product_quality_vector or {}
+            delta_y = cur_y - prev_y
+            if delta_y > 1e-9:
+                rho_mid = 0.5 * (prev_rho + cur_rho)
+                band_q: Dict[str, float] = {}
+                for f in all_fields:
+                    if f in cur_pq or f in prev_pq:
+                        band_q[f] = (
+                            cur_y * float(cur_pq.get(f, prev_pq.get(f, 0.0)))
+                            - prev_y * float(prev_pq.get(f, cur_pq.get(f, 0.0)))
+                        ) / delta_y
+                bands.append((rho_mid, delta_y, band_q))
+            prev_y = cur_y
+            prev_pq = cur_pq
+            prev_rho = cur_rho
+
+        # Sink fraction above highest RD cutpoint
+        if prev_y < 1.0 - 1e-9:
+            sink_w = 1.0 - prev_y
+            last_row = sorted_rows[-1]
+            sink_q = dict(last_row.reject_quality_vector or {})
+            if not sink_q and prev_pq:
+                sink_q = dict(prev_pq)
+            bands.append((prev_rho + 0.15, sink_w, sink_q))
+
+        if not bands:
+            return 0.0, {}, {}
+
+        ep_val = float(ep) if ep and ep > 0 else 0.04
+        ln3 = math.log(3.0)
+        float_mass = 0.0
+        sink_mass = 0.0
+        prod_num: Dict[str, float] = {f: 0.0 for f in all_fields}
+        rej_num: Dict[str, float] = {f: 0.0 for f in all_fields}
+
+        for rho_mid, weight, bq in bands:
+            exponent = max(-60.0, min(60.0, ln3 * (rho_mid - float(rd_cutpoint)) / ep_val))
+            p_float = 1.0 / (1.0 + math.exp(exponent))
+            w_float = weight * p_float
+            w_sink = weight * (1.0 - p_float)
+            float_mass += w_float
+            sink_mass += w_sink
+            for f, val in bq.items():
+                prod_num[f] = prod_num.get(f, 0.0) + w_float * float(val)
+                rej_num[f] = rej_num.get(f, 0.0) + w_sink * float(val)
+
+        prod_q = {
+            f: round(v / float_mass, 4)
+            for f, v in prod_num.items()
+            if float_mass > 1e-12
+        }
+        rej_q = {
+            f: round(v / sink_mass, 4)
+            for f, v in rej_num.items()
+            if sink_mass > 1e-12
+        }
+        adj_yield = max(0.0, min(1.0, float_mass * float(yield_adjustment or 1.0)))
+        return round(adj_yield, 6), prod_q, rej_q
     
     def interpolate_wash_table(
         self,
@@ -209,34 +307,46 @@ class WashPlantService:
             )
         
         best_rd = rd_min
-        best_yield = 0.0
+        best_yield = -1.0
         best_quality = {}
+        found_feasible = False
+        fallback_rd = rd_min
+        fallback_yield = 0.0
+        fallback_quality = {}
         best_deviation = float('inf')
-        
+
         rd = rd_min
-        while rd <= rd_max:
+        while rd <= rd_max + 1e-9:
             yield_frac, prod_quality, _ = table.get_yield_at_rd(rd)
-            
+
             if target_field not in prod_quality:
                 rd += rd_step
                 continue
-            
+
             quality_val = prod_quality[target_field]
-            
-            if target_type == "Max" and quality_val <= target_value:
-                if yield_frac > best_yield:
+            deviation = abs(quality_val - target_value)
+            if deviation < best_deviation:
+                best_deviation = deviation
+                fallback_rd, fallback_yield, fallback_quality = rd, yield_frac, prod_quality
+
+            if target_type == "Max":
+                if quality_val <= target_value and yield_frac > best_yield:
+                    found_feasible = True
                     best_rd, best_yield, best_quality = rd, yield_frac, prod_quality
-            elif target_type == "Min" and quality_val >= target_value:
-                if yield_frac > best_yield:
+            elif target_type == "Min":
+                if quality_val >= target_value and yield_frac > best_yield:
+                    found_feasible = True
                     best_rd, best_yield, best_quality = rd, yield_frac, prod_quality
             else:
-                deviation = abs(quality_val - target_value)
-                if deviation < best_deviation:
+                if deviation < best_deviation or (not found_feasible):
+                    found_feasible = True
                     best_rd, best_yield, best_quality = rd, yield_frac, prod_quality
-                    best_deviation = deviation
-            
+
             rd += rd_step
-        
+
+        if not found_feasible:
+            best_rd, best_yield, best_quality = fallback_rd, fallback_yield, fallback_quality
+
         _, _, reject_quality = table.get_yield_at_rd(best_rd)
         
         return WashResult(
@@ -343,36 +453,39 @@ class WashPlantService:
             return PlantThroughputResult(feed_tonnes, 0, feed_tonnes, feed_quality, {}, {})
         
         mode = config.cutpoint_selection_mode or "FixedRD"
-        
+        streams = config.product_stream_definitions if isinstance(config.product_stream_definitions, list) else []
+        first_stream = streams[0] if streams and isinstance(streams[0], dict) else {}
+        qmod = config.quality_adjustment_model if isinstance(config.quality_adjustment_model, dict) else {}
+
         if mode == "FixedRD":
-            rd = getattr(config, 'default_cutpoint_rd', 1.5) or 1.5
+            rd = config.default_rd_cutpoint or 1.5
             result = self.select_cutpoint_fixed(config.wash_table_id, rd, feed_tonnes, feed_quality)
         elif mode == "TargetQuality":
-            field = getattr(config, 'target_quality_field', 'Ash_ADB') or 'Ash_ADB'
-            value = getattr(config, 'target_quality_value', 14.0) or 14.0
-            ttype = getattr(config, 'target_quality_type', 'Max') or 'Max'
+            field = qmod.get('target_field') or ('Ash_ADB' if 'target_ash' in first_stream or not first_stream else next(iter(first_stream.keys()), 'Ash_ADB'))
+            value = qmod.get('target_value') or first_stream.get('target_ash', 14.0)
+            ttype = qmod.get('target_type', 'Max')
             result = self.select_cutpoint_target_quality(
                 config.wash_table_id, field, value, ttype, feed_tonnes
             )
         else:
-            price = getattr(config, 'product_price_per_tonne', 100.0) or 100.0
-            cost = getattr(config, 'reject_cost_per_tonne', 5.0) or 5.0
-            penalties = getattr(config, 'quality_penalty_config', None)
+            price = float(qmod.get('product_price_per_tonne', 100.0))
+            cost = float(qmod.get('reject_cost_per_tonne', 5.0))
+            penalties = qmod.get('quality_penalty_config')
             result, _ = self.select_cutpoint_optimizer(
                 config.wash_table_id, feed_tonnes, price, cost, penalties
             )
-        
+
         # Record operating point if scheduling context provided
         if schedule_version_id and period_id:
             op = WashPlantOperatingPoint(
                 operating_point_id=str(uuid.uuid4()),
                 schedule_version_id=schedule_version_id,
                 period_id=period_id,
-                wash_plant_node_id=node_id,
+                plant_node_id=node_id,
                 wash_table_id=config.wash_table_id,
                 feed_tonnes=feed_tonnes,
                 feed_quality_vector=feed_quality,
-                cutpoint_rd=result.cutpoint_rd,
+                selected_rd_cutpoint=result.cutpoint_rd,
                 product_tonnes=result.product_tonnes,
                 reject_tonnes=result.reject_tonnes,
                 product_quality_vector=result.product_quality,
@@ -632,7 +745,7 @@ class WashPlantService:
         
         # Get recent operating points
         recent = self.db.query(WashPlantOperatingPoint)\
-            .filter(WashPlantOperatingPoint.wash_plant_node_id == node_id)\
+            .filter(WashPlantOperatingPoint.plant_node_id == node_id)\
             .order_by(WashPlantOperatingPoint.period_id.desc())\
             .limit(lookback_points)\
             .all()

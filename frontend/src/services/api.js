@@ -438,8 +438,15 @@ export const flowAPI = {
         params: { site_id: siteId, name, ...(description ? { description } : {}) },
       })
     ).data,
+  addNode: async (networkId, payload) =>
+    (await api.post(`/flow/networks/${networkId}/nodes`, payload)).data,
+  addArc: async (networkId, payload) =>
+    (await api.post(`/flow/networks/${networkId}/arcs`, payload)).data,
   saveLayout: async (networkId, layout) =>
     (await api.put(`/flow/networks/${networkId}/layout`, layout)).data,
+  optimizeFlow: async (payload) => (await api.post('/flow/optimize', payload)).data,
+  getFlowResults: async (scheduleVersionId) =>
+    (await api.get(`/flow/results/${scheduleVersionId}`)).data,
 };
 
 export const stockpileAPI = {
