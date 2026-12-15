@@ -1,0 +1,149 @@
+import React, { useCallback, useEffect, useRef } from 'react';
+import { DockviewReact } from 'dockview';
+import ErrorBoundary from '../ui/ErrorBoundary';
+import LayerTreePanel from './panels/LayerTreePanel';
+import PropertiesInspectorPanel from './panels/PropertiesInspectorPanel';
+import Viewport3DPanel from './panels/Viewport3DPanel';
+import ScheduleGanttPanel from './panels/ScheduleGanttPanel';
+import MaterialFlowPanel from './panels/MaterialFlowPanel';
+import ShiftRosterPanel from './panels/ShiftRosterPanel';
+import DiagnosticsPanel from './panels/DiagnosticsPanel';
+import { useWorkspaceStore } from '../../store/workspaceStore';
+
+const PANEL_COMPONENTS = {
+  viewport3d: () => (
+    <ErrorBoundary fallbackTitle="3D CAD Viewport Error">
+      <Viewport3DPanel />
+    </ErrorBoundary>
+  ),
+  layerTree: () => (
+    <ErrorBoundary fallbackTitle="Layer Tree Error">
+      <LayerTreePanel />
+    </ErrorBoundary>
+  ),
+  properties: () => (
+    <ErrorBoundary fallbackTitle="Properties Inspector Error">
+      <PropertiesInspectorPanel />
+    </ErrorBoundary>
+  ),
+  gantt: () => (
+    <ErrorBoundary fallbackTitle="Schedule Gantt Error">
+      <ScheduleGanttPanel />
+    </ErrorBoundary>
+  ),
+  flow: () => (
+    <ErrorBoundary fallbackTitle="Material Flow Error">
+      <MaterialFlowPanel />
+    </ErrorBoundary>
+  ),
+  roster: () => (
+    <ErrorBoundary fallbackTitle="Shift Roster Error">
+      <ShiftRosterPanel />
+    </ErrorBoundary>
+  ),
+  diagnostics: () => (
+    <ErrorBoundary fallbackTitle="Diagnostics Error">
+      <DiagnosticsPanel />
+    </ErrorBoundary>
+  ),
+};
+
+const MODE_TO_PANEL = {
+  schedule: 'panel-gantt',
+  flow: 'panel-flow',
+  shifts: 'panel-roster',
+};
+
+function buildDefaultLayout(api) {
+  api.clear();
+
+  const viewport = api.addPanel({
+    id: 'panel-viewport',
+    component: 'viewport3d',
+    title: '3D Model Space',
+  });
+
+  api.addPanel({
+    id: 'panel-layers',
+    component: 'layerTree',
+    title: 'Layers',
+    position: { referencePanel: viewport, direction: 'left' },
+    initialWidth: 250,
+  });
+
+  api.addPanel({
+    id: 'panel-properties',
+    component: 'properties',
+    title: 'Properties',
+    position: { referencePanel: viewport, direction: 'right' },
+    initialWidth: 280,
+  });
+
+  const gantt = api.addPanel({
+    id: 'panel-gantt',
+    component: 'gantt',
+    title: 'Production Gantt',
+    position: { referencePanel: viewport, direction: 'below' },
+    initialHeight: 240,
+  });
+
+  api.addPanel({
+    id: 'panel-flow',
+    component: 'flow',
+    title: 'Material Flow & CHPP',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-roster',
+    component: 'roster',
+    title: 'Shift & Crew Roster',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-diagnostics',
+    component: 'diagnostics',
+    title: 'Diagnostics',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  viewport.api.setActive();
+  gantt.api.setActive();
+}
+
+export default function WorkspaceDock({ resetSignal }) {
+  const dockApiRef = useRef(null);
+  const activeMode = useWorkspaceStore((s) => s.activeMode);
+
+  const onReady = useCallback((event) => {
+    dockApiRef.current = event.api;
+    buildDefaultLayout(event.api);
+  }, []);
+
+  useEffect(() => {
+    const api = dockApiRef.current;
+    if (!api) return;
+    const panelId = MODE_TO_PANEL[activeMode];
+    if (panelId) {
+      const panel = api.getPanel(panelId);
+      panel?.api?.setActive();
+    }
+  }, [activeMode]);
+
+  useEffect(() => {
+    if (resetSignal > 0 && dockApiRef.current) {
+      buildDefaultLayout(dockApiRef.current);
+    }
+  }, [resetSignal]);
+
+  return (
+    <div className="flex-1 min-h-0 w-full mineopt-dockview">
+      <DockviewReact
+        className="h-full w-full"
+        components={PANEL_COMPONENTS}
+        onReady={onReady}
+      />
+    </div>
+  );
+}
