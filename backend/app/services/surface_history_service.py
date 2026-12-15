@@ -14,6 +14,7 @@ import logging
 from app.domain.models_surface_history import (
     SurfaceVersion, SurfaceComparison, ExcavationProgress
 )
+from app.services.surface_service import Point3D, SurfaceService, TINSurface, Triangle
 
 
 class SurfaceHistoryService:
@@ -146,6 +147,26 @@ class SurfaceHistoryService:
     # SURFACE COMPARISON
     # =========================================================================
     
+    def _resolve_tin_for_version(
+        self, version: SurfaceVersion, surface_service: SurfaceService
+    ) -> Optional[TINSurface]:
+        """Build a TINSurface from inline version geometry or its parent Surface."""
+        gdata = version.geometry_data if isinstance(version.geometry_data, dict) else None
+        if gdata and gdata.get("vertices") and gdata.get("triangles"):
+            verts = [Point3D(float(v[0]), float(v[1]), float(v[2])) for v in gdata["vertices"]]
+            tris = [Triangle(int(t[0]), int(t[1]), int(t[2])) for t in gdata["triangles"]]
+            return TINSurface(
+                name=version.version_name or f"v{version.version_number}",
+                vertices=verts,
+                triangles=tris,
+            )
+        if gdata and gdata.get("points") and len(gdata["points"]) >= 3:
+            pts = [(float(p[0]), float(p[1]), float(p[2])) for p in gdata["points"]]
+            return surface_service.create_tin_from_points(
+                pts, name=version.version_name or f"v{version.version_number}"
+            )
+        return surface_service.load_surface(version.surface_id)
+
     def compare_surfaces(
         self,
         base_version_id: str,
@@ -155,51 +176,101 @@ class SurfaceHistoryService:
         boundary_geojson: Optional[dict] = None,
         created_by: Optional[str] = None
     ) -> SurfaceComparison:
-        """Compare two surface versions and calculate volumes."""
+        """Compare two surface versions using real TIN geometry volume integration."""
         base = self.get_version(base_version_id)
         compare = self.get_version(compare_version_id)
-        
+
         if not base or not compare:
             raise ValueError("One or both versions not found")
-        
-        # Calculate volume differences
-        # In production, this would use actual surface geometry
-        # Here we simulate based on metadata
-        
+
+        surf_svc = SurfaceService(self.db)
+        base_tin = self._resolve_tin_for_version(base, surf_svc)
+        compare_tin = self._resolve_tin_for_version(compare, surf_svc)
+
         cut_volume = 0.0
         fill_volume = 0.0
-        
-        if base.min_elevation and compare.min_elevation:
-            avg_diff = (compare.min_elevation - base.min_elevation + 
-                       compare.max_elevation - base.max_elevation) / 2
-            
-            area = base.area_m2 or 10000  # Default area if not set
-            
-            if avg_diff > 0:
-                fill_volume = abs(avg_diff) * area
+        net_volume = 0.0
+        max_cut_m = 0.0
+        max_fill_m = 0.0
+        avg_diff = 0.0
+        comp_area = 0.0
+
+        if base_tin and compare_tin and base_tin.triangles and compare_tin.triangles:
+            boundary = None
+            if isinstance(boundary_geojson, dict) and boundary_geojson.get("coordinates"):
+                ring = boundary_geojson["coordinates"][0]
+                boundary = [(float(p[0]), float(p[1])) for p in ring]
+
+            vol = surf_svc.calculate_volume_between_surfaces(
+                upper=base_tin,
+                lower=compare_tin,
+                grid_spacing=grid_spacing_m,
+                boundary=boundary,
+            )
+            cut_volume = float(vol.cut_volume)
+            fill_volume = float(vol.fill_volume)
+            net_volume = float(vol.net_volume)
+            comp_area = float(vol.area_m2)
+            avg_diff = net_volume / comp_area if comp_area > 0 else 0.0
+
+            # Sample grid differences for max cut / fill depth
+            b_min, b_max = base_tin.get_extent()
+            c_min, c_max = compare_tin.get_extent()
+            min_x, max_x = max(b_min.x, c_min.x), min(b_max.x, c_max.x)
+            min_y, max_y = max(b_min.y, c_min.y), min(b_max.y, c_max.y)
+            if max_x > min_x and max_y > min_y and grid_spacing_m > 0:
+                nx = max(1, int((max_x - min_x) / grid_spacing_m))
+                ny = max(1, int((max_y - min_y) / grid_spacing_m))
+                for i in range(nx):
+                    for j in range(ny):
+                        gx = min_x + (i + 0.5) * grid_spacing_m
+                        gy = min_y + (j + 0.5) * grid_spacing_m
+                        zb = surf_svc.query_elevation(base_tin, gx, gy)
+                        zc = surf_svc.query_elevation(compare_tin, gx, gy)
+                        if zb is not None and zc is not None:
+                            diff = zb - zc
+                            if diff > max_cut_m:
+                                max_cut_m = diff
+                            if -diff > max_fill_m:
+                                max_fill_m = -diff
+        elif base.min_elevation is not None and compare.min_elevation is not None and base.area_m2:
+            avg_diff = (
+                (base.min_elevation - compare.min_elevation)
+                + ((base.max_elevation or base.min_elevation) - (compare.max_elevation or compare.min_elevation))
+            ) / 2.0
+            comp_area = float(base.area_m2)
+            if avg_diff >= 0:
+                cut_volume = avg_diff * comp_area
             else:
-                cut_volume = abs(avg_diff) * area
-        
+                fill_volume = abs(avg_diff) * comp_area
+            net_volume = cut_volume - fill_volume
+            max_cut_m = max(0.0, avg_diff)
+            max_fill_m = max(0.0, -avg_diff)
+        else:
+            raise ValueError(
+                "Surface comparison requires valid TIN geometry on both surfaces or explicit elevation and area metadata."
+            )
+
         comparison = SurfaceComparison(
             base_version_id=base_version_id,
             compare_version_id=compare_version_id,
             comparison_name=comparison_name or f"{base.version_name} vs {compare.version_name}",
-            net_volume_bcm=cut_volume - fill_volume,
+            net_volume_bcm=net_volume,
             cut_volume_bcm=cut_volume,
             fill_volume_bcm=fill_volume,
-            max_cut_m=abs(base.min_elevation - compare.min_elevation) if base.min_elevation and compare.min_elevation else 0,
-            max_fill_m=abs(base.max_elevation - compare.max_elevation) if base.max_elevation and compare.max_elevation else 0,
-            average_difference_m=(cut_volume - fill_volume) / (base.area_m2 or 1),
-            comparison_area_m2=base.area_m2,
+            max_cut_m=max_cut_m,
+            max_fill_m=max_fill_m,
+            average_difference_m=avg_diff,
+            comparison_area_m2=comp_area,
             boundary_geojson=boundary_geojson,
             grid_spacing_m=grid_spacing_m,
             created_by=created_by
         )
-        
+
         self.db.add(comparison)
         self.db.commit()
         self.db.refresh(comparison)
-        
+
         return comparison
     
     def get_comparison(self, comparison_id: str) -> Optional[SurfaceComparison]:

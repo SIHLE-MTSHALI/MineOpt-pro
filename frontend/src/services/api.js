@@ -256,8 +256,8 @@ export const blockModelAPI = {
     (await api.post(`/blockmodels/${modelId}/estimate`, payload)).data,
   getVisualization: async (modelId, params = {}) =>
     (await api.get(`/blockmodels/${modelId}/blocks`, { params })).data,
-  createActivityAreas: async (modelId, payload) =>
-    (await api.post(`/blockmodels/${modelId}/create-activity-areas`, payload)).data,
+  createActivityAreas: async (modelId, params) =>
+    (await api.post(`/blockmodels/${modelId}/activity-areas`, null, { params })).data,
 };
 
 export const surfaceAPI = {
@@ -266,10 +266,11 @@ export const surfaceAPI = {
   createFromPoints: async (payload) =>
     (await api.post('/surfaces/create-from-points', payload)).data,
   queryElevation: async (surfaceId, x, y) =>
-    (await api.get(`/surfaces/${surfaceId}/elevation`, { params: { x, y } })).data,
+    (await api.get(`/surfaces/${surfaceId}/query`, { params: { x, y } })).data,
   generateContours: async (surfaceId, interval = 5) =>
     (await api.get(`/surfaces/${surfaceId}/contours`, { params: { interval } })).data,
-  calculateVolume: async (payload) => (await api.post('/surfaces/volume', payload)).data,
+  calculateVolume: async (payload) =>
+    (await api.post('/surfaces/volume-between', payload)).data,
 };
 
 export const surfaceToolsAPI = {

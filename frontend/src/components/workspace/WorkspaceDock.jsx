@@ -8,6 +8,7 @@ import ScheduleGanttPanel from './panels/ScheduleGanttPanel';
 import MaterialFlowPanel from './panels/MaterialFlowPanel';
 import ShiftRosterPanel from './panels/ShiftRosterPanel';
 import DiagnosticsPanel from './panels/DiagnosticsPanel';
+import GeologyToolsPanel from './panels/GeologyToolsPanel';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 
 const PANEL_COMPONENTS = {
@@ -24,6 +25,11 @@ const PANEL_COMPONENTS = {
   properties: () => (
     <ErrorBoundary fallbackTitle="Properties Inspector Error">
       <PropertiesInspectorPanel />
+    </ErrorBoundary>
+  ),
+  geology: () => (
+    <ErrorBoundary fallbackTitle="Geology Tools Error">
+      <GeologyToolsPanel />
     </ErrorBoundary>
   ),
   gantt: () => (
@@ -49,6 +55,7 @@ const PANEL_COMPONENTS = {
 };
 
 const MODE_TO_PANEL = {
+  geology: 'panel-geology',
   schedule: 'panel-gantt',
   flow: 'panel-flow',
   shifts: 'panel-roster',
@@ -79,12 +86,19 @@ function buildDefaultLayout(api) {
     initialWidth: 280,
   });
 
+  const geology = api.addPanel({
+    id: 'panel-geology',
+    component: 'geology',
+    title: 'Geology & Block Model',
+    position: { referencePanel: viewport, direction: 'below' },
+    initialHeight: 240,
+  });
+
   const gantt = api.addPanel({
     id: 'panel-gantt',
     component: 'gantt',
     title: 'Production Gantt',
-    position: { referencePanel: viewport, direction: 'below' },
-    initialHeight: 240,
+    position: { referencePanel: geology, direction: 'within' },
   });
 
   api.addPanel({

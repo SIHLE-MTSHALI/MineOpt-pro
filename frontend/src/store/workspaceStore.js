@@ -26,6 +26,8 @@ export const useWorkspaceStore = create((set) => ({
   cameraPreset: 'iso', // 'iso' | 'plan' | 'north' | 'east'
   cursorCoords: { x: 0, y: 0, z: 0 },
   sectionPlane: { enabled: false, axis: 'z', offset: 0 },
+  measurePoints: [],
+  sceneRevision: 0,
   layers: DEFAULT_LAYERS,
   selectedEntity: null, // { type, id, label, data }
   activeScheduleVersionId: null,
@@ -89,6 +91,12 @@ export const useWorkspaceStore = create((set) => ({
       return { layers: next };
     }),
   setSelectedEntity: (selectedEntity) => set({ selectedEntity }),
+  bumpSceneRevision: () => set((state) => ({ sceneRevision: state.sceneRevision + 1 })),
+  addMeasurePoint: (pt) =>
+    set((state) => ({
+      measurePoints: state.measurePoints.length >= 2 ? [pt] : [...state.measurePoints, pt],
+    })),
+  clearMeasurePoints: () => set({ measurePoints: [] }),
   setActiveScheduleVersionId: (activeScheduleVersionId) => set({ activeScheduleVersionId }),
   setActivePeriodIndex: (activePeriodIndex) => set({ activePeriodIndex }),
   setIsPlaying: (isPlaying) => set({ isPlaying }),
