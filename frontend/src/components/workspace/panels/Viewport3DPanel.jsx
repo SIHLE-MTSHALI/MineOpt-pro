@@ -8,7 +8,9 @@ import {
   blockModelAPI,
   boreholeAPI,
   cadStringAPI,
+  calendarAPI,
   configAPI,
+  scheduleAPI,
   stockpileAPI,
   surfaceAPI,
 } from '../../../services/api';
@@ -178,7 +180,16 @@ function TinSurfaceMesh({ surface, wireframe, opacity, onSelect }) {
   );
 }
 
-function MiningBlockMesh({ area, idx, selected, wireframe, opacity, onSelect, onHoverPoint }) {
+function MiningBlockMesh({
+  area,
+  idx,
+  selected,
+  playbackState,
+  wireframe,
+  opacity,
+  onSelect,
+  onHoverPoint,
+}) {
   const geom = area.geometry || {};
   const pos = Array.isArray(geom.position) ? geom.position : [(idx % 4) * 26 - 39, 0, Math.floor(idx / 4) * 26 - 26];
   const size = Array.isArray(geom.size) ? geom.size : [22, 8, 22];
@@ -186,11 +197,17 @@ function MiningBlockMesh({ area, idx, selected, wireframe, opacity, onSelect, on
 
   const meshColor = selected
     ? '#0a84ff'
-    : area.is_locked
-      ? '#6e7482'
-      : idx % 3 === 0
-        ? '#2d3748'
-        : '#7c6f64';
+    : playbackState === 'active'
+      ? '#30d158'
+      : playbackState === 'mined'
+        ? '#475569'
+        : area.is_locked
+          ? '#6e7482'
+          : idx % 3 === 0
+            ? '#2d3748'
+            : '#7c6f64';
+
+  const effectiveOpacity = playbackState === 'mined' ? opacity * 0.25 : opacity;
 
   return (
     <mesh
@@ -219,8 +236,8 @@ function MiningBlockMesh({ area, idx, selected, wireframe, opacity, onSelect, on
       <meshStandardMaterial
         color={meshColor}
         wireframe={wireframe}
-        transparent={opacity < 1}
-        opacity={opacity}
+        transparent={effectiveOpacity < 1}
+        opacity={effectiveOpacity}
         roughness={0.65}
         metalness={0.1}
       />
@@ -385,6 +402,7 @@ export default function Viewport3DPanel() {
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
   const sceneRevision = useWorkspaceStore((s) => s.sceneRevision);
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
+  const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
   const activePeriodIndex = useWorkspaceStore((s) => s.activePeriodIndex);
   const setActivePeriodIndex = useWorkspaceStore((s) => s.setActivePeriodIndex);
   const isPlaying = useWorkspaceStore((s) => s.isPlaying);
@@ -398,6 +416,7 @@ export default function Viewport3DPanel() {
     cadStrings: [],
     blocks: [],
     blockSize: { x: 10, y: 10, z: 5 },
+    scheduledAreaPeriod: {},
   });
   const [loading, setLoading] = useState(false);
 
@@ -416,8 +435,10 @@ export default function Viewport3DPanel() {
       stockpileAPI.list(currentSiteId),
       cadStringAPI.listBySite(currentSiteId),
       blockModelAPI.listBySite(currentSiteId),
+      calendarAPI.getCalendars(currentSiteId),
+      activeScheduleVersionId ? scheduleAPI.getTasks(activeScheduleVersionId) : Promise.resolve([]),
     ])
-      .then(async ([areasRes, bhRes, surfRes, spRes, strRes, bmRes]) => {
+      .then(async ([areasRes, bhRes, surfRes, spRes, strRes, bmRes, calRes, tasksRes]) => {
         if (cancelled) return;
         const surfList = surfRes.status === 'fulfilled' && Array.isArray(surfRes.value) ? surfRes.value : [];
         const detailedSurfaces = await Promise.all(
@@ -432,6 +453,28 @@ export default function Viewport3DPanel() {
           blocks = await blockModelAPI.getVisualization(bmList[0].model_id).catch(() => []);
         }
 
+        const cals = calRes.status === 'fulfilled' && Array.isArray(calRes.value) ? calRes.value : [];
+        let periodIdxMap = {};
+        if (cals.length > 0) {
+          const perList = await calendarAPI.getPeriods(cals[0].calendar_id).catch(() => []);
+          if (Array.isArray(perList)) {
+            perList.forEach((p, i) => {
+              periodIdxMap[p.period_id] = i;
+            });
+          }
+        }
+        const scheduledAreaPeriod = {};
+        const taskList = tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value) ? tasksRes.value : [];
+        for (const t of taskList) {
+          if (!t.activity_area_id || !t.period_id) continue;
+          const pIdx = periodIdxMap[t.period_id];
+          if (pIdx === undefined) continue;
+          if (!scheduledAreaPeriod[t.activity_area_id]) {
+            scheduledAreaPeriod[t.activity_area_id] = new Set();
+          }
+          scheduledAreaPeriod[t.activity_area_id].add(pIdx);
+        }
+
         if (cancelled) return;
         setSceneData({
           areas: areasRes.status === 'fulfilled' && Array.isArray(areasRes.value) ? areasRes.value : [],
@@ -441,6 +484,7 @@ export default function Viewport3DPanel() {
           cadStrings: strRes.status === 'fulfilled' && Array.isArray(strRes.value) ? strRes.value : [],
           blocks: Array.isArray(blocks) ? blocks : [],
           blockSize,
+          scheduledAreaPeriod,
         });
       })
       .finally(() => {
@@ -449,7 +493,7 @@ export default function Viewport3DPanel() {
     return () => {
       cancelled = true;
     };
-  }, [currentSiteId, sceneRevision]);
+  }, [currentSiteId, sceneRevision, activeScheduleVersionId]);
 
   const activeSceneData = currentSiteId
     ? sceneData
@@ -461,6 +505,7 @@ export default function Viewport3DPanel() {
         cadStrings: [],
         blocks: [],
         blockSize: { x: 10, y: 10, z: 5 },
+        scheduledAreaPeriod: {},
       };
 
   useEffect(() => {
@@ -683,18 +728,33 @@ export default function Viewport3DPanel() {
           )}
 
           {layers.miningBlocks?.visible &&
-            activeSceneData.areas.map((area, idx) => (
-              <MiningBlockMesh
-                key={area.area_id || idx}
-                area={area}
-                idx={idx}
-                selected={selectedEntity?.id === area.area_id}
-                wireframe={wireframe}
-                opacity={layers.miningBlocks.opacity}
-                onSelect={handleEntityOrMeasureSelect}
-                onHoverPoint={setCursorCoords}
-              />
-            ))}
+            activeSceneData.areas.map((area, idx) => {
+              const pSet = activeSceneData.scheduledAreaPeriod?.[area.area_id];
+              let playbackState = 'future';
+              if (pSet && pSet.size > 0) {
+                if (pSet.has(activePeriodIndex)) {
+                  playbackState = 'active';
+                } else {
+                  const maxScheduled = Math.max(...pSet);
+                  if (maxScheduled < activePeriodIndex) {
+                    playbackState = 'mined';
+                  }
+                }
+              }
+              return (
+                <MiningBlockMesh
+                  key={area.area_id || idx}
+                  area={area}
+                  idx={idx}
+                  selected={selectedEntity?.id === area.area_id}
+                  playbackState={playbackState}
+                  wireframe={wireframe}
+                  opacity={layers.miningBlocks.opacity}
+                  onSelect={handleEntityOrMeasureSelect}
+                  onHoverPoint={setCursorCoords}
+                />
+              );
+            })}
 
           {layers.boreholes?.visible &&
             activeSceneData.boreholes.map((bh, idx) => (

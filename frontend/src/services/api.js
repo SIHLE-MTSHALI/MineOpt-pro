@@ -395,6 +395,8 @@ export const scheduleAPI = {
   updateTask: async (taskId, payload) =>
     (await api.put(`/schedule/tasks/${taskId}`, payload)).data,
   deleteTask: async (taskId) => (await api.delete(`/schedule/tasks/${taskId}`)).data,
+  getDiagnostics: async (versionId) =>
+    (await api.get(`/schedule/versions/${versionId}/diagnostics`)).data,
 };
 
 export const optimizationAPI = {
@@ -404,6 +406,8 @@ export const optimizationAPI = {
     (await api.get(`/optimization/status/${requestId}`)).data,
   getExplanations: async (versionId) =>
     (await api.get(`/optimization/explanations/${versionId}`)).data,
+  getDiagnostics: async (versionId) =>
+    (await api.get(`/optimization/diagnostics/${versionId}`)).data,
 };
 
 export const planningHorizonAPI = {
