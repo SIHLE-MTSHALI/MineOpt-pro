@@ -201,7 +201,9 @@ class QualityService:
         target_basis: str, 
         moisture_arb: float = 0.0, 
         moisture_adb: float = 0.0,
-        moisture_inherent: float = 0.0
+        moisture_inherent: float = 0.0,
+        ash_adb: float = 0.0,
+        ash_db: float = 0.0,
     ) -> float:
         """
         Converts a value between quality bases.
@@ -223,6 +225,8 @@ class QualityService:
             moisture_arb: Total Moisture for ARB (%)
             moisture_adb: Inherent Moisture for ADB (%)
             moisture_inherent: Alternative name for inherent moisture
+            ash_adb: Ash on Air Dried Basis (%)
+            ash_db: Ash on Dry Basis (%)
         """
         if start_basis == target_basis:
             return value
@@ -233,6 +237,12 @@ class QualityService:
             
         # Validate inputs
         if moisture_arb >= 100 or moisture_adb >= 100:
+            return 0.0
+
+        resolved_ash_db = ash_db
+        if resolved_ash_db == 0 and ash_adb > 0 and (100 - moisture_adb) > 0:
+            resolved_ash_db = ash_adb * 100.0 / (100.0 - moisture_adb)
+        if resolved_ash_db >= 100:
             return 0.0
             
         factor = 1.0
@@ -258,23 +268,51 @@ class QualityService:
         # DB to ADB
         elif start_basis == "DB" and target_basis == "ADB":
             factor = (100 - moisture_adb) / 100
+
+        # DB to DAF
+        elif start_basis == "DB" and target_basis == "DAF":
+            if (100 - resolved_ash_db) == 0:
+                return 0.0
+            factor = 100.0 / (100.0 - resolved_ash_db)
+
+        # DAF to DB
+        elif start_basis == "DAF" and target_basis == "DB":
+            factor = (100.0 - resolved_ash_db) / 100.0
             
         # ARB to DB (via ADB)
         elif start_basis == "ARB" and target_basis == "DB":
             adb_value = QualityService.convert_basis(
-                value, "ARB", "ADB", moisture_arb, moisture_adb
+                value, "ARB", "ADB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
             )
             return QualityService.convert_basis(
-                adb_value, "ADB", "DB", moisture_arb, moisture_adb
+                adb_value, "ADB", "DB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
             )
             
         # DB to ARB (via ADB)
         elif start_basis == "DB" and target_basis == "ARB":
             adb_value = QualityService.convert_basis(
-                value, "DB", "ADB", moisture_arb, moisture_adb
+                value, "DB", "ADB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
             )
             return QualityService.convert_basis(
-                adb_value, "ADB", "ARB", moisture_arb, moisture_adb
+                adb_value, "ADB", "ARB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
+            )
+
+        # Any (ARB/ADB) -> DAF (via DB)
+        elif target_basis == "DAF":
+            db_value = QualityService.convert_basis(
+                value, start_basis, "DB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
+            )
+            return QualityService.convert_basis(
+                db_value, "DB", "DAF", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
+            )
+
+        # DAF -> Any (ADB/ARB) (via DB)
+        elif start_basis == "DAF":
+            db_value = QualityService.convert_basis(
+                value, "DAF", "DB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
+            )
+            return QualityService.convert_basis(
+                db_value, "DB", target_basis, moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
             )
             
         return round(value * factor, 4)
