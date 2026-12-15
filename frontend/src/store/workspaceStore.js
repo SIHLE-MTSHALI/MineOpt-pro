@@ -2,6 +2,7 @@ import { create } from 'zustand';
 
 export const DEFAULT_LAYERS = {
   topography: { id: 'topography', label: 'Topography TIN', visible: true, opacity: 0.9, active: false, group: 'Geology' },
+  aerialImagery: { id: 'aerialImagery', label: 'Aerial Orthophoto', visible: true, opacity: 0.88, active: false, group: 'Geology' },
   boreholes: { id: 'boreholes', label: 'Borehole Collars & Traces', visible: true, opacity: 1.0, active: false, group: 'Geology' },
   blockModel: { id: 'blockModel', label: '3D Block Model', visible: true, opacity: 0.85, active: false, group: 'Geology' },
   cadStrings: { id: 'cadStrings', label: 'CAD Strings & Polygons', visible: true, opacity: 1.0, active: true, group: 'Design' },
@@ -25,9 +26,17 @@ export const useWorkspaceStore = create((set) => ({
   colorBy: 'material', // 'material' | 'period' | 'ash' | 'cv' | 'resource'
   cameraPreset: 'iso', // 'iso' | 'plan' | 'north' | 'east'
   cursorCoords: { x: 0, y: 0, z: 0 },
+  worldOrigin: { x: 0, y: 0, z: 0 },
   sectionPlane: { enabled: false, axis: 'z', offset: 0 },
+  sectionLine: null, // { start: [x,y], end: [x,y], swathWidth: 40 }
+  draftStringPoints: [], // [[x,y,z], ...]
+  draftStringType: 'pit_boundary',
+  draftClosed: true,
+  snapIndicator: null,
   measurePoints: [],
   sceneRevision: 0,
+  undoStack: [],
+  redoStack: [],
   layers: DEFAULT_LAYERS,
   selectedEntity: null, // { type, id, label, data }
   activeScheduleVersionId: null,
@@ -58,6 +67,30 @@ export const useWorkspaceStore = create((set) => ({
   setColorBy: (colorBy) => set({ colorBy }),
   setCameraPreset: (cameraPreset) => set({ cameraPreset }),
   setCursorCoords: (cursorCoords) => set({ cursorCoords }),
+  setWorldOrigin: (worldOrigin) => set({ worldOrigin }),
+  setSnapIndicator: (snapIndicator) => set({ snapIndicator }),
+  setSectionLine: (sectionLine) => set({ sectionLine }),
+  addDraftPoint: (pt) =>
+    set((state) => ({ draftStringPoints: [...state.draftStringPoints, pt] })),
+  popDraftPoint: () =>
+    set((state) => ({ draftStringPoints: state.draftStringPoints.slice(0, -1) })),
+  clearDraftPoints: () => set({ draftStringPoints: [] }),
+  setDraftStringType: (draftStringType) => set({ draftStringType }),
+  setDraftClosed: (draftClosed) => set({ draftClosed }),
+  pushUndoAction: (entry) =>
+    set((state) => ({ undoStack: [...state.undoStack.slice(-29), entry], redoStack: [] })),
+  popUndoAction: () => {
+    let entry = null;
+    set((state) => {
+      if (state.undoStack.length === 0) return state;
+      entry = state.undoStack[state.undoStack.length - 1];
+      return {
+        undoStack: state.undoStack.slice(0, -1),
+        redoStack: [...state.redoStack, entry],
+      };
+    });
+    return entry;
+  },
   setSectionPlane: (patch) =>
     set((state) => ({ sectionPlane: { ...state.sectionPlane, ...patch } })),
   toggleLayer: (layerId) =>

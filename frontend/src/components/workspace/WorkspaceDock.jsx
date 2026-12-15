@@ -9,6 +9,7 @@ import MaterialFlowPanel from './panels/MaterialFlowPanel';
 import ShiftRosterPanel from './panels/ShiftRosterPanel';
 import DiagnosticsPanel from './panels/DiagnosticsPanel';
 import GeologyToolsPanel from './panels/GeologyToolsPanel';
+import SectionViewerPanel from './panels/SectionViewerPanel';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 
 const PANEL_COMPONENTS = {
@@ -50,6 +51,11 @@ const PANEL_COMPONENTS = {
   diagnostics: () => (
     <ErrorBoundary fallbackTitle="Diagnostics Error">
       <DiagnosticsPanel />
+    </ErrorBoundary>
+  ),
+  sectionViewer: () => (
+    <ErrorBoundary fallbackTitle="2D Section Viewer Error">
+      <SectionViewerPanel />
     </ErrorBoundary>
   ),
 };
@@ -132,6 +138,13 @@ function buildDefaultLayout(api) {
     id: 'panel-diagnostics',
     component: 'diagnostics',
     title: 'Diagnostics',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-section',
+    component: 'sectionViewer',
+    title: '2D Cross-Section',
     position: { referencePanel: gantt, direction: 'within' },
   });
 
