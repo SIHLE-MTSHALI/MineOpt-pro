@@ -3,6 +3,7 @@ import { Activity, Download } from 'lucide-react';
 import { healthAPI, optimizationAPI, reportingAPI } from '../../../services/api';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { BrandMark } from '../../common/BrandLogo';
 
 const REPORT_OPTIONS = [
   { value: 'daily_summary', label: 'Daily Plan Summary' },
@@ -100,6 +101,7 @@ export default function DiagnosticsPanel() {
     <div className="flex h-full flex-col bg-[var(--surface-1)] text-[var(--text-primary)] text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-1.5">
         <span className="flex items-center gap-2 font-medium">
+          <BrandMark size={15} />
           <Activity className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
           System, Explanations &amp; RC Reporting
         </span>

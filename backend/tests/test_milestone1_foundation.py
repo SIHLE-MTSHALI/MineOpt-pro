@@ -237,7 +237,8 @@ def test_report_html_xss_escaped_and_weasyprint_url_fetcher_blocked():
     for doc in (html_out, print_out):
         assert "<script>" not in doc
         assert "<img " not in doc
-        assert "<svg " not in doc
+        assert "<svg onload" not in doc
+        assert "&lt;svg onload=alert(1)&gt;" in doc
         assert "&lt;script&gt;" in doc
 
     with pytest.raises(ValueError):

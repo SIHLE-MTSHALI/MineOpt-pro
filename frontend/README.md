@@ -1,16 +1,28 @@
-# React + Vite
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../docs/brand/mineopt-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="../docs/brand/mineopt-logo-light.svg" />
+    <img alt="MineOpt Pro" src="../docs/brand/mineopt-logo-dark.svg" width="360" />
+  </picture>
+</p>
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+# MineOpt Pro — Frontend Workspace (React 19 + Vite + Three.js + Dockview)
 
-Currently, two official plugins are available:
+CAD-first web client for **MineOpt Pro**, organized around a 7-stage engineering pipeline ribbon, keyboard-driven `Ctrl+K` / `⌘K` Command Palette, Three.js / R3F `3D Model Space`, synchronized `3D + Sec` split cross-section view, and 15 dockable planning studios.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+## Key Modules
 
-## React Compiler
+- **Brand & Print System**: `src/components/common/BrandLogo.jsx` (`BrandMark`, `BrandLogo`, `renderBrandedPrintDocument`) + flat vector favicons/icons in `public/` (`favicon.svg`, `logo-mark.svg`, `favicon.ico`, `icon-192.png`, `icon-512.png`, `apple-touch-icon.png`, `site.webmanifest`).
+- **Workspace Shell**: `src/components/workspace/WorkspaceRibbon.jsx`, `WorkspaceDock.jsx`, `CommandPaletteModal.jsx`, `WorkflowGuideDrawer.jsx`, `CadStatusBar.jsx`.
+- **State & Precision**: `src/store/workspaceStore.js` (Zustand) and `src/utils/floatingOrigin.js` + `src/utils/snapEngine.js` (Float64 UTM coordinate stability).
+- **Engineering Panels (`src/components/workspace/panels/`)**:
+  `Viewport3DPanel`, `SectionViewerPanel`, `LayerTreePanel`, `PropertiesInspectorPanel`, `GeologyToolsPanel`, `CadDraftingPanel`, `MineDesignPanel`, `ScheduleGanttPanel`, `MaterialFlowPanel`, `HaulagePanel`, `BudgetingPanel`, `ShiftRosterPanel`, `ReconciliationPanel`, `DiagnosticsPanel`, `AdminPanel`.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Scripts
 
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+```bash
+npm run dev                  # Start Vite dev server (default :5173, proxies /api -> :8000)
+npm run lint                 # Run ESLint across src/
+npm test -- --watchAll=false # Run Jest + React Testing Library suite
+npm run build                # Build production bundle to dist/
+```

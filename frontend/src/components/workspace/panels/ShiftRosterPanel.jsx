@@ -14,6 +14,7 @@ import { calendarAPI, shiftSchedulingAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { renderBrandedPrintDocument } from '../../../utils/brandPrint';
 
 const SUB_TABS = [
   { id: 'matrix', label: 'Roster Matrix' },
@@ -235,12 +236,13 @@ export default function ShiftRosterPanel() {
         return `<tr><td>${perMap[a.period_id] || a.period_id}</td><td>${unitMap[a.equipment_unit_id] || a.equipment_unit_id}</td><td>${op}</td><td>${a.planned_productive_hours || 0}h</td><td>${a.status}</td></tr>`;
       })
       .join('');
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Shift Handover Sheet</title>
-<style>body{font-family:system-ui,sans-serif;padding:24px;color:#0f172a}table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border:1px solid #cbd5e1;padding:6px 8px;text-align:left}th{background:#f1f5f9}</style></head>
-<body><h1>MineOpt Pro — Shift Supervisor Handover Sheet</h1>
-<p>Coverage: ${stats.coveragePct}% · Manned: ${stats.manned} · PM: ${stats.maint} · Unmanned: ${stats.unmanned}</p>
-<table><thead><tr><th>Period</th><th>Equipment Unit</th><th>Assigned Operator</th><th>Hours</th><th>Status</th></tr></thead>
-<tbody>${rowsHtml || '<tr><td colspan="5">No shift assignments generated</td></tr>'}</tbody></table></body></html>`;
+    const html = renderBrandedPrintDocument({
+      title: 'Shift Supervisor Handover Sheet',
+      category: 'Workforce & Fleet Roster',
+      subtitle: `Coverage: ${stats.coveragePct}% · Manned: ${stats.manned} · PM: ${stats.maint} · Unmanned: ${stats.unmanned}`,
+      docRef: `Site ${(currentSiteId || 'site').slice(0, 8).toUpperCase()}`,
+      bodyHtml: `<table><thead><tr><th>Period</th><th>Equipment Unit</th><th>Assigned Operator</th><th>Hours</th><th>Status</th></tr></thead><tbody>${rowsHtml || '<tr><td colspan="5">No shift assignments generated</td></tr>'}</tbody></table>`,
+    });
 
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);

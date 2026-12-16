@@ -19,6 +19,7 @@ from ..domain.models_reconciliation import ActualProductionRecord
 from ..domain.models_resource import ActivityArea, MaterialType
 from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_shift_scheduling import ShiftAssignment
+from .report_branding import REPORT_BRAND_CSS, render_brand_footer, render_brand_header
 
 
 DEFAULT_CAPEX = [
@@ -681,24 +682,26 @@ class BudgetService:
             f"<td class='n'>{p['free_cashflow']:,.0f}</td></tr>"
             for p in rep["periods"]
         )
+        header_html = render_brand_header(
+            title=f"LOM Financial & Operating Budget Report — {rep['scenario_name']}",
+            category="LOM Financial Valuation",
+            meta_lines=[
+                f"<strong>Site:</strong> {html.escape(rep['site_name'])} &middot; <strong>Scenario:</strong> {html.escape(rep['scenario_name'])} &middot; <strong>Source:</strong> {html.escape(rep['schedule_version_name'])}"
+            ],
+            doc_ref=f"Evaluated {rep['evaluated_at'][:10]}",
+        )
+        footer_html = render_brand_footer(f"Discount Rate {rep['discount_rate_pct']}% · Currency {cur}")
         return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Mine Budget Report — {html.escape(rep['scenario_name'])}</title>
 <style>
   @page {{ size: A4 landscape; margin: 14mm; }}
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #111827; margin: 20px; font-size: 11px; }}
-  h1 {{ margin: 0 0 4px 0; font-size: 18px; }}
-  .sub {{ color: #4b5563; margin-bottom: 14px; }}
-  .cards {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 16px; }}
-  .card {{ border: 1px solid #d1d5db; border-radius: 6px; padding: 8px; background: #f9fafb; }}
-  .card .lbl {{ font-size: 9px; text-transform: uppercase; color: #6b7280; }}
-  .card .val {{ font-size: 14px; font-weight: 700; margin-top: 2px; }}
-  table {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
-  th, td {{ border: 1px solid #d1d5db; padding: 5px 6px; }}
-  th {{ background: #f3f4f6; text-align: left; font-size: 10px; }}
-  .n {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  {REPORT_BRAND_CSS}
+  .cards {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 14px; }}
+  .card {{ border: 1px solid #CBD5E1; border-radius: 4px; padding: 8px 10px; background: #F8FAFC; }}
+  .card .lbl {{ font-size: 9px; font-weight: 700; text-transform: uppercase; color: #475569; letter-spacing: 0.04em; }}
+  .card .val {{ font-size: 13.5px; font-weight: 800; margin-top: 2px; color: #0F172A; font-variant-numeric: tabular-nums; }}
 </style></head><body>
-<h1>MineOpt Pro — LOM Financial &amp; Operating Budget Report</h1>
-<div class="sub">Site: <strong>{html.escape(rep['site_name'])}</strong> · Scenario: <strong>{html.escape(rep['scenario_name'])}</strong> · Source: {html.escape(rep['schedule_version_name'])} · Generated {html.escape(rep['evaluated_at'])}</div>
+{header_html}
 <div class="cards">
   <div class="card"><div class="lbl">LOM Revenue ({cur})</div><div class="val">{k['lom_revenue']/1e6:,.2f} M</div></div>
   <div class="card"><div class="lbl">LOM OPEX ({cur})</div><div class="val">{k['lom_opex']/1e6:,.2f} M</div></div>
@@ -711,4 +714,5 @@ class BudgetService:
   <thead><tr><th>Period</th><th class='n'>ROM Coal (t)</th><th class='n'>Saleable (t)</th><th class='n'>Waste (BCM)</th><th class='n'>SR</th><th class='n'>Revenue</th><th class='n'>OPEX</th><th class='n'>CAPEX</th><th class='n'>EBITDA</th><th class='n'>Free Cash Flow</th></tr></thead>
   <tbody>{rows_html}</tbody>
 </table>
+{footer_html}
 </body></html>"""

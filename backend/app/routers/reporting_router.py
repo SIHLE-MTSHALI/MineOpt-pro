@@ -15,6 +15,7 @@ from sqlalchemy import func
 from ..database import get_db
 from ..domain import models_scheduling, models_resource, models_calendar
 from ..services.compliance_report_service import ComplianceReportService
+from ..services.report_branding import REPORT_BRAND_CSS, render_brand_footer, render_brand_header
 from ..services.report_generator_service import ReportGeneratorService
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
@@ -656,27 +657,34 @@ def get_executive_pack(
         )
 
     site_name = html_lib.escape(pack["site"]["name"])
+    header_html = render_brand_header(
+        title=f"Executive Mine Planning Pack — {pack['site']['name']}",
+        category="Executive Operations Pack",
+        meta_lines=[
+            f"<strong>Generated:</strong> {html_lib.escape(str(pack['generated_at']))} &middot; <strong>Schedule Version:</strong> {html_lib.escape(str(pack['schedule']['version_name'] or 'None'))}"
+        ],
+        doc_ref=f"Site {site_id[:8].upper()}",
+    )
+    footer_html = render_brand_footer(f"Schedule: {pack['schedule']['version_name'] or 'Baseline'}")
     html_doc = f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>MineOpt Pro Executive Pack — {site_name}</title>
-<style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:24px auto;color:#0f172a;line-height:1.5}}
-h1,h2{{border-bottom:1px solid #cbd5e1;padding-bottom:6px}}table{{width:100%;border-collapse:collapse;margin:12px 0}}
-td,th{{border:1px solid #e2e8f0;padding:8px;text-align:left}}th{{background:#f8fafc}}</style></head>
-<body><h1>Executive Mine Planning Pack — {site_name}</h1>
-<p>Generated: {pack['generated_at']} · Schedule Version: {html_lib.escape(str(pack['schedule']['version_name'] or 'None'))}</p>
+<style>@page {{ size: A4; margin: 14mm; }} {REPORT_BRAND_CSS}</style></head>
+<body>{header_html}
 <h2>1. Geology & Spatial Inventory</h2>
 <table><tr><th>Boreholes</th><th>Surfaces</th></tr>
 <tr><td>{pack['geology_inventory']['boreholes']}</td><td>{pack['geology_inventory']['surfaces']}</td></tr></table>
 <h2>2. Production Schedule & Haulage</h2>
 <table><tr><th>Total (t)</th><th>Coal (t)</th><th>Waste (t)</th><th>Stripping Ratio</th><th>Peak Haul Trucks</th></tr>
-<tr><td>{pack['schedule']['total_tonnes']:,.1f}</td><td>{pack['schedule']['coal_tonnes']:,.1f}</td>
-<td>{pack['schedule']['waste_tonnes']:,.1f}</td><td>{pack['schedule']['stripping_ratio'] or '—'}</td>
-<td>{pack['haulage']['peak_trucks_required']}</td></tr></table>
+<tr><td class="n">{pack['schedule']['total_tonnes']:,.1f}</td><td class="n">{pack['schedule']['coal_tonnes']:,.1f}</td>
+<td class="n">{pack['schedule']['waste_tonnes']:,.1f}</td><td class="n">{pack['schedule']['stripping_ratio'] or '—'}</td>
+<td class="n">{pack['haulage']['peak_trucks_required']}</td></tr></table>
 <h2>3. CHPP & Reconciliation (F1 / F2 / F3)</h2>
 <table><tr><th>CHPP Product (t)</th><th>CHPP Reject (t)</th><th>F1 Model-to-Mine</th><th>F2 Mine-to-Plant</th><th>F3 Overall</th></tr>
-<tr><td>{pack['chpp']['total_product_tonnes']:,.1f}</td><td>{pack['chpp']['total_reject_tonnes']:,.1f}</td>
-<td>{pack['reconciliation']['f1_model_to_mine'] or '—'}</td>
-<td>{pack['reconciliation']['f2_mine_to_plant'] or '—'}</td>
-<td>{pack['reconciliation']['f3_model_to_plant'] or '—'}</td></tr></table>
+<tr><td class="n">{pack['chpp']['total_product_tonnes']:,.1f}</td><td class="n">{pack['chpp']['total_reject_tonnes']:,.1f}</td>
+<td class="n">{pack['reconciliation']['f1_model_to_mine'] or '—'}</td>
+<td class="n">{pack['reconciliation']['f2_mine_to_plant'] or '—'}</td>
+<td class="n">{pack['reconciliation']['f3_model_to_plant'] or '—'}</td></tr></table>
+{footer_html}
 </body></html>"""
     return HTMLResponse(
         content=html_doc,

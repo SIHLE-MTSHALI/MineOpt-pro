@@ -10,6 +10,7 @@ REST API endpoints for borehole data management:
 """
 
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from typing import List, Dict, Optional, Any
 from sqlalchemy import func
@@ -361,7 +362,14 @@ def get_borehole_scene_pack(site_id: str, db: Session = Depends(get_db)):
             segments.extend([float(c.easting), float(c.northing), float(c.elevation), float(c.easting), float(c.northing), float(c.elevation - td_val)])
 
     intervals = (
-        db.query(BoreholeInterval)
+        db.query(
+            BoreholeInterval.collar_id,
+            BoreholeInterval.from_depth,
+            BoreholeInterval.to_depth,
+            BoreholeInterval.lithology_code,
+            BoreholeInterval.seam_name,
+            BoreholeInterval.quality_vector,
+        )
         .filter(BoreholeInterval.collar_id.in_(cids))
         .order_by(BoreholeInterval.collar_id, BoreholeInterval.from_depth)
         .limit(25000)
@@ -371,30 +379,39 @@ def get_borehole_scene_pack(site_id: str, db: Session = Depends(get_db)):
     interval_segments: List[Dict[str, Any]] = []
     lith_set = set()
     seam_set = set()
-    for iv in intervals:
-        col = collar_map.get(iv.collar_id)
-        if not col or iv.to_depth <= iv.from_depth:
+    for cid_iv, f_dep, t_dep, lith_c, seam_n, qv_raw in intervals:
+        col = collar_map.get(cid_iv)
+        if not col or t_dep <= f_dep:
             continue
-        tr_list = by_cid_traces.get(iv.collar_id, [])
-        p0 = interpolate_point_on_trace(col, tr_list, float(iv.from_depth))
-        p1 = interpolate_point_on_trace(col, tr_list, float(iv.to_depth))
-        lith = (iv.lithology_code or "Unknown").strip()
-        seam = (iv.seam_name or "").strip() or None
+        tr_list = by_cid_traces.get(cid_iv)
+        if not tr_list:
+            e0 = round(float(col.easting), 2)
+            n0 = round(float(col.northing), 2)
+            el0 = float(col.elevation)
+            p0_xyz = [e0, n0, round(el0 - float(f_dep), 2)]
+            p1_xyz = [e0, n0, round(el0 - float(t_dep), 2)]
+        else:
+            p0 = interpolate_point_on_trace(col, tr_list, float(f_dep))
+            p1 = interpolate_point_on_trace(col, tr_list, float(t_dep))
+            p0_xyz = [round(float(p0[0]), 2), round(float(p0[1]), 2), round(float(p0[2]), 2)]
+            p1_xyz = [round(float(p1[0]), 2), round(float(p1[1]), 2), round(float(p1[2]), 2)]
+        lith = (lith_c or "Unknown").strip()
+        seam = (seam_n or "").strip() or None
         is_coal = bool(seam) or ("coal" in lith.lower())
         if lith:
             lith_set.add(lith)
         if seam:
             seam_set.add(seam)
-        qv = iv.quality_vector or {}
+        qv = qv_raw or {}
         ash_val = qv.get("Ash_ADB", qv.get("Ash", qv.get("ash")))
         cv_val = qv.get("CV_ARB", qv.get("CV", qv.get("cv")))
         interval_segments.append({
-            "cid": iv.collar_id,
+            "cid": cid_iv,
             "hid": col.hole_id,
-            "p0": [round(float(p0[0]), 2), round(float(p0[1]), 2), round(float(p0[2]), 2)],
-            "p1": [round(float(p1[0]), 2), round(float(p1[1]), 2), round(float(p1[2]), 2)],
-            "from_m": round(float(iv.from_depth), 2),
-            "to_m": round(float(iv.to_depth), 2),
+            "p0": p0_xyz,
+            "p1": p1_xyz,
+            "from_m": round(float(f_dep), 2),
+            "to_m": round(float(t_dep), 2),
             "lith": lith,
             "seam": seam,
             "is_coal": is_coal,
@@ -402,7 +419,7 @@ def get_borehole_scene_pack(site_id: str, db: Session = Depends(get_db)):
             "cv": round(float(cv_val), 2) if cv_val is not None else None,
         })
 
-    return {
+    return JSONResponse(content={
         "count": len(collars),
         "origin": [round(ox, 4), round(oy, 4), round(oz, 4)],
         "bounds": {
@@ -421,7 +438,7 @@ def get_borehole_scene_pack(site_id: str, db: Session = Depends(get_db)):
         "interval_segments": interval_segments,
         "lithologies": sorted(lith_set),
         "seams": sorted(seam_set),
-    }
+    })
 
 
 class FenceCorrelationRequest(BaseModel):

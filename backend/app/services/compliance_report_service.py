@@ -23,6 +23,7 @@ from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_surface import Surface, SurfaceType
 from ..domain.models_wash_table import WashPlantOperatingPoint, WashTable
 from .reconciliation_service import ReconciliationService
+from .report_branding import REPORT_BRAND_CSS, render_brand_footer, render_brand_header
 from .seam_modeling_service import SeamModelingService
 
 
@@ -568,33 +569,27 @@ class ComplianceReportService:
 <title>{esc(report['report_title'])} — {esc(report['site']['name'])}</title>
 <style>
   @page {{ size: A4; margin: 16mm; }}
-  body {{ font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; color: #0f172a; margin: 0 auto; max-width: 1020px; padding: 24px; line-height: 1.45; font-size: 12px; }}
-  h1 {{ font-size: 20px; margin: 0 0 6px; color: #0b1220; }}
-  h2 {{ font-size: 15px; border-bottom: 2px solid #0ea5e9; padding-bottom: 4px; margin-top: 22px; page-break-after: avoid; }}
-  h3 {{ font-size: 13px; margin: 14px 0 6px; color: #1e293b; page-break-after: avoid; }}
-  .cover {{ border: 1px solid #cbd5e1; border-left: 6px solid #0284c7; background: #f8fafc; padding: 14px 18px; border-radius: 6px; margin-bottom: 16px; }}
-  .warn {{ background: #fffbeb; border: 1px solid #fcd34d; padding: 8px 12px; border-radius: 4px; font-size: 11px; margin-bottom: 14px; }}
+  {REPORT_BRAND_CSS}
+  .warn {{ background: #FFFBEB; border: 1px solid #FCD34D; padding: 8px 12px; border-radius: 4px; font-size: 11px; margin-bottom: 14px; }}
   .kpis {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 12px 0; }}
-  .kpi {{ border: 1px solid #cbd5e1; border-radius: 5px; padding: 8px 10px; background: #ffffff; }}
-  .kpi small {{ display: block; color: #64748b; font-size: 10px; text-transform: uppercase; }}
-  .kpi strong {{ font-size: 15px; color: #0f172a; }}
-  table {{ width: 100%; border-collapse: collapse; margin: 8px 0 14px; font-size: 11px; }}
-  th, td {{ border: 1px solid #cbd5e1; padding: 5px 7px; text-align: left; vertical-align: top; }}
-  th {{ background: #f1f5f9; font-weight: 600; }}
-  td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
-  tr.tot td {{ background: #e0f2fe; font-weight: 700; }}
-  .badge {{ display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 10px; background: #e2e8f0; }}
-  .sig {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 20px; border-top: 1px solid #94a3b8; padding-top: 12px; }}
-  @media print {{ body {{ padding: 0; }} .page-break {{ page-break-before: always; }} }}
+  .kpi {{ border: 1px solid #CBD5E1; border-radius: 4px; padding: 8px 10px; background: #FFFFFF; }}
+  .kpi small {{ display: block; color: #64748B; font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.04em; }}
+  .kpi strong {{ font-size: 14.5px; color: #0F172A; }}
+  .badge {{ display: inline-block; padding: 2px 6px; border-radius: 3px; font-size: 9.5px; font-weight: 600; background: #E2E8F0; color: #0F172A; }}
+  .sig {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 20px; border-top: 1.5px solid #0F172A; padding-top: 12px; }}
 </style>
 </head>
 <body>
-  <div class="cover">
-    <h1>{esc(report['report_title'])}</h1>
-    <div><strong>Operation / Property:</strong> {esc(report['site']['name'])} · <strong>CRS:</strong> EPSG:{esc(str(report['site']['crs_epsg'] or ''))} ({esc(str(report['site']['crs_name'] or ''))})</div>
-    <div><strong>Effective Date:</strong> {esc(cp['effective_date'])} · <strong>Attributable Share:</strong> {cp['attribution_pct']:.1f}% · <strong>Schedule Baseline:</strong> {esc(str(sch['version_name'] or 'N/A'))}</div>
-    <div style="font-size:10px;color:#475569;margin-top:4px;">Audit SHA-256: <code>{esc(report['sha256_digest'])}</code></div>
-  </div>
+  {render_brand_header(
+      title=report['report_title'],
+      category="Technical Disclosure & Reserves",
+      meta_lines=[
+          f"<strong>Operation / Property:</strong> {esc(report['site']['name'])} &middot; <strong>CRS:</strong> EPSG:{esc(str(report['site']['crs_epsg'] or ''))} ({esc(str(report['site']['crs_name'] or ''))})",
+          f"<strong>Effective Date:</strong> {esc(cp['effective_date'])} &middot; <strong>Attributable Share:</strong> {cp['attribution_pct']:.1f}% &middot; <strong>Schedule Baseline:</strong> {esc(str(sch['version_name'] or 'N/A'))}",
+          f"<span style='font-size:10px;color:#475569;'>Audit SHA-256: <code>{esc(report['sha256_digest'])}</code></span>",
+      ],
+      doc_ref=f"Effective {cp['effective_date']}",
+  )}
 
   <div class="warn">
     <strong>Competent Person Governance Notice:</strong> {esc(cp['consent_statement'])} Mineral Resources are reported inclusive of Mineral Reserves. Inferred Mineral Resources are strictly excluded from Coal Reserve totals under SAMREC (2016) &amp; JORC (2012) rules.
@@ -657,5 +652,6 @@ class ComplianceReportService:
       <strong>Date:</strong> {esc(cp['effective_date'])}
     </div>
   </div>
+  {render_brand_footer(f"Audit Digest {report['sha256_digest'][:16]}")}
 </body>
 </html>"""

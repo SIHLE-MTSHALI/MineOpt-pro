@@ -13,6 +13,7 @@ import api, { adminAPI, reportingAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { BrandMark } from '../../common/BrandLogo';
 
 const ADMIN_TABS = [
   { id: 'overview', label: 'Governance & Executive Pack' },
@@ -236,6 +237,7 @@ export default function AdminPanel() {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-1.5">
         <div className="flex flex-wrap items-center gap-2">
+          <BrandMark size={16} />
           <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
           <span className="font-medium">Admin &amp; Compliance Reports</span>
           <div className="flex items-center gap-0.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-0)] p-0.5">
@@ -440,8 +442,9 @@ export default function AdminPanel() {
           <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/40 p-2.5 flex flex-col space-y-2">
             {packPreview && (
               <div className="rounded border border-emerald-500/40 bg-emerald-500/10 p-2 text-[11px] tabular-nums space-y-0.5">
-                <div className="font-semibold text-emerald-400">
-                  Executive Pack — {packPreview.site?.name}
+                <div className="flex items-center gap-1.5 font-semibold text-emerald-400">
+                  <BrandMark size={14} />
+                  <span>MINEOPT PRO Executive Pack — {packPreview.site?.name}</span>
                 </div>
                 <div>
                   Schedule: {packPreview.schedule?.total_tonnes?.toLocaleString()} t (SR{' '}

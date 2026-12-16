@@ -1,8 +1,14 @@
-# Open-Cast Mine Production Optimization Dashboard Developer Guide
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/mineopt-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="brand/mineopt-logo-light.svg" />
+    <img alt="MineOpt Pro" src="brand/mineopt-logo-dark.svg" width="360" />
+  </picture>
+</p>
 
-Last reviewed: 2026-05-27
+# MineOpt Pro — Developer Guide
 
-This guide is for contributors working on the current FastAPI + React codebase. It describes how the project is structured, how to run it, where to add features, and which checks to run.
+This guide is for contributors working on the FastAPI + React codebase. It describes repository structure, brand & report styling standards ([Brand Guidelines](brand/BRAND_GUIDELINES.md), `backend/app/services/report_branding.py`, `frontend/src/components/common/BrandLogo.jsx`), local setup, and automated test gates.
 
 ## Prerequisites
 

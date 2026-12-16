@@ -1,14 +1,29 @@
-# Open-Cast Mine Production Optimization Dashboard API Documentation
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/mineopt-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="brand/mineopt-logo-light.svg" />
+    <img alt="MineOpt Pro" src="brand/mineopt-logo-dark.svg" width="360" />
+  </picture>
+</p>
 
-Last reviewed: 2026-05-27
+# MineOpt Pro — API Documentation
 
-This document maps the current FastAPI route groups and common usage patterns. For exact request and response schemas, run the backend and use the generated OpenAPI documentation.
+This document maps the mounted FastAPI route groups (`35` routers: `auth`, `health`, and `33` JWT-authenticated engineering routers). For live schemas and try-it-out requests, open Swagger UI or ReDoc while the backend runs.
 
 ```text
-Swagger UI: http://localhost:8000/docs
-ReDoc:      http://localhost:8000/redoc
-Base URL:  http://localhost:8000
+Swagger UI: http://127.0.0.1:8000/docs
+ReDoc:      http://127.0.0.1:8000/redoc
+Base URL:   http://127.0.0.1:8000
 ```
+
+## Commercial Engineering Endpoints Added in v2
+
+- **Ultimate Pit Optimization**: `POST /design/pit-optimizer/run`, `POST /design/pit-optimizer/materialize`
+- **Drill & Blast (Kuz-Ram + USBM PPV)**: `POST /design/blast-pattern`
+- **CAD Polygon Booleans**: `POST /strings/boolean` (`union`, `intersection`, `difference`)
+- **Coal Quality Analytics**: `GET /geology/site/{site_id}/quality-analytics`
+- **LOM Budgeting & Monte Carlo NPV**: `POST /budget/scenarios/{scenario_id}/monte-carlo`, `GET /budget/site/{site_id}/compare`, `GET /budget/scenarios/{scenario_id}/export`
+- **Branded Compliance & Executive Packs**: `POST /reporting/site/{site_id}/compliance-report`, `GET /reporting/site/{site_id}/executive-pack`, `POST /reporting/export/{format}/{report_type}`
 
 ## Health and Root Endpoints
 

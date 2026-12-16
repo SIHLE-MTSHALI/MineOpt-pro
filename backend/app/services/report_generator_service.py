@@ -24,6 +24,7 @@ from ..domain.models_flow import FlowNode, FlowNetwork
 from ..domain.models_resource import Resource, Activity, ActivityArea
 from ..domain.models_schedule_results import FlowResult, InventoryBalance
 from ..domain.models_wash_table import WashPlantOperatingPoint
+from .report_branding import REPORT_BRAND_CSS, render_brand_footer, render_brand_header
 
 
 def _esc(val: Any) -> str:
@@ -782,29 +783,30 @@ class ReportGeneratorService:
         return output.getvalue()
 
     def export_to_html(self, report: GeneratedReport) -> str:
-        """Export report to HTML format (XSS-escaped)."""
+        """Export report to branded HTML format (XSS-escaped)."""
         title_esc = _esc(report.metadata.title)
-        gen_esc = _esc(report.metadata.generated_at)
-        doc = f"""
-<!DOCTYPE html>
+        header_html = render_brand_header(
+            title=report.metadata.title,
+            category="Operational Schedule Report",
+            meta_lines=[
+                f"<strong>Generated:</strong> {_esc(report.metadata.generated_at)} &middot; <strong>Site:</strong> {_esc(report.metadata.site_name or 'Active Site')}"
+            ],
+            doc_ref=str(report.metadata.report_type).replace("_", " ").upper(),
+        )
+        footer_html = render_brand_footer(f"Schedule Version {report.metadata.schedule_version_id or 'N/A'}")
+        doc = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
     <title>{title_esc}</title>
     <style>
-        body {{ font-family: Arial, sans-serif; margin: 20px; }}
-        h1 {{ color: #333; }}
-        h2 {{ color: #666; border-bottom: 1px solid #ddd; padding-bottom: 5px; }}
-        table {{ border-collapse: collapse; width: 100%; margin: 10px 0; }}
-        th, td {{ border: 1px solid #ddd; padding: 8px; text-align: left; }}
-        th {{ background-color: #f4f4f4; }}
-        .meta {{ color: #888; font-size: 0.9em; }}
-        .summary {{ background: #f9f9f9; padding: 15px; margin-top: 20px; }}
+        @page {{ size: A4; margin: 14mm; }}
+        {REPORT_BRAND_CSS}
+        .summary {{ background: #F8FAFC; border: 1px solid #CBD5E1; border-left: 4px solid #D97706; padding: 12px 16px; margin-top: 18px; }}
     </style>
 </head>
 <body>
-    <h1>{title_esc}</h1>
-    <p class="meta">Generated: {gen_esc}</p>
+    {header_html}
 """
         for section in report.sections:
             doc += f"<h2>{_esc(section.title)}</h2>"
@@ -829,7 +831,7 @@ class ReportGeneratorService:
         doc += '<div class="summary"><h2>Summary</h2><ul>'
         for k, v in report.summary.items():
             doc += f"<li><strong>{_esc(k)}:</strong> {_esc(v)}</li>"
-        doc += "</ul></div></body></html>"
+        doc += f"</ul></div>{footer_html}</body></html>"
         
         return doc
     
@@ -852,14 +854,21 @@ class ReportGeneratorService:
         return html_doc.write_pdf()
     
     def _generate_print_html(self, report: GeneratedReport) -> str:
-        """Generate HTML optimized for PDF printing (XSS-escaped)."""
+        """Generate branded HTML optimized for PDF printing (XSS-escaped)."""
         title_esc = _esc(report.metadata.title)
         css_title_esc = title_esc.replace("\\", "\\\\").replace('"', '\\"')
         gen_esc = _esc(report.metadata.generated_at)
         ver_esc = _esc(report.metadata.schedule_version_id or 'N/A')
         site_esc = _esc(report.metadata.site_name or 'N/A')
-        doc = f"""
-<!DOCTYPE html>
+        header_html = render_brand_header(
+            title=report.metadata.title,
+            category="Operational Schedule PDF",
+            meta_lines=[
+                f"<strong>Site:</strong> {site_esc} &middot; <strong>Schedule Version:</strong> {ver_esc} &middot; <strong>Generated:</strong> {gen_esc}"
+            ],
+            doc_ref=str(report.metadata.report_type).replace("_", " ").upper(),
+        )
+        doc = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
@@ -867,165 +876,54 @@ class ReportGeneratorService:
     <style>
         @page {{
             size: A4;
-            margin: 2cm;
+            margin: 18mm;
             @top-center {{
                 content: "{css_title_esc}";
-                font-size: 10pt;
-                color: #666;
+                font-size: 9pt;
+                color: #475569;
             }}
             @bottom-center {{
-                content: "Page " counter(page) " of " counter(pages);
-                font-size: 9pt;
-                color: #666;
+                content: "MineOpt Pro · Page " counter(page) " of " counter(pages);
+                font-size: 8.5pt;
+                color: #475569;
             }}
         }}
-        
-        body {{
-            font-family: 'Helvetica Neue', Arial, sans-serif;
-            font-size: 11pt;
-            line-height: 1.4;
-            color: #333;
-        }}
-        
-        .header {{
-            border-bottom: 2px solid #1e3a5f;
-            padding-bottom: 15px;
-            margin-bottom: 25px;
-        }}
-        
-        h1 {{
-            color: #1e3a5f;
-            font-size: 24pt;
-            margin: 0 0 10px 0;
-        }}
-        
-        h2 {{
-            color: #1e3a5f;
-            font-size: 14pt;
-            border-bottom: 1px solid #ddd;
-            padding-bottom: 5px;
-            margin-top: 25px;
-            page-break-after: avoid;
-        }}
-        
-        h3 {{
-            color: #333;
-            font-size: 12pt;
-            margin-top: 15px;
-        }}
-        
-        .meta {{
-            color: #666;
-            font-size: 10pt;
-        }}
-        
-        table {{
-            width: 100%;
-            border-collapse: collapse;
-            margin: 15px 0;
-            font-size: 9pt;
-            page-break-inside: avoid;
-        }}
-        
-        th {{
-            background-color: #1e3a5f;
-            color: white;
-            padding: 8px 6px;
-            text-align: left;
-            font-weight: bold;
-        }}
-        
-        td {{
-            border: 1px solid #ddd;
-            padding: 6px;
-        }}
-        
-        tr:nth-child(even) {{
-            background-color: #f8f9fa;
-        }}
-        
+        {REPORT_BRAND_CSS}
         .summary-box {{
-            background: linear-gradient(135deg, #f8f9fa 0%, #e9ecef 100%);
-            border: 1px solid #dee2e6;
-            border-left: 4px solid #1e3a5f;
-            padding: 15px 20px;
-            margin-top: 30px;
+            background: #F8FAFC;
+            border: 1px solid #CBD5E1;
+            border-left: 4px solid #D97706;
+            padding: 12px 16px;
+            margin-top: 20px;
             page-break-inside: avoid;
         }}
-        
-        .summary-box h2 {{
-            color: #1e3a5f;
-            margin-top: 0;
-            border: none;
-            font-size: 13pt;
-        }}
-        
-        .summary-box ul {{
-            margin: 0;
-            padding-left: 20px;
-        }}
-        
-        .summary-box li {{
-            margin: 5px 0;
-        }}
-        
         .kpi-grid {{
             display: grid;
             grid-template-columns: repeat(3, 1fr);
-            gap: 15px;
-            margin: 20px 0;
+            gap: 12px;
+            margin: 14px 0;
         }}
-        
         .kpi-card {{
-            background: #f8f9fa;
-            border: 1px solid #dee2e6;
-            padding: 15px;
+            background: #F8FAFC;
+            border: 1px solid #CBD5E1;
+            padding: 12px;
             text-align: center;
             border-radius: 4px;
         }}
-        
         .kpi-value {{
-            font-size: 18pt;
-            font-weight: bold;
-            color: #1e3a5f;
+            font-size: 16pt;
+            font-weight: 800;
+            color: #0F172A;
         }}
-        
         .kpi-label {{
-            font-size: 9pt;
-            color: #666;
-            margin-top: 5px;
-        }}
-        
-        .positive {{
-            color: #28a745;
-        }}
-        
-        .negative {{
-            color: #dc3545;
-        }}
-        
-        .warning {{
-            color: #ffc107;
-        }}
-        
-        .footer {{
-            margin-top: 40px;
-            padding-top: 15px;
-            border-top: 1px solid #ddd;
-            font-size: 9pt;
-            color: #666;
+            font-size: 8.5pt;
+            color: #475569;
+            margin-top: 4px;
         }}
     </style>
 </head>
 <body>
-    <div class="header">
-        <h1>{title_esc}</h1>
-        <p class="meta">
-            Generated: {gen_esc}<br>
-            Schedule Version: {ver_esc}<br>
-            Site: {site_esc}
-        </p>
-    </div>
+    {header_html}
 """
         
         if report.summary:
@@ -1101,12 +999,7 @@ class ReportGeneratorService:
             </div>'''
         
         doc += f'''
-    <div class="footer">
-        <p>
-            Report generated by MineOpt Pro Enterprise | 
-            {datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")}
-        </p>
-    </div>
+    {render_brand_footer(datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"))}
 </body>
 </html>'''
         

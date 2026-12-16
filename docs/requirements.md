@@ -1,8 +1,14 @@
-# Open-Cast Mine Production Optimization Dashboard Requirements
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/mineopt-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="brand/mineopt-logo-light.svg" />
+    <img alt="MineOpt Pro" src="brand/mineopt-logo-dark.svg" width="360" />
+  </picture>
+</p>
 
-Last reviewed: 2026-05-27
+# MineOpt Pro — Product & Engineering Requirements
 
-This document summarizes the current product and engineering requirements reflected by the codebase. It is not a promise that every workflow is production-hardened; it is a practical requirements map for contributors and users.
+This specification maps the implemented capabilities across the 7-stage open-cast mine planning pipeline: Geology & Spatial Modeling, CAD & Split Cross-Sections, Max-Flow Pit Optimization & Kuz-Ram Blasting, OR-Tools MILP Production Scheduling & Quality Blending, Coupled CHPP Wash Plant & Rimpull Haulage, LOM Budgeting & Monte Carlo NPV Risk, OR-Tools CP-SAT Shift Rostering, Reconciliation, and Branded SAMREC/JORC Technical Reporting.
 
 ## Product Goal
 

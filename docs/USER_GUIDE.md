@@ -1,44 +1,35 @@
-# Open-Cast Mine Production Optimization Dashboard User Guide
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/mineopt-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="brand/mineopt-logo-light.svg" />
+    <img alt="MineOpt Pro" src="brand/mineopt-logo-dark.svg" width="360" />
+  </picture>
+</p>
 
-Last reviewed: 2026-05-27
+# MineOpt Pro — User Guide
 
-This guide explains how to use the web application once the backend and frontend are running. It focuses on the workflows that are present in the current React and FastAPI codebase.
+This guide explains how to operate **MineOpt Pro** once the backend and frontend are running. It reflects the current React 19 + FastAPI v2 workspace and 7-stage open-cast mine planning pipeline.
 
-For setup commands, see the root `README.md`. For endpoint details, open the generated FastAPI docs at `http://localhost:8000/docs` while the backend is running.
+For setup commands, see the root [`README.md`](../README.md). For interactive OpenAPI endpoint schemas, visit `http://127.0.0.1:8000/docs` while the backend is running.
 
 ## Accessing the App
 
 Start the backend and frontend, then open:
 
 ```text
-http://localhost:5173
+http://127.0.0.1:5173
 ```
 
-Available user-facing routes:
+Available application routes:
 
 | Route | Purpose |
 | --- | --- |
-| `/` | Public landing page. |
-| `/login` | Login screen. |
-| `/register` | Registration screen. |
-| `/app/dashboard` | Site dashboard. |
-| `/app/planner` | Main planning workspace. |
-| `/app/fleet` | Fleet dashboard. |
-| `/app/drill-blast` | Drill and blast dashboard. |
-| `/app/operations` | Operations dashboard. |
-| `/app/monitoring` | Monitoring dashboard. |
-| `/app/seed-data` | Seed working data into the backend database. |
+| `/login` | Sign in or register a user account. |
+| `/workspace` | Primary dockable 3D + 2D engineering workspace (`Ctrl+K` / `⌘K` Command Palette across all 15 panels and 7 workflow stages). |
 
 ## Login and Registration
 
-You can create a user from the registration screen. For local development, the backend also supports a bootstrap account:
-
-```text
-username: admin
-password: admin
-```
-
-When this account does not already exist, the backend creates it on first successful login. This is useful for local setup and should be changed before any shared deployment.
+Create a user via the **Create Account** tab on `/login` (or `python -m app.cli create-admin`), or sign in with your seeded engineering credentials (`admin` / `StrongPassword!999` on the USGS PRB Decker demo database — never commit default credentials to production).
 
 ## Working With Sites
 
