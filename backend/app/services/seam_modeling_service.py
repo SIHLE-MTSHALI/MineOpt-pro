@@ -1334,3 +1334,142 @@ class SeamModelingService:
             rows.append(entry)
 
         return {"site_id": site_id, "seams": ordered_seams, "hole_count": len(rows), "rows": rows}
+
+    def get_quality_analytics(
+        self,
+        site_id: str,
+        seam_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compute Ash vs CV linear regression (R^2), seam summary stats & E-W / N-S swath validation profiles."""
+        collars = self.db.query(BoreholeCollar).filter(BoreholeCollar.site_id == site_id).all()
+        if not collars:
+            raise ValueError("No boreholes found for site")
+        c_map = {c.collar_id: c for c in collars}
+        intervals = (
+            self.db.query(BoreholeInterval)
+            .filter(BoreholeInterval.collar_id.in_(list(c_map.keys())))
+            .all()
+        )
+        iv_ids = [iv.interval_id for iv in intervals]
+        assays = (
+            self.db.query(BoreholeAssay)
+            .filter(BoreholeAssay.interval_id.in_(iv_ids))
+            .all()
+        ) if iv_ids else []
+        assay_map: Dict[str, Dict[str, float]] = {}
+        for a in assays:
+            if a.quality_field_name and a.value is not None:
+                assay_map.setdefault(a.interval_id, {})[a.quality_field_name] = float(a.value)
+
+        def _q(vec: Dict[str, Any], *keys: str) -> Optional[float]:
+            low = {str(k).lower(): v for k, v in vec.items()}
+            for k in keys:
+                if k.lower() in low and low[k.lower()] is not None:
+                    return float(low[k.lower()])
+            return None
+
+        target_seam = (seam_name or "").strip().upper()
+        scatter: List[Dict[str, Any]] = []
+        by_seam: Dict[str, Dict[str, List[float]]] = {}
+        eastings: List[float] = []
+        northings: List[float] = []
+        ash_vals: List[float] = []
+        cv_vals: List[float] = []
+
+        for iv in intervals:
+            if not iv.seam_name:
+                continue
+            sn = str(iv.seam_name).strip()
+            if target_seam and target_seam != "ALL" and sn.upper() != target_seam:
+                continue
+            c = c_map.get(iv.collar_id)
+            if not c:
+                continue
+            qv = dict(assay_map.get(iv.interval_id, {}))
+            if isinstance(iv.quality_vector, dict):
+                qv.update(iv.quality_vector)
+            ash = _q(qv, "Ash_ADB", "Ash")
+            cv = _q(qv, "CV_ARB", "CV")
+            thk = max(0.0, float(iv.to_depth) - float(iv.from_depth))
+
+            bucket = by_seam.setdefault(sn, {"thk": [], "ash": [], "cv": []})
+            bucket["thk"].append(thk)
+            if ash is not None:
+                bucket["ash"].append(ash)
+            if cv is not None:
+                bucket["cv"].append(cv)
+
+            if ash is not None and cv is not None:
+                ash_vals.append(ash)
+                cv_vals.append(cv)
+                eastings.append(float(c.easting))
+                northings.append(float(c.northing))
+                scatter.append({
+                    "hole_id": c.hole_id,
+                    "seam_name": sn,
+                    "easting": round(float(c.easting), 1),
+                    "northing": round(float(c.northing), 1),
+                    "ash_pct": round(ash, 2),
+                    "cv_mj_kg": round(cv, 2),
+                })
+
+        regression = {"slope": 0.0, "intercept": 0.0, "r_squared": 0.0, "sample_count": len(ash_vals)}
+        if len(ash_vals) >= 3:
+            ax = np.array(ash_vals, dtype=float)
+            cy = np.array(cv_vals, dtype=float)
+            if np.std(ax) > 1e-6:
+                slope, intercept = np.polyfit(ax, cy, 1)
+                preds = slope * ax + intercept
+                ss_res = float(np.sum((cy - preds) ** 2))
+                ss_tot = float(np.sum((cy - np.mean(cy)) ** 2))
+                r2 = max(0.0, 1.0 - ss_res / ss_tot) if ss_tot > 1e-9 else 0.0
+                regression = {
+                    "slope": round(float(slope), 4),
+                    "intercept": round(float(intercept), 2),
+                    "r_squared": round(float(r2), 3),
+                    "sample_count": len(ash_vals),
+                }
+
+        def _swath(coords: List[float], n_bins: int = 8) -> List[Dict[str, Any]]:
+            if not coords:
+                return []
+            arr = np.array(coords, dtype=float)
+            mn, mx = float(np.min(arr)), float(np.max(arr))
+            if mx - mn < 1e-3:
+                return [{"bin_center": round(mn, 1), "mean_ash": round(float(np.mean(ash_vals)), 2), "mean_cv": round(float(np.mean(cv_vals)), 2), "count": len(coords)}]
+            edges = np.linspace(mn, mx, n_bins + 1)
+            out = []
+            for i in range(n_bins):
+                lo, hi = float(edges[i]), float(edges[i + 1])
+                idxs = [k for k, v in enumerate(coords) if (lo <= v <= hi if i == n_bins - 1 else lo <= v < hi)]
+                if not idxs:
+                    continue
+                out.append({
+                    "bin_center": round(0.5 * (lo + hi), 1),
+                    "mean_ash": round(sum(ash_vals[k] for k in idxs) / len(idxs), 2),
+                    "mean_cv": round(sum(cv_vals[k] for k in idxs) / len(idxs), 2),
+                    "count": len(idxs),
+                })
+            return out
+
+        seam_stats = []
+        for sn, d in sorted(by_seam.items()):
+            seam_stats.append({
+                "seam_name": sn,
+                "samples": len(d["thk"]),
+                "mean_thickness_m": round(sum(d["thk"]) / max(1, len(d["thk"])), 2),
+                "mean_ash_pct": round(sum(d["ash"]) / len(d["ash"]), 2) if d["ash"] else None,
+                "min_ash_pct": round(min(d["ash"]), 2) if d["ash"] else None,
+                "max_ash_pct": round(max(d["ash"]), 2) if d["ash"] else None,
+                "mean_cv_mj_kg": round(sum(d["cv"]) / len(d["cv"]), 2) if d["cv"] else None,
+            })
+
+        return {
+            "site_id": site_id,
+            "seam_filter": target_seam or "ALL",
+            "regression": regression,
+            "seam_stats": seam_stats,
+            "scatter": scatter[:280],
+            "ew_swath": _swath(eastings, 8),
+            "ns_swath": _swath(northings, 8),
+        }

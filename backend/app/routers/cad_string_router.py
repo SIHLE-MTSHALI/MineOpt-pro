@@ -91,6 +91,15 @@ class MergeStringsRequest(BaseModel):
     new_name: Optional[str] = None
 
 
+class BooleanStringsRequest(BaseModel):
+    """Request for polygon boolean operation across two closed strings."""
+    site_id: str
+    string_id_1: str
+    string_id_2: str
+    operation: str = "union"
+    output_name: Optional[str] = None
+
+
 class StringResponse(BaseModel):
     """CAD string response."""
     string_id: str
@@ -212,6 +221,21 @@ def get_string_types(db: Session = Depends(get_db)):
     """Get list of available string types."""
     service = CADStringService(db)
     return StringTypesResponse(types=service.get_string_types())
+
+
+@router.post("/boolean")
+def boolean_strings(request: BooleanStringsRequest, db: Session = Depends(get_db)):
+    """Execute 2D polygon boolean operation (union, intersection, difference) between two strings."""
+    service = CADStringService(db)
+    try:
+        res = service.boolean_strings(**request.model_dump())
+        return {
+            "operation": res["operation"],
+            "area_ha": res["area_ha"],
+            "string": string_to_response(res["string"]),
+        }
+    except (ValueError, ImportError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/{string_id}", response_model=StringResponse)

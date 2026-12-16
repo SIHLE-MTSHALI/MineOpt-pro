@@ -22,6 +22,7 @@ import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
 
 const SUB_TABS = [
+  { id: 'pit-opt', label: 'Pit Optimizer (RF)' },
   { id: 'pit', label: 'Pit & Slope Domains' },
   { id: 'pushbacks', label: 'Pushback Phases' },
   { id: 'mining-model', label: 'Geo → Mining Model' },
@@ -55,7 +56,7 @@ export default function MineDesignPanel() {
   const [phasePrefix, setPhasePrefix] = useState('Phase');
   const [pushbackRes, setPushbackRes] = useState(null);
 
-  // Drill & Blast state
+  // Drill & Blast state + Kuz-Ram / Timing
   const [blastBenchH, setBlastBenchH] = useState(12);
   const [blastBurden, setBlastBurden] = useState(4.5);
   const [blastSpacing, setBlastSpacing] = useState(5.5);
@@ -64,7 +65,23 @@ export default function MineDesignPanel() {
   const [blastDiam, setBlastDiam] = useState(165);
   const [blastSubdrill, setBlastSubdrill] = useState(1.0);
   const [blastStemming, setBlastStemming] = useState(3.5);
+  const [rockFactorA, setRockFactorA] = useState(8.0);
+  const [explosiveRws, setExplosiveRws] = useState(100);
+  const [tieInPattern, setTieInPattern] = useState('v_cut');
+  const [rowDelayMs, setRowDelayMs] = useState(42);
+  const [holeDelayMs, setHoleDelayMs] = useState(17);
+  const [monitorDistM, setMonitorDistM] = useState(300);
   const [blastRes, setBlastRes] = useState(null);
+
+  // Ultimate Pit Optimizer (Max-Flow/Min-Cut Nested Revenue Factors)
+  const [optPrice, setOptPrice] = useState(84);
+  const [optWasteCost, setOptWasteCost] = useState(3.75);
+  const [optCoalCost, setOptCoalCost] = useState(4.8);
+  const [optYield, setOptYield] = useState(86.5);
+  const [optSlopeDeg, setOptSlopeDeg] = useState(45);
+  const [optDiscount, setOptDiscount] = useState(10);
+  const [optRes, setOptRes] = useState(null);
+  const [selectedRf, setSelectedRf] = useState(1.0);
 
   useEffect(() => {
     if (activeSubTabIntent?.mode === 'design' && activeSubTabIntent?.subTab) {
@@ -345,12 +362,70 @@ export default function MineDesignPanel() {
         hole_diameter_mm: Number(blastDiam),
         subdrill_m: Number(blastSubdrill),
         stemming_m: Number(blastStemming),
+        rock_factor_a: Number(rockFactorA),
+        explosive_rws: Number(explosiveRws),
+        tie_in_pattern: tieInPattern,
+        row_delay_ms: Number(rowDelayMs),
+        hole_delay_ms: Number(holeDelayMs),
+        monitor_distance_m: Number(monitorDistM),
       });
       setBlastRes(res);
       setBlastPreviewHoles?.(res.holes || []);
-      showToast(`Designed ${res.total_holes} blast holes (${res.powder_factor_kg_bcm} kg/BCM)`, 'success');
+      const x80 = res.kuz_ram?.x80_mm ? ` · X80 ${res.kuz_ram.x80_mm}mm` : '';
+      showToast(`Designed ${res.total_holes} blast holes (${res.powder_factor_kg_bcm} kg/BCM${x80})`, 'success');
     } catch (err) {
       showToast(err?.response?.data?.detail || 'Blast pattern calculation failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunPitOptimizer = async () => {
+    if (!currentSiteId || !pitDesignAPI?.runPitOptimizer) return;
+    setBusy(true);
+    try {
+      const res = await pitDesignAPI.runPitOptimizer({
+        site_id: currentSiteId,
+        coal_price_per_t: Number(optPrice),
+        waste_mining_cost_per_bcm: Number(optWasteCost),
+        coal_mining_cost_per_t: Number(optCoalCost),
+        chpp_yield_pct: Number(optYield),
+        overall_slope_angle_deg: Number(optSlopeDeg),
+        discount_rate_pct: Number(optDiscount),
+      });
+      setOptRes(res);
+      setSelectedRf(res.optimal_rf || 1.0);
+      showToast(`Solved 9 nested RF shells (Optimal ${res.optimal_shell_id})`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Pit optimization failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMaterializeOptShell = async (threePhase = false) => {
+    const sh = optRes?.shells?.find((s) => s.rf === selectedRf);
+    if (!currentSiteId || !sh?.crest_vertices?.length) {
+      showToast('Select a solved shell with valid crest boundary first', 'warning');
+      return;
+    }
+    setBusy(true);
+    try {
+      await pitDesignAPI.materializePitShell({
+        site_id: currentSiteId,
+        crest_vertices: sh.crest_vertices,
+        rf: sh.rf,
+        bench_height_m: Number(benchHeight),
+        batter_angle_deg: Number(batterAngle),
+        berm_width_m: Number(bermWidth),
+        ramp_width_m: Number(rampWidth),
+        three_phase_pushbacks: threePhase,
+      });
+      loadDesignAssets();
+      bumpSceneRevision();
+      showToast(`Materialized ${sh.shell_id} into 3D Model Space${threePhase ? ' + 3 Pushbacks' : ''}`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Shell materialization failed', 'error');
     } finally {
       setBusy(false);
     }
@@ -419,7 +494,128 @@ export default function MineDesignPanel() {
         </div>
       </div>
 
-      {/* Sub-Tab 1: Pit & Haul Ramp Designer */}
+      {/* Sub-Tab: Ultimate Pit Optimizer (Max-Flow/Min-Cut Nested Shells) */}
+      {subTab === 'pit-opt' && (
+        <div className="flex-1 overflow-auto p-3 space-y-2.5 tabular-nums">
+          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2 text-[11px]">
+            <label className="space-y-0.5"><span className="block text-[10px] text-[var(--text-secondary)]">Coal Price ($/t)</span><input type="number" value={optPrice} onChange={(e) => setOptPrice(e.target.value)} className="h-6 w-20 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+            <label className="space-y-0.5"><span className="block text-[10px] text-[var(--text-secondary)]">Waste ($/BCM)</span><input type="number" step="0.1" value={optWasteCost} onChange={(e) => setOptWasteCost(e.target.value)} className="h-6 w-20 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+            <label className="space-y-0.5"><span className="block text-[10px] text-[var(--text-secondary)]">Coal Mine ($/t)</span><input type="number" step="0.1" value={optCoalCost} onChange={(e) => setOptCoalCost(e.target.value)} className="h-6 w-20 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+            <label className="space-y-0.5"><span className="block text-[10px] text-[var(--text-secondary)]">CHPP Yield (%)</span><input type="number" step="0.5" value={optYield} onChange={(e) => setOptYield(e.target.value)} className="h-6 w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+            <label className="space-y-0.5"><span className="block text-[10px] text-[var(--text-secondary)]">Slope Angle (°)</span><input type="number" value={optSlopeDeg} onChange={(e) => setOptSlopeDeg(e.target.value)} className="h-6 w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+            <label className="space-y-0.5"><span className="block text-[10px] text-[var(--text-secondary)]">Discount (%)</span><input type="number" step="0.5" value={optDiscount} onChange={(e) => setOptDiscount(e.target.value)} className="h-6 w-14 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+            <button type="button" onClick={handleRunPitOptimizer} disabled={busy} className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-3 font-medium text-white disabled:opacity-40">
+              <Mountain className="h-3 w-3" /> Run Max-Flow Pit Optimizer
+            </button>
+            {optRes && (
+              <>
+                <button type="button" onClick={() => handleMaterializeOptShell(false)} disabled={busy} className="inline-flex h-6 items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 text-emerald-300 font-medium">
+                  Materialize {`RF ${Math.round(selectedRf * 100)}`} in 3D
+                </button>
+                <button type="button" onClick={() => handleMaterializeOptShell(true)} disabled={busy} className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2">
+                  + 3-Phase Pushbacks
+                </button>
+              </>
+            )}
+          </div>
+
+          {optRes?.shells?.length > 0 ? (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5">
+              {/* Pit-by-Pit Nested RF Graph */}
+              <div className="lg:col-span-6 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 p-2.5">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-semibold text-[11px]">Pit-by-Pit Nested Revenue Factors (Optimal: {optRes.optimal_shell_id})</span>
+                  <span className="text-[10px] text-[var(--text-muted)]">{optRes.grid_dimensions?.total_blocks?.toLocaleString()} blocks solved</span>
+                </div>
+                <svg viewBox="0 0 540 165" className="w-full h-40" role="img" aria-label="Pit-by-Pit Revenue Factor Optimization Chart">
+                  {(() => {
+                    const shs = optRes.shells;
+                    const maxTon = Math.max(1, ...shs.map((s) => (s.coal_tonnes + s.waste_bcm * 2.3) / 1e6));
+                    const maxNpv = Math.max(1, ...shs.map((s) => Math.max(s.best_case_npv, s.specified_case_npv, s.worst_case_npv)));
+                    const slotW = 470 / shs.length;
+                    const ptBest = shs.map((s, i) => `${40 + i * slotW + slotW * 0.45},${132 - Math.max(0, s.best_case_npv / maxNpv) * 105}`).join(' ');
+                    const ptSpec = shs.map((s, i) => `${40 + i * slotW + slotW * 0.45},${132 - Math.max(0, s.specified_case_npv / maxNpv) * 105}`).join(' ');
+                    const ptWorst = shs.map((s, i) => `${40 + i * slotW + slotW * 0.45},${132 - Math.max(0, s.worst_case_npv / maxNpv) * 105}`).join(' ');
+                    return (
+                      <g>
+                        <line x1="36" y1="132" x2="516" y2="132" stroke="currentColor" strokeOpacity="0.2" />
+                        {shs.map((s, i) => {
+                          const x0 = 40 + i * slotW;
+                          const bw = Math.max(12, slotW * 0.62);
+                          const cH = ((s.coal_tonnes / 1e6) / maxTon) * 100;
+                          const wH = (((s.waste_bcm * 2.3) / 1e6) / maxTon) * 100;
+                          const isSel = s.rf === selectedRf;
+                          return (
+                            <g key={s.shell_id} onClick={() => setSelectedRf(s.rf)} className="cursor-pointer">
+                              <rect x={x0} y={132 - cH} width={bw} height={cH} fill="#10b981" fillOpacity={isSel ? 0.95 : 0.65} />
+                              <rect x={x0} y={132 - cH - wH} width={bw} height={wH} fill="#64748b" fillOpacity={isSel ? 0.8 : 0.45} />
+                              <text x={x0 + bw / 2} y="145" fontSize="8" textAnchor="middle" fill="currentColor" fontWeight={isSel ? '700' : '400'}>
+                                {s.rf.toFixed(2)}
+                              </text>
+                            </g>
+                          );
+                        })}
+                        <polyline fill="none" stroke="#38bdf8" strokeWidth="2" points={ptBest} />
+                        <polyline fill="none" stroke="#f59e0b" strokeWidth="2" points={ptSpec} />
+                        <polyline fill="none" stroke="#f43f5e" strokeWidth="1.5" strokeDasharray="3 2" points={ptWorst} />
+                        <rect x="42" y="6" width="8" height="6" fill="#10b981" /><text x="53" y="12" fontSize="8" fill="currentColor">Coal Mt</text>
+                        <rect x="98" y="6" width="8" height="6" fill="#64748b" /><text x="109" y="12" fontSize="8" fill="currentColor">Waste Mt</text>
+                        <line x1="162" y1="9" x2="176" y2="9" stroke="#38bdf8" strokeWidth="2" /><text x="180" y="12" fontSize="8" fill="currentColor">Best NPV</text>
+                        <line x1="232" y1="9" x2="246" y2="9" stroke="#f59e0b" strokeWidth="2" /><text x="250" y="12" fontSize="8" fill="currentColor">Spec NPV</text>
+                        <line x1="304" y1="9" x2="318" y2="9" stroke="#f43f5e" strokeWidth="1.5" strokeDasharray="3 2" /><text x="322" y="12" fontSize="8" fill="currentColor">Worst NPV</text>
+                      </g>
+                    );
+                  })()}
+                </svg>
+              </div>
+
+              {/* Shell Matrix Table */}
+              <div className="lg:col-span-6 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 overflow-auto max-h-48">
+                <table className="w-full text-left text-[10px]">
+                  <thead className="border-b border-[var(--border-hairline)] text-[var(--text-muted)] bg-[var(--surface-0)]">
+                    <tr>
+                      <th className="py-1 px-1.5">Shell</th>
+                      <th className="py-1 px-1.5 text-right">Area (ha)</th>
+                      <th className="py-1 px-1.5 text-right">Coal (Mt)</th>
+                      <th className="py-1 px-1.5 text-right">Waste (Mbcm)</th>
+                      <th className="py-1 px-1.5 text-right">SR</th>
+                      <th className="py-1 px-1.5 text-right">Best NPV</th>
+                      <th className="py-1 px-1.5 text-right">Spec NPV</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]/40">
+                    {optRes.shells.map((sh) => (
+                      <tr
+                        key={sh.shell_id}
+                        onClick={() => setSelectedRf(sh.rf)}
+                        className={`cursor-pointer ${sh.rf === selectedRf ? 'bg-[var(--accent-primary)]/15 font-semibold' : 'hover:bg-[var(--surface-2)]'}`}
+                      >
+                        <td className="py-1 px-1.5">{sh.shell_id}{sh.rf === optRes.optimal_rf ? ' ★' : ''}</td>
+                        <td className="py-1 px-1.5 text-right">{sh.footprint_ha}</td>
+                        <td className="py-1 px-1.5 text-right text-emerald-400">{(sh.coal_tonnes / 1e6).toFixed(1)}</td>
+                        <td className="py-1 px-1.5 text-right">{(sh.waste_bcm / 1e6).toFixed(1)}</td>
+                        <td className="py-1 px-1.5 text-right text-amber-400">{sh.strip_ratio}</td>
+                        <td className="py-1 px-1.5 text-right text-sky-400">
+                          {Math.abs(sh.best_case_npv) >= 1e9 ? `$${(sh.best_case_npv / 1e9).toFixed(2)}B` : `$${(sh.best_case_npv / 1e6).toFixed(0)}M`}
+                        </td>
+                        <td className="py-1 px-1.5 text-right">
+                          {Math.abs(sh.specified_case_npv) >= 1e9 ? `$${(sh.specified_case_npv / 1e9).toFixed(2)}B` : `$${(sh.specified_case_npv / 1e6).toFixed(0)}M`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-dashed border-[var(--border-hairline)] p-5 text-center text-[var(--text-muted)]">
+              Run <strong>Max-Flow Pit Optimizer</strong> to solve exact 3D Ultimate Pit limits across Revenue Factors 0.40–1.20 with Best-Case / Worst-Case / Specified-Case NPV curves and 1-click 3D shell materialization.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sub-Tab: Pit & Slope Domains Designer */}
       {subTab === 'pit' && (
         <div className="flex-1 overflow-auto p-3 grid grid-cols-1 lg:grid-cols-3 gap-3">
           <div className="lg:col-span-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-3 space-y-2.5">
@@ -801,71 +997,156 @@ export default function MineDesignPanel() {
         </div>
       )}
 
-      {/* Sub-Tab: Drill & Blast Pattern Designer */}
+      {/* Sub-Tab: Drill & Blast + Kuz-Ram Fragmentation Studio */}
       {subTab === 'blast' && (
-        <div className="flex-1 overflow-auto p-3 grid grid-cols-1 lg:grid-cols-12 gap-3 tabular-nums">
-          <div className="lg:col-span-6 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2.5 space-y-2">
+        <div className="flex-1 overflow-auto p-3 grid grid-cols-1 lg:grid-cols-12 gap-2.5 tabular-nums">
+          <div className="lg:col-span-5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2.5 space-y-2">
             <div className="font-semibold text-[11px] text-[var(--text-muted)] uppercase flex items-center gap-1.5">
-              <Flame className="h-3.5 w-3.5 text-amber-400" /> Bench Drill &amp; Blast Layout Parameters
+              <Flame className="h-3.5 w-3.5 text-amber-400" /> Bench Pattern, Tie-In Timing &amp; Rock Mass
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Bench H (m)</span><input type="number" value={blastBenchH} onChange={(e) => setBlastBenchH(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
-              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Burden B (m)</span><input type="number" step="0.2" value={blastBurden} onChange={(e) => setBlastBurden(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
-              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Spacing S (m)</span><input type="number" step="0.2" value={blastSpacing} onChange={(e) => setBlastSpacing(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
-              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Pattern</span>
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 text-[10px]">
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Bench H (m)</span><input type="number" value={blastBenchH} onChange={(e) => setBlastBenchH(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Burden B (m)</span><input type="number" step="0.2" value={blastBurden} onChange={(e) => setBlastBurden(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Spacing S (m)</span><input type="number" step="0.2" value={blastSpacing} onChange={(e) => setBlastSpacing(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Pattern</span>
                 <select aria-label="Blast pattern geometry" value={blastType} onChange={(e) => setBlastType(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1">
                   <option value="staggered">Staggered</option>
                   <option value="rectangular">Rectangular</option>
                 </select>
               </label>
-              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Hole Ø (mm)</span><input type="number" value={blastDiam} onChange={(e) => setBlastDiam(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
-              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Subdrill (m)</span><input type="number" step="0.2" value={blastSubdrill} onChange={(e) => setBlastSubdrill(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
-              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Stemming (m)</span><input type="number" step="0.2" value={blastStemming} onChange={(e) => setBlastStemming(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
-              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Azimuth (°)</span><input type="number" value={blastAz} onChange={(e) => setBlastAz(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Hole Ø (mm)</span><input type="number" value={blastDiam} onChange={(e) => setBlastDiam(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Subdrill (m)</span><input type="number" step="0.2" value={blastSubdrill} onChange={(e) => setBlastSubdrill(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Stemming (m)</span><input type="number" step="0.2" value={blastStemming} onChange={(e) => setBlastStemming(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Rock Factor A</span>
+                <select aria-label="Rock mass factor" value={rockFactorA} onChange={(e) => setRockFactorA(Number(e.target.value))} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1">
+                  <option value={6}>6 (Soft/Fractured)</option>
+                  <option value={8}>8 (Sedimentary)</option>
+                  <option value={11}>11 (Hard/Jointed)</option>
+                  <option value={14}>14 (Massive Hard)</option>
+                </select>
+              </label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Tie-In Timing</span>
+                <select aria-label="Detonation tie-in" value={tieInPattern} onChange={(e) => setTieInPattern(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1">
+                  <option value="v_cut">V-Cut</option>
+                  <option value="echelon">Echelon</option>
+                  <option value="row_by_row">Row-by-Row</option>
+                </select>
+              </label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Row/Hole ms</span>
+                <div className="flex gap-0.5">
+                  <input type="number" value={rowDelayMs} onChange={(e) => setRowDelayMs(e.target.value)} className="h-6 w-1/2 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1" />
+                  <input type="number" value={holeDelayMs} onChange={(e) => setHoleDelayMs(e.target.value)} className="h-6 w-1/2 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1" />
+                </div>
+              </label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">RWS / Dist m</span>
+                <div className="flex gap-0.5">
+                  <input type="number" value={explosiveRws} onChange={(e) => setExplosiveRws(e.target.value)} className="h-6 w-1/2 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1" />
+                  <input type="number" value={monitorDistM} onChange={(e) => setMonitorDistM(e.target.value)} className="h-6 w-1/2 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1" />
+                </div>
+              </label>
+              <label className="space-y-0.5"><span className="text-[var(--text-muted)] block">Azimuth (°)</span><input type="number" value={blastAz} onChange={(e) => setBlastAz(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
             </div>
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button type="button" onClick={handleDesignBlast} disabled={busy} className="inline-flex h-7 items-center gap-1.5 rounded bg-[var(--accent-primary)] px-3 font-medium text-white disabled:opacity-40">
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <button type="button" onClick={handleDesignBlast} disabled={busy} className="inline-flex h-7 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white disabled:opacity-40">
                 <Calculator className="h-3.5 w-3.5" /> Generate Blast Pattern
               </button>
               {blastRes && (
                 <>
-                  <button type="button" onClick={handleExportBlastCsv} className="inline-flex h-7 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px]">
-                    <Download className="h-3 w-3" /> Collar CSV
+                  <button type="button" onClick={handleExportBlastCsv} className="inline-flex h-7 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[10px]">
+                    <Download className="h-3 w-3" /> CSV
                   </button>
-                  <button type="button" onClick={() => setBlastPreviewHoles?.(blastRes.holes || [])} className="inline-flex h-7 items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 text-[11px] text-amber-300">
-                    <Eye className="h-3 w-3" /> Show in 3D
+                  <button type="button" onClick={() => setBlastPreviewHoles?.(blastRes.holes || [])} className="inline-flex h-7 items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 text-[10px] text-amber-300">
+                    <Eye className="h-3 w-3" /> 3D Preview
                   </button>
                 </>
               )}
             </div>
           </div>
 
-          <div className="lg:col-span-6 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2.5 flex flex-col justify-between">
+          <div className="lg:col-span-7 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2.5">
             {blastRes ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
-                <div className="space-y-1 text-[11px]">
-                  <div className="flex justify-between"><span>Blast Holes:</span><strong>{blastRes.total_holes.toLocaleString()} holes</strong></div>
-                  <div className="flex justify-between"><span>Total Drilling:</span><strong>{blastRes.total_drill_metres.toLocaleString()} m</strong></div>
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
+                <div className="md:col-span-4 space-y-1 text-[10px]">
+                  <div className="flex justify-between"><span>Holes / Drill:</span><strong>{blastRes.total_holes.toLocaleString()} · {Math.round(blastRes.total_drill_metres).toLocaleString()}m</strong></div>
                   <div className="flex justify-between"><span>Powder Factor:</span><strong className="text-amber-400">{blastRes.powder_factor_kg_bcm} kg/BCM</strong></div>
-                  <div className="flex justify-between"><span>Explosive Mass:</span><strong>{blastRes.total_explosive_kg.toLocaleString()} kg</strong></div>
-                  <div className="flex justify-between"><span>Blast Cost:</span><strong className="text-emerald-400">${blastRes.total_blast_cost.toLocaleString()} (${blastRes.unit_cost_per_bcm}/BCM)</strong></div>
+                  <div className="flex justify-between"><span>Blast Cost:</span><strong className="text-emerald-400">${blastRes.unit_cost_per_bcm}/BCM</strong></div>
+                  {blastRes.kuz_ram && (
+                    <div className="pt-1 border-t border-[var(--border-hairline)] space-y-0.5">
+                      <div className="flex justify-between"><span>Kuz-Ram X50 / X80:</span><strong className="text-sky-400">{blastRes.kuz_ram.x50_mm} / {blastRes.kuz_ram.x80_mm} mm</strong></div>
+                      <div className="flex justify-between"><span>Uniformity n:</span><strong>{blastRes.kuz_ram.uniformity_index_n}</strong></div>
+                      <div className="flex justify-between"><span>Oversize &gt;800mm:</span><strong className={blastRes.kuz_ram.pct_oversize_over_800mm > 12 ? 'text-rose-400' : 'text-emerald-400'}>{blastRes.kuz_ram.pct_oversize_over_800mm}%</strong></div>
+                    </div>
+                  )}
+                  {blastRes.timing_and_vibration && (
+                    <div className="pt-1 border-t border-[var(--border-hairline)] space-y-0.5">
+                      <div className="flex justify-between"><span>MIC (8ms):</span><strong>{blastRes.timing_and_vibration.mic_kg_8ms} kg</strong></div>
+                      <div className="flex justify-between">
+                        <span>USBM PPV:</span>
+                        <strong className={blastRes.timing_and_vibration.ppv_compliant ? 'text-emerald-400' : 'text-rose-400'}>
+                          {blastRes.timing_and_vibration.ppv_mm_s} mm/s
+                        </strong>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <svg viewBox="0 0 220 130" className="w-full h-32 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)]" role="img" aria-label="Blast Hole Pattern Map">
+
+                {/* Aspect-Ratio-Preserved 2D Timing Hole Map */}
+                <svg viewBox="0 0 220 140" className="md:col-span-4 w-full h-36 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)]" role="img" aria-label="Blast Hole Pattern Map">
                   {(() => {
                     const [bx0, by0, bx1, by1] = blastRes.bounds || [0, 0, 100, 100];
                     const w = Math.max(1, bx1 - bx0);
                     const h = Math.max(1, by1 - by0);
-                    return (blastRes.holes || []).slice(0, 450).map((pt) => {
-                      const cx = 14 + ((pt.x - bx0) / w) * 192;
-                      const cy = 116 - ((pt.y - by0) / h) * 102;
-                      return <circle key={pt.hole_id} cx={cx} cy={cy} r="2" fill="#f59e0b" />;
-                    });
+                    const scale = Math.min(190 / w, 112 / h);
+                    const ox = (220 - w * scale) / 2;
+                    const oy = (140 + h * scale) / 2;
+                    const maxT = Math.max(1, blastRes.timing_and_vibration?.max_fire_time_ms || 100);
+                    const bPts = (blastRes.boundary_vertices || []).map((v) => `${(ox + (v[0] - bx0) * scale).toFixed(1)},${(oy - (v[1] - by0) * scale).toFixed(1)}`).join(' ');
+                    return (
+                      <g>
+                        {bPts && <polygon points={bPts} fill="#38bdf8" fillOpacity="0.08" stroke="#38bdf8" strokeWidth="1" />}
+                        {(() => {
+                          const allH = blastRes.holes || [];
+                          const step = Math.max(1, Math.ceil(allH.length / 450));
+                          return allH.filter((_, idx) => idx % step === 0).map((pt) => {
+                            const cx = ox + (pt.x - bx0) * scale;
+                            const cy = oy - (pt.y - by0) * scale;
+                            const frac = Math.min(1, Math.max(0, (pt.fire_time_ms || 0) / maxT));
+                            const col = frac < 0.35 ? '#38bdf8' : frac < 0.7 ? '#f59e0b' : '#ef4444';
+                            return <circle key={pt.hole_id} cx={cx} cy={cy} r="2.2" fill={col} />;
+                          });
+                        })()}
+                        <text x="8" y="12" fontSize="8" fill="currentColor" opacity="0.75">0ms Cyan → {Math.round(maxT)}ms Red</text>
+                      </g>
+                    );
+                  })()}
+                </svg>
+
+                {/* Rosin-Rammler Fragmentation PSD Curve */}
+                <svg viewBox="0 0 220 140" className="md:col-span-4 w-full h-36 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)]" role="img" aria-label="Kuz-Ram Fragmentation PSD Curve">
+                  {(() => {
+                    const curve = blastRes.kuz_ram?.psd_curve || [];
+                    if (!curve.length) return null;
+                    const maxMm = 1250;
+                    const pts = curve.map((c) => `${(24 + (c.size_mm / maxMm) * 184).toFixed(1)},${(118 - (c.pct_passing / 100) * 96).toFixed(1)}`).join(' ');
+                    const x80 = 24 + (Math.min(maxMm, blastRes.kuz_ram?.x80_mm || 400) / maxMm) * 184;
+                    return (
+                      <g>
+                        <line x1="24" y1="118" x2="210" y2="118" stroke="currentColor" strokeOpacity="0.25" />
+                        <line x1="24" y1="22" x2="24" y2="118" stroke="currentColor" strokeOpacity="0.25" />
+                        <line x1="24" y1="41.2" x2="210" y2="41.2" stroke="#10b981" strokeDasharray="3 2" strokeOpacity="0.5" />
+                        <line x1={x80} y1="22" x2={x80} y2="118" stroke="#f59e0b" strokeDasharray="3 2" strokeOpacity="0.7" />
+                        <polyline fill="none" stroke="#38bdf8" strokeWidth="2" points={pts} />
+                        <text x="26" y="13" fontSize="8" fill="currentColor">Kuz-Ram PSD (% Passing)</text>
+                        <text x="155" y="131" fontSize="8" fill="currentColor" opacity="0.7">1250 mm</text>
+                        <text x={Math.min(165, x80 + 3)} y="34" fontSize="8" fill="#f59e0b">X80 {blastRes.kuz_ram?.x80_mm}</text>
+                      </g>
+                    );
                   })()}
                 </svg>
               </div>
             ) : (
               <div className="text-[11px] text-[var(--text-muted)] text-center p-5">
-                Configure burden, spacing, and hole diameter, then click <strong>Generate Blast Pattern</strong> to compute powder factor &amp; 3D blast hole collars.
+                Configure pattern, Rock Factor A &amp; Tie-In timing, then click <strong>Generate Blast Pattern</strong> for Cunningham Kuz-Ram PSD, 2D detonation timing map &amp; USBM vibration compliance.
               </div>
             )}
           </div>

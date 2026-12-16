@@ -24,10 +24,22 @@ export default function SectionViewerPanel() {
   const [sliceData, setSliceData] = useState(null);
   const [loading, setLoading] = useState(false);
 
+  const cx = worldOrigin?.x || 0;
+  const cy = worldOrigin?.y || 0;
   const activeLine = sectionLine || {
-    start: [(worldOrigin?.x || 0) - 60, worldOrigin?.y || 0],
-    end: [(worldOrigin?.x || 0) + 60, worldOrigin?.y || 0],
+    start: [cx - 900, cy],
+    end: [cx + 900, cy],
     swathWidth: 250,
+  };
+
+  const setOrientation = (mode) => {
+    if (mode === 'ns') {
+      setSectionLine({ start: [cx, cy - 900], end: [cx, cy + 900], swathWidth });
+    } else if (mode === 'diag') {
+      setSectionLine({ start: [cx - 700, cy - 700], end: [cx + 700, cy + 700], swathWidth });
+    } else {
+      setSectionLine({ start: [cx - 900, cy], end: [cx + 900, cy], swathWidth });
+    }
   };
 
   const fetchSlice = async (line, swath) => {
@@ -102,7 +114,10 @@ export default function SectionViewerPanel() {
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <button type="button" onClick={() => setOrientation('ew')} className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 hover:bg-[var(--surface-3)]">E–W Pit</button>
+          <button type="button" onClick={() => setOrientation('ns')} className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 hover:bg-[var(--surface-3)]">N–S Pit</button>
+          <button type="button" onClick={() => setOrientation('diag')} className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 hover:bg-[var(--surface-3)]">NW–SE</button>
           <label className="flex items-center gap-1 text-[var(--text-secondary)]">
             Swath ±m
             <input

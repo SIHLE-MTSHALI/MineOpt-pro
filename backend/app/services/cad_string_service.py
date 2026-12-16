@@ -1264,6 +1264,78 @@ class CADStringService:
             "segments": segs,
         }
 
+    def boolean_strings(
+        self,
+        site_id: str,
+        string_id_1: str,
+        string_id_2: str,
+        operation: str = "union",
+        output_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compute 2D Polygon Boolean operation (union, intersection, difference) preserving mean Z."""
+        if not SHAPELY_AVAILABLE:
+            raise ImportError("Shapely required for boolean polygon operations")
+
+        s1 = self.get_string(string_id_1)
+        s2 = self.get_string(string_id_2)
+        if not s1 or not s2:
+            raise ValueError("One or both CAD strings not found")
+        v1 = self._get_vertices(s1)
+        v2 = self._get_vertices(s2)
+        if len(v1) < 3 or len(v2) < 3:
+            raise ValueError("Both CAD strings must contain at least 3 vertices")
+
+        p1 = Polygon([(float(v[0]), float(v[1])) for v in v1])
+        p2 = Polygon([(float(v[0]), float(v[1])) for v in v2])
+        if not p1.is_valid:
+            p1 = p1.buffer(0)
+        if not p2.is_valid:
+            p2 = p2.buffer(0)
+
+        op = (operation or "union").lower().strip()
+        if op == "intersection" or op == "intersect":
+            res_geom = p1.intersection(p2)
+            op_tag = "intersection"
+        elif op == "difference" or op == "subtract":
+            res_geom = p1.difference(p2)
+            op_tag = "difference"
+        else:
+            res_geom = p1.union(p2)
+            op_tag = "union"
+
+        if res_geom.is_empty:
+            raise ValueError(f"Boolean {op_tag} produced an empty polygon (polygons may be disjoint or fully contained)")
+
+        if hasattr(res_geom, "geoms"):
+            polys = [g for g in res_geom.geoms if g.area > 1e-3]
+            if not polys:
+                raise ValueError(f"Boolean {op_tag} produced no polygon area")
+            res_poly = max(polys, key=lambda g: g.area)
+        else:
+            res_poly = res_geom
+            if res_poly.area <= 1e-3:
+                raise ValueError(f"Boolean {op_tag} produced degenerate geometry")
+
+        mean_z = sum(float(v[2]) for v in (v1 + v2)) / max(1, len(v1) + len(v2))
+        ext = list(res_poly.exterior.coords)[:-1]
+        verts_3d = [(round(float(x), 3), round(float(y), 3), round(mean_z, 3)) for x, y in ext]
+        name = output_name or f"{s1.name}_{op_tag}_{s2.name}"
+        created = self.create_string(
+            site_id=site_id,
+            name=name,
+            vertices=verts_3d,
+            string_type=s1.string_type,
+            is_closed=True,
+            layer=s1.layer or "BOOLEAN_OPS",
+            color=s1.color or "#38bdf8",
+            elevation=round(mean_z, 2),
+        )
+        return {
+            "operation": op_tag,
+            "area_ha": round(float(res_poly.area) / 10000.0, 3),
+            "string": created,
+        }
+
     def export_to_dxf_entities(
         self,
         string_id: str

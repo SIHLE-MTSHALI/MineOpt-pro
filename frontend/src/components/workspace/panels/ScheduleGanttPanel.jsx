@@ -27,6 +27,7 @@ import { useWorkspaceStore } from '../../../store/workspaceStore';
 const SUB_TABS = [
   { id: 'gantt', label: 'Gantt Timeline' },
   { id: 'tasks', label: 'Task Table' },
+  { id: 'quality', label: 'Quality & Blending' },
   { id: 'explanations', label: 'Explanations & Constraints' },
 ];
 
@@ -41,6 +42,7 @@ export default function ScheduleGanttPanel() {
   const selectedEntity = useWorkspaceStore((s) => s.selectedEntity);
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
+  const activeSubTabIntent = useWorkspaceStore((s) => s.activeSubTabIntent);
 
   const [versions, setVersions] = useState([]);
   const [tasks, setTasks] = useState([]);
@@ -56,6 +58,12 @@ export default function ScheduleGanttPanel() {
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareData, setCompareData] = useState(null);
   const [comparing, setComparing] = useState(false);
+
+  useEffect(() => {
+    if (activeSubTabIntent?.mode === 'schedule' && activeSubTabIntent?.subTab) {
+      setActiveSubTab(activeSubTabIntent.subTab);
+    }
+  }, [activeSubTabIntent]);
 
   const loadSiteContext = useCallback(
     async (siteId) => {
@@ -249,6 +257,59 @@ export default function ScheduleGanttPanel() {
       taskCount: visibleTasks.length,
     };
   }, [visibleTasks]);
+
+  const blendingRows = useMemo(() => {
+    const areaMap = {};
+    for (const a of areas || []) {
+      areaMap[a.area_id] = a;
+    }
+    const perMap = {};
+    for (const p of ganttColumns) {
+      perMap[p.period_id] = {
+        period_id: p.period_id,
+        period_name: p.name || p.period_id.slice(0, 6),
+        coal_t: 0,
+        waste_t: 0,
+        ash_weighted: 0,
+        cv_weighted: 0,
+      };
+    }
+    for (const t of visibleTasks) {
+      const pid = t.period_id || ganttColumns[0]?.period_id;
+      if (!pid || !perMap[pid]) continue;
+      const qty = Number(t.planned_quantity || 0);
+      const isCoal = Boolean(t.kpi_tags?.is_coal);
+      if (isCoal) {
+        const area = areaMap[t.activity_area_id];
+        const slices = area?.slice_states || [];
+        const slice =
+          slices.find((s) => s.slice_index === t.slice_index) ||
+          slices[0] ||
+          {};
+        const qv = slice.quality_vector || area?.quality_vector || t.kpi_tags || {};
+        const ash = Number(qv.Ash_ADB ?? qv.ash_pct ?? qv.Ash ?? 13.4);
+        const cv = Number(qv.CV_ARB ?? qv.cv_mj_kg ?? qv.CV ?? 23.5);
+        perMap[pid].coal_t += qty;
+        perMap[pid].ash_weighted += qty * ash;
+        perMap[pid].cv_weighted += qty * cv;
+      } else {
+        perMap[pid].waste_t += qty;
+      }
+    }
+    return Object.values(perMap).map((row) => {
+      const ash = row.coal_t > 0 ? row.ash_weighted / row.coal_t : null;
+      const cv = row.coal_t > 0 ? row.cv_weighted / row.coal_t : null;
+      const sr = row.coal_t > 0 ? row.waste_t / row.coal_t : null;
+      const compliant = (ash == null || ash <= 14.5) && (cv == null || cv >= 21.0);
+      return {
+        ...row,
+        ash_pct: ash != null ? Number(ash.toFixed(2)) : null,
+        cv_mj_kg: cv != null ? Number(cv.toFixed(2)) : null,
+        strip_ratio: sr != null ? Number(sr.toFixed(2)) : null,
+        compliant,
+      };
+    });
+  }, [areas, ganttColumns, visibleTasks]);
 
   const handleCreateDraft = async () => {
     if (!currentSiteId) return;
@@ -892,6 +953,116 @@ export default function ScheduleGanttPanel() {
                 ))}
               </div>
             )}
+          </div>
+        )}
+
+        {activeSubTab === 'quality' && (
+          <div className="space-y-3 tabular-nums">
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <span className="font-semibold text-[11px]">
+                  Schedule ROM Quality Blending &amp; Spec Compliance (Max 14.5% Ash · Min 21.0 MJ/kg CV)
+                </span>
+                <span className="text-[10px] text-[var(--text-muted)]">
+                  Blended from ActivityArea slice quality vectors across scheduled periods
+                </span>
+              </div>
+              {blendingRows.some((r) => r.coal_t > 0) ? (
+                <svg viewBox="0 0 640 165" className="w-full h-36" role="img" aria-label="Schedule Quality Blending Chart">
+                  <line x1="42" y1="126" x2="594" y2="126" stroke="currentColor" strokeOpacity="0.22" />
+                  {/* 14.5% Max Ash threshold dashed line (0..25% Ash scale) */}
+                  <line x1="42" y1={126 - (14.5 / 25) * 96} x2="594" y2={126 - (14.5 / 25) * 96} stroke="#f43f5e" strokeWidth="1.2" strokeDasharray="4 3" />
+                  <text x="46" y={122 - (14.5 / 25) * 96} fontSize="8" fill="#f43f5e">Max 14.5% Ash</text>
+                  {/* 21.0 MJ/kg Min CV threshold dashed line (15..30 MJ/kg scale on right) */}
+                  <line x1="42" y1={126 - ((21.0 - 15) / 15) * 96} x2="594" y2={126 - ((21.0 - 15) / 15) * 96} stroke="#38bdf8" strokeWidth="1" strokeDasharray="3 3" opacity="0.7" />
+                  <text x="598" y="34" fontSize="8" fill="#38bdf8">30 MJ</text>
+                  <text x="598" y="126" fontSize="8" fill="#38bdf8">15 MJ</text>
+                  {blendingRows.map((r, idx) => {
+                    const slotW = 544 / Math.max(1, blendingRows.length);
+                    const x = 46 + idx * slotW;
+                    const barW = Math.max(10, Math.min(28, slotW * 0.45));
+                    const ashH = r.ash_pct != null ? (Math.min(25, r.ash_pct) / 25) * 96 : 0;
+                    return (
+                      <g key={r.period_id}>
+                        <rect
+                          x={x}
+                          y={126 - ashH}
+                          width={barW}
+                          height={ashH}
+                          fill={r.compliant ? '#10b981' : '#f43f5e'}
+                          opacity="0.75"
+                          rx="2"
+                        />
+                        <text x={x + barW / 2} y="140" fontSize="8" textAnchor="middle" fill="currentColor" opacity="0.7">
+                          {r.period_name.slice(0, 7)}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  <polyline
+                    fill="none"
+                    stroke="#38bdf8"
+                    strokeWidth="2"
+                    points={blendingRows
+                      .map((r, idx) => {
+                        if (r.cv_mj_kg == null) return null;
+                        const slotW = 544 / Math.max(1, blendingRows.length);
+                        const x = 46 + idx * slotW + Math.max(5, Math.min(14, slotW * 0.225));
+                        const y = 126 - (Math.max(0, Math.min(1, (r.cv_mj_kg - 15) / 15)) * 96);
+                        return `${x.toFixed(1)},${y.toFixed(1)}`;
+                      })
+                      .filter(Boolean)
+                      .join(' ')}
+                  />
+                  <text x="46" y="13" fontSize="8.5" fill="currentColor">Bars: Blended Ash % · Curve: Blended CV (MJ/kg)</text>
+                </svg>
+              ) : (
+                <div className="text-[11px] text-[var(--text-muted)] py-6 text-center">
+                  No coal production tasks scheduled yet. Run MILP optimization to compute period blending compliance.
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 overflow-auto max-h-52">
+              <table className="w-full text-left text-[11px]">
+                <thead className="bg-[var(--surface-0)] border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                  <tr>
+                    <th className="py-1.5 px-2">Period</th>
+                    <th className="py-1.5 px-2 text-right">ROM Coal (kt)</th>
+                    <th className="py-1.5 px-2 text-right">Waste (kt)</th>
+                    <th className="py-1.5 px-2 text-right">Strip Ratio</th>
+                    <th className="py-1.5 px-2 text-right">Blended Ash %</th>
+                    <th className="py-1.5 px-2 text-right">Blended CV (MJ/kg)</th>
+                    <th className="py-1.5 px-2 text-right">Spec Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]/50">
+                  {blendingRows.map((r) => (
+                    <tr key={r.period_id} className="hover:bg-[var(--surface-2)]/60">
+                      <td className="py-1.5 px-2 font-medium">{r.period_name}</td>
+                      <td className="py-1.5 px-2 text-right">{(r.coal_t / 1000).toFixed(1)}</td>
+                      <td className="py-1.5 px-2 text-right">{(r.waste_t / 1000).toFixed(1)}</td>
+                      <td className="py-1.5 px-2 text-right">{r.strip_ratio ?? '—'}</td>
+                      <td className={`py-1.5 px-2 text-right ${r.ash_pct != null && r.ash_pct > 14.5 ? 'text-rose-400 font-semibold' : ''}`}>
+                        {r.ash_pct != null ? `${r.ash_pct}%` : '—'}
+                      </td>
+                      <td className={`py-1.5 px-2 text-right ${r.cv_mj_kg != null && r.cv_mj_kg < 21.0 ? 'text-amber-400 font-semibold' : 'text-sky-400'}`}>
+                        {r.cv_mj_kg != null ? r.cv_mj_kg : '—'}
+                      </td>
+                      <td className="py-1.5 px-2 text-right">
+                        {r.coal_t === 0 ? (
+                          <span className="text-[var(--text-muted)]">Waste Only</span>
+                        ) : r.compliant ? (
+                          <span className="text-emerald-400 font-medium">IN SPEC</span>
+                        ) : (
+                          <span className="text-rose-400 font-semibold">BLEND ALERT</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>

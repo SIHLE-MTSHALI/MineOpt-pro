@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain.models_core import Site
 from ..services.pit_design_service import PitDesignService
+from ..services.pit_optimizer_service import PitOptimizerService
 
 router = APIRouter(prefix="/design", tags=["Pit & Strip Design"])
 
@@ -117,6 +118,38 @@ class BlastPatternRequest(BaseModel):
     explosive_density_g_cc: float = Field(0.85, gt=0.4, le=1.6)
     explosive_cost_per_kg: float = Field(1.45, ge=0.1, le=20.0)
     drilling_cost_per_m: float = Field(14.0, ge=0.5, le=200.0)
+    rock_factor_a: float = Field(8.0, ge=0.8, le=22.0)
+    explosive_rws: float = Field(100.0, ge=50.0, le=160.0)
+    tie_in_pattern: str = "v_cut"
+    row_delay_ms: float = Field(42.0, ge=5.0, le=500.0)
+    hole_delay_ms: float = Field(17.0, ge=1.0, le=200.0)
+    monitor_distance_m: float = Field(300.0, ge=30.0, le=5000.0)
+
+
+class PitOptimizerRequest(BaseModel):
+    site_id: str
+    coal_price_per_t: float = Field(82.0, gt=1.0, le=1000.0)
+    coal_mining_cost_per_t: float = Field(4.80, ge=0.0)
+    waste_mining_cost_per_bcm: float = Field(3.85, ge=0.0)
+    chpp_cost_per_t: float = Field(3.10, ge=0.0)
+    chpp_yield_pct: float = Field(86.5, gt=10.0, le=100.0)
+    royalty_pct: float = Field(5.0, ge=0.0, le=45.0)
+    overall_slope_angle_deg: float = Field(45.0, ge=20.0, le=75.0)
+    bench_height_m: float = Field(15.0, gt=2.0, le=60.0)
+    discount_rate_pct: float = Field(10.0, ge=1.0, le=35.0)
+    annual_capacity_mtpa: float = Field(8.0, gt=0.1, le=120.0)
+    revenue_factors: Optional[List[float]] = None
+
+
+class MaterializeShellRequest(BaseModel):
+    site_id: str
+    crest_vertices: List[List[float]] = Field(..., min_length=3)
+    rf: float = 1.0
+    bench_height_m: float = Field(15.0, gt=1.0, le=50.0)
+    batter_angle_deg: float = Field(65.0, ge=15.0, le=89.5)
+    berm_width_m: float = Field(8.0, ge=0.0, le=40.0)
+    ramp_width_m: float = Field(24.0, ge=0.0, le=60.0)
+    three_phase_pushbacks: bool = False
 
 
 class AuditRampRequest(BaseModel):
@@ -279,5 +312,25 @@ def audit_haul_ramp(payload: AuditRampRequest, db: Session = Depends(get_db)):
     _ensure_site(db, payload.site_id)
     try:
         return PitDesignService(db).audit_haul_ramp(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/pit-optimizer/run")
+def run_pit_optimizer(payload: PitOptimizerRequest, db: Session = Depends(get_db)):
+    """Run exact 3D Max-Flow / Min-Cut nested Revenue-Factor Ultimate Pit Optimization."""
+    _ensure_site(db, payload.site_id)
+    try:
+        return PitOptimizerService(db).run_pit_optimization(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/pit-optimizer/materialize")
+def materialize_pit_shell(payload: MaterializeShellRequest, db: Session = Depends(get_db)):
+    """Materialize an optimized Revenue Factor shell into persistent 3D benches, TIN & pushbacks."""
+    _ensure_site(db, payload.site_id)
+    try:
+        return PitOptimizerService(db).materialize_pit_shell(**payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -61,6 +61,7 @@ export default function CadDraftingPanel() {
   const [maxGradePct, setMaxGradePct] = useState(10);
   const [minTurnRadius, setMinTurnRadius] = useState(25);
   const [newViewName, setNewViewName] = useState('Main Pit Overlook');
+  const [targetBoolId, setTargetBoolId] = useState('');
 
   useEffect(() => {
     if (activeSubTabIntent?.mode === 'cad' && activeSubTabIntent?.subTab) {
@@ -85,6 +86,7 @@ export default function CadDraftingPanel() {
     setSurfaces(sfs);
     const topo = sfs.find((s) => s.surface_type === 'terrain') || sfs[0];
     if (topo) setDrapeSurfaceId((prev) => prev || topo.surface_id);
+    return list;
   };
 
   useEffect(() => {
@@ -121,6 +123,42 @@ export default function CadDraftingPanel() {
     () => (layerFilter === 'ALL' ? strings : strings.filter((s) => (s.layer || 'DEFAULT') === layerFilter)),
     [strings, layerFilter]
   );
+
+  const otherStrings = useMemo(
+    () => strings.filter((s) => s.string_id !== selectedId),
+    [strings, selectedId]
+  );
+
+  useEffect(() => {
+    if (otherStrings.length > 0 && !otherStrings.some((s) => s.string_id === targetBoolId)) {
+      setTargetBoolId(otherStrings[0].string_id);
+    } else if (otherStrings.length === 0) {
+      setTargetBoolId('');
+    }
+  }, [otherStrings, targetBoolId]);
+
+  const handleBooleanOp = async (operation) => {
+    if (!currentSiteId || !selectedString || !targetBoolId || !cadStringAPI?.booleanOp) return;
+    setBusy(true);
+    try {
+      const res = await cadStringAPI.booleanOp({
+        site_id: currentSiteId,
+        string_id_1: selectedString.string_id,
+        string_id_2: targetBoolId,
+        operation,
+      });
+      const freshList = await loadAssets();
+      if (res?.string?.string_id && freshList?.some((s) => s.string_id === res.string.string_id)) {
+        setSelectedId(res.string.string_id);
+      }
+      bumpSceneRevision();
+      showToast(`Boolean ${operation}: ${res?.string?.name || 'Result'} (${res?.area_ha ?? 0} ha)`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || `Boolean ${operation} failed`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const runStringOp = async (label, fn) => {
     if (!selectedString) return;
@@ -377,6 +415,51 @@ export default function CadDraftingPanel() {
                 className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 disabled:opacity-40"
               >
                 Reverse
+              </button>
+            </div>
+
+            {/* Polygon Boolean Operations (2D Footprint Union / Intersect / Subtract) */}
+            <div className="flex flex-wrap items-center gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5 text-[10px]">
+              <span className="font-semibold text-[var(--text-muted)]">Boolean B:</span>
+              <select
+                aria-label="Boolean target string B"
+                value={targetBoolId}
+                onChange={(e) => setTargetBoolId(e.target.value)}
+                className="h-6 flex-1 min-w-[120px] rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[10px]"
+              >
+                {otherStrings.length === 0 ? (
+                  <option value="">Need ≥2 strings</option>
+                ) : (
+                  otherStrings.map((s) => (
+                    <option key={s.string_id} value={s.string_id}>
+                      {s.name}
+                    </option>
+                  ))
+                )}
+              </select>
+              <button
+                type="button"
+                disabled={!selectedString || !targetBoolId || busy}
+                onClick={() => handleBooleanOp('union')}
+                className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 font-medium hover:bg-[var(--surface-3)] disabled:opacity-40"
+              >
+                Union
+              </button>
+              <button
+                type="button"
+                disabled={!selectedString || !targetBoolId || busy}
+                onClick={() => handleBooleanOp('intersection')}
+                className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 font-medium hover:bg-[var(--surface-3)] disabled:opacity-40"
+              >
+                Intersect
+              </button>
+              <button
+                type="button"
+                disabled={!selectedString || !targetBoolId || busy}
+                onClick={() => handleBooleanOp('difference')}
+                className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 font-medium hover:bg-[var(--surface-3)] disabled:opacity-40"
+              >
+                Subtract
               </button>
             </div>
 

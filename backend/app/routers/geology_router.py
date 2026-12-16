@@ -201,6 +201,17 @@ def get_seam_correlation_matrix(site_id: str, limit: int = 80, db: Session = Dep
     return SeamModelingService(db).get_seam_correlation_matrix(site_id, limit=limit)
 
 
+@router.get("/site/{site_id}/quality-analytics")
+def get_quality_analytics(site_id: str, seam_name: Optional[str] = None, db: Session = Depends(get_db)):
+    """Return Ash vs CV linear regression, seam stats, and E-W / N-S swath validation profiles."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    try:
+        return SeamModelingService(db).get_quality_analytics(site_id, seam_name=seam_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/site/{site_id}/blocks")
 def get_geology_blocks(site_id: str, db: Session = Depends(get_db)):
     """Get geology blocks for a site."""

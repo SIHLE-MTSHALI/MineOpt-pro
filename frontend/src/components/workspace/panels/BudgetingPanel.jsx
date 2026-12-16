@@ -10,6 +10,8 @@ import {
   RefreshCw,
   Save,
   TrendingUp,
+  Layers,
+  Activity,
 } from 'lucide-react';
 import { budgetAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
@@ -35,6 +37,10 @@ export default function BudgetingPanel() {
   const [draft, setDraft] = useState(null);
   const [evalRes, setEvalRes] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [mcRes, setMcRes] = useState(null);
+  const [mcBusy, setMcBusy] = useState(false);
+  const [compareRes, setCompareRes] = useState(null);
+  const [compareBusy, setCompareBusy] = useState(false);
 
   useEffect(() => {
     if (activeSubTabIntent?.mode === 'budget' && activeSubTabIntent?.subTab) {
@@ -53,6 +59,7 @@ export default function BudgetingPanel() {
         const target = arr.find((s) => s.scenario_id === selectedId) || arr[0];
         setSelectedId(target.scenario_id);
         setDraft({ ...target });
+        setMcRes(null);
         const ev = await budgetAPI.evaluate(target.scenario_id);
         setEvalRes(ev);
       }
@@ -70,6 +77,7 @@ export default function BudgetingPanel() {
 
   const handleSelectScenario = async (id) => {
     setSelectedId(id);
+    setMcRes(null);
     const sc = scenarios.find((s) => s.scenario_id === id);
     if (sc) setDraft({ ...sc });
     setBusy(true);
@@ -154,15 +162,67 @@ export default function BudgetingPanel() {
     }
   };
 
+  const handleRunMonteCarlo = async () => {
+    if (!selectedId || !budgetAPI?.runMonteCarlo) return;
+    setMcBusy(true);
+    try {
+      const res = await budgetAPI.runMonteCarlo(selectedId, {
+        iterations: 1000,
+        price_vol_pct: 15,
+        opex_vol_pct: 12,
+        yield_vol_pct: 4,
+        capex_vol_pct: 15,
+      });
+      setMcRes(res);
+      showToast(`Monte Carlo (1,000 trials) · P50 $${(res.p50_npv / 1e6).toFixed(2)}M`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Monte Carlo simulation failed', 'error');
+    } finally {
+      setMcBusy(false);
+    }
+  };
+
+  const handleCompareScenarios = async () => {
+    if (!currentSiteId || !budgetAPI?.compareScenarios) return;
+    setCompareBusy(true);
+    try {
+      const res = await budgetAPI.compareScenarios(currentSiteId);
+      setCompareRes(res);
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Scenario comparison failed', 'error');
+    } finally {
+      setCompareBusy(false);
+    }
+  };
+
   const kpis = evalRes?.kpis;
   const periods = useMemo(() => evalRes?.periods || [], [evalRes]);
-  const maxCashAbs = useMemo(() => {
-    if (periods.length === 0) return 1e6;
+  const chartPeriods = useMemo(() => periods.slice(0, 16), [periods]);
+  const maxBarAbs = useMemo(() => {
+    if (chartPeriods.length === 0) return 1e6;
     return Math.max(
       1e5,
-      ...periods.map((p) => Math.max(Math.abs(p.revenue || 0), Math.abs(p.opex + p.capex), Math.abs(p.cumulative_cashflow || 0)))
+      ...chartPeriods.map((p) => Math.max(Math.abs(p.revenue || 0), Math.abs((p.opex || 0) + (p.capex || 0))))
     );
-  }, [periods]);
+  }, [chartPeriods]);
+  const cumScale = useMemo(() => {
+    if (chartPeriods.length === 0) return { min: 0, max: 1e6 };
+    const vals = chartPeriods.map((p) => Number(p.cumulative_cashflow || 0));
+    const minV = Math.min(0, ...vals);
+    const maxV = Math.max(1e5, ...vals);
+    return { min: minV, max: maxV === minV ? minV + 1e5 : maxV };
+  }, [chartPeriods]);
+  const waterfallSteps = useMemo(() => {
+    const raw = evalRes?.unit_cost_waterfall || [];
+    let prev = 0;
+    return raw.map((step) => {
+      const cum = Number(step.cum_per_t ?? prev);
+      const start = step.kind === 'revenue' || step.kind === 'net' ? 0 : prev;
+      const end = cum;
+      prev = cum;
+      return { ...step, start, end };
+    });
+  }, [evalRes]);
 
   const setNum = (field, val) => setDraft((d) => ({ ...d, [field]: Number(val) }));
 
@@ -303,13 +363,31 @@ export default function BudgetingPanel() {
                     </span>
                   </div>
                   <svg viewBox="0 0 640 165" className="w-full h-36" role="img" aria-label="Period Cashflow Chart">
-                    <line x1="36" y1="125" x2="624" y2="125" stroke="currentColor" strokeOpacity="0.2" />
-                    {periods.slice(0, 16).map((p, idx) => {
-                      const slotW = 580 / Math.max(1, Math.min(16, periods.length));
-                      const x0 = 40 + idx * slotW;
-                      const barW = Math.max(8, slotW * 0.34);
-                      const revH = (Math.max(0, p.revenue) / maxCashAbs) * 95;
-                      const costH = (Math.max(0, p.opex + p.capex) / maxCashAbs) * 95;
+                    <line x1="42" y1="125" x2="594" y2="125" stroke="currentColor" strokeOpacity="0.22" />
+                    <line x1="42" y1="26" x2="594" y2="26" stroke="currentColor" strokeOpacity="0.08" strokeDasharray="3 3" />
+                    {/* Left Y-axis labels ($M bar scale) */}
+                    <text x="38" y="30" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.6">
+                      ${(maxBarAbs / 1e6).toFixed(0)}M
+                    </text>
+                    <text x="38" y="78" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.6">
+                      ${(maxBarAbs / 2e6).toFixed(0)}M
+                    </text>
+                    <text x="38" y="126" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.6">
+                      $0
+                    </text>
+                    {/* Right Y-axis labels (Cumulative FCF scale) */}
+                    <text x="598" y="30" fontSize="8" textAnchor="start" fill="#38bdf8" opacity="0.85">
+                      ${(cumScale.max / 1e6).toFixed(0)}M
+                    </text>
+                    <text x="598" y="126" fontSize="8" textAnchor="start" fill="#38bdf8" opacity="0.85">
+                      ${(cumScale.min / 1e6).toFixed(0)}M
+                    </text>
+                    {chartPeriods.map((p, idx) => {
+                      const slotW = 544 / Math.max(1, chartPeriods.length);
+                      const x0 = 46 + idx * slotW;
+                      const barW = Math.max(8, Math.min(20, slotW * 0.34));
+                      const revH = (Math.max(0, p.revenue) / maxBarAbs) * 97;
+                      const costH = (Math.max(0, (p.opex || 0) + (p.capex || 0)) / maxBarAbs) * 97;
                       return (
                         <g key={p.period_id}>
                           <rect x={x0} y={125 - revH} width={barW} height={revH} fill="#10b981" rx="2" />
@@ -320,29 +398,29 @@ export default function BudgetingPanel() {
                         </g>
                       );
                     })}
-                    {/* Cumulative FCF Line */}
-                    {periods.length > 1 && (
+                    {/* Cumulative FCF Line (Independent Right Axis) */}
+                    {chartPeriods.length > 1 && (
                       <polyline
                         fill="none"
                         stroke="#38bdf8"
                         strokeWidth="2"
-                        points={periods
-                          .slice(0, 16)
+                        points={chartPeriods
                           .map((p, idx) => {
-                            const slotW = 580 / Math.max(1, Math.min(16, periods.length));
-                            const x = 40 + idx * slotW + slotW * 0.35;
-                            const y = 125 - Math.max(-25, Math.min(105, (p.cumulative_cashflow / maxCashAbs) * 75));
+                            const slotW = 544 / Math.max(1, chartPeriods.length);
+                            const x = 46 + idx * slotW + slotW * 0.35;
+                            const norm = (Number(p.cumulative_cashflow || 0) - cumScale.min) / (cumScale.max - cumScale.min);
+                            const y = 123 - Math.max(0, Math.min(1, norm)) * 96;
                             return `${x.toFixed(1)},${y.toFixed(1)}`;
                           })
                           .join(' ')}
                       />
                     )}
-                    <rect x="40" y="6" width="8" height="8" fill="#10b981" rx="1" />
-                    <text x="52" y="13" fontSize="9" fill="currentColor">Revenue</text>
-                    <rect x="108" y="6" width="8" height="8" fill="#f59e0b" rx="1" />
-                    <text x="120" y="13" fontSize="9" fill="currentColor">OPEX+CAPEX</text>
-                    <line x1="196" y1="10" x2="212" y2="10" stroke="#38bdf8" strokeWidth="2" />
-                    <text x="216" y="13" fontSize="9" fill="currentColor">Cumul. FCF</text>
+                    <rect x="46" y="6" width="8" height="8" fill="#10b981" rx="1" />
+                    <text x="58" y="13" fontSize="9" fill="currentColor">Revenue (Left Axis)</text>
+                    <rect x="148" y="6" width="8" height="8" fill="#f59e0b" rx="1" />
+                    <text x="160" y="13" fontSize="9" fill="currentColor">OPEX+CAPEX</text>
+                    <line x1="232" y1="10" x2="248" y2="10" stroke="#38bdf8" strokeWidth="2" />
+                    <text x="252" y="13" fontSize="9" fill="currentColor">Cumul. FCF (Right Axis)</text>
                   </svg>
                 </div>
 
@@ -365,6 +443,50 @@ export default function BudgetingPanel() {
                   })}
                 </div>
               </div>
+
+              {/* Unit-Cost Margin Waterfall ($/Saleable t) */}
+              {waterfallSteps.length > 0 && (
+                <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 p-2.5">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-semibold text-[11px]">Unit-Cost Margin Waterfall ($/Saleable t)</span>
+                    <span className="text-[10px] text-[var(--text-muted)]">
+                      Realized Price → Site Cost Components → Net Margin ($/t)
+                    </span>
+                  </div>
+                  {(() => {
+                    const minVal = Math.min(0, ...waterfallSteps.map((s) => Math.min(s.start, s.end)));
+                    const maxVal = Math.max(1, ...waterfallSteps.map((s) => Math.max(s.start, s.end)));
+                    const span = Math.max(1, maxVal - minVal);
+                    const yOf = (v) => 112 - ((v - minVal) / span) * 88;
+                    const slotW = 580 / Math.max(1, waterfallSteps.length);
+                    return (
+                      <svg viewBox="0 0 640 138" className="w-full h-32" role="img" aria-label="Unit Cost Margin Waterfall Chart">
+                        <line x1="36" y1={yOf(0)} x2="622" y2={yOf(0)} stroke="currentColor" strokeOpacity="0.25" />
+                        {waterfallSteps.map((s, i) => {
+                          const x = 42 + i * slotW;
+                          const bw = Math.max(16, slotW * 0.56);
+                          const yTop = yOf(Math.max(s.start, s.end));
+                          const yBot = yOf(Math.min(s.start, s.end));
+                          const h = Math.max(2, yBot - yTop);
+                          const fill = s.kind === 'revenue' ? '#10b981' : s.kind === 'net' ? '#38bdf8' : '#f59e0b';
+                          const valText = s.kind === 'cost' ? `${Number(s.delta_per_t).toFixed(1)}` : `$${Number(s.end).toFixed(1)}`;
+                          return (
+                            <g key={s.label}>
+                              <rect x={x} y={yTop} width={bw} height={h} fill={fill} rx="2" opacity="0.9" />
+                              <text x={x + bw / 2} y={Math.max(11, yTop - 3)} fontSize="8" textAnchor="middle" fill="currentColor">
+                                {valText}
+                              </text>
+                              <text x={x + bw / 2} y="128" fontSize="7.5" textAnchor="middle" fill="currentColor" opacity="0.72">
+                                {s.label.slice(0, 11)}
+                              </text>
+                            </g>
+                          );
+                        })}
+                      </svg>
+                    );
+                  })()}
+                </div>
+              )}
 
               {/* Period Cashflow Ledger */}
               <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/45 overflow-auto max-h-48">
@@ -506,7 +628,7 @@ export default function BudgetingPanel() {
         </div>
       )}
 
-      {/* Sub-Tab 3: Tornado Sensitivity */}
+      {/* Sub-Tab 3: Tornado Sensitivity, Monte Carlo & Scenario Comparison */}
       {subTab === 'sensitivity' && (
         <div className="flex-1 min-h-0 overflow-auto p-3 space-y-3 tabular-nums">
           <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 p-3">
@@ -532,6 +654,157 @@ export default function BudgetingPanel() {
                 );
               })}
             </div>
+          </div>
+
+          {/* Monte Carlo Probabilistic NPV Simulation */}
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[11px] flex items-center gap-1.5">
+                <Activity className="h-3.5 w-3.5 text-sky-400" />
+                Monte Carlo Probabilistic NPV Risk Engine (±15% Price, ±12% OPEX, ±4% Yield, ±15% CAPEX)
+              </span>
+              <button
+                type="button"
+                disabled={mcBusy || !selectedId}
+                onClick={handleRunMonteCarlo}
+                className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+              >
+                {mcBusy ? 'Simulating…' : 'Run Monte Carlo (1,000 Trials)'}
+              </button>
+            </div>
+            {mcRes ? (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">P10 Downside</div>
+                    <div className="font-semibold">${(mcRes.p10_npv / 1e6).toFixed(2)}M</div>
+                  </div>
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">P50 Median</div>
+                    <div className="font-semibold text-sky-400">${(mcRes.p50_npv / 1e6).toFixed(2)}M</div>
+                  </div>
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">P90 Upside</div>
+                    <div className="font-semibold text-emerald-400">${(mcRes.p90_npv / 1e6).toFixed(2)}M</div>
+                  </div>
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">Mean ± Std</div>
+                    <div className="font-semibold">${(mcRes.mean_npv / 1e6).toFixed(1)}M ± ${(mcRes.std_npv / 1e6).toFixed(1)}M</div>
+                  </div>
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">VaR (5%)</div>
+                    <div className="font-semibold text-amber-400">${(mcRes.var_5_pct / 1e6).toFixed(2)}M</div>
+                  </div>
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">Prob(NPV &gt; 0)</div>
+                    <div className="font-semibold text-emerald-400">{mcRes.prob_positive_npv_pct}%</div>
+                  </div>
+                </div>
+                {Array.isArray(mcRes.histogram) && mcRes.histogram.length > 0 && (() => {
+                  const bins = mcRes.histogram;
+                  const maxCnt = Math.max(1, ...bins.map((b) => b.count || 0));
+                  const slotW = 556 / bins.length;
+                  return (
+                    <svg viewBox="0 0 640 155" className="w-full h-36" role="img" aria-label="Monte Carlo NPV Distribution Chart">
+                      <line x1="42" y1="126" x2="598" y2="126" stroke="currentColor" strokeOpacity="0.2" />
+                      {bins.map((b, idx) => {
+                        const x = 44 + idx * slotW;
+                        const bh = ((b.count || 0) / maxCnt) * 92;
+                        const fill = b.bin_mid >= 0 ? '#10b981' : '#f43f5e';
+                        return (
+                          <g key={idx}>
+                            <rect x={x} y={126 - bh} width={Math.max(6, slotW - 3)} height={bh} fill={fill} opacity="0.78" rx="1.5" />
+                            {(idx === 0 || idx === Math.floor(bins.length / 2) || idx === bins.length - 1) && (
+                              <text x={x + slotW / 2} y="140" fontSize="8" textAnchor="middle" fill="currentColor" opacity="0.7">
+                                ${(b.bin_mid / 1e6).toFixed(0)}M
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })}
+                      <polyline
+                        fill="none"
+                        stroke="#38bdf8"
+                        strokeWidth="2"
+                        points={bins
+                          .map((b, idx) => {
+                            const x = 44 + idx * slotW + slotW * 0.45;
+                            const y = 126 - (Math.max(0, Math.min(100, b.cumulative_pct || 0)) / 100) * 96;
+                            return `${x.toFixed(1)},${y.toFixed(1)}`;
+                          })
+                          .join(' ')}
+                      />
+                      <text x="602" y="34" fontSize="8" fill="#38bdf8">100%</text>
+                      <text x="602" y="80" fontSize="8" fill="#38bdf8">50%</text>
+                      <text x="602" y="126" fontSize="8" fill="#38bdf8">0%</text>
+                      <text x="44" y="14" fontSize="9" fill="currentColor">NPV Frequency Histogram ($M) &amp; Cumulative S-Curve (%)</text>
+                    </svg>
+                  );
+                })()}
+              </>
+            ) : (
+              <div className="text-[11px] text-[var(--text-muted)]">
+                Run 1,000-trial Latin-style price, OPEX, yield &amp; CAPEX stress simulations to quantify P10/P50/P90 NPV risk.
+              </div>
+            )}
+          </div>
+
+          {/* Multi-Scenario Comparison Table */}
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[11px] flex items-center gap-1.5">
+                <Layers className="h-3.5 w-3.5 text-emerald-400" />
+                Multi-Scenario NPV &amp; Financial Ranking
+              </span>
+              <button
+                type="button"
+                disabled={compareBusy || !currentSiteId}
+                onClick={handleCompareScenarios}
+                className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2.5 text-[11px] hover:bg-[var(--surface-3)] disabled:opacity-40"
+              >
+                {compareBusy ? 'Comparing…' : 'Compare All Scenarios'}
+              </button>
+            </div>
+            {compareRes?.scenarios?.length > 0 ? (
+              <div className="overflow-auto max-h-48">
+                <table className="w-full text-left text-[11px] tabular-nums">
+                  <thead className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                    <tr>
+                      <th className="py-1 px-2">Scenario</th>
+                      <th className="py-1 px-2">Status</th>
+                      <th className="py-1 px-2 text-right">NPV ($M)</th>
+                      <th className="py-1 px-2 text-right">IRR</th>
+                      <th className="py-1 px-2 text-right">LOM Revenue</th>
+                      <th className="py-1 px-2 text-right">EBITDA %</th>
+                      <th className="py-1 px-2 text-right">AISC ($/t)</th>
+                      <th className="py-1 px-2 text-right">BE SR</th>
+                      <th className="py-1 px-2 text-right">Payback</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]/50">
+                    {compareRes.scenarios.map((sc) => (
+                      <tr key={sc.scenario_id} className="hover:bg-[var(--surface-2)]/60">
+                        <td className="py-1 px-2 font-medium">{sc.name}</td>
+                        <td className="py-1 px-2 text-[var(--text-muted)]">{sc.status}</td>
+                        <td className={`py-1 px-2 text-right font-semibold ${sc.npv >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          ${(sc.npv / 1e6).toFixed(2)}M
+                        </td>
+                        <td className="py-1 px-2 text-right">{sc.irr_pct != null ? `${sc.irr_pct}%` : '—'}</td>
+                        <td className="py-1 px-2 text-right">${(sc.lom_revenue / 1e6).toFixed(1)}M</td>
+                        <td className="py-1 px-2 text-right">{sc.ebitda_margin_pct}%</td>
+                        <td className="py-1 px-2 text-right">${sc.aisc_per_saleable_t}</td>
+                        <td className="py-1 px-2 text-right">{sc.breakeven_strip_ratio}</td>
+                        <td className="py-1 px-2 text-right">{sc.payback_period}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="text-[11px] text-[var(--text-muted)]">
+                Click Compare All Scenarios to benchmark Base Case, Downside/Alt, and sensitivity forks side by side.
+              </div>
+            )}
           </div>
         </div>
       )}

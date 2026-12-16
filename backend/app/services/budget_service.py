@@ -482,6 +482,30 @@ class BudgetService:
             })
         tornado.sort(key=lambda d: d["spread"], reverse=True)
 
+        kpis = base["kpis"]
+        cb = base["cost_breakdown"]
+        sal_t = max(1.0, float(kpis["total_saleable_tonnes"]))
+        p_t = float(kpis["blended_coal_price_per_t"])
+        m_t = -round(float(cb["Mining (Load & Haul Coal/OB)"]) / sal_t, 2)
+        h_t = -round(float(cb["Haulage Fleet"]) / sal_t, 2)
+        db_t = -round(float(cb["Drill & Blast"]) / sal_t, 2)
+        ch_t = -round(float(cb["CHPP Processing"]) / sal_t, 2)
+        roy_t = -round(float(cb["Royalties"]) / sal_t, 2)
+        oh_t = -round((float(cb["Workforce & Shift Labor"]) + float(cb["Fixed Overhead"]) + float(cb["Rehab & Closure"])) / sal_t, 2)
+        cap_tax_t = -round((float(kpis["lom_capex"]) + float(kpis["lom_tax"])) / sal_t, 2)
+        net_t = round(float(kpis["lom_free_cashflow"]) / sal_t, 2)
+        unit_waterfall = [
+            {"label": "Realized Price", "delta_per_t": round(p_t, 2), "cum_per_t": round(p_t, 2), "kind": "revenue"},
+            {"label": "Mining", "delta_per_t": m_t, "cum_per_t": round(p_t + m_t, 2), "kind": "cost"},
+            {"label": "Haulage", "delta_per_t": h_t, "cum_per_t": round(p_t + m_t + h_t, 2), "kind": "cost"},
+            {"label": "Drill & Blast", "delta_per_t": db_t, "cum_per_t": round(p_t + m_t + h_t + db_t, 2), "kind": "cost"},
+            {"label": "CHPP", "delta_per_t": ch_t, "cum_per_t": round(p_t + m_t + h_t + db_t + ch_t, 2), "kind": "cost"},
+            {"label": "Royalties", "delta_per_t": roy_t, "cum_per_t": round(p_t + m_t + h_t + db_t + ch_t + roy_t, 2), "kind": "cost"},
+            {"label": "Labor & OH", "delta_per_t": oh_t, "cum_per_t": round(p_t + m_t + h_t + db_t + ch_t + roy_t + oh_t, 2), "kind": "cost"},
+            {"label": "CAPEX & Tax", "delta_per_t": cap_tax_t, "cum_per_t": net_t, "kind": "cost"},
+            {"label": "Free Margin", "delta_per_t": net_t, "cum_per_t": net_t, "kind": "net"},
+        ]
+
         summary = {
             "scenario_id": sc.scenario_id,
             "site_id": sc.site_id,
@@ -494,6 +518,7 @@ class BudgetService:
             "discount_rate_pct": sc.discount_rate_pct,
             "kpis": base["kpis"],
             "cost_breakdown": base["cost_breakdown"],
+            "unit_cost_waterfall": unit_waterfall,
             "periods": base["periods"],
             "tornado_sensitivity": tornado,
             "capex_items": sc.capex_items or [],
@@ -507,6 +532,118 @@ class BudgetService:
         }
         self.db.commit()
         return summary
+
+    def run_monte_carlo(
+        self,
+        scenario_id: str,
+        iterations: int = 1000,
+        price_vol_pct: float = 15.0,
+        opex_vol_pct: float = 12.0,
+        yield_vol_pct: float = 4.0,
+        capex_vol_pct: float = 15.0,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Vectorized 1,000-trial probabilistic NPV risk simulation with P10/P50/P90 & S-curve."""
+        import numpy as np
+
+        sc = self.get_scenario(scenario_id)
+        if not sc:
+            raise ValueError("Budget scenario not found")
+        _, _, buckets = self._gather_period_volumes(sc.site_id, sc.schedule_version_id)
+        base = self._run_cashflow_pass(buckets, sc, include_details=True)
+
+        n_sim = max(200, min(5000, int(iterations)))
+        rng = np.random.default_rng(int(seed))
+
+        # Triangular uncertainty distributions around 1.0 multiplier
+        p_vol = max(0.01, float(price_vol_pct) / 100.0)
+        o_vol = max(0.01, float(opex_vol_pct) / 100.0)
+        y_vol = max(0.005, float(yield_vol_pct) / 100.0)
+        c_vol = max(0.01, float(capex_vol_pct) / 100.0)
+
+        p_mults = rng.triangular(1.0 - p_vol, 1.0, 1.0 + p_vol, size=n_sim)
+        o_mults = rng.triangular(1.0 - o_vol * 0.8, 1.0, 1.0 + o_vol * 1.2, size=n_sim)
+        y_mults = np.clip(rng.normal(1.0, y_vol * 0.5, size=n_sim), 0.70, 1.12)
+        c_mults = rng.triangular(1.0 - c_vol * 0.6, 1.0, 1.0 + c_vol * 1.3, size=n_sim)
+
+        # Precompute exact discounted revenue / OPEX / CAPEX / Tax components per period
+        r_annual = max(0.0, float(sc.discount_rate_pct) / 100.0)
+        ppy = max(1.0, float(sc.periods_per_year))
+        r_per = (1.0 + r_annual) ** (1.0 / ppy) - 1.0
+        tax_rate = max(0.0, min(0.65, float(sc.corporate_tax_pct) / 100.0))
+        roy_rate = max(0.0, min(0.5, float(sc.royalty_pct) / 100.0))
+
+        npv_draws = np.zeros(n_sim, dtype=float)
+        for p in base["periods"]:
+            idx = int(p["period_index"])
+            df = (1.0 + r_per) ** idx
+            rev_vec = float(p["revenue"]) * p_mults * y_mults
+            # Separate royalty (scales with rev) vs variable/fixed mining OPEX
+            roy_vec = rev_vec * roy_rate
+            base_roy = float(p["revenue"]) * roy_rate
+            non_roy_opex = max(0.0, float(p["opex"]) - base_roy)
+            opex_vec = roy_vec + non_roy_opex * o_mults
+            capex_vec = float(p["capex"]) * c_mults
+            ebitda_vec = rev_vec - opex_vec
+            tax_vec = np.maximum(0.0, ebitda_vec - capex_vec * 0.25) * tax_rate
+            fcf_vec = ebitda_vec - tax_vec - capex_vec
+            npv_draws += fcf_vec / df
+
+        p10, p50, p90 = [float(x) for x in np.percentile(npv_draws, [10, 50, 90])]
+        var5 = float(np.percentile(npv_draws, 5))
+        prob_pos = float(np.mean(npv_draws > 0.0) * 100.0)
+
+        counts, edges = np.histogram(npv_draws, bins=18)
+        cum = np.cumsum(counts) / max(1, n_sim) * 100.0
+        histogram = []
+        for i in range(len(counts)):
+            histogram.append({
+                "bin_low": round(float(edges[i]), 2),
+                "bin_high": round(float(edges[i + 1]), 2),
+                "bin_mid": round(float(0.5 * (edges[i] + edges[i + 1])), 2),
+                "count": int(counts[i]),
+                "cumulative_pct": round(float(cum[i]), 1),
+            })
+
+        return {
+            "scenario_id": scenario_id,
+            "scenario_name": sc.name,
+            "iterations": n_sim,
+            "base_npv": base["kpis"]["npv"],
+            "mean_npv": round(float(np.mean(npv_draws)), 2),
+            "std_npv": round(float(np.std(npv_draws)), 2),
+            "p10_npv": round(p10, 2),
+            "p50_npv": round(p50, 2),
+            "p90_npv": round(p90, 2),
+            "var_5_pct": round(var5, 2),
+            "prob_positive_npv_pct": round(prob_pos, 1),
+            "histogram": histogram,
+        }
+
+    def compare_scenarios(self, site_id: str) -> Dict[str, Any]:
+        """Evaluate and compare all saved budget scenarios for a site side-by-side."""
+        rows = self.list_scenarios(site_id)
+        compared = []
+        for sc in rows:
+            ev = self.evaluate_scenario(sc.scenario_id)
+            k = ev["kpis"]
+            min_cum = min((p["cumulative_cashflow"] for p in ev["periods"]), default=0.0)
+            compared.append({
+                "scenario_id": sc.scenario_id,
+                "name": sc.name,
+                "status": sc.status,
+                "npv": k["npv"],
+                "irr_pct": k["irr_pct"],
+                "lom_revenue": k["lom_revenue"],
+                "lom_ebitda": k["lom_ebitda"],
+                "ebitda_margin_pct": k["ebitda_margin_pct"],
+                "aisc_per_saleable_t": k["aisc_per_saleable_t"],
+                "breakeven_strip_ratio": k["breakeven_strip_ratio"],
+                "payback_period": k["payback_period"],
+                "peak_funding": round(abs(min(0.0, min_cum)), 2),
+            })
+        compared.sort(key=lambda r: r["npv"], reverse=True)
+        return {"site_id": site_id, "count": len(compared), "scenarios": compared}
 
     def export_csv(self, scenario_id: str) -> str:
         rep = self.evaluate_scenario(scenario_id)

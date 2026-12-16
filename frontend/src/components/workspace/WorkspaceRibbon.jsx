@@ -21,12 +21,14 @@ import {
   Magnet,
   Moon,
   MousePointer,
+  Mountain,
   Orbit,
   Pencil,
   Pickaxe,
   RotateCcw,
   Ruler,
   Scissors,
+  Search,
   SlidersHorizontal,
   Sun,
   Truck,
@@ -39,6 +41,7 @@ import { cadStringAPI } from '../../services/api';
 import ProjectSetupModal from './modals/ProjectSetupModal';
 import ImportExportModal from './modals/ImportExportModal';
 import WorkflowGuideDrawer from './WorkflowGuideDrawer';
+import CommandPaletteModal from './CommandPaletteModal';
 
 const WORKFLOW_STAGES = [
   { id: 'data', label: '1. Data & CAD', icon: Compass },
@@ -81,6 +84,7 @@ export default function WorkspaceRibbon({ onResetLayout }) {
   const workflowGuideOpen = useWorkspaceStore((s) => s.workflowGuideOpen);
   const toggleWorkflowGuide = useWorkspaceStore((s) => s.toggleWorkflowGuide);
   const setWorkflowGuideOpen = useWorkspaceStore((s) => s.setWorkflowGuideOpen);
+  const setCommandPaletteOpen = useWorkspaceStore((s) => s.setCommandPaletteOpen);
 
   const [setupOpen, setSetupOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -164,17 +168,17 @@ export default function WorkspaceRibbon({ onResetLayout }) {
       case 'design':
         return (
           <>
+            <button type="button" onClick={() => openPanelSubTab('design', 'pit-opt')} className={toolBtnClass(false)}>
+              <Mountain className="h-3.5 w-3.5 text-emerald-400" /> Pit Optimizer
+            </button>
             <button type="button" onClick={() => openPanelSubTab('design', 'pit')} className={toolBtnClass(false)}>
               <Pickaxe className="h-3.5 w-3.5 text-[var(--accent-primary)]" /> Pit &amp; Slopes
             </button>
             <button type="button" onClick={() => openPanelSubTab('design', 'pushbacks')} className={toolBtnClass(false)}>
               <Layers className="h-3.5 w-3.5 text-sky-400" /> Pushbacks
             </button>
-            <button type="button" onClick={() => openPanelSubTab('design', 'mining-model')} className={toolBtnClass(false)}>
-              <Scissors className="h-3.5 w-3.5 text-amber-400" /> Mining Model
-            </button>
             <button type="button" onClick={() => openPanelSubTab('design', 'blast')} className={toolBtnClass(false)}>
-              <Calculator className="h-3.5 w-3.5 text-rose-400" /> Drill &amp; Blast
+              <Calculator className="h-3.5 w-3.5 text-amber-400" /> Drill &amp; Blast
             </button>
             <button type="button" onClick={() => setCadTool('section')} className={toolBtnClass(cadTool === 'section')}>
               <SlidersHorizontal className="h-3.5 w-3.5" /> Section Cut
@@ -386,6 +390,17 @@ export default function WorkspaceRibbon({ onResetLayout }) {
             <ListChecks className="h-3 w-3" />
             <span>Pipeline Guide</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            title="Search all engineering tools (Ctrl+K)"
+            className="hidden sm:inline-flex h-6 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-0)] px-2 text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent-primary)]/50 hover:text-[var(--text-primary)]"
+          >
+            <Search className="h-3 w-3" />
+            <span>Tools</span>
+            <kbd className="rounded bg-[var(--surface-2)] px-1 text-[9px] font-mono">⌘K</kbd>
+          </button>
         </div>
 
         {/* Right Controls */}
@@ -393,6 +408,7 @@ export default function WorkspaceRibbon({ onResetLayout }) {
           <div className="hidden sm:flex items-center rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] p-0.5 text-[10px]">
             {[
               { id: 'split', label: 'Split' },
+              { id: 'split-section', label: '3D + Sec' },
               { id: 'cad-focus', label: '3D Max' },
               { id: 'workbench-focus', label: 'Studio' },
             ].map((lp) => (
@@ -448,8 +464,8 @@ export default function WorkspaceRibbon({ onResetLayout }) {
       </div>
 
       {/* Row 2: Clean 7-Stage Pipeline Ribbon + Contextual Active-Stage Tools */}
-      <div className="flex h-9 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--surface-0)]/75 px-3 overflow-x-auto">
-        <div className="flex items-center gap-2 min-w-0">
+      <div className="flex h-9 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--surface-0)]/75 px-3 overflow-hidden">
+        <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
           <nav aria-label="Planning disciplines" className="flex items-center gap-0.5 rounded-md bg-[var(--surface-1)] p-0.5 border border-[var(--border-hairline)] shrink-0">
             {WORKFLOW_STAGES.map((m) => {
               const Icon = m.icon;
@@ -475,7 +491,9 @@ export default function WorkspaceRibbon({ onResetLayout }) {
           <div className="h-4 w-px bg-[var(--border-hairline)] shrink-0" />
 
           {/* Active Stage Contextual Strip */}
-          <div className="flex items-center gap-1">{stageContextualTools()}</div>
+          <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {stageContextualTools()}
+          </div>
         </div>
 
         {/* Compact Global 3D Helpers */}
@@ -547,6 +565,11 @@ export default function WorkspaceRibbon({ onResetLayout }) {
         isOpen={workflowGuideOpen}
         onClose={() => setWorkflowGuideOpen(false)}
         onOpenImport={() => setImportOpen(true)}
+      />
+      <CommandPaletteModal
+        onOpenImport={() => setImportOpen(true)}
+        onOpenSetup={() => setSetupOpen(true)}
+        onResetLayout={onResetLayout}
       />
       <ProjectSetupModal isOpen={setupOpen} onClose={() => setSetupOpen(false)} />
       <ImportExportModal isOpen={importOpen} onClose={() => setImportOpen(false)} />

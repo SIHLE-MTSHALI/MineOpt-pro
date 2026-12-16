@@ -277,7 +277,30 @@ export default function WorkspaceDock({ resetSignal }) {
     const api = dockApiRef.current;
     if (!api) return;
     const bottomGrp = api.getPanel('panel-geology')?.group;
-    const vpGrp = api.getPanel('panel-viewport')?.group;
+    const vpPanel = api.getPanel('panel-viewport');
+    const secPanel = api.getPanel('panel-section');
+    const ganttPanel = api.getPanel('panel-gantt');
+    const vpGrp = vpPanel?.group;
+
+    // Dock or return 2D Cross-Section when toggling 3D + Sec split layout
+    try {
+      if (layoutPreset === 'split-section' && secPanel && vpPanel) {
+        if (
+          (secPanel.group?.id === ganttPanel?.group?.id || secPanel.group?.id === vpPanel.group?.id) &&
+          typeof secPanel.api?.moveTo === 'function'
+        ) {
+          secPanel.api.moveTo({ group: vpPanel.group, position: 'right' });
+        }
+        secPanel.api?.setActive();
+      } else if (layoutPreset !== 'split-section' && secPanel && ganttPanel) {
+        if (secPanel.group?.id !== ganttPanel.group?.id && typeof secPanel.api?.moveTo === 'function') {
+          secPanel.api.moveTo({ group: ganttPanel.group, position: 'center' });
+        }
+      }
+    } catch {
+      // ignore layout move race during teardown
+    }
+
     if (layoutPreset === 'cad-focus' && bottomGrp?.api?.setSize) {
       bottomGrp.api.setSize({ height: 34 });
     } else if (layoutPreset === 'workbench-focus' && vpGrp?.api?.setSize) {

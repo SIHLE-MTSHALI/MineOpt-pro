@@ -32,10 +32,11 @@ export const useWorkspaceStore = create((set) => ({
   workflowStage: 'geomodel', // 'data' | 'geomodel' | 'design' | 'schedule' | 'plant' | 'budget' | 'ops'
   activeSubTabIntent: null, // { mode, subTab, seq }
   workflowGuideOpen: false,
+  commandPaletteOpen: false,
   savedViewsBySite: loadSavedViews(),
   blastPreviewHoles: [],
   customHeatmapData: null,
-  layoutPreset: 'split', // 'split' | 'cad-focus' | 'workbench-focus'
+  layoutPreset: 'split', // 'split' | 'split-section' | 'cad-focus' | 'workbench-focus'
   cadTool: 'orbit', // 'select' | 'orbit' | 'measure' | 'section' | 'draw-string' | 'slice-bench'
   displayMode: 'shaded-edges', // 'solid' | 'wireframe' | 'shaded-edges'
   snapMode: 'vertex', // 'vertex' | 'edge' | 'grid' | 'off'
@@ -129,6 +130,8 @@ export const useWorkspaceStore = create((set) => ({
     })),
   toggleWorkflowGuide: () => set((s) => ({ workflowGuideOpen: !s.workflowGuideOpen })),
   setWorkflowGuideOpen: (workflowGuideOpen) => set({ workflowGuideOpen: Boolean(workflowGuideOpen) }),
+  toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
+  setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen: Boolean(commandPaletteOpen) }),
   saveCameraView: (siteId, view) =>
     set((state) => {
       if (!siteId || !view?.name) return state;

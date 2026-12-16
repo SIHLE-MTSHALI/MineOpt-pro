@@ -49,6 +49,45 @@ const mockEvaluate = jest.fn().mockResolvedValue({
   tornado_sensitivity: [
     { driver: 'Coal Price', base_npv: 38400000, npv_minus_15_pct: 21000000, npv_plus_15_pct: 55800000, spread: 34800000 },
   ],
+  unit_cost_waterfall: [
+    { label: 'Realized Price', delta_per_t: 75.9, cum_per_t: 75.9, kind: 'revenue' },
+    { label: 'Waste Mining', delta_per_t: -14.2, cum_per_t: 61.7, kind: 'cost' },
+    { label: 'Coal & CHPP', delta_per_t: -9.8, cum_per_t: 51.9, kind: 'cost' },
+    { label: 'Net Margin', delta_per_t: 51.9, cum_per_t: 51.9, kind: 'net' },
+  ],
+});
+
+const mockMonteCarlo = jest.fn().mockResolvedValue({
+  scenario_id: 'sc-1',
+  scenario_name: 'Base Case LOM Budget',
+  iterations: 1000,
+  base_npv: 38400000,
+  mean_npv: 37900000,
+  std_npv: 6200000,
+  p10_npv: 29500000,
+  p50_npv: 38100000,
+  p90_npv: 46200000,
+  var_5_pct: 27400000,
+  prob_positive_npv_pct: 99.8,
+  histogram: [
+    { bin_low: 22000000, bin_high: 30000000, bin_mid: 26000000, count: 140, cumulative_pct: 14 },
+    { bin_low: 30000000, bin_high: 38000000, bin_mid: 34000000, count: 360, cumulative_pct: 50 },
+    { bin_low: 38000000, bin_high: 46000000, bin_mid: 42000000, count: 380, cumulative_pct: 88 },
+    { bin_low: 46000000, bin_high: 54000000, bin_mid: 50000000, count: 120, cumulative_pct: 100 },
+  ],
+});
+const mockCompareScenarios = jest.fn().mockResolvedValue({
+  site_id: 'site-1',
+  count: 2,
+  scenarios: [
+    { scenario_id: 'sc-1', name: 'Base Case LOM Budget', status: 'Active', npv: 38400000, irr_pct: 28.5, lom_revenue: 145000000, ebitda_margin_pct: 43.4, aisc_per_saleable_t: 49.2, breakeven_strip_ratio: 9.4, payback_period: 'Q3 Y1' },
+    { scenario_id: 'sc-2', name: 'Downside Stress', status: 'Draft', npv: 19200000, irr_pct: 17.2, lom_revenue: 120000000, ebitda_margin_pct: 31.0, aisc_per_saleable_t: 52.1, breakeven_strip_ratio: 7.2, payback_period: 'Q1 Y2' },
+  ],
+});
+const mockBooleanOp = jest.fn().mockResolvedValue({
+  operation: 'union',
+  area_ha: 14.5,
+  string: { string_id: 'str-bool', name: 'Union_Str' },
 });
 
 const mockFillet = jest.fn().mockResolvedValue({ string_id: 'str-1', vertex_count: 10 });
@@ -89,6 +128,8 @@ jest.mock('../services/api', () => ({
     updateScenario: jest.fn().mockImplementation((id, data) => Promise.resolve({ ...data, scenario_id: id })),
     createScenario: jest.fn().mockResolvedValue({ scenario_id: 'sc-2', name: 'Alt Scenario' }),
     exportReport: jest.fn().mockResolvedValue('Period,Revenue'),
+    runMonteCarlo: (...args) => mockMonteCarlo(...args),
+    compareScenarios: (...args) => mockCompareScenarios(...args),
   },
   cadStringAPI: {
     listBySite: jest.fn().mockResolvedValue([
@@ -102,6 +143,18 @@ jest.mock('../services/api', () => ({
           [355100, 4989100, 995],
           [355500, 4989100, 995],
           [355500, 4989500, 995],
+        ],
+      },
+      {
+        string_id: 'str-2',
+        name: 'Decker_Extension',
+        layer: 'PIT_DESIGN',
+        string_type: 'pit_boundary',
+        is_closed: true,
+        vertices: [
+          [355300, 4989200, 995],
+          [355700, 4989200, 995],
+          [355700, 4989600, 995],
         ],
       },
     ]),
@@ -122,6 +175,7 @@ jest.mock('../services/api', () => ({
     close: jest.fn().mockResolvedValue({}),
     open: jest.fn().mockResolvedValue({}),
     setVertices: jest.fn().mockResolvedValue({}),
+    booleanOp: (...args) => mockBooleanOp(...args),
     exportSiteUrl: () => '/strings/site/site-1/export?format=dxf',
   },
   surfaceAPI: {
@@ -142,21 +196,40 @@ describe('Mine Budgeting & CAD Drafting Studios', () => {
     await waitFor(() => expect(mockEvaluate).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/\$38\.40M/i)).toBeInTheDocument();
     expect(screen.getByRole('img', { name: /Period Cashflow Chart/i })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /Unit Cost Margin Waterfall Chart/i })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Sensitivity & Scenarios/i }));
     expect(await screen.findByText(/Coal Price/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Run Monte Carlo \(1,000 Trials\)/i }));
+    await waitFor(() => expect(mockMonteCarlo).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/\$38\.10M/i)).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /Monte Carlo NPV Distribution Chart/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Compare All Scenarios/i }));
+    await waitFor(() => expect(mockCompareScenarios).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/Downside Stress/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Budget vs Actual/i }));
     expect(await screen.findByText(/2026-Q1/i)).toBeInTheDocument();
   });
 
-  test('CadDraftingPanel displays strings, metrics, fillet & ramp audit', async () => {
+  test('CadDraftingPanel displays strings, metrics, fillet, boolean ops & ramp audit', async () => {
     render(<CadDraftingPanel />);
     expect(await screen.findByText(/Decker_Pit_Toe/i)).toBeInTheDocument();
     expect(await screen.findByText(/8 ha/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Fillet \(m\)/i }));
     await waitFor(() => expect(mockFillet).toHaveBeenCalledTimes(1));
+
+    const unionBtn = await screen.findByRole('button', { name: /^Union$/i });
+    await waitFor(() => expect(unionBtn).toBeEnabled());
+    fireEvent.click(unionBtn);
+    await waitFor(() =>
+      expect(mockBooleanOp).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: 'union', string_id_1: 'str-1', string_id_2: 'str-2' })
+      )
+    );
 
     const auditBtn = await screen.findByRole('button', { name: /Audit Ramp/i });
     await waitFor(() => expect(auditBtn).toBeEnabled());

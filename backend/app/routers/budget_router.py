@@ -65,6 +65,15 @@ class BudgetScenarioUpdate(BaseModel):
     capex_items: Optional[List[Dict[str, Any]]] = None
 
 
+class MonteCarloRequest(BaseModel):
+    iterations: int = Field(1000, ge=200, le=5000)
+    price_vol_pct: float = Field(15.0, ge=1.0, le=60.0)
+    opex_vol_pct: float = Field(12.0, ge=1.0, le=60.0)
+    yield_vol_pct: float = Field(4.0, ge=0.5, le=25.0)
+    capex_vol_pct: float = Field(15.0, ge=1.0, le=60.0)
+    seed: int = 42
+
+
 def _ser_scenario(sc) -> Dict[str, Any]:
     return {
         "scenario_id": sc.scenario_id,
@@ -135,6 +144,28 @@ def evaluate_budget_scenario(scenario_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.post("/scenarios/{scenario_id}/monte-carlo")
+def run_monte_carlo(
+    scenario_id: str,
+    payload: Optional[MonteCarloRequest] = None,
+    db: Session = Depends(get_db),
+):
+    """Run vectorized Monte Carlo NPV simulation with P10/P50/P90 & cumulative probability S-curve."""
+    req = payload or MonteCarloRequest()
+    try:
+        return BudgetService(db).run_monte_carlo(scenario_id, **req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/site/{site_id}/compare")
+def compare_site_scenarios(site_id: str, db: Session = Depends(get_db)):
+    """Evaluate and rank all budget scenarios for a site side-by-side."""
+    if not db.query(Site).filter(Site.site_id == site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    return BudgetService(db).compare_scenarios(site_id)
+
+
 @router.get("/scenarios/{scenario_id}/export")
 def export_budget_scenario(
     scenario_id: str,
@@ -152,3 +183,25 @@ def export_budget_scenario(
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/scenarios/{scenario_id}/monte-carlo")
+def run_monte_carlo(
+    scenario_id: str,
+    payload: Optional[MonteCarloRequest] = None,
+    db: Session = Depends(get_db),
+):
+    """Run vectorized Monte Carlo NPV simulation with P10/P50/P90 & cumulative probability S-curve."""
+    req = payload or MonteCarloRequest()
+    try:
+        return BudgetService(db).run_monte_carlo(scenario_id, **req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/site/{site_id}/compare")
+def compare_site_scenarios(site_id: str, db: Session = Depends(get_db)):
+    """Evaluate and rank all budget scenarios for a site side-by-side."""
+    if not db.query(Site).filter(Site.site_id == site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    return BudgetService(db).compare_scenarios(site_id)

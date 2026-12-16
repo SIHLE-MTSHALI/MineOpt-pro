@@ -1620,6 +1620,12 @@ class PitDesignService:
         explosive_density_g_cc: float = 0.85,
         explosive_cost_per_kg: float = 1.45,
         drilling_cost_per_m: float = 14.0,
+        rock_factor_a: float = 8.0,
+        explosive_rws: float = 100.0,
+        tie_in_pattern: str = "v_cut",
+        row_delay_ms: float = 42.0,
+        hole_delay_ms: float = 17.0,
+        monitor_distance_m: float = 300.0,
     ) -> Dict[str, Any]:
         """Lay out rectangular or staggered drill & blast holes inside a bench polygon with powder factor & costs."""
         from shapely.geometry import Point as ShapelyPoint
@@ -1654,14 +1660,15 @@ class PitDesignService:
         vmin = min(p[1] for p in local_pts)
         vmax = max(p[1] for p in local_pts)
 
-        # Cap grid density so huge pits don't emit > 2,500 blast holes on screen
-        eff_burden = max(1.5, float(burden_m))
-        eff_spacing = max(1.5, float(spacing_m))
+        # Keep true engineering design burden & spacing for blasting physics calculations
+        design_burden = max(1.5, float(burden_m))
+        design_spacing = max(1.5, float(spacing_m))
+        eff_burden = design_burden
+        eff_spacing = design_spacing
         nx_est = int((umax - umin) / eff_spacing) + 1
         ny_est = int((vmax - vmin) / eff_burden) + 1
-        scale_up = 1.0
-        if nx_est * ny_est > 2400:
-            scale_up = math.sqrt((nx_est * ny_est) / 2400.0)
+        if nx_est * ny_est > 900:
+            scale_up = math.sqrt((nx_est * ny_est) / 900.0)
             eff_burden *= scale_up
             eff_spacing *= scale_up
 
@@ -1677,6 +1684,7 @@ class PitDesignService:
         row_idx = 0
         v_cur = vmin + 0.5 * eff_burden
         is_stag = (pattern_type or "staggered").lower() == "staggered"
+        row_holes: List[Tuple[int, int, float, float]] = []
         while v_cur <= vmax:
             row_idx += 1
             u_offset = (0.5 * eff_spacing) if (is_stag and row_idx % 2 == 0) else 0.0
@@ -1686,41 +1694,101 @@ class PitDesignService:
                 col_idx += 1
                 wx, wy = to_world(u_cur, v_cur)
                 if pp.covers(ShapelyPoint(wx, wy)):
-                    holes.append({
-                        "hole_id": f"R{row_idx:02d}-H{col_idx:03d}",
-                        "row": row_idx,
-                        "col": col_idx,
-                        "x": round(wx, 2),
-                        "y": round(wy, 2),
-                        "collar_z": round(collar_z, 2),
-                        "toe_z": round(collar_z - hole_depth, 2),
-                        "depth_m": round(hole_depth, 2),
-                        "charge_kg": round(charge_per_hole_kg, 1),
-                    })
+                    row_holes.append((row_idx, col_idx, wx, wy))
                 u_cur += eff_spacing
             v_cur += eff_burden
 
+        max_col = max((rh[1] for rh in row_holes), default=1)
+        mid_col = (1.0 + max_col) * 0.5
+        tie_mode = (tie_in_pattern or "v_cut").lower().strip()
+        r_del = max(5.0, float(row_delay_ms))
+        h_del = max(1.0, float(hole_delay_ms))
+
+        for r_i, c_i, wx, wy in row_holes:
+            if tie_mode == "row_by_row":
+                t_ms = (r_i - 1) * r_del
+            elif tie_mode == "echelon":
+                t_ms = (r_i - 1) * r_del + (c_i - 1) * h_del
+            else:
+                # V-Cut initiating from center collar of row 1
+                t_ms = (r_i - 1) * r_del + abs(c_i - mid_col) * h_del
+            holes.append({
+                "hole_id": f"R{r_i:02d}-H{c_i:03d}",
+                "row": r_i,
+                "col": c_i,
+                "x": round(wx, 2),
+                "y": round(wy, 2),
+                "collar_z": round(collar_z, 2),
+                "toe_z": round(collar_z - hole_depth, 2),
+                "depth_m": round(hole_depth, 2),
+                "charge_kg": round(charge_per_hole_kg, 1),
+                "fire_time_ms": round(t_ms, 1),
+            })
+
         block_area_m2 = float(poly.area)
         blast_bcm = block_area_m2 * float(bench_height_m)
-        total_holes = len(holes)
-        total_drill_m = total_holes * hole_depth
-        total_exp_kg = total_holes * charge_per_hole_kg
+        # Compute engineering drill/charge metrics from actual designed burden x spacing (not downsampled visual stride)
+        true_total_holes = max(len(holes), int(round(block_area_m2 / (design_burden * design_spacing))))
+        total_drill_m = true_total_holes * hole_depth
+        total_exp_kg = true_total_holes * charge_per_hole_kg
         powder_factor = total_exp_kg / max(1.0, blast_bcm)
         specific_drill = total_drill_m / max(1.0, blast_bcm)
         drill_cost = total_drill_m * float(drilling_cost_per_m)
         exp_cost = total_exp_kg * float(explosive_cost_per_kg)
         total_cost = drill_cost + exp_cost
 
+        # Cunningham (1987) Kuz-Ram Fragmentation Model using designed burden x spacing
+        v_per_hole = max(1.0, design_burden * design_spacing * float(bench_height_m))
+        qe = max(1.0, charge_per_hole_kg)
+        rws = max(50.0, float(explosive_rws))
+        rock_a = max(0.8, min(22.0, float(rock_factor_a)))
+        x50_cm = rock_a * ((v_per_hole / qe) ** 0.8) * (qe ** (1.0 / 6.0)) * ((115.0 / rws) ** (19.0 / 30.0))
+        x50_mm = max(15.0, x50_cm * 10.0)
+
+        # Uniformity index n
+        geom_term = max(0.35, 2.2 - 14.0 * (design_burden / max(50.0, float(hole_diameter_mm))))
+        stag_mult = 1.1 if is_stag else 1.0
+        n_idx = geom_term * math.sqrt((1.0 + design_spacing / max(0.5, design_burden)) * 0.5) * (charge_len / max(0.5, hole_depth)) * stag_mult
+        n_idx = max(0.65, min(2.2, n_idx))
+
+        xc_mm = x50_mm / (0.693147 ** (1.0 / n_idx))
+        x20_mm = xc_mm * ((-math.log(0.80)) ** (1.0 / n_idx))
+        x80_mm = xc_mm * ((-math.log(0.20)) ** (1.0 / n_idx))
+
+        sieve_sizes_mm = [10, 25, 50, 75, 100, 150, 200, 300, 400, 500, 650, 800, 1000, 1250]
+        psd_curve = []
+        for s_mm in sieve_sizes_mm:
+            pct_pass = (1.0 - math.exp(-((s_mm / max(1.0, xc_mm)) ** n_idx))) * 100.0
+            psd_curve.append({"size_mm": s_mm, "pct_passing": round(pct_pass, 2)})
+
+        pct_fines_50 = (1.0 - math.exp(-((50.0 / max(1.0, xc_mm)) ** n_idx))) * 100.0
+        pct_oversize_800 = math.exp(-((800.0 / max(1.0, xc_mm)) ** n_idx)) * 100.0
+
+        # Detonation Timing: 8ms Max Instantaneous Charge (MIC) & USBM Vibration PPV
+        times_sorted = sorted(h["fire_time_ms"] for h in holes)
+        max_win_holes = 1
+        j_ptr = 0
+        for i_ptr, t_val in enumerate(times_sorted):
+            while j_ptr < len(times_sorted) and times_sorted[j_ptr] <= t_val + 8.0:
+                j_ptr += 1
+            max_win_holes = max(max_win_holes, j_ptr - i_ptr)
+        mic_kg_8ms = max_win_holes * charge_per_hole_kg
+        dist_m = max(30.0, float(monitor_distance_m))
+        scaled_dist = dist_m / math.sqrt(max(1.0, mic_kg_8ms))
+        # USBM Empirical Peak Particle Velocity: V = K * (D / sqrt(W))^-1.6  (K=1140 mm/s nominal hard/sedimentary overburden)
+        ppv_mm_s = 1140.0 * (scaled_dist ** -1.6)
+        max_fire_ms = max(times_sorted, default=0.0)
+
         return {
             "site_id": site_id,
             "pattern_type": "staggered" if is_stag else "rectangular",
-            "burden_m": round(eff_burden, 2),
-            "spacing_m": round(eff_spacing, 2),
+            "burden_m": round(design_burden, 2),
+            "spacing_m": round(design_spacing, 2),
             "bench_height_m": float(bench_height_m),
             "subdrill_m": float(subdrill_m),
             "stemming_m": float(stemming_m),
             "hole_diameter_mm": float(hole_diameter_mm),
-            "total_holes": total_holes,
+            "total_holes": true_total_holes,
             "total_drill_metres": round(total_drill_m, 1),
             "block_area_ha": round(block_area_m2 / 10000.0, 2),
             "blasted_volume_bcm": round(blast_bcm, 1),
@@ -1731,8 +1799,34 @@ class PitDesignService:
             "explosive_cost": round(exp_cost, 2),
             "total_blast_cost": round(total_cost, 2),
             "unit_cost_per_bcm": round(total_cost / max(1.0, blast_bcm), 3),
+            "kuz_ram": {
+                "rock_factor_a": rock_a,
+                "explosive_rws": rws,
+                "uniformity_index_n": round(n_idx, 2),
+                "characteristic_size_xc_mm": round(xc_mm, 1),
+                "x20_mm": round(x20_mm, 1),
+                "x50_mm": round(x50_mm, 1),
+                "x80_mm": round(x80_mm, 1),
+                "pct_fines_under_50mm": round(pct_fines_50, 1),
+                "pct_oversize_over_800mm": round(pct_oversize_800, 1),
+                "psd_curve": psd_curve,
+            },
+            "timing_and_vibration": {
+                "tie_in_pattern": tie_mode,
+                "row_delay_ms": r_del,
+                "hole_delay_ms": h_del,
+                "max_fire_time_ms": round(max_fire_ms, 1),
+                "max_simultaneous_holes_8ms": max_win_holes,
+                "mic_kg_8ms": round(mic_kg_8ms, 1),
+                "monitor_distance_m": dist_m,
+                "scaled_distance": round(scaled_dist, 2),
+                "ppv_mm_s": round(ppv_mm_s, 2),
+                "ppv_limit_mm_s": 10.0,
+                "ppv_compliant": ppv_mm_s <= 10.0,
+            },
+            "boundary_vertices": [[round(float(x), 2), round(float(y), 2)] for x, y in poly.exterior.coords],
             "bounds": [round(float(x), 2) for x in poly.bounds],
-            "holes": holes[:1200],
+            "holes": holes[::max(1, len(holes) // 450)],
         }
 
     def audit_haul_ramp(

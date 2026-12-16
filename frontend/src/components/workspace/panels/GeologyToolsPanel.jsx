@@ -34,6 +34,7 @@ const SUB_TABS = [
   { id: 'correlation', label: 'Seam Correlation' },
   { id: 'fence', label: 'Fence Correlation' },
   { id: 'variography', label: 'Variography & Reserves' },
+  { id: 'quality-analytics', label: 'Quality Analytics' },
 ];
 
 const SEAM_PALETTE = {
@@ -138,6 +139,22 @@ export default function GeologyToolsPanel() {
   const [gmMinThk, setGmMinThk] = useState(0.6);
   const [gmResult, setGmResult] = useState(null);
   const [corrMatrix, setCorrMatrix] = useState(null);
+  const [qaAnalytics, setQaAnalytics] = useState(null);
+  const [qaSeamFilter, setQaSeamFilter] = useState('');
+  const [qaSwathAxis, setQaSwathAxis] = useState('ew');
+
+  const handleLoadQualityAnalytics = async (seam = qaSeamFilter) => {
+    if (!currentSiteId || !geologyStudioAPI?.getQualityAnalytics) return;
+    setBusy(true);
+    try {
+      const res = await geologyStudioAPI.getQualityAnalytics(currentSiteId, seam || undefined);
+      setQaAnalytics(res);
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to load coal quality analytics', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleEvaluateGridMath = async () => {
     if (!currentSiteId || !geologyStudioAPI?.evaluateGridMath) return;
@@ -176,6 +193,9 @@ export default function GeologyToolsPanel() {
   useEffect(() => {
     if (subTab === 'correlation' && currentSiteId && !corrMatrix) {
       handleLoadCorrelation();
+    }
+    if (subTab === 'quality-analytics' && currentSiteId && !qaAnalytics) {
+      handleLoadQualityAnalytics(qaSeamFilter);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subTab, currentSiteId]);
@@ -558,16 +578,16 @@ export default function GeologyToolsPanel() {
   return (
     <div className="flex h-full flex-col bg-[var(--surface-1)] text-[var(--text-primary)] text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-1.5">
-        <div className="flex items-center gap-2">
-          <Compass className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          <span className="font-medium">Geology &amp; 3D Modeling</span>
-          <div className="ml-1 flex items-center gap-0.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-0)] p-0.5">
+        <div className="flex items-center gap-2 min-w-0">
+          <Compass className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+          <span className="font-medium shrink-0">Geology &amp; 3D Modeling</span>
+          <div className="ml-1 flex items-center gap-0.5 overflow-x-auto rounded-md border border-[var(--border-hairline)] bg-[var(--surface-0)] p-0.5">
             {SUB_TABS.map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setSubTab(t.id)}
-                className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors ${
                   subTab === t.id
                     ? 'bg-[var(--accent-primary)] text-white'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -579,35 +599,41 @@ export default function GeologyToolsPanel() {
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <label className="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]">
-            <Upload className="h-3 w-3" />
-            <span>Import Collars</span>
-            <input
-              type="file"
-              accept=".csv,.txt"
-              onChange={handleCollarUpload}
-              disabled={!currentSiteId || busy}
-              className="hidden"
-            />
-          </label>
-          <input
-            type="number"
-            aria-label="Grid Rotation"
-            value={rotationDeg}
-            onChange={(e) => setRotationDeg(e.target.value)}
-            title="Block model rotation (deg)"
-            className="h-6 w-12 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 text-[11px] tabular-nums"
-          />
-          <button
-            type="button"
-            onClick={handleCreateModel}
-            disabled={!currentSiteId || busy}
-            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)] disabled:opacity-40"
-          >
-            <Plus className="h-3 w-3" /> New Block Model
-          </button>
-        </div>
+        {(subTab === 'modeling' || subTab === 'boreholes') && (
+          <div className="flex items-center gap-1.5">
+            <label className="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]">
+              <Upload className="h-3 w-3" />
+              <span>Import Collars</span>
+              <input
+                type="file"
+                accept=".csv,.txt"
+                onChange={handleCollarUpload}
+                disabled={!currentSiteId || busy}
+                className="hidden"
+              />
+            </label>
+            {subTab === 'modeling' && (
+              <>
+                <input
+                  type="number"
+                  aria-label="Grid Rotation"
+                  value={rotationDeg}
+                  onChange={(e) => setRotationDeg(e.target.value)}
+                  title="Block model rotation (deg)"
+                  className="h-6 w-12 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 text-[11px] tabular-nums"
+                />
+                <button
+                  type="button"
+                  onClick={handleCreateModel}
+                  disabled={!currentSiteId || busy}
+                  className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)] disabled:opacity-40"
+                >
+                  <Plus className="h-3 w-3" /> New Block Model
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </div>
 
       {subTab === 'modeling' && (
@@ -1417,6 +1443,224 @@ export default function GeologyToolsPanel() {
             </div>
           ) : (
             <div className="text-[var(--text-muted)] text-center p-4">No correlated seam intercepts found.</div>
+          )}
+        </div>
+      )}
+
+      {/* Sub-Tab: Coal Quality Analytics (Ash vs CV Regression + Directional Swath Validation) */}
+      {subTab === 'quality-analytics' && (
+        <div className="flex-1 min-h-0 overflow-auto p-3 space-y-2.5 tabular-nums">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="h-3.5 w-3.5 text-amber-400" />
+              <span className="font-semibold text-[11px]">
+                Coal Quality Analytics — Ash % vs CV (MJ/kg) Regression &amp; Swath Validation
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <select
+                aria-label="Quality analytics seam filter"
+                value={qaSeamFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setQaSeamFilter(val);
+                  handleLoadQualityAnalytics(val);
+                }}
+                className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[11px]"
+              >
+                <option value="">All Seams</option>
+                {seams.map((s) => (
+                  <option key={s.seam_name} value={s.seam_name}>
+                    {s.seam_name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleLoadQualityAnalytics(qaSeamFilter)}
+                className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]"
+              >
+                Analyze Quality
+              </button>
+            </div>
+          </div>
+
+          {qaAnalytics ? (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                  <div className="text-[9px] text-[var(--text-muted)] uppercase">Assay Pairs</div>
+                  <div className="text-sm font-semibold">{qaAnalytics.regression?.sample_count ?? 0}</div>
+                </div>
+                <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                  <div className="text-[9px] text-[var(--text-muted)] uppercase">OLS Slope (MJ/kg / %Ash)</div>
+                  <div className="text-sm font-semibold text-amber-400">{qaAnalytics.regression?.slope ?? 0}</div>
+                </div>
+                <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                  <div className="text-[9px] text-[var(--text-muted)] uppercase">Zero-Ash Intercept</div>
+                  <div className="text-sm font-semibold text-sky-400">{qaAnalytics.regression?.intercept ?? 0} MJ/kg</div>
+                </div>
+                <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                  <div className="text-[9px] text-[var(--text-muted)] uppercase">Linearity R²</div>
+                  <div className="text-sm font-semibold text-emerald-400">{qaAnalytics.regression?.r_squared ?? 0}</div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5">
+                {/* Ash vs CV Scatter + OLS Line */}
+                <div className="lg:col-span-6 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 p-2.5">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-semibold text-[11px]">Ash % vs CV (MJ/kg) Scatter &amp; OLS Fit</span>
+                    <span className="text-[10px] text-[var(--text-muted)]">
+                      R² = {qaAnalytics.regression?.r_squared ?? 0}
+                    </span>
+                  </div>
+                  {(() => {
+                    const pts = qaAnalytics.scatter || [];
+                    if (pts.length === 0) {
+                      return <div className="text-[11px] text-[var(--text-muted)] p-6 text-center">No Ash/CV pairs logged.</div>;
+                    }
+                    const minAsh = Math.max(0, Math.min(...pts.map((p) => p.ash_pct)) - 2);
+                    const maxAsh = Math.max(minAsh + 5, Math.max(...pts.map((p) => p.ash_pct)) + 2);
+                    const minCv = Math.max(0, Math.min(...pts.map((p) => p.cv_mj_kg)) - 1.5);
+                    const maxCv = Math.max(minCv + 2, Math.max(...pts.map((p) => p.cv_mj_kg)) + 1.5);
+                    const xOf = (a) => 42 + ((a - minAsh) / (maxAsh - minAsh)) * 300;
+                    const yOf = (c) => 152 - ((c - minCv) / (maxCv - minCv)) * 126;
+                    const reg = qaAnalytics.regression || { slope: 0, intercept: 0 };
+                    const cv1 = reg.slope * minAsh + reg.intercept;
+                    const cv2 = reg.slope * maxAsh + reg.intercept;
+                    return (
+                      <svg viewBox="0 0 360 180" className="w-full h-44" role="img" aria-label="Ash vs CV Regression Chart">
+                        <line x1="42" y1="152" x2="342" y2="152" stroke="currentColor" strokeOpacity="0.25" />
+                        <line x1="42" y1="26" x2="42" y2="152" stroke="currentColor" strokeOpacity="0.25" />
+                        <text x="38" y="30" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.65">{maxCv.toFixed(1)}</text>
+                        <text x="38" y="152" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.65">{minCv.toFixed(1)}</text>
+                        <text x="42" y="166" fontSize="8" fill="currentColor" opacity="0.65">{minAsh.toFixed(0)}% Ash</text>
+                        <text x="342" y="166" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.65">{maxAsh.toFixed(0)}% Ash</text>
+                        <line
+                          x1={xOf(minAsh)}
+                          y1={Math.max(20, Math.min(155, yOf(cv1)))}
+                          x2={xOf(maxAsh)}
+                          y2={Math.max(20, Math.min(155, yOf(cv2)))}
+                          stroke="#f59e0b"
+                          strokeWidth="1.8"
+                          strokeDasharray="4 2"
+                        />
+                        {pts.slice(0, 120).map((p, idx) => (
+                          <circle
+                            key={`${p.hole_id}-${idx}`}
+                            cx={xOf(p.ash_pct)}
+                            cy={yOf(p.cv_mj_kg)}
+                            r="3"
+                            fill={lithFill('coal', p.seam_name)}
+                            opacity="0.82"
+                          />
+                        ))}
+                      </svg>
+                    );
+                  })()}
+                </div>
+
+                {/* Directional Swath Validation */}
+                <div className="lg:col-span-6 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 p-2.5">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-semibold text-[11px]">Spatial Swath Quality Profile</span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setQaSwathAxis('ew')}
+                        className={`rounded px-1.5 py-0.5 text-[10px] ${qaSwathAxis === 'ew' ? 'bg-[var(--accent-primary)] text-white' : 'bg-[var(--surface-2)]'}`}
+                      >
+                        E–W Swath
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQaSwathAxis('ns')}
+                        className={`rounded px-1.5 py-0.5 text-[10px] ${qaSwathAxis === 'ns' ? 'bg-[var(--accent-primary)] text-white' : 'bg-[var(--surface-2)]'}`}
+                      >
+                        N–S Swath
+                      </button>
+                    </div>
+                  </div>
+                  {(() => {
+                    const swath = (qaSwathAxis === 'ew' ? qaAnalytics.ew_swath : qaAnalytics.ns_swath) || [];
+                    if (swath.length === 0) {
+                      return <div className="text-[11px] text-[var(--text-muted)] p-6 text-center">No swath bins available.</div>;
+                    }
+                    const maxAsh = Math.max(20, ...swath.map((s) => s.mean_ash || 0));
+                    const maxCv = Math.max(28, ...swath.map((s) => s.mean_cv || 0));
+                    const slotW = 286 / swath.length;
+                    return (
+                      <svg viewBox="0 0 360 180" className="w-full h-44" role="img" aria-label="Directional Swath Quality Chart">
+                        <line x1="38" y1="150" x2="324" y2="150" stroke="currentColor" strokeOpacity="0.25" />
+                        <text x="34" y="30" fontSize="8" textAnchor="end" fill="#f59e0b">{maxAsh.toFixed(0)}%</text>
+                        <text x="328" y="30" fontSize="8" fill="#38bdf8">{maxCv.toFixed(0)}MJ</text>
+                        {swath.map((s, idx) => {
+                          const x = 40 + idx * slotW;
+                          const h = ((s.mean_ash || 0) / maxAsh) * 116;
+                          return (
+                            <g key={idx}>
+                              <rect x={x} y={150 - h} width={Math.max(10, slotW * 0.52)} height={h} fill="#f59e0b" opacity="0.6" rx="1.5" />
+                              <text x={x + slotW * 0.26} y="164" fontSize="7.5" textAnchor="middle" fill="currentColor" opacity="0.7">
+                                {Math.round(s.bin_center)}
+                              </text>
+                            </g>
+                          );
+                        })}
+                        <polyline
+                          fill="none"
+                          stroke="#38bdf8"
+                          strokeWidth="2"
+                          points={swath
+                            .map((s, idx) => {
+                              const x = 40 + idx * slotW + slotW * 0.26;
+                              const y = 150 - ((s.mean_cv || 0) / maxCv) * 116;
+                              return `${x.toFixed(1)},${y.toFixed(1)}`;
+                            })
+                            .join(' ')}
+                        />
+                        <text x="40" y="14" fontSize="8.5" fill="currentColor">Bars: Mean Ash % · Line: Mean CV (MJ/kg)</text>
+                      </svg>
+                    );
+                  })()}
+                </div>
+              </div>
+
+              {/* Seam Quality Table */}
+              {qaAnalytics.seam_stats?.length > 0 && (
+                <div className="rounded border border-[var(--border-hairline)] overflow-auto max-h-44">
+                  <table className="w-full text-left text-[10px] tabular-nums">
+                    <thead className="bg-[var(--surface-0)] border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                      <tr>
+                        <th className="py-1 px-2">Seam</th>
+                        <th className="py-1 px-2 text-right">Samples</th>
+                        <th className="py-1 px-2 text-right">Avg Thk (m)</th>
+                        <th className="py-1 px-2 text-right">Mean Ash (%)</th>
+                        <th className="py-1 px-2 text-right">Mean CV (MJ/kg)</th>
+                        <th className="py-1 px-2 text-right">Mean Sulphur (%)</th>
+                        <th className="py-1 px-2 text-right">Mean RD</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]/50">
+                      {qaAnalytics.seam_stats.map((row) => (
+                        <tr key={row.seam_name} className="hover:bg-[var(--surface-2)]/60">
+                          <td className="py-1 px-2 font-semibold">{row.seam_name}</td>
+                          <td className="py-1 px-2 text-right">{row.sample_count}</td>
+                          <td className="py-1 px-2 text-right">{row.mean_thickness_m ?? '—'}</td>
+                          <td className="py-1 px-2 text-right">{row.mean_ash_pct ?? '—'}</td>
+                          <td className="py-1 px-2 text-right text-sky-400">{row.mean_cv_mj_kg ?? '—'}</td>
+                          <td className="py-1 px-2 text-right">{row.mean_sulphur_pct ?? '—'}</td>
+                          <td className="py-1 px-2 text-right">{row.mean_rd ?? '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="text-[11px] text-[var(--text-muted)] text-center p-6">Loading coal quality analytics…</div>
           )}
         </div>
       )}

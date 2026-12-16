@@ -126,6 +126,10 @@ describe('ScheduleGanttPanel', () => {
     await waitFor(() => expect(mockPublishVersion).toHaveBeenCalledWith('ver-1'));
     expect(screen.getByRole('button', { name: /Optimize Schedule/i })).toBeDisabled();
 
+    fireEvent.click(screen.getByRole('button', { name: /Quality & Blending/i }));
+    expect(await screen.findByRole('img', { name: /Schedule Quality Blending Chart/i })).toBeInTheDocument();
+    expect(await screen.findByText(/IN SPEC/i)).toBeInTheDocument();
+
     // Fork creates a new editable Draft
     fireEvent.click(screen.getByRole('button', { name: /Fork/i }));
     await waitFor(() => expect(mockForkVersion).toHaveBeenCalledWith('ver-1'));

@@ -434,6 +434,7 @@ export const cadStringAPI = {
   reverse: async (stringId) => (await api.post(`/strings/${stringId}/reverse`)).data,
   close: async (stringId) => (await api.post(`/strings/${stringId}/close`)).data,
   open: async (stringId) => (await api.post(`/strings/${stringId}/open`)).data,
+  booleanOp: async (payload) => (await api.post('/strings/boolean', payload)).data,
   getMetrics: async (stringId, maxAllowedGradePct = 10.0) =>
     (
       await api.get(`/strings/${stringId}/metrics`, {
@@ -469,6 +470,10 @@ export const pitDesignAPI = {
     (await api.post('/design/blast-pattern', payload)).data,
   auditRamp: async (payload) =>
     (await api.post('/design/audit-ramp', payload)).data,
+  runPitOptimizer: async (payload) =>
+    (await api.post('/design/pit-optimizer/run', payload, { timeout: 120000 })).data,
+  materializePitShell: async (payload) =>
+    (await api.post('/design/pit-optimizer/materialize', payload, { timeout: 120000 })).data,
 };
 
 export const geologyStudioAPI = {
@@ -493,6 +498,12 @@ export const geologyStudioAPI = {
     (await api.post('/geology/grid-math', payload)).data,
   getSeamCorrelation: async (siteId, limit = 80) =>
     (await api.get(`/geology/site/${siteId}/seam-correlation`, { params: { limit } })).data,
+  getQualityAnalytics: async (siteId, seamName = null) =>
+    (
+      await api.get(`/geology/site/${siteId}/quality-analytics`, {
+        params: seamName ? { seam_name: seamName } : {},
+      })
+    ).data,
 };
 
 export const annotationAPI = {
@@ -779,6 +790,10 @@ export const budgetAPI = {
         responseType: 'text',
       })
     ).data,
+  runMonteCarlo: async (scenarioId, payload = { iterations: 1000 }) =>
+    (await api.post(`/budget/scenarios/${scenarioId}/monte-carlo`, payload, { timeout: 60000 })).data,
+  compareScenarios: async (siteId) =>
+    (await api.post(`/budget/site/${siteId}/compare`)).data,
 };
 
 export const csvExportAPI = {
