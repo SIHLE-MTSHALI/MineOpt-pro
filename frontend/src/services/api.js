@@ -428,6 +428,8 @@ export const pitDesignAPI = {
     (await api.post('/design/generate-mining-model', payload, { timeout: 120000 })).data,
   cutFillVolume: async (payload) =>
     (await api.post('/design/cut-fill-volume', payload)).data,
+  carvePit: async (payload) =>
+    (await api.post('/design/carve-pit', payload)).data,
 };
 
 export const geologyStudioAPI = {
@@ -438,6 +440,12 @@ export const geologyStudioAPI = {
     (await api.post('/geology/stratigraphy/build', payload, { timeout: 120000 })).data,
   getStratigraphySummary: async (siteId) =>
     (await api.get(`/geology/site/${siteId}/stratigraphy/summary`)).data,
+  getSurfaceHeatmap: async (siteId, attribute = 'strip_ratio', seamName = null) =>
+    (
+      await api.get(`/geology/site/${siteId}/surface-heatmap`, {
+        params: { attribute, ...(seamName ? { seam_name: seamName } : {}) },
+      })
+    ).data,
   generateContours: async (payload) =>
     (await api.post('/geology/contours', payload)).data,
   evaluatePolygonReserves: async (payload) =>

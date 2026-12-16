@@ -220,3 +220,65 @@ def test_minex_stratigraphy_contours_fence_and_vulcan_mining_model(mv_client):
     assert mdata["blocks_created"] >= 8
     assert mdata["coal_blocks"] >= 4
     assert mdata["total_coal_tonnes"] > 0 and mdata["avg_strip_ratio"] > 0
+
+    # 7. Surface Heatmap Endpoints (Strip Ratio, Overburden, Thickness, Ash, CV)
+    for attr in ("strip_ratio", "overburden_m", "thickness_m", "ash_pct", "cv_mj_kg"):
+        hm = client.get(f"/geology/site/{sid}/surface-heatmap", params={"attribute": attr}, headers=headers)
+        assert hm.status_code == 200, f"Heatmap failed for {attr}: {hm.text}"
+        hdata = hm.json()
+        assert hdata["nx"] >= 4 and hdata["ny"] >= 4
+        assert len(hdata["bounds"]) == 4
+        assert len(hdata["values"]) == hdata["ny"]
+        assert hdata["max_val"] >= hdata["min_val"]
+
+    # 8. Pit Cutout Carving into Topography Surface
+    topo_pts = []
+    for ix in range(9):
+        for iy in range(9):
+            px = 354900.0 + ix * 120.0
+            py = 4988900.0 + iy * 120.0
+            topo_pts.append([px, py, 1080.0 + ix * 3.0 + iy * 2.0])
+    topo_res = client.post(
+        "/surfaces/create-from-points",
+        json={"site_id": sid, "name": "Natural Topo Grid", "surface_type": "terrain", "points": topo_pts},
+        headers=headers,
+    )
+    assert topo_res.status_code == 200
+    topo_id = topo_res.json()["surface_id"]
+    orig_tris = topo_res.json()["triangle_count"]
+
+    carve_res = client.post(
+        "/design/carve-pit",
+        json={
+            "site_id": sid,
+            "base_surface_id": topo_id,
+            "pit_surface_id": pdata["surface_id"],
+            "name": "Excavated Topo Test",
+        },
+        headers=headers,
+    )
+    assert carve_res.status_code == 200
+    cdata = carve_res.json()
+    assert cdata["triangle_count"] > 0 and cdata["cutout_area_ha"] > 5.0
+    assert cdata["triangle_count"] != orig_tris
+
+    pit_carved = client.post(
+        "/design/project-pit",
+        json={
+            "site_id": sid,
+            "base_vertices": [
+                [355150.0, 4989150.0, 1020.0],
+                [355450.0, 4989150.0, 1020.0],
+                [355450.0, 4989450.0, 1020.0],
+                [355150.0, 4989450.0, 1020.0],
+            ],
+            "num_benches": 3,
+            "bench_height_m": 15.0,
+            "carve_into_surface_id": topo_id,
+            "clip_to_surface_id": topo_id,
+            "name_prefix": "AutoCarve",
+        },
+        headers=headers,
+    )
+    assert pit_carved.status_code == 200
+    assert pit_carved.json()["carved_surface_id"] is not None

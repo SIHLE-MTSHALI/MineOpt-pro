@@ -228,7 +228,7 @@ def generate_usgs_field_files(
     lin = LinearNDInterpolator(pts_xy, pts_z)
     near = NearestNDInterpolator(pts_xy, pts_z)
 
-    nx, ny = 84, 72
+    nx, ny = 128, 112
     gx_vec = np.linspace(x_min, x_max, nx)
     gy_vec = np.linspace(y_min, y_max, ny)
     gx, gy = np.meshgrid(gx_vec, gy_vec)
@@ -480,7 +480,7 @@ def populate_usgs_mine(
     strat_res = seam_svc.build_stratigraphic_model(
         site_id=site_id,
         seam_order=["ANDERSON", "DIETZ 2", "DIETZ 3", "CANYON"],
-        grid_spacing_m=240.0,
+        grid_spacing_m=180.0,
         top_surface_id=topo_id,
         bow_depth_m=3.5,
         min_mining_thickness_m=0.8,
@@ -522,13 +522,13 @@ def populate_usgs_mine(
         ),
     )
 
-    # 7. Vulcan 3D Pit Shell + 10% Spiral Haul Ramp + Geo-Model -> Mining Model
-    # Centered on real shallow cover valley (~15-30m cover): E 355100..355860, N 4989100..4989700
+    # 7. Vulcan 3D Carved Open-Cast Pit Shell + 10% Spiral Haul Ramp + Geo-Model -> Mining Model
+    # Centered on real shallow cover valley (~15-35m cover): E 355060..356360, N 4988860..4989760 (~1.3km x 0.9km base)
     pit_toe_verts = [
-        [355120.0, 4989120.0, 1020.0],
-        [355840.0, 4989120.0, 1020.0],
-        [355840.0, 4989680.0, 1020.0],
-        [355120.0, 4989680.0, 1020.0],
+        [355060.0, 4988860.0, 995.0],
+        [356360.0, 4988860.0, 995.0],
+        [356360.0, 4989760.0, 995.0],
+        [355060.0, 4989760.0, 995.0],
     ]
     pit_cad = CADString(
         site_id=site_id,
@@ -537,7 +537,7 @@ def populate_usgs_mine(
         string_type=StringType.PIT_BOUNDARY.value,
         vertex_data=pit_toe_verts,
         is_closed=True,
-        elevation=1020.0,
+        elevation=995.0,
         color="#38bdf8",
     )
     db.add(pit_cad)
@@ -548,14 +548,15 @@ def populate_usgs_mine(
         site_id=site_id,
         base_vertices=pit_toe_verts,
         direction="up",
-        num_benches=4,
-        bench_height_m=15.0,
+        num_benches=5,
+        bench_height_m=12.0,
         batter_angle_deg=65.0,
-        berm_width_m=8.0,
-        ramp_width_m=26.0,
+        berm_width_m=9.0,
+        ramp_width_m=28.0,
         ramp_gradient_pct=10.0,
         ramp_clockwise=True,
         clip_to_surface_id=topo_id,
+        carve_into_surface_id=topo_id,
         name_prefix="DeckerMain",
     )
 
@@ -563,8 +564,8 @@ def populate_usgs_mine(
         site_id=site_id,
         boundary_vertices=pit_toe_verts,
         azimuth_deg=0.0,
-        strip_width_m=185.0,
-        block_length_m=190.0,
+        strip_width_m=260.0,
+        block_length_m=225.0,
         seam_names=["ANDERSON", "DIETZ 2"],
         top_surface_id=topo_id,
         bench_height_m=22.0,
@@ -585,9 +586,9 @@ def populate_usgs_mine(
     act_ob = db.query(Activity).filter(Activity.site_id == site_id, Activity.name.ilike("%Overburden%")).first()
     act_coal = db.query(Activity).filter(Activity.site_id == site_id, Activity.name.ilike("%Coal%")).first()
 
-    res_ob1 = Resource(site_id=site_id, name="P&H 4100XPC Rope Shovel", resource_type="Excavator", base_rate=5500.0, base_rate_units="t/h", cost_per_tonne=1.65)
-    res_dl = Resource(site_id=site_id, name="Bucyrus 2570WS Dragline", resource_type="Dragline", base_rate=5000.0, base_rate_units="t/h", cost_per_tonne=1.25)
-    res_coal1 = Resource(site_id=site_id, name="CAT 6060 Coal Shovel", resource_type="Excavator", base_rate=2800.0, base_rate_units="t/h", cost_per_tonne=1.45)
+    res_ob1 = Resource(site_id=site_id, name="P&H 4100XPC Rope Shovel", resource_type="Excavator", base_rate=7500.0, base_rate_units="t/h", cost_per_tonne=1.65)
+    res_dl = Resource(site_id=site_id, name="Bucyrus 2570WS Dragline", resource_type="Dragline", base_rate=7000.0, base_rate_units="t/h", cost_per_tonne=1.25)
+    res_coal1 = Resource(site_id=site_id, name="CAT 6060 Coal Shovel", resource_type="Excavator", base_rate=3600.0, base_rate_units="t/h", cost_per_tonne=1.45)
     db.add_all([res_ob1, res_dl, res_coal1])
 
     cal = Calendar(site_id=site_id, name="2026 Q1 14-Day Shift Calendar (28 x 12h)")
@@ -722,8 +723,8 @@ def populate_usgs_mine(
 
     n_pit = FlowNode(network_id=net.network_id, name="Pushback 1 Benches", node_type="Source", location_geometry={"position": [40, 120]})
     n_crush = FlowNode(network_id=net.network_id, name="In-Pit Rotary Breaker", node_type="Crusher", location_geometry={"position": [220, 120]}, capacity_tonnes=5000000.0)
-    n_sp_w = FlowNode(network_id=net.network_id, name="ROM Slot West", node_type="Stockpile", location_geometry={"position": [356150.0, 4989420.0, 1072.0]}, capacity_tonnes=500000.0)
-    n_sp_e = FlowNode(network_id=net.network_id, name="ROM Slot East", node_type="Stockpile", location_geometry={"position": [356280.0, 4989520.0, 1074.0]}, capacity_tonnes=500000.0)
+    n_sp_w = FlowNode(network_id=net.network_id, name="ROM Slot West", node_type="Stockpile", location_geometry={"position": [356660.0, 4989220.0, 1072.0]}, capacity_tonnes=500000.0)
+    n_sp_e = FlowNode(network_id=net.network_id, name="ROM Slot East", node_type="Stockpile", location_geometry={"position": [356840.0, 4989440.0, 1074.0]}, capacity_tonnes=500000.0)
     n_chpp = FlowNode(network_id=net.network_id, name="Decker Prep Plant 1800tph", node_type="WashPlant", location_geometry={"position": [600, 110]}, capacity_tonnes=4000000.0)
     n_rail = FlowNode(network_id=net.network_id, name="BNSF Unit Train Loadout", node_type="ProductSink", location_geometry={"position": [830, 60]})
     n_dom = FlowNode(network_id=net.network_id, name="Regional Power Plant", node_type="ProductSink", location_geometry={"position": [830, 180]})
@@ -778,7 +779,7 @@ def populate_usgs_mine(
     actual_rows = []
     total_weigh = 0.0
     for idx_blk, (aname, agg) in enumerate(sorted(area_agg.items())):
-        factor = 0.81 if idx_blk == 0 else rng_act.uniform(0.94, 1.01)
+        factor = 0.81 if (idx_blk == 0 and len(area_agg) >= 7) else rng_act.uniform(0.94, 1.01)
         w_tonnes = round(agg["tonnes"] * factor, 1)
         total_weigh += w_tonnes
         p_ash = (agg["ash_num"] / agg["ash_den"]) if agg["ash_den"] > 0 else 14.0

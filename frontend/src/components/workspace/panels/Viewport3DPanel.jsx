@@ -5,8 +5,14 @@ import { Grid, OrbitControls } from '@react-three/drei';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
 import {
   Box,
+  Calculator,
+  Crosshair,
+  Eye,
+  Flame,
+  Globe,
   Layers,
   Maximize2,
+  Mountain,
   Pause,
   Play,
   RefreshCw,
@@ -23,6 +29,7 @@ import {
   cadStringAPI,
   calendarAPI,
   configAPI,
+  geologyStudioAPI,
   pitDesignAPI,
   rasterAPI,
   scheduleAPI,
@@ -42,6 +49,7 @@ import { computeSegmentMetrics, findBestSnap } from '../../../cad/snapEngine';
 import CadCommandBar from '../CadCommandBar';
 import CoordinateGridCage from '../cad/CoordinateGridCage';
 import Borehole3DPack from '../cad/Borehole3DPack';
+import Fence3DPlane from '../cad/Fence3DPlane';
 import ViewportHudOverlay from '../cad/ViewportHudOverlay';
 
 // Enable BVH accelerated raycasting once for CAD precision picking
@@ -49,26 +57,74 @@ THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
-function CameraRig({ cameraPreset, fitSignal, sceneRadius, controlsRef }) {
+function CameraRig({
+  cameraPreset,
+  fitSignal,
+  cameraFocusRequest,
+  pitFocus,
+  sceneRadius,
+  verticalExaggeration,
+  worldOrigin,
+  controlsRef,
+}) {
   const { camera } = useThree();
+  const focusKey = pitFocus ? `${Math.round(pitFocus.center[0])}:${Math.round(pitFocus.radius)}` : 'none';
+  const reqSeq = cameraFocusRequest?.seq || 0;
+  const reqMode = cameraFocusRequest?.mode || null;
+  const reqPt = cameraFocusRequest?.point;
+  const reqRadius = cameraFocusRequest?.radius;
 
   useEffect(() => {
-    const dist = Math.max(120, sceneRadius * 1.45);
+    let tx = 0;
+    let ty = 0;
+    let tz = 0;
+    let focusRadius = sceneRadius;
+
+    if (reqMode === 'point' && Array.isArray(reqPt) && reqPt.length >= 2) {
+      const [lx, ly, lz] = worldToScene([reqPt[0], reqPt[1], reqPt[2] ?? worldOrigin.z], worldOrigin);
+      tx = lx;
+      ty = ly * verticalExaggeration;
+      tz = lz;
+      focusRadius = Math.max(120, reqRadius || 320);
+    } else if (reqMode === 'lease' || !pitFocus) {
+      focusRadius = sceneRadius;
+    } else {
+      tx = pitFocus.center[0];
+      ty = pitFocus.center[1] * verticalExaggeration;
+      tz = pitFocus.center[2];
+      focusRadius = Math.max(140, pitFocus.radius);
+    }
+
+    const dist = Math.max(120, focusRadius * 1.48);
     const dirMap = {
       iso: [dist * 0.78, dist * 0.56, dist * 0.78],
-      plan: [0, dist * 1.6, 0.01],
-      north: [0, dist * 0.35, dist * 1.35],
-      east: [dist * 1.35, dist * 0.35, 0],
+      plan: [0, dist * 1.65, 0.01],
+      north: [0, dist * 0.36, dist * 1.38],
+      east: [dist * 1.38, dist * 0.36, 0],
     };
-    const pos = dirMap[cameraPreset] || dirMap.iso;
-    camera.position.set(...pos);
+    const off = dirMap[cameraPreset] || dirMap.iso;
+    camera.position.set(tx + off[0], ty + off[1], tz + off[2]);
     camera.updateProjectionMatrix();
     const ctrl = controlsRef.current;
     if (ctrl) {
-      ctrl.target.set(0, 0, 0);
+      ctrl.target.set(tx, ty, tz);
       ctrl.update();
     }
-  }, [camera, cameraPreset, fitSignal, sceneRadius, controlsRef]);
+  }, [
+    camera,
+    cameraPreset,
+    fitSignal,
+    reqSeq,
+    reqMode,
+    reqPt,
+    reqRadius,
+    focusKey,
+    pitFocus,
+    sceneRadius,
+    verticalExaggeration,
+    worldOrigin,
+    controlsRef,
+  ]);
 
   return null;
 }
@@ -199,25 +255,79 @@ const SEAM_SURF_COLORS = {
   SMITH: '#38bdf8',
 };
 
+const C_LOW = new THREE.Color('#10b981');
+const C_MID = new THREE.Color('#f59e0b');
+const C_HIGH = new THREE.Color('#ef4444');
+
+function sampleHeatmapGrid(vx, vy, hm) {
+  if (!hm?.values || !hm?.bounds || hm.nx < 2 || hm.ny < 2) return null;
+  const [x0, y0, x1, y1] = hm.bounds;
+  const fx = ((vx - x0) / Math.max(1, x1 - x0)) * (hm.nx - 1);
+  const fy = ((vy - y0) / Math.max(1, y1 - y0)) * (hm.ny - 1);
+  const ix0 = Math.max(0, Math.min(hm.nx - 2, Math.floor(fx)));
+  const iy0 = Math.max(0, Math.min(hm.ny - 2, Math.floor(fy)));
+  const tx = Math.max(0, Math.min(1, fx - ix0));
+  const ty = Math.max(0, Math.min(1, fy - iy0));
+  const vals = [
+    hm.values[iy0]?.[ix0],
+    hm.values[iy0]?.[ix0 + 1],
+    hm.values[iy0 + 1]?.[ix0],
+    hm.values[iy0 + 1]?.[ix0 + 1],
+  ];
+  const weights = [(1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty];
+  let sum = 0;
+  let wSum = 0;
+  for (let k = 0; k < 4; k++) {
+    if (vals[k] != null && Number.isFinite(vals[k])) {
+      sum += vals[k] * weights[k];
+      wSum += weights[k];
+    }
+  }
+  return wSum > 0.05 ? sum / wSum : null;
+}
+
+function writeHeatmapColor(targetCol, val, hm) {
+  const p5 = Number.isFinite(hm.p5) ? hm.p5 : hm.min_val;
+  const p95 = Number.isFinite(hm.p95) ? hm.p95 : hm.max_val;
+  const span = Math.max(1e-6, p95 - p5);
+  let t = Math.max(0, Math.min(1, (val - p5) / span));
+  if (hm.attribute === 'thickness_m' || hm.attribute === 'cv_mj_kg') {
+    t = 1 - t;
+  }
+  if (t <= 0.5) {
+    targetCol.copy(C_LOW).lerp(C_MID, t * 2);
+  } else {
+    targetCol.copy(C_MID).lerp(C_HIGH, (t - 0.5) * 2);
+  }
+}
+
 function TinSurfaceMesh({
   surface,
   origin,
   wireframe,
+  shadedEdges,
   opacity,
   drapedTexture,
   drapedBounds,
+  heatmapGrid,
   clippingPlanes,
   onSelect,
   onSceneClick,
   onHover,
 }) {
   const sType = surface?.surface_type || 'terrain';
-  const useDraped = sType === 'terrain' && Boolean(drapedTexture) && Array.isArray(drapedBounds) && drapedBounds.length >= 4;
+  const useHeatmap = sType === 'terrain' && Boolean(heatmapGrid?.values);
+  const useDraped =
+    !useHeatmap &&
+    sType === 'terrain' &&
+    Boolean(drapedTexture) &&
+    Array.isArray(drapedBounds) &&
+    drapedBounds.length >= 4;
 
-  const geometry = useMemo(() => {
+  const { geometry, edgesGeom } = useMemo(() => {
     const verts = surface?.vertices || [];
     const tris = surface?.triangles || [];
-    if (verts.length < 3 || tris.length < 1) return null;
+    if (verts.length < 3 || tris.length < 1) return { geometry: null, edgesGeom: null };
 
     let minZ = Infinity;
     let maxZ = -Infinity;
@@ -254,8 +364,15 @@ function TinSurfaceMesh({
       uvs[i * 2 + 1] = Math.max(0, Math.min(1, (vy - by0) / bh));
 
       const t = Math.max(0, Math.min(1, ((verts[i][2] ?? minZ) - minZ) / zSpan));
-      if (sType === 'pit_design') {
-        tmpCol.setHSL(0.54, 0.72, 0.34 + t * 0.25);
+      if (useHeatmap) {
+        const hv = sampleHeatmapGrid(vx, vy, heatmapGrid);
+        if (hv != null) {
+          writeHeatmapColor(tmpCol, hv, heatmapGrid);
+        } else {
+          tmpCol.set('#334155');
+        }
+      } else if (sType === 'pit_design') {
+        tmpCol.setHSL(0.56, 0.56, 0.34 + t * 0.28);
       } else if (sType === 'seam_roof' || sType === 'seam_floor') {
         if (baseSeamCol) {
           tmpCol.copy(baseSeamCol).offsetHSL(0, 0, (t - 0.5) * 0.14);
@@ -285,55 +402,68 @@ function TinSurfaceMesh({
     geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
     geom.setIndex(new THREE.BufferAttribute(indices, 1));
     geom.computeVertexNormals();
-    return geom;
-  }, [surface, origin, sType, drapedBounds]);
+
+    const edges =
+      shadedEdges && sType === 'pit_design' ? new THREE.EdgesGeometry(geom, 14) : null;
+
+    return { geometry: geom, edgesGeom: edges };
+  }, [surface, origin, sType, drapedBounds, useHeatmap, heatmapGrid, shadedEdges]);
 
   useEffect(() => {
     return () => {
       geometry?.dispose();
+      edgesGeom?.dispose();
     };
-  }, [geometry]);
+  }, [geometry, edgesGeom]);
 
   if (!geometry) return null;
 
   const isSeam = sType === 'seam_roof' || sType === 'seam_floor';
-  const effectiveOpacity = isSeam ? Math.min(opacity, 0.58) : opacity;
+  const effectiveOpacity = isSeam ? Math.min(opacity, 0.62) : opacity;
 
   return (
-    <mesh
-      geometry={geometry}
-      onPointerMove={(e) => {
-        if (onHover) onHover(e.point);
-      }}
-      onClick={(e) => {
-        e.stopPropagation();
-        if (onSceneClick && onSceneClick(e.point)) return;
-        onSelect({
-          type: 'TIN Surface',
-          id: surface.surface_id,
-          label: surface.name,
-          data: {
-            surface_type: surface.surface_type,
-            seam_name: surface.seam_name,
-            vertices: surface.vertex_count,
-            triangles: surface.triangle_count,
-            area_m2: surface.area_m2,
-          },
-        });
-      }}
-    >
-      <meshStandardMaterial
-        color="#ffffff"
-        map={useDraped ? drapedTexture : null}
-        vertexColors={!useDraped}
-        wireframe={wireframe}
-        transparent={effectiveOpacity < 1}
-        opacity={effectiveOpacity}
-        side={THREE.DoubleSide}
-        roughness={0.84}
-        clippingPlanes={clippingPlanes}
-      />
-    </mesh>
+    <group>
+      <mesh
+        geometry={geometry}
+        onPointerMove={(e) => {
+          if (onHover) onHover(e.point);
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (onSceneClick && onSceneClick(e.point)) return;
+          onSelect({
+            type: 'TIN Surface',
+            id: surface.surface_id,
+            label: surface.name,
+            data: {
+              surface_type: surface.surface_type,
+              seam_name: surface.seam_name,
+              vertices: surface.vertex_count,
+              triangles: surface.triangle_count,
+              area_m2: surface.area_m2,
+            },
+          });
+        }}
+      >
+        <meshStandardMaterial
+          color="#ffffff"
+          map={useDraped ? drapedTexture : null}
+          vertexColors={!useDraped}
+          wireframe={wireframe}
+          transparent={effectiveOpacity < 1}
+          opacity={effectiveOpacity}
+          side={THREE.DoubleSide}
+          roughness={sType === 'pit_design' ? 0.68 : 0.84}
+          metalness={sType === 'pit_design' ? 0.08 : 0.02}
+          clippingPlanes={clippingPlanes}
+        />
+      </mesh>
+      {edgesGeom && !wireframe && (
+        <lineSegments geometry={edgesGeom}>
+          <lineBasicMaterial color="#bae6fd" transparent opacity={0.78} />
+        </lineSegments>
+      )}
+    </group>
   );
 }
 
@@ -433,6 +563,7 @@ function MiningBlockMesh({
   selected,
   playbackState,
   wireframe,
+  shadedEdges,
   opacity,
   clippingPlanes,
   onSelect,
@@ -447,26 +578,37 @@ function MiningBlockMesh({
   const size = useMemo(() => (Array.isArray(geom.size) ? geom.size : [22, 8, 22]), [geom.size]);
   const elev = typeof area.elevation_rl === 'number' ? area.elevation_rl : pos[1];
 
-  const extrudeGeom = useMemo(() => {
-    if (!poly) return null;
-    const shape = new THREE.Shape();
-    poly.forEach((pt, k) => {
-      const lx = pt[0] - origin.x;
-      const lz = -(pt[1] - origin.y);
-      if (k === 0) shape.moveTo(lx, lz);
-      else shape.lineTo(lx, lz);
-    });
-    shape.closePath();
-    const g = new THREE.ExtrudeGeometry(shape, { depth: extrudeDepth, bevelEnabled: false });
-    g.rotateX(-Math.PI / 2);
-    return g;
-  }, [poly, origin.x, origin.y, extrudeDepth]);
+  const { extrudeGeom, extrudeEdges, boxEdges } = useMemo(() => {
+    if (poly) {
+      const shape = new THREE.Shape();
+      poly.forEach((pt, k) => {
+        const lx = pt[0] - origin.x;
+        const lz = -(pt[1] - origin.y);
+        if (k === 0) shape.moveTo(lx, lz);
+        else shape.lineTo(lx, lz);
+      });
+      shape.closePath();
+      const g = new THREE.ExtrudeGeometry(shape, { depth: extrudeDepth, bevelEnabled: false });
+      g.rotateX(-Math.PI / 2);
+      const eg = shadedEdges ? new THREE.EdgesGeometry(g, 15) : null;
+      return { extrudeGeom: g, extrudeEdges: eg, boxEdges: null };
+    }
+    if (shadedEdges) {
+      const bg = new THREE.BoxGeometry(size[0], size[1], size[2]);
+      const be = new THREE.EdgesGeometry(bg, 15);
+      bg.dispose();
+      return { extrudeGeom: null, extrudeEdges: null, boxEdges: be };
+    }
+    return { extrudeGeom: null, extrudeEdges: null, boxEdges: null };
+  }, [poly, origin.x, origin.y, extrudeDepth, shadedEdges, size]);
 
   useEffect(() => {
     return () => {
       extrudeGeom?.dispose();
+      extrudeEdges?.dispose();
+      boxEdges?.dispose();
     };
-  }, [extrudeGeom]);
+  }, [extrudeGeom, extrudeEdges, boxEdges]);
 
   const isCoalBlock =
     /seam|coal|anderson|dietz|canyon|smith|roland/i.test(area.name || '') ||
@@ -475,18 +617,19 @@ function MiningBlockMesh({
       area.slice_states.some((s) => /coal/i.test(s?.material || '') || s?.is_coal));
 
   const meshColor = selected
-    ? '#0a84ff'
+    ? '#38bdf8'
     : playbackState === 'active'
-      ? '#30d158'
+      ? '#22c55e'
       : playbackState === 'mined'
         ? '#475569'
         : area.is_locked
           ? '#6e7482'
           : isCoalBlock
-            ? '#1e293b'
-            : '#a1887f';
+            ? '#0f172a'
+            : '#b08d6a';
 
-  const effectiveOpacity = playbackState === 'mined' ? opacity * 0.25 : opacity;
+  const edgeColor = selected ? '#ffffff' : isCoalBlock ? '#fbbf24' : '#1e293b';
+  const effectiveOpacity = playbackState === 'mined' ? opacity * 0.22 : opacity;
   const botLocalY = (typeof geom.bottom_rl === 'number' ? geom.bottom_rl : elev - size[1] * 0.5) - origin.z;
 
   const commonHandlers = {
@@ -499,6 +642,8 @@ function MiningBlockMesh({
         data: {
           bench_level: area.bench_level,
           elevation_rl: area.elevation_rl,
+          easting_x: pos[0],
+          northing_y: Math.abs(pos[1]) > 10000 ? pos[1] : pos[2],
           area_m2: geom.area_m2,
           volume_bcm: geom.volume_bcm,
           slices: area.slice_count,
@@ -515,34 +660,48 @@ function MiningBlockMesh({
 
   if (extrudeGeom) {
     return (
-      <mesh geometry={extrudeGeom} position={[0, botLocalY, 0]} {...commonHandlers}>
-        <meshStandardMaterial
-          color={meshColor}
-          wireframe={wireframe}
-          transparent={effectiveOpacity < 1}
-          opacity={effectiveOpacity}
-          roughness={0.65}
-          metalness={0.1}
-          clippingPlanes={clippingPlanes}
-        />
-      </mesh>
+      <group position={[0, botLocalY, 0]}>
+        <mesh geometry={extrudeGeom} {...commonHandlers}>
+          <meshStandardMaterial
+            color={meshColor}
+            wireframe={wireframe}
+            transparent={effectiveOpacity < 1}
+            opacity={effectiveOpacity}
+            roughness={isCoalBlock ? 0.45 : 0.72}
+            metalness={isCoalBlock ? 0.2 : 0.05}
+            clippingPlanes={clippingPlanes}
+          />
+        </mesh>
+        {extrudeEdges && !wireframe && (
+          <lineSegments geometry={extrudeEdges}>
+            <lineBasicMaterial color={edgeColor} transparent opacity={selected ? 1 : 0.85} />
+          </lineSegments>
+        )}
+      </group>
     );
   }
 
   const worldNorthing = Math.abs(pos[1]) > 10000 ? pos[1] : pos[2];
   return (
-    <mesh position={[pos[0] - origin.x, elev - origin.z, worldNorthing - origin.y]} {...commonHandlers}>
-      <boxGeometry args={[size[0], size[1], size[2]]} />
-      <meshStandardMaterial
-        color={meshColor}
-        wireframe={wireframe}
-        transparent={effectiveOpacity < 1}
-        opacity={effectiveOpacity}
-        roughness={0.65}
-        metalness={0.1}
-        clippingPlanes={clippingPlanes}
-      />
-    </mesh>
+    <group position={[pos[0] - origin.x, elev - origin.z, worldNorthing - origin.y]}>
+      <mesh {...commonHandlers}>
+        <boxGeometry args={[size[0], size[1], size[2]]} />
+        <meshStandardMaterial
+          color={meshColor}
+          wireframe={wireframe}
+          transparent={effectiveOpacity < 1}
+          opacity={effectiveOpacity}
+          roughness={isCoalBlock ? 0.45 : 0.72}
+          metalness={isCoalBlock ? 0.2 : 0.05}
+          clippingPlanes={clippingPlanes}
+        />
+      </mesh>
+      {boxEdges && !wireframe && (
+        <lineSegments geometry={boxEdges}>
+          <lineBasicMaterial color={edgeColor} transparent opacity={selected ? 1 : 0.85} />
+        </lineSegments>
+      )}
+    </group>
   );
 }
 
@@ -576,38 +735,59 @@ function StockpileMesh({ pile, idx, origin, sceneRadius = 120, selected, wirefra
   );
 }
 
-function CadStringLines({ cadStrings, origin, visible, opacity, selectedId, onSelect }) {
-  const lines = useMemo(() => {
-    if (!visible || !Array.isArray(cadStrings)) return [];
-    return cadStrings
-      .filter((s) => {
-        const verts = s.vertices || s.vertex_data;
-        return Array.isArray(verts) && verts.length >= 2;
-      })
-      .map((s) => {
-        const verts = s.vertices || s.vertex_data;
-        const pts = verts.map((v) => new THREE.Vector3(...worldToScene(v, origin)));
+function CadStringLines({ cadStrings, origin, sceneRadius = 1200, visible, opacity, selectedId, onSelect }) {
+  const { lines, tubes } = useMemo(() => {
+    if (!visible || !Array.isArray(cadStrings)) return { lines: [], tubes: [] };
+    const lineList = [];
+    const tubeList = [];
+    const tubeR = Math.max(4.5, Math.min(11, sceneRadius * 0.004));
+
+    for (const s of cadStrings) {
+      const verts = s.vertices || s.vertex_data;
+      if (!Array.isArray(verts) || verts.length < 2) continue;
+      const pts = verts.map((v) => new THREE.Vector3(...worldToScene(v, origin)));
+      const isRamp = s.string_type === 'haul_road' || /ramp|haul/i.test(s.name || '');
+      const isSel = s.string_id === selectedId;
+
+      if (isRamp && pts.length >= 2) {
+        const curve = new THREE.CatmullRomCurve3(pts);
+        const tubeGeom = new THREE.TubeGeometry(curve, Math.max(16, pts.length * 3), tubeR, 6, false);
+        tubeList.push({
+          id: s.string_id,
+          name: s.name,
+          string_type: s.string_type,
+          vertex_count: verts.length,
+          isClosed: Boolean(s.is_closed),
+          vertices: verts,
+          isSel,
+          color: isSel ? '#facc15' : s.color || '#f59e0b',
+          geometry: tubeGeom,
+        });
+      } else {
         if (s.is_closed && verts.length >= 3) {
           pts.push(new THREE.Vector3(...worldToScene(verts[0], origin)));
         }
         const geometry = new THREE.BufferGeometry().setFromPoints(pts);
-        const isSel = s.string_id === selectedId;
         const material = new THREE.LineBasicMaterial({
           color: isSel ? '#facc15' : s.color || '#38bdf8',
           transparent: opacity < 1,
           opacity,
         });
-        return {
+        lineList.push({
           id: s.string_id,
           name: s.name,
           string_type: s.string_type,
           vertex_count: verts.length,
+          isClosed: Boolean(s.is_closed),
+          vertices: verts,
           line: new THREE.Line(geometry, material),
           geometry,
           material,
-        };
-      });
-  }, [visible, cadStrings, origin, opacity, selectedId]);
+        });
+      }
+    }
+    return { lines: lineList, tubes: tubeList };
+  }, [visible, cadStrings, origin, sceneRadius, opacity, selectedId]);
 
   useEffect(() => {
     return () => {
@@ -615,11 +795,41 @@ function CadStringLines({ cadStrings, origin, visible, opacity, selectedId, onSe
         l.geometry?.dispose();
         l.material?.dispose();
       });
+      tubes.forEach((t) => {
+        t.geometry?.dispose();
+      });
     };
-  }, [lines]);
+  }, [lines, tubes]);
 
   return (
     <group>
+      {tubes.map((t) => (
+        <mesh
+          key={t.id}
+          geometry={t.geometry}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelect({
+              type: 'CAD String',
+              id: t.id,
+              label: t.name,
+              data: {
+                string_type: t.string_type,
+                vertices: t.vertex_count,
+                is_closed: t.isClosed,
+                raw_vertices: t.vertices,
+              },
+            });
+          }}
+        >
+          <meshStandardMaterial
+            color={t.color}
+            emissive="#d97706"
+            emissiveIntensity={t.isSel ? 0.55 : 0.25}
+            roughness={0.5}
+          />
+        </mesh>
+      ))}
       {lines.map((item) => (
         <primitive
           key={item.id}
@@ -630,7 +840,12 @@ function CadStringLines({ cadStrings, origin, visible, opacity, selectedId, onSe
               type: 'CAD String',
               id: item.id,
               label: item.name,
-              data: { string_type: item.string_type, vertices: item.vertex_count },
+              data: {
+                string_type: item.string_type,
+                vertices: item.vertex_count,
+                is_closed: item.isClosed,
+                raw_vertices: item.vertices,
+              },
             });
           }}
         />
@@ -717,6 +932,17 @@ export default function Viewport3DPanel() {
   const colorBy = useWorkspaceStore((s) => s.colorBy);
   const cameraPreset = useWorkspaceStore((s) => s.cameraPreset);
   const setCameraPreset = useWorkspaceStore((s) => s.setCameraPreset);
+  const viewMode = useWorkspaceStore((s) => s.viewMode);
+  const setViewMode = useWorkspaceStore((s) => s.setViewMode);
+  const heatmapAttribute = useWorkspaceStore((s) => s.heatmapAttribute);
+  const setHeatmapAttribute = useWorkspaceStore((s) => s.setHeatmapAttribute);
+  const show3DFence = useWorkspaceStore((s) => s.show3DFence);
+  const hiddenSurfaceIds = useWorkspaceStore((s) => s.hiddenSurfaceIds);
+  const surfaceOpacities = useWorkspaceStore((s) => s.surfaceOpacities);
+  const setHiddenSurfaceIdsMap = useWorkspaceStore((s) => s.setHiddenSurfaceIdsMap);
+  const setSceneCatalog = useWorkspaceStore((s) => s.setSceneCatalog);
+  const cameraFocusRequest = useWorkspaceStore((s) => s.cameraFocusRequest);
+  const requestCameraFocus = useWorkspaceStore((s) => s.requestCameraFocus);
   const verticalExaggeration = useWorkspaceStore((s) => s.verticalExaggeration);
   const setVerticalExaggeration = useWorkspaceStore((s) => s.setVerticalExaggeration);
   const showCoordinateGrid = useWorkspaceStore((s) => s.showCoordinateGrid);
@@ -749,6 +975,9 @@ export default function Viewport3DPanel() {
   const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
   const activePeriodIndex = useWorkspaceStore((s) => s.activePeriodIndex);
   const setActivePeriodIndex = useWorkspaceStore((s) => s.setActivePeriodIndex);
+  const setActiveScheduleVersionId = useWorkspaceStore((s) => s.setActiveScheduleVersionId);
+  const setLayerOpacity = useWorkspaceStore((s) => s.setLayerOpacity);
+  const setLayerVisible = useWorkspaceStore((s) => s.setLayerVisible);
   const isPlaying = useWorkspaceStore((s) => s.isPlaying);
   const setIsPlaying = useWorkspaceStore((s) => s.setIsPlaying);
 
@@ -779,6 +1008,10 @@ export default function Viewport3DPanel() {
   const [bermWidth, setBermWidth] = useState(8);
   const [sectionClicks, setSectionClicks] = useState([]);
   const [fitSignal, setFitSignal] = useState(0);
+  const [heatmapData, setHeatmapData] = useState(null);
+  const [fence3DData, setFence3DData] = useState(null);
+  const [polyReserveResult, setPolyReserveResult] = useState(null);
+  const initSiteRef = useRef(null);
 
   useEffect(() => {
     if (!currentSiteId) return undefined;
@@ -800,9 +1033,14 @@ export default function Viewport3DPanel() {
       .then(async ([areasRes, packRes, surfRes, rasRes, spRes, strRes, bmRes, calRes, tasksRes]) => {
         if (cancelled) return;
         const surfList = surfRes.status === 'fulfilled' && Array.isArray(surfRes.value) ? surfRes.value : [];
-        const detailedSurfaces = await Promise.all(
+        const surfMetaById = {};
+        for (const s of surfList) surfMetaById[s.surface_id] = s;
+        const detailedRaw = await Promise.all(
           surfList.slice(0, 18).map((s) => surfaceAPI.get(s.surface_id).catch(() => null))
         );
+        const detailedSurfaces = detailedRaw
+          .filter(Boolean)
+          .map((ds) => ({ ...(surfMetaById[ds.surface_id] || {}), ...ds }));
 
         const bmList = bmRes.status === 'fulfilled' && Array.isArray(bmRes.value) ? bmRes.value : [];
         let blocks = [];
@@ -822,8 +1060,16 @@ export default function Viewport3DPanel() {
             });
           }
         }
+        let taskList = tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value) ? tasksRes.value : [];
+        if (!activeScheduleVersionId) {
+          const versions = await scheduleAPI.listVersions(currentSiteId).catch(() => []);
+          if (Array.isArray(versions) && versions.length > 0) {
+            const prefVer = versions.find((v) => /draft|operational/i.test(v.name || '')) || versions[0];
+            setActiveScheduleVersionId(prefVer.version_id);
+            taskList = await scheduleAPI.getTasks(prefVer.version_id).catch(() => []);
+          }
+        }
         const scheduledAreaPeriod = {};
-        const taskList = tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value) ? tasksRes.value : [];
         for (const t of taskList) {
           if (!t.activity_area_id || !t.period_id) continue;
           const pIdx = periodIdxMap[t.period_id];
@@ -837,7 +1083,7 @@ export default function Viewport3DPanel() {
         const nextData = {
           areas: areasRes.status === 'fulfilled' && Array.isArray(areasRes.value) ? areasRes.value : [],
           boreholePack: packRes.status === 'fulfilled' ? packRes.value : null,
-          surfaces: detailedSurfaces.filter(Boolean),
+          surfaces: detailedSurfaces,
           rasters: rasRes.status === 'fulfilled' && Array.isArray(rasRes.value) ? rasRes.value : [],
           stockpiles: spRes.status === 'fulfilled' && Array.isArray(spRes.value) ? spRes.value : [],
           cadStrings: strRes.status === 'fulfilled' && Array.isArray(strRes.value) ? strRes.value : [],
@@ -851,13 +1097,100 @@ export default function Viewport3DPanel() {
         setWorldOrigin(origin);
         setSceneData(nextData);
 
+        const bp = nextData.boreholePack?.bounds;
+        let tMinZ = Infinity;
+        let tMaxZ = -Infinity;
+        for (const sf of detailedSurfaces) {
+          if ((sf.surface_type || 'terrain') !== 'terrain') continue;
+          for (const v of sf.vertices || []) {
+            if (Number.isFinite(v[2])) {
+              if (v[2] < tMinZ) tMinZ = v[2];
+              if (v[2] > tMaxZ) tMaxZ = v[2];
+            }
+          }
+        }
+        const reliefM =
+          Number.isFinite(tMinZ) && Number.isFinite(tMaxZ)
+            ? Math.max(0, tMaxZ - tMinZ)
+            : bp && Number.isFinite(bp.max_rl) && Number.isFinite(bp.min_rl)
+              ? Math.max(0, bp.max_rl - bp.min_rl)
+              : 0;
+        const catalogSurfaces = detailedSurfaces.map((sf) => {
+          const vs = sf.vertices || [];
+          let sx = 0;
+          let sy = 0;
+          let sz = 0;
+          let mnE = Infinity;
+          let mxE = -Infinity;
+          let mnN = Infinity;
+          let mxN = -Infinity;
+          for (let k = 0; k < vs.length; k++) {
+            sx += vs[k][0];
+            sy += vs[k][1];
+            sz += vs[k][2] ?? 0;
+            if (vs[k][0] < mnE) mnE = vs[k][0];
+            if (vs[k][0] > mxE) mxE = vs[k][0];
+            if (vs[k][1] < mnN) mnN = vs[k][1];
+            if (vs[k][1] > mxN) mxN = vs[k][1];
+          }
+          const cnt = vs.length || 1;
+          return {
+            surface_id: sf.surface_id,
+            name: sf.name,
+            surface_type: sf.surface_type,
+            source_type: sf.source_type,
+            seam_name: sf.seam_name,
+            triangle_count: sf.triangle_count,
+            center: vs.length ? [sx / cnt, sy / cnt, sz / cnt] : null,
+            radius: vs.length ? Math.max(250, 0.55 * Math.hypot(mxE - mnE, mxN - mnN)) : 800,
+          };
+        });
+        setSceneCatalog({
+          surfaces: catalogSurfaces,
+          counts: {
+            boreholes: nextData.boreholePack?.count || 0,
+            areas: nextData.areas.length,
+            blocks: nextData.blocks.length,
+            surfaces: detailedSurfaces.length,
+            reliefM,
+          },
+        });
+
+        // Initialize smart per-surface visibility & mid-campaign translucent blocks once per site load
+        if (initSiteRef.current !== currentSiteId) {
+          initSiteRef.current = currentSiteId;
+          const hasCarved = detailedSurfaces.some(
+            (s) => s.source_type === 'pit_carved' || /excavated/i.test(s.name || '')
+          );
+          const curView = useWorkspaceStore.getState().viewMode;
+          const initHidden = {};
+          for (const s of detailedSurfaces) {
+            const st = s.surface_type || 'terrain';
+            const isCarved = s.source_type === 'pit_carved' || /excavated/i.test(s.name || '');
+            if (st === 'terrain' && hasCarved && !isCarved) {
+              initHidden[s.surface_id] = true;
+            } else if (st === 'seam_roof') {
+              initHidden[s.surface_id] = curView !== 'xray';
+            } else if (st === 'seam_floor') {
+              initHidden[s.surface_id] = true;
+            }
+          }
+          setHiddenSurfaceIdsMap(initHidden);
+          if (curView === 'pit') {
+            setLayerOpacity('miningBlocks', 0.55);
+            setLayerVisible('blockModel', false);
+          }
+          if (useWorkspaceStore.getState().activePeriodIndex === 0) {
+            setActivePeriodIndex(3);
+          }
+        }
+
         // Initialize 2D Section Line to actual site UTM corridor when missing
-        const b = nextData.boreholePack?.bounds;
-        if (b && b.max_e > b.min_e && !useWorkspaceStore.getState().sectionLine) {
-          const midN = 0.5 * (b.min_n + b.max_n);
+        if (bp && bp.max_e > bp.min_e && !useWorkspaceStore.getState().sectionLine) {
+          const midN = 0.5 * (bp.min_n + bp.max_n);
           setSectionLine({
-            start: [b.min_e + (b.max_e - b.min_e) * 0.1, midN],
-            end: [b.max_e - (b.max_e - b.min_e) * 0.1, midN],
+            start: [bp.min_e + (bp.max_e - bp.min_e) * 0.1, midN],
+            end: [bp.max_e - (bp.max_e - bp.min_e) * 0.1, midN],
             swathWidth: 250,
           });
         }
@@ -876,7 +1209,36 @@ export default function Viewport3DPanel() {
     return () => {
       cancelled = true;
     };
-  }, [currentSiteId, sceneRevision, activeScheduleVersionId, setWorldOrigin, setSectionLine]);
+  }, [
+    currentSiteId,
+    sceneRevision,
+    activeScheduleVersionId,
+    setWorldOrigin,
+    setSectionLine,
+    setSceneCatalog,
+    setHiddenSurfaceIdsMap,
+    setActiveScheduleVersionId,
+    setActivePeriodIndex,
+    setLayerOpacity,
+    setLayerVisible,
+  ]);
+
+  // Fetch live gridded heatmap when Heatmap viewMode is active
+  useEffect(() => {
+    if (!currentSiteId || viewMode !== 'heatmap') return undefined;
+    let cancelled = false;
+    geologyStudioAPI
+      .getSurfaceHeatmap(currentSiteId, heatmapAttribute)
+      .then((res) => {
+        if (!cancelled) setHeatmapData(res);
+      })
+      .catch(() => {
+        if (!cancelled) setHeatmapData(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSiteId, viewMode, heatmapAttribute, sceneRevision]);
 
   // Load primary aerial raster texture once to drape onto the 3D Topography TIN
   const primaryRaster = sceneData.rasters?.[0] || null;
@@ -1018,6 +1380,93 @@ export default function Viewport3DPanel() {
     () => computeSceneRadius(activeSceneData, worldOrigin),
     [activeSceneData, worldOrigin]
   );
+
+  // Tight open-cast pit focus bounds for Pit-First default framing & local UTM cage
+  const pitFocus = useMemo(() => {
+    let minE = Infinity;
+    let maxE = -Infinity;
+    let minN = Infinity;
+    let maxN = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    const absorb = (x, y, z) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      if (x < minE) minE = x;
+      if (x > maxE) maxE = x;
+      if (y < minN) minN = y;
+      if (y > maxN) maxN = y;
+      if (Number.isFinite(z)) {
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+    };
+
+    const pitSurf = activeSceneData.surfaces.find((s) => s.surface_type === 'pit_design');
+    if (pitSurf?.vertices?.length >= 3) {
+      for (const v of pitSurf.vertices) absorb(v[0], v[1], v[2]);
+    } else if (activeSceneData.areas.length > 0) {
+      for (const a of activeSceneData.areas) {
+        const poly = a.geometry?.polygon;
+        if (Array.isArray(poly)) {
+          for (const p of poly) absorb(p[0], p[1], a.elevation_rl);
+        }
+      }
+    }
+    if (!Number.isFinite(minE)) return null;
+    if (!Number.isFinite(minZ)) {
+      minZ = sceneBounds.min_rl;
+      maxZ = sceneBounds.max_rl;
+    }
+    const cx = 0.5 * (minE + maxE);
+    const cy = 0.5 * (minN + maxN);
+    const cz = 0.5 * (minZ + maxZ);
+    const span = Math.hypot(maxE - minE, maxN - minN, maxZ - minZ);
+    const radius = Math.max(220, span * 0.56);
+    const pad = Math.max(450, radius * 0.65);
+    return {
+      center: worldToScene([cx, cy, cz], worldOrigin),
+      worldCenter: [cx, cy, cz],
+      radius,
+      cageBounds: {
+        min_e: minE - pad,
+        max_e: maxE + pad,
+        min_n: minN - pad,
+        max_n: maxN + pad,
+        min_rl: Math.min(minZ - 35, sceneBounds.min_rl),
+        max_rl: Math.max(maxZ + 35, terrainElevRange.max_rl),
+      },
+    };
+  }, [activeSceneData.surfaces, activeSceneData.areas, worldOrigin, sceneBounds.min_rl, sceneBounds.max_rl, terrainElevRange.max_rl]);
+
+  // Fetch live 3D Fence Curtain crossing pit when 3D Fence mode is active
+  useEffect(() => {
+    if (!currentSiteId || !show3DFence) return undefined;
+    const pack = activeSceneData.boreholePack;
+    if (!pack?.count || !pack.collars_xyz) return undefined;
+    let cancelled = false;
+
+    const focusW = pitFocus?.worldCenter || [worldOrigin.x, worldOrigin.y, worldOrigin.z];
+    const req = {
+      site_id: currentSiteId,
+      start: [focusW[0] - 950, focusW[1]],
+      end: [focusW[0] + 950, focusW[1]],
+      swath_width_m: 650,
+      max_holes: 10,
+    };
+
+    boreholeAPI
+      .fenceCorrelation(req)
+      .then((res) => {
+        if (!cancelled) setFence3DData(res);
+      })
+      .catch(() => {
+        if (!cancelled) setFence3DData(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSiteId, show3DFence, activeSceneData.boreholePack, pitFocus, worldOrigin]);
 
   // Live 3D Section Clipping Planes (parallel corridor slice in E-W, N-S, or Bench RL)
   const clippingPlanes = useMemo(() => {
@@ -1188,6 +1637,7 @@ export default function Viewport3DPanel() {
   };
 
   const wireframe = displayMode === 'wireframe';
+  const shadedEdges = displayMode !== 'solid' && displayMode !== 'wireframe';
   const bhCount = activeSceneData.boreholePack?.count || 0;
   const totalEntities =
     activeSceneData.areas.length +
@@ -1202,77 +1652,199 @@ export default function Viewport3DPanel() {
     return computeSegmentMetrics(measurePoints[0], measurePoints[1]);
   }, [measurePoints]);
 
+  const handleEvaluateSelectedPolygon = async () => {
+    const verts = selectedEntity?.data?.raw_vertices;
+    if (!currentSiteId || !Array.isArray(verts) || verts.length < 3) return;
+    try {
+      const res = await geologyStudioAPI.evaluatePolygonReserves({
+        site_id: currentSiteId,
+        vertices: verts,
+      });
+      setPolyReserveResult({ label: selectedEntity.label, ...res });
+      showToast(`Evaluated ${selectedEntity.label}: ${(res.rom_tonnes / 1e6).toFixed(2)} Mt ROM`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Build Stratigraphy before evaluating reserves', 'warning');
+    }
+  };
+
+  const activeCageBounds =
+    viewMode !== 'lease' && pitFocus?.cageBounds ? pitFocus.cageBounds : sceneBounds;
+
   return (
     <div className="relative flex h-full w-full flex-col bg-[var(--viewport-bg)] overflow-hidden">
-      {/* Top-Left ViewCube, Fit All & Engineering View Toggles */}
-      <div className="pointer-events-auto absolute left-3 top-3 z-10 flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/90 backdrop-blur-md p-1 text-[11px] shadow-md">
-        {['iso', 'plan', 'north', 'east'].map((p) => (
+      {/* Top-Left 2-Row Engineering View Modes + Camera Preset Bar */}
+      <div className="pointer-events-auto absolute left-3 top-3 z-10 flex flex-col gap-1.5 items-start max-w-[calc(100%-260px)]">
+        <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md p-1 text-[11px] shadow-md">
+          {[
+            { id: 'pit', label: 'Carved Pit', icon: Mountain },
+            { id: 'xray', label: 'Subsurface X-Ray', icon: Eye },
+            { id: 'heatmap', label: 'Strip Ratio', icon: Flame },
+            { id: 'fence', label: '3D Fence', icon: Layers },
+            { id: 'lease', label: 'Full Lease', icon: Globe },
+          ].map((m) => {
+            const Icon = m.icon;
+            const active = viewMode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setViewMode(m.id)}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors ${
+                  active
+                    ? 'bg-[var(--accent-primary)] text-white shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Icon className="h-3 w-3" />
+                {m.label}
+              </button>
+            );
+          })}
+
+          {viewMode === 'heatmap' && (
+            <select
+              aria-label="Heatmap attribute"
+              value={heatmapAttribute}
+              onChange={(e) => setHeatmapAttribute(e.target.value)}
+              className="ml-1 h-5 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1.5 text-[10px] font-medium text-[var(--text-primary)]"
+            >
+              <option value="strip_ratio">Strip Ratio (BCM/t)</option>
+              <option value="overburden_m">Cover Depth (m)</option>
+              <option value="thickness_m">Coal Thickness (m)</option>
+              <option value="ash_pct">ROM Ash (% ADB)</option>
+              <option value="cv_mj_kg">ROM CV (MJ/kg)</option>
+            </select>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/90 backdrop-blur-md p-1 text-[11px] shadow-md">
+          {['iso', 'plan', 'north', 'east'].map((p) => (
+            <button
+              key={p}
+              type="button"
+              onClick={() => setCameraPreset(p)}
+              className={`rounded px-2 py-0.5 uppercase font-medium transition-colors ${
+                cameraPreset === p
+                  ? 'bg-[var(--accent-primary)] text-white'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {p}
+            </button>
+          ))}
           <button
-            key={p}
             type="button"
-            onClick={() => setCameraPreset(p)}
-            className={`rounded px-2 py-0.5 uppercase font-medium transition-colors ${
-              cameraPreset === p
-                ? 'bg-[var(--accent-primary)] text-white'
+            onClick={() => requestCameraFocus({ mode: viewMode === 'lease' ? 'lease' : 'pit' })}
+            title="Fit active open-cast focus in viewport"
+            className="ml-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
+          >
+            <Maximize2 className="h-3 w-3" /> Fit Pit
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              requestCameraFocus({ mode: 'lease' });
+              setFitSignal((s) => s + 1);
+            }}
+            title="Fit full USGS lease"
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
+          >
+            All
+          </button>
+          <div className="h-3.5 w-px bg-[var(--border-hairline)] mx-0.5" />
+          <button
+            type="button"
+            onClick={toggleCoordinateGrid}
+            title="Toggle 3D UTM Coordinate Grid Cage"
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              showCoordinateGrid
+                ? 'bg-[var(--accent-primary)]/18 text-[var(--accent-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
           >
-            {p}
+            <Box className="h-3 w-3" /> Grid
           </button>
-        ))}
-        <button
-          type="button"
-          onClick={() => setFitSignal((s) => s + 1)}
-          title="Fit all mine data in viewport"
-          className="ml-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
-        >
-          <Maximize2 className="h-3 w-3" /> Fit All
-        </button>
-        <div className="h-3.5 w-px bg-[var(--border-hairline)] mx-0.5" />
-        <button
-          type="button"
-          onClick={toggleCoordinateGrid}
-          title="Toggle 3D UTM Coordinate Grid Cage"
-          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-            showCoordinateGrid
-              ? 'bg-[var(--accent-primary)]/18 text-[var(--accent-primary)]'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          <Box className="h-3 w-3" /> Grid
-        </button>
-        <button
-          type="button"
-          onClick={toggleBoreholeLabels}
-          title="Toggle Borehole Collar ID Labels"
-          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-            showBoreholeLabels
-              ? 'bg-[var(--accent-primary)]/18 text-[var(--accent-primary)]'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          <Tag className="h-3 w-3" /> IDs
-        </button>
-        <button
-          type="button"
-          onClick={() => setClippingBox({ enabled: !clippingBox?.enabled })}
-          title="Toggle 3D Live Section Clipping Slicer"
-          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-            clippingBox?.enabled
-              ? 'bg-[var(--accent-primary)]/18 text-[var(--accent-primary)]'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          <SlidersHorizontal className="h-3 w-3" /> Slice
-        </button>
-        <button
-          type="button"
-          onClick={bumpSceneRevision}
-          title="Refresh 3D spatial layers"
-          className="rounded p-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-        >
-          <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-        </button>
+          <button
+            type="button"
+            onClick={toggleBoreholeLabels}
+            title="Toggle Borehole Collar ID Labels"
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              showBoreholeLabels
+                ? 'bg-[var(--accent-primary)]/18 text-[var(--accent-primary)]'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Tag className="h-3 w-3" /> IDs
+          </button>
+          <button
+            type="button"
+            onClick={() => setClippingBox({ enabled: !clippingBox?.enabled })}
+            title="Toggle 3D Live Section Clipping Slicer"
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              clippingBox?.enabled
+                ? 'bg-[var(--accent-primary)]/18 text-[var(--accent-primary)]'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <SlidersHorizontal className="h-3 w-3" /> Slice
+          </button>
+          <button
+            type="button"
+            onClick={bumpSceneRevision}
+            title="Refresh 3D spatial layers"
+            className="rounded p-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+
+        {/* Selected Closed Polygon Quick Minex Reserve Evaluator */}
+        {selectedEntity?.type === 'CAD String' &&
+          Array.isArray(selectedEntity?.data?.raw_vertices) &&
+          selectedEntity.data.raw_vertices.length >= 3 && (
+            <div className="flex items-center gap-2 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--surface-1)]/95 backdrop-blur-md px-2.5 py-1 text-[11px] shadow-lg">
+              <span className="font-medium text-[var(--text-primary)] truncate max-w-[160px]">
+                {selectedEntity.label}
+              </span>
+              <button
+                type="button"
+                onClick={handleEvaluateSelectedPolygon}
+                className="inline-flex items-center gap-1 rounded bg-[var(--accent-primary)] px-2 py-0.5 text-[10px] font-medium text-white hover:opacity-90"
+              >
+                <Calculator className="h-3 w-3" /> Eval Minex Reserves
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  requestCameraFocus({
+                    mode: 'point',
+                    point: selectedEntity.data.raw_vertices[0],
+                    radius: 850,
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <Crosshair className="h-3 w-3" /> Zoom
+              </button>
+            </div>
+          )}
+
+        {polyReserveResult && (
+          <div className="flex items-center gap-3 rounded-lg border border-emerald-500/40 bg-[var(--surface-1)]/95 backdrop-blur-md px-3 py-1.5 text-[10px] shadow-lg tabular-nums">
+            <span className="font-semibold text-emerald-400">{polyReserveResult.label}</span>
+            <span>Area: <strong>{polyReserveResult.polygon_area_ha} ha</strong></span>
+            <span>ROM: <strong>{(polyReserveResult.rom_tonnes / 1e6).toFixed(2)} Mt</strong></span>
+            <span>Waste: <strong>{(polyReserveResult.waste_bcm / 1e6).toFixed(2)} Mbcm</strong></span>
+            <span>SR: <strong>{polyReserveResult.strip_ratio_bcm_t} BCM/t</strong></span>
+            <button
+              type="button"
+              onClick={() => setPolyReserveResult(null)}
+              className="text-[var(--text-muted)] hover:text-[var(--text-primary)] ml-1"
+            >
+              ✕
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Top-Right Scene Telemetry Pill */}
@@ -1284,7 +1856,7 @@ export default function Viewport3DPanel() {
 
       {/* Interactive Section Plane Controls */}
       {cadTool === 'section' && (
-        <div className="pointer-events-auto absolute left-3 top-12 z-10 flex items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-[11px] shadow-md">
+        <div className="pointer-events-auto absolute left-3 top-24 z-10 flex items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-[11px] shadow-md">
           <label className="flex items-center gap-1.5 font-medium">
             <input
               type="checkbox"
@@ -1302,7 +1874,7 @@ export default function Viewport3DPanel() {
 
       {/* Interactive Slice Bench & Pit Projection HUD */}
       {cadTool === 'slice-bench' && (
-        <div className="pointer-events-auto absolute left-3 top-12 z-10 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/95 backdrop-blur-md px-3 py-2 text-[11px] shadow-xl max-w-2xl">
+        <div className="pointer-events-auto absolute left-3 top-24 z-10 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/95 backdrop-blur-md px-3 py-2 text-[11px] shadow-xl max-w-2xl">
           <span className="font-semibold text-[var(--accent-primary)] flex items-center gap-1">
             <Scissors className="h-3.5 w-3.5" /> Slice Bench &amp; Pit Shell
           </span>
@@ -1340,7 +1912,7 @@ export default function Viewport3DPanel() {
 
       {/* Interactive Measure Tool HUD */}
       {cadTool === 'measure' && (
-        <div className="pointer-events-auto absolute left-3 top-12 z-10 flex items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-[11px] shadow-md tabular-nums">
+        <div className="pointer-events-auto absolute left-3 top-24 z-10 flex items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-[11px] shadow-md tabular-nums">
           {measureStats ? (
             <>
               <span>
@@ -1377,27 +1949,38 @@ export default function Viewport3DPanel() {
       {/* 3D WebGL Canvas */}
       <div className="flex-1 min-h-0">
         <Canvas
-          gl={{ localClippingEnabled: true }}
+          gl={{ localClippingEnabled: true, antialias: true }}
           camera={{ position: [1400, 1000, 1400], fov: 45, near: 1.0, far: 120000 }}
           onPointerMissed={() => setSelectedEntity(null)}
         >
+          <color attach="background" args={['#0b1220']} />
+          <fog attach="fog" args={['#0b1220', 12000, 55000]} />
           <CameraRig
             cameraPreset={cameraPreset}
             fitSignal={fitSignal}
+            cameraFocusRequest={cameraFocusRequest}
+            pitFocus={pitFocus}
             sceneRadius={sceneRadius}
+            verticalExaggeration={verticalExaggeration}
+            worldOrigin={worldOrigin}
             controlsRef={controlsRef}
           />
           <CameraTelemetryTracker controlsRef={controlsRef} onTelemetry={setHudTelemetry} />
-          <ambientLight intensity={0.72} />
-          <hemisphereLight args={['#f8fafc', '#1e293b', 0.68]} />
+          <ambientLight intensity={0.62} />
+          <hemisphereLight args={['#f8fafc', '#0f172a', 0.68]} />
           <directionalLight
-            position={[Math.max(500, sceneRadius * 1.2), Math.max(800, sceneRadius * 1.6), Math.max(400, sceneRadius * 0.8)]}
-            intensity={1.0}
+            position={[Math.max(600, sceneRadius * 1.1), Math.max(900, sceneRadius * 1.6), Math.max(500, sceneRadius * 0.9)]}
+            intensity={1.35}
+          />
+          <directionalLight
+            position={[-Math.max(500, sceneRadius), Math.max(400, sceneRadius * 0.7), -Math.max(500, sceneRadius)]}
+            intensity={0.42}
+            color="#bae6fd"
           />
 
           <Grid
             args={[Math.max(2000, Math.round(sceneRadius * 3.0)), Math.max(2000, Math.round(sceneRadius * 3.0))]}
-            position={[0, (sceneBounds.min_rl - worldOrigin.z - 12) * verticalExaggeration, 0]}
+            position={[0, (sceneBounds.min_rl - worldOrigin.z - 14) * verticalExaggeration, 0]}
             cellSize={sceneRadius > 1500 ? 250 : sceneRadius > 400 ? 100 : 25}
             cellThickness={0.5}
             sectionSize={sceneRadius > 1500 ? 1000 : sceneRadius > 400 ? 500 : 100}
@@ -1421,28 +2004,32 @@ export default function Viewport3DPanel() {
 
           <group scale={[1, verticalExaggeration, 1]}>
             <CoordinateGridCage
-              bounds={sceneBounds}
+              bounds={activeCageBounds}
               origin={worldOrigin}
               visible={showCoordinateGrid}
               vex={verticalExaggeration}
             />
 
             {layers.topography?.visible &&
-              activeSceneData.surfaces.map((surf) => (
-                <TinSurfaceMesh
-                  key={surf.surface_id}
-                  surface={surf}
-                  origin={worldOrigin}
-                  wireframe={wireframe}
-                  opacity={layers.topography.opacity}
-                  drapedTexture={layers.aerialImagery?.visible ? drapedTexture : null}
-                  drapedBounds={primaryRaster?.bounds}
-                  clippingPlanes={clippingPlanes}
-                  onSelect={setSelectedEntity}
-                  onHover={handleScenePointerMove}
-                  onSceneClick={handleScenePointClick}
-                />
-              ))}
+              activeSceneData.surfaces
+                .filter((surf) => !hiddenSurfaceIds[surf.surface_id])
+                .map((surf) => (
+                  <TinSurfaceMesh
+                    key={surf.surface_id}
+                    surface={surf}
+                    origin={worldOrigin}
+                    wireframe={wireframe}
+                    shadedEdges={shadedEdges}
+                    opacity={surfaceOpacities[surf.surface_id] ?? layers.topography.opacity}
+                    drapedTexture={layers.aerialImagery?.visible ? drapedTexture : null}
+                    drapedBounds={primaryRaster?.bounds}
+                    heatmapGrid={viewMode === 'heatmap' ? heatmapData : null}
+                    clippingPlanes={clippingPlanes}
+                    onSelect={setSelectedEntity}
+                    onHover={handleScenePointerMove}
+                    onSceneClick={handleScenePointClick}
+                  />
+                ))}
 
             {!hasTerrainSurface &&
               layers.aerialImagery?.visible &&
@@ -1463,6 +2050,15 @@ export default function Viewport3DPanel() {
                 activeContours={activeContours}
                 origin={worldOrigin}
                 visible={showContours}
+              />
+            )}
+
+            {show3DFence && (
+              <Fence3DPlane
+                fenceData={fence3DData}
+                origin={worldOrigin}
+                visible={show3DFence}
+                clippingPlanes={clippingPlanes}
               />
             )}
 
@@ -1499,6 +2095,7 @@ export default function Viewport3DPanel() {
                     selected={selectedEntity?.id === area.area_id}
                     playbackState={playbackState}
                     wireframe={wireframe}
+                    shadedEdges={shadedEdges}
                     opacity={layers.miningBlocks.opacity}
                     clippingPlanes={clippingPlanes}
                     onSelect={setSelectedEntity}
@@ -1512,7 +2109,7 @@ export default function Viewport3DPanel() {
                 pack={activeSceneData.boreholePack}
                 origin={worldOrigin}
                 selectedId={selectedEntity?.id}
-                collarRadius={Math.max(2.0, Math.min(22.0, sceneRadius * 0.0038))}
+                collarRadius={Math.max(2.0, Math.min(20.0, sceneRadius * 0.0034))}
                 sceneRadius={sceneRadius}
                 colorBy={colorBy}
                 opacity={layers.boreholes.opacity}
@@ -1543,6 +2140,7 @@ export default function Viewport3DPanel() {
             <CadStringLines
               cadStrings={activeSceneData.cadStrings}
               origin={worldOrigin}
+              sceneRadius={sceneRadius}
               visible={layers.cadStrings?.visible}
               opacity={layers.cadStrings?.opacity ?? 1}
               selectedId={selectedEntity?.id}
@@ -1575,6 +2173,8 @@ export default function Viewport3DPanel() {
         azimuthDeg={hudTelemetry.azimuthDeg}
         pxPerMeter={hudTelemetry.pxPerMeter}
         colorBy={colorBy}
+        viewMode={viewMode}
+        heatmapMeta={viewMode === 'heatmap' ? heatmapData : null}
         terrainBounds={terrainElevRange}
         activeContours={activeContours}
         vex={verticalExaggeration}

@@ -1024,3 +1024,98 @@ class SeamModelingService:
             "inferred_tonnes": round(tot_inf, 1),
             "seams": seam_breakdown,
         }
+
+    def get_surface_heatmap(
+        self,
+        site_id: str,
+        attribute: str = "strip_ratio",
+        seam_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Return cached 2D regular grid values & percentile ramp bounds for 3D terrain heatmaps."""
+        cache_dir = self._cache_dir()
+        summary_p = cache_dir / f"{site_id}_summary.json"
+        npz_p = cache_dir / f"{site_id}_grids.npz"
+        if not summary_p.exists() or not npz_p.exists():
+            raise ValueError("Stratigraphic model has not been built yet for this site")
+
+        summary = json.loads(summary_p.read_text(encoding="utf-8"))
+        data = np.load(npz_p)
+        xs = data["xs"]
+        ys = data["ys"]
+        seam_order = summary.get("seam_order") or []
+        target_seam = seam_name or (seam_order[0] if seam_order else None)
+        safe_k = "".join(c if c.isalnum() else "_" for c in (target_seam or ""))
+
+        attr = (attribute or "strip_ratio").strip().lower()
+        unit = ""
+        label = ""
+        if attr == "strip_ratio":
+            field = np.clip(data["strip_ratio"], 0.0, 18.0)
+            unit = "BCM/t"
+            label = "Cumulative Strip Ratio"
+        elif attr == "elevation":
+            field = data["topo"]
+            unit = "mRL"
+            label = "Surface Elevation"
+        elif attr == "thickness_m":
+            if seam_name and seam_name.upper() != "ALL" and safe_k and f"{safe_k}__thickness_m" in data:
+                field = data[f"{safe_k}__thickness_m"]
+                label = f"{target_seam} Thickness"
+            else:
+                acc = np.zeros_like(data["topo"], dtype=float)
+                has_any = np.zeros_like(data["topo"], dtype=bool)
+                for sn in seam_order:
+                    sk = "".join(c if c.isalnum() else "_" for c in sn)
+                    key = f"{sk}__thickness_m"
+                    if key in data:
+                        arr = data[key]
+                        m = np.isfinite(arr)
+                        acc[m] += arr[m]
+                        has_any |= m
+                field = np.where(has_any, acc, np.nan)
+                label = "Total Coal Thickness"
+            unit = "m"
+        elif safe_k and f"{safe_k}__{attr}" in data:
+            field = data[f"{safe_k}__{attr}"]
+            meta = {
+                "overburden_m": ("m", f"{target_seam} Cover Depth"),
+                "ash_pct": ("% ADB", f"{target_seam} ROM Ash"),
+                "cv_mj_kg": ("MJ/kg", f"{target_seam} ROM CV"),
+                "roof_rl": ("mRL", f"{target_seam} Roof RL"),
+                "floor_rl": ("mRL", f"{target_seam} Floor RL"),
+            }.get(attr, ("", f"{target_seam} {attr}"))
+            unit, label = meta
+        else:
+            raise ValueError(f"Unsupported heatmap attribute '{attribute}'")
+
+        valid_vals = field[np.isfinite(field)]
+        if valid_vals.size == 0:
+            raise ValueError(f"No valid modeled values for '{attribute}'")
+
+        p5 = float(np.percentile(valid_vals, 5))
+        p95 = float(np.percentile(valid_vals, 95))
+        if abs(p95 - p5) < 1e-6:
+            p5 = float(np.min(valid_vals))
+            p95 = float(np.max(valid_vals))
+
+        ny, nx = field.shape
+        values = [
+            [round(float(field[iy, ix]), 3) if np.isfinite(field[iy, ix]) else None for ix in range(nx)]
+            for iy in range(ny)
+        ]
+
+        return {
+            "site_id": site_id,
+            "attribute": attr,
+            "seam_name": target_seam,
+            "label": label,
+            "unit": unit,
+            "min_val": round(float(np.min(valid_vals)), 3),
+            "max_val": round(float(np.max(valid_vals)), 3),
+            "p5": round(p5, 3),
+            "p95": round(p95, 3),
+            "nx": int(nx),
+            "ny": int(ny),
+            "bounds": [round(float(xs[0]), 2), round(float(ys[0]), 2), round(float(xs[-1]), 2), round(float(ys[-1]), 2)],
+            "values": values,
+        }

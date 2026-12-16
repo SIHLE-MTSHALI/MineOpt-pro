@@ -23,10 +23,17 @@ export const useWorkspaceStore = create((set) => ({
   workflowStage: 'geomodel', // 'data' | 'geomodel' | 'design' | 'schedule' | 'ops'
   layoutPreset: 'split', // 'split' | 'cad-focus' | 'workbench-focus'
   cadTool: 'orbit', // 'select' | 'orbit' | 'measure' | 'section' | 'draw-string' | 'slice-bench'
-  displayMode: 'solid', // 'solid' | 'wireframe' | 'shaded-edges'
+  displayMode: 'shaded-edges', // 'solid' | 'wireframe' | 'shaded-edges'
   snapMode: 'vertex', // 'vertex' | 'edge' | 'grid' | 'off'
   colorBy: 'material', // 'material' | 'period' | 'ash' | 'cv' | 'resource'
   cameraPreset: 'iso', // 'iso' | 'plan' | 'north' | 'east'
+  viewMode: 'pit', // 'pit' | 'xray' | 'heatmap' | 'fence' | 'lease'
+  heatmapAttribute: 'strip_ratio', // 'strip_ratio' | 'overburden_m' | 'thickness_m' | 'ash_pct' | 'cv_mj_kg'
+  show3DFence: false,
+  sceneCatalog: { surfaces: [], counts: { boreholes: 0, areas: 0, blocks: 0, surfaces: 0, reliefM: 0 } },
+  hiddenSurfaceIds: {},
+  surfaceOpacities: {},
+  cameraFocusRequest: null,
   verticalExaggeration: 3, // 1..10x Z exaggeration
   showCoordinateGrid: true,
   showBoreholeLabels: true,
@@ -108,6 +115,104 @@ export const useWorkspaceStore = create((set) => ({
   setSnapMode: (snapMode) => set({ snapMode }),
   setColorBy: (colorBy) => set({ colorBy }),
   setCameraPreset: (cameraPreset) => set({ cameraPreset }),
+  setViewMode: (viewMode) =>
+    set((state) => {
+      const next = { viewMode };
+      const surfList = state.sceneCatalog?.surfaces || [];
+      const hasCarved = surfList.some(
+        (sf) => sf.source_type === 'pit_carved' || /excavated/i.test(sf.name || '')
+      );
+      if (surfList.length > 0) {
+        const nextHidden = { ...state.hiddenSurfaceIds };
+        for (const sf of surfList) {
+          const st = sf.surface_type || 'terrain';
+          const isCarved = sf.source_type === 'pit_carved' || /excavated/i.test(sf.name || '');
+          if (st === 'terrain' && hasCarved && !isCarved) {
+            nextHidden[sf.surface_id] = true;
+          } else if (st === 'terrain' && isCarved) {
+            nextHidden[sf.surface_id] = false;
+          } else if (st === 'seam_roof') {
+            nextHidden[sf.surface_id] = viewMode !== 'xray';
+          } else if (st === 'seam_floor') {
+            nextHidden[sf.surface_id] = true;
+          }
+        }
+        next.hiddenSurfaceIds = nextHidden;
+      }
+      if (viewMode === 'xray') {
+        next.show3DFence = false;
+        next.layers = {
+          ...state.layers,
+          topography: { ...state.layers.topography, visible: true, opacity: 0.18 },
+          boreholes: { ...state.layers.boreholes, visible: true, opacity: 1.0 },
+          blockModel: { ...state.layers.blockModel, visible: false, opacity: 0.35 },
+          miningBlocks: { ...state.layers.miningBlocks, visible: true, opacity: 0.22 },
+        };
+      } else if (viewMode === 'fence') {
+        next.show3DFence = true;
+        next.layers = {
+          ...state.layers,
+          topography: { ...state.layers.topography, visible: true, opacity: 0.18 },
+          boreholes: { ...state.layers.boreholes, visible: true, opacity: 1.0 },
+          blockModel: { ...state.layers.blockModel, visible: false, opacity: 0.35 },
+          miningBlocks: { ...state.layers.miningBlocks, visible: false, opacity: 0.2 },
+        };
+      } else if (viewMode === 'pit' || viewMode === 'heatmap') {
+        next.show3DFence = false;
+        next.layers = {
+          ...state.layers,
+          topography: { ...state.layers.topography, visible: true, opacity: 0.94 },
+          aerialImagery: { ...state.layers.aerialImagery, visible: viewMode === 'pit' },
+          boreholes: { ...state.layers.boreholes, visible: true, opacity: 0.95 },
+          blockModel: { ...state.layers.blockModel, visible: false, opacity: 0.5 },
+          miningBlocks: { ...state.layers.miningBlocks, visible: true, opacity: 0.55 },
+        };
+      } else if (viewMode === 'lease') {
+        next.show3DFence = false;
+        next.layers = {
+          ...state.layers,
+          topography: { ...state.layers.topography, visible: true, opacity: 0.92 },
+          aerialImagery: { ...state.layers.aerialImagery, visible: true },
+          blockModel: { ...state.layers.blockModel, visible: false, opacity: 0.6 },
+          miningBlocks: { ...state.layers.miningBlocks, visible: true, opacity: 0.75 },
+        };
+      }
+      if (viewMode === 'pit' || viewMode === 'xray' || viewMode === 'fence' || viewMode === 'heatmap') {
+        next.cameraFocusRequest = { seq: (state.cameraFocusRequest?.seq || 0) + 1, mode: 'pit' };
+      } else if (viewMode === 'lease') {
+        next.cameraFocusRequest = { seq: (state.cameraFocusRequest?.seq || 0) + 1, mode: 'lease' };
+      }
+      return next;
+    }),
+  setHeatmapAttribute: (heatmapAttribute) => set({ heatmapAttribute, viewMode: 'heatmap' }),
+  toggle3DFence: () => set((s) => ({ show3DFence: !s.show3DFence })),
+  setSceneCatalog: (sceneCatalog) => set({ sceneCatalog }),
+  toggleSurfaceVisibility: (surfaceId) =>
+    set((s) => ({
+      hiddenSurfaceIds: {
+        ...s.hiddenSurfaceIds,
+        [surfaceId]: !s.hiddenSurfaceIds[surfaceId],
+      },
+    })),
+  setSurfaceHidden: (surfaceId, hidden) =>
+    set((s) => ({
+      hiddenSurfaceIds: {
+        ...s.hiddenSurfaceIds,
+        [surfaceId]: Boolean(hidden),
+      },
+    })),
+  setHiddenSurfaceIdsMap: (hiddenSurfaceIds) => set({ hiddenSurfaceIds }),
+  setSurfaceOpacity: (surfaceId, opacity) =>
+    set((s) => ({
+      surfaceOpacities: {
+        ...s.surfaceOpacities,
+        [surfaceId]: opacity,
+      },
+    })),
+  requestCameraFocus: (req) =>
+    set((s) => ({
+      cameraFocusRequest: { ...(req || {}), seq: (s.cameraFocusRequest?.seq || 0) + 1 },
+    })),
   setCursorCoords: (cursorCoords) => set({ cursorCoords }),
   setWorldOrigin: (worldOrigin) => set({ worldOrigin }),
   setSnapIndicator: (snapIndicator) => set({ snapIndicator }),
@@ -143,6 +248,17 @@ export const useWorkspaceStore = create((set) => ({
         layers: {
           ...state.layers,
           [layerId]: { ...cur, visible: !cur.visible },
+        },
+      };
+    }),
+  setLayerVisible: (layerId, visible) =>
+    set((state) => {
+      const cur = state.layers[layerId];
+      if (!cur) return state;
+      return {
+        layers: {
+          ...state.layers,
+          [layerId]: { ...cur, visible: Boolean(visible) },
         },
       };
     }),

@@ -24,7 +24,16 @@ class ProjectPitRequest(BaseModel):
     ramp_gradient_pct: float = Field(10.0, ge=2.0, le=20.0)
     ramp_clockwise: bool = True
     clip_to_surface_id: Optional[str] = None
+    carve_into_surface_id: Optional[str] = None
     name_prefix: str = "Pit"
+
+
+class CarvePitRequest(BaseModel):
+    site_id: str
+    base_surface_id: str
+    pit_surface_id: str
+    outer_ring_2d: Optional[List[List[float]]] = None
+    name: str = "Excavated Mine Topography"
 
 
 class GenerateMiningModelRequest(BaseModel):
@@ -113,7 +122,18 @@ def project_pit(payload: ProjectPitRequest, db: Session = Depends(get_db)):
             ramp_gradient_pct=payload.ramp_gradient_pct,
             ramp_clockwise=payload.ramp_clockwise,
             clip_to_surface_id=payload.clip_to_surface_id,
+            carve_into_surface_id=payload.carve_into_surface_id,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/carve-pit")
+def carve_pit_surface(payload: CarvePitRequest, db: Session = Depends(get_db)):
+    """Cut a polygonal open-pit daylight opening out of a Topography DTM TIN."""
+    _ensure_site(db, payload.site_id)
+    try:
+        return PitDesignService(db).carve_pit_into_surface(**payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

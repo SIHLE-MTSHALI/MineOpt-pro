@@ -27,24 +27,41 @@ describe('CAD Workspace Panels', () => {
       selectedEntity: null,
       cursorCoords: { x: 284120.4, y: -2894510.2, z: 1485.0 },
       snapMode: 'vertex',
-      displayMode: 'solid',
+      displayMode: 'shaded-edges',
       cadTool: 'orbit',
       activePeriodIndex: 2,
+      viewMode: 'pit',
+      sceneCatalog: {
+        surfaces: [
+          { surface_id: 's-topo', name: 'Excavated Topography', surface_type: 'terrain', source_type: 'pit_carved' },
+          { surface_id: 's-pit', name: 'DeckerMain_PitShell_5B', surface_type: 'pit_design' },
+        ],
+        counts: { boreholes: 391, areas: 36, blocks: 720, surfaces: 10, reliefM: 191.4 },
+      },
+      hiddenSurfaceIds: {},
     });
   });
 
-  test('LayerTreePanel toggles visibility and active layer', () => {
+  test('LayerTreePanel toggles visibility, active layer, and individual Surfaces & Seams', () => {
     render(<LayerTreePanel />);
     expect(screen.getByText('Layer Control')).toBeInTheDocument();
     expect(screen.getByText('7/7 on')).toBeInTheDocument();
 
     fireEvent.click(screen.getByLabelText(/Toggle 3D Block Model visibility/i));
     expect(screen.getByText('6/7 on')).toBeInTheDocument();
+
+    expect(screen.getByText('Excavated Topography')).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText(/Toggle surface Excavated Topography/i));
+    expect(useWorkspaceStore.getState().hiddenSurfaceIds['s-topo']).toBe(true);
   });
 
-  test('PropertiesInspectorPanel renders site context and selected entity attributes', () => {
+  test('PropertiesInspectorPanel renders site context, 3D View Lenses, and selected entity attributes', () => {
     render(<PropertiesInspectorPanel />);
     expect(screen.getByText('Mpumalanga Colliery')).toBeInTheDocument();
+    expect(screen.getByText('391')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Subsurface X-Ray/i }));
+    expect(useWorkspaceStore.getState().viewMode).toBe('xray');
 
     act(() => {
       useWorkspaceStore.getState().setSelectedEntity({

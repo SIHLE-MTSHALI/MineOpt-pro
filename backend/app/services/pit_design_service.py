@@ -15,7 +15,8 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from shapely.geometry import Polygon as ShapelyPolygon, box as shapely_box
+from scipy.spatial import Delaunay
+from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon, box as shapely_box
 from sqlalchemy.orm import Session
 
 from ..domain.models_block_model import Block
@@ -69,23 +70,59 @@ class PitDesignService:
             out.append((p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])))
         return out
 
+    @staticmethod
+    def _resample_ring_3d(
+        ring: List[Tuple[float, float, float]], target_n: int
+    ) -> List[Tuple[float, float, float]]:
+        """Uniformly resample a closed 3D ring preserving per-vertex elevation."""
+        n = len(ring)
+        if n == target_n:
+            return ring
+        cum = [0.0]
+        for i in range(n):
+            p0 = ring[i]
+            p1 = ring[(i + 1) % n]
+            cum.append(cum[-1] + math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+        total = cum[-1] or 1.0
+        out: List[Tuple[float, float, float]] = []
+        for k in range(target_n):
+            target_d = (k / target_n) * total
+            seg = 0
+            while seg < n - 1 and cum[seg + 1] < target_d:
+                seg += 1
+            d0, d1 = cum[seg], cum[seg + 1]
+            t = (target_d - d0) / (d1 - d0) if d1 > d0 else 0.0
+            p0, p1 = ring[seg], ring[(seg + 1) % n]
+            out.append((
+                p0[0] + t * (p1[0] - p0[0]),
+                p0[1] + t * (p1[1] - p0[1]),
+                p0[2] + t * (p1[2] - p0[2]),
+            ))
+        return out
+
     @classmethod
     def _stitch_rings_to_tin(
-        cls, rings_3d: List[List[Tuple[float, float, float]]], name: str, surface_type: str
+        cls,
+        rings_3d: List[List[Tuple[float, float, float]]],
+        name: str,
+        surface_type: str,
+        cap_base: bool = True,
     ) -> TINSurface:
         """Stitch concentric closed 3D bench/lift rings into a clean triangulated TIN."""
         if len(rings_3d) < 2:
             raise ValueError("At least two rings required to build pit/dump TIN")
-        n_pts = max(24, max(len(r) for r in rings_3d))
+        n_pts = max(32, max(len(r) for r in rings_3d))
         resampled: List[List[Tuple[float, float, float]]] = []
         for ring in rings_3d:
-            z_avg = sum(p[2] for p in ring) / len(ring)
-            r2d = cls._resample_ring([(p[0], p[1]) for p in ring], n_pts)
-            resampled.append([(x, y, z_avg) for x, y in r2d])
+            r3d = cls._resample_ring_3d(
+                [(p[0], p[1], p[2] if len(p) > 2 else 0.0) for p in ring],
+                n_pts,
+            )
+            resampled.append(r3d)
 
         vertices: List[Point3D] = []
         triangles: List[Triangle] = []
-        for r_idx, ring in enumerate(resampled):
+        for ring in resampled:
             for vx, vy, vz in ring:
                 vertices.append(Point3D(x=vx, y=vy, z=vz))
 
@@ -99,12 +136,103 @@ class PitDesignService:
                 triangles.append(Triangle(i=a, j=b, k=d))
                 triangles.append(Triangle(i=a, j=d, k=c))
 
+        if cap_base and resampled:
+            base_ring = resampled[0]
+            cx = sum(p[0] for p in base_ring) / len(base_ring)
+            cy = sum(p[1] for p in base_ring) / len(base_ring)
+            cz = sum(p[2] for p in base_ring) / len(base_ring)
+            center_idx = len(vertices)
+            vertices.append(Point3D(x=cx, y=cy, z=cz))
+            for k in range(n_pts):
+                kn = (k + 1) % n_pts
+                triangles.append(Triangle(i=center_idx, j=kn, k=k))
+
         return TINSurface(
             name=name,
             vertices=vertices,
             triangles=triangles,
             surface_type=surface_type,
         )
+
+    def carve_pit_into_surface(
+        self,
+        site_id: str,
+        base_surface_id: str,
+        pit_surface_id: str,
+        outer_ring_2d: Optional[List[List[float]]] = None,
+        name: str = "Excavated Mine Topography",
+    ) -> Dict[str, Any]:
+        """Cut a polygonal open-pit daylight opening out of the base Topography DTM TIN."""
+        surf_svc = SurfaceService(self.db)
+        topo_tin = surf_svc.load_surface(base_surface_id)
+        pit_tin = surf_svc.load_surface(pit_surface_id)
+        if not topo_tin or not pit_tin:
+            raise ValueError("Both base_surface_id and pit_surface_id must exist")
+
+        if outer_ring_2d and len(outer_ring_2d) >= 3:
+            ring = self._ensure_ccw_ring([(float(v[0]), float(v[1])) for v in outer_ring_2d])
+            outer_poly = ShapelyPolygon(ring)
+        else:
+            pit_pts = [(v.x, v.y) for v in pit_tin.vertices]
+            if len(pit_pts) < 3:
+                raise ValueError("Pit surface has insufficient vertices for carving")
+            outer_poly = ShapelyPolygon(pit_pts).convex_hull
+            ring = list(outer_poly.exterior.coords)[:-1]
+
+        if not outer_poly.is_valid:
+            outer_poly = outer_poly.buffer(0)
+        excl_margin = outer_poly.buffer(2.0)
+        inner_check = outer_poly.buffer(-0.2) if outer_poly.area > 100.0 else outer_poly
+
+        # Keep base DTM vertices outside pit crest + add resampled crest rim vertices draped onto base DTM
+        pts_3d: List[Tuple[float, float, float]] = []
+        for v in topo_tin.vertices:
+            if not excl_margin.contains(ShapelyPoint(v.x, v.y)):
+                pts_3d.append((float(v.x), float(v.y), float(v.z)))
+
+        rim_2d = self._resample_ring([(float(x), float(y)) for x, y in ring], 72)
+        for rx, ry in rim_2d:
+            tz = surf_svc.query_elevation(topo_tin, rx, ry)
+            if tz is None:
+                # fallback nearest topo vertex
+                nearest = min(topo_tin.vertices, key=lambda v: (v.x - rx) ** 2 + (v.y - ry) ** 2)
+                tz = nearest.z
+            pts_3d.append((float(rx), float(ry), float(tz)))
+
+        if len(pts_3d) < 4:
+            raise ValueError("Insufficient points outside pit boundary to build carved surface")
+
+        import numpy as _np
+        xy_arr = _np.array([[p[0], p[1]] for p in pts_3d], dtype=float)
+        tri = Delaunay(xy_arr)
+        kept_tris: List[Triangle] = []
+        for a, b, c in tri.simplices:
+            cx = (pts_3d[a][0] + pts_3d[b][0] + pts_3d[c][0]) / 3.0
+            cy = (pts_3d[a][1] + pts_3d[b][1] + pts_3d[c][1]) / 3.0
+            if inner_check.contains(ShapelyPoint(cx, cy)):
+                continue
+            kept_tris.append(Triangle(i=int(a), j=int(b), k=int(c)))
+
+        carved_tin = TINSurface(
+            name=name,
+            vertices=[Point3D(x=p[0], y=p[1], z=p[2]) for p in pts_3d],
+            triangles=kept_tris,
+            surface_type=SurfaceType.TERRAIN.value,
+        )
+        carved_id = surf_svc.save_surface(
+            carved_tin,
+            site_id,
+            source_type="pit_carved",
+            source_reference=pit_surface_id,
+        )
+        self.db.commit()
+        return {
+            "surface_id": carved_id,
+            "name": carved_tin.name,
+            "vertex_count": len(carved_tin.vertices),
+            "triangle_count": len(carved_tin.triangles),
+            "cutout_area_ha": round(float(outer_poly.area) / 10000.0, 2),
+        }
 
     def project_pit_benches(
         self,
@@ -120,6 +248,7 @@ class PitDesignService:
         ramp_gradient_pct: float = 10.0,
         ramp_clockwise: bool = True,
         clip_to_surface_id: Optional[str] = None,
+        carve_into_surface_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Project multi-bench pit crest/toe CADStrings, optional helical haul ramp, and PIT_DESIGN TIN."""
         if len(base_vertices) < 3:
@@ -141,18 +270,20 @@ class PitDesignService:
         created_strings: List[CADString] = []
         ring_areas: List[Tuple[float, float]] = [(poly.area, base_z)]
 
-        def _clamp_z_list(coords_2d: List[Tuple[float, float]], target_z: float) -> List[Tuple[float, float, float]]:
+        def _clamp_z_list(
+            coords_2d: List[Tuple[float, float]], target_z: float, prev_z: float
+        ) -> List[Tuple[float, float, float]]:
             out = []
             for x, y in coords_2d:
                 z = target_z
                 if clip_tin is not None:
                     tz = surf_svc.query_elevation(clip_tin, x, y)
                     if tz is not None and z_sign > 0 and z > float(tz):
-                        z = float(tz)
+                        z = max(prev_z + 0.5, float(tz))
                 out.append((float(x), float(y), float(z)))
             return out
 
-        base_3d = _clamp_z_list(ring_2d, base_z)
+        base_3d = _clamp_z_list(ring_2d, base_z, base_z - 1.0)
         rings_3d.append(base_3d)
         base_str = CADString(
             site_id=site_id,
@@ -176,9 +307,10 @@ class PitDesignService:
                 break
             if hasattr(next_poly, "geoms"):
                 next_poly = max(next_poly.geoms, key=lambda g: g.area)
+            prev_z = cur_z
             cur_z = cur_z + z_sign * bench_height_m
             ext_face = list(next_poly.exterior.coords)[:-1]
-            face_3d = _clamp_z_list(ext_face, cur_z)
+            face_3d = _clamp_z_list(ext_face, cur_z, prev_z)
             rings_3d.append(face_3d)
             ring_areas.append((next_poly.area, cur_z))
 
@@ -202,7 +334,7 @@ class PitDesignService:
                     if hasattr(berm_poly, "geoms"):
                         berm_poly = max(berm_poly.geoms, key=lambda g: g.area)
                     ext_berm = list(berm_poly.exterior.coords)[:-1]
-                    berm_3d = _clamp_z_list(ext_berm, cur_z)
+                    berm_3d = _clamp_z_list(ext_berm, cur_z, prev_z)
                     rings_3d.append(berm_3d)
                     st_berm = CADString(
                         site_id=site_id,
@@ -269,9 +401,21 @@ class PitDesignService:
             rings_3d,
             name=f"{name_prefix}_PitShell_{num_benches}B",
             surface_type=SurfaceType.PIT_DESIGN.value,
+            cap_base=True,
         )
         surf_id = surf_svc.save_surface(tin, site_id, source_type="pit_design")
         self.db.commit()
+
+        carved_surface_id = None
+        if carve_into_surface_id and rings_3d:
+            carve_res = self.carve_pit_into_surface(
+                site_id=site_id,
+                base_surface_id=carve_into_surface_id,
+                pit_surface_id=surf_id,
+                outer_ring_2d=[[p[0], p[1]] for p in rings_3d[-1]],
+                name=f"Excavated Topography ({name_prefix})",
+            )
+            carved_surface_id = carve_res["surface_id"]
 
         # Geotechnical & volumetric summary
         top_area_m2 = max(a for a, _ in ring_areas)
@@ -289,6 +433,7 @@ class PitDesignService:
         return {
             "surface_id": surf_id,
             "surface_name": tin.name,
+            "carved_surface_id": carved_surface_id,
             "strings_created": len(created_strings),
             "benches_projected": num_benches,
             "triangle_count": tin.triangle_count,

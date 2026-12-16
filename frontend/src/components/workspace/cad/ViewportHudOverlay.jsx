@@ -15,6 +15,8 @@ export default function ViewportHudOverlay({
   azimuthDeg = 45,
   pxPerMeter = 0.08,
   colorBy = 'material',
+  viewMode = 'pit',
+  heatmapMeta = null,
   terrainBounds = null,
   activeContours = null,
   vex = 3,
@@ -30,15 +32,41 @@ export default function ViewportHudOverlay({
   const barPx = Math.max(44, Math.min(180, Math.round(barMeters * safePpm)));
   const barLabel = barMeters >= 1000 ? `${(barMeters / 1000).toFixed(1)} km` : `${barMeters} m`;
 
-  const minZ = terrainBounds?.min_rl ?? 1040;
+  const minZ = terrainBounds?.min_rl ?? 1005;
   const maxZ = terrainBounds?.max_rl ?? 1230;
+
+  const isHigherBetter =
+    heatmapMeta?.attribute === 'thickness_m' || heatmapMeta?.attribute === 'cv_mj_kg';
+  const midVal =
+    heatmapMeta && Number.isFinite(heatmapMeta.p5) && Number.isFinite(heatmapMeta.p95)
+      ? ((heatmapMeta.p5 + heatmapMeta.p95) * 0.5).toFixed(1)
+      : '—';
 
   return (
     <>
       {/* Bottom-Left Engineering Color Legend + Dynamic Scale Bar */}
       <div className="pointer-events-none absolute left-3 bottom-12 z-10 flex flex-col gap-1.5">
-        <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/90 backdrop-blur-md px-2.5 py-1.5 text-[10px] text-[var(--text-secondary)] shadow-md">
-          {colorBy === 'ash' ? (
+        <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/92 backdrop-blur-md px-2.5 py-1.5 text-[10px] text-[var(--text-secondary)] shadow-md">
+          {viewMode === 'heatmap' && heatmapMeta ? (
+            <div className="flex flex-col gap-1 min-w-[168px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">{heatmapMeta.label}</span>
+                <span className="text-[9px] text-[var(--text-muted)]">{heatmapMeta.unit}</span>
+              </div>
+              <div
+                className={`h-2.5 w-full rounded ${
+                  isHigherBetter
+                    ? 'bg-gradient-to-r from-[#ef4444] via-[#f59e0b] to-[#10b981]'
+                    : 'bg-gradient-to-r from-[#10b981] via-[#f59e0b] to-[#ef4444]'
+                }`}
+              />
+              <div className="flex justify-between tabular-nums text-[9px]">
+                <span>{Number(heatmapMeta.p5 ?? heatmapMeta.min_val).toFixed(1)}</span>
+                <span>{midVal}</span>
+                <span>{Number(heatmapMeta.p95 ?? heatmapMeta.max_val).toFixed(1)}+</span>
+              </div>
+            </div>
+          ) : colorBy === 'ash' ? (
             <div className="flex flex-col gap-1">
               <span className="font-semibold text-[var(--text-primary)]">Ash Content (% ADB)</span>
               <div className="h-2 w-32 rounded bg-gradient-to-r from-[#22c55e] via-[#eab308] to-[#ef4444]" />
@@ -71,8 +99,10 @@ export default function ViewportHudOverlay({
                 <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#fb923c]" /> Dietz 2</span>
                 <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#ef4444]" /> Dietz 3</span>
                 <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#ec4899]" /> Canyon</span>
-                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#d4a373]" /> Sandstone</span>
+                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#b08d6a]" /> Overburden</span>
                 <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#38bdf8]" /> Pit Shell</span>
+                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#0f172a] border border-[#fbbf24]" /> Coal Block</span>
+                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#f59e0b]" /> Haul Ramp</span>
               </div>
               {activeContours?.contour_count > 0 && (
                 <div className="mt-0.5 border-t border-[var(--border-hairline)] pt-0.5 text-[9px] text-[var(--accent-primary)] tabular-nums">
@@ -85,7 +115,7 @@ export default function ViewportHudOverlay({
         </div>
 
         {/* Dynamic Metric Scale Bar */}
-        <div className="inline-flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-1)]/90 px-2.5 py-1 text-[10px] tabular-nums shadow">
+        <div className="inline-flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-1)]/92 px-2.5 py-1 text-[10px] tabular-nums shadow">
           <div className="flex flex-col">
             <div className="flex items-end" style={{ width: `${barPx}px` }}>
               <div className="h-2 w-1/2 border-b-2 border-l-2 border-r border-[var(--text-primary)] bg-[var(--text-primary)]/20" />
@@ -138,7 +168,7 @@ export default function ViewportHudOverlay({
           </div>
         )}
 
-        <div className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/90 backdrop-blur-md p-1.5 shadow-md">
+        <div className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/92 backdrop-blur-md p-1.5 shadow-md">
           <div className="flex flex-col gap-0.5 text-[9px] text-[var(--text-secondary)]">
             <span className="font-semibold text-[var(--text-primary)]">Z Scale</span>
             <select

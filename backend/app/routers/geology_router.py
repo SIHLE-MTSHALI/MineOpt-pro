@@ -135,6 +135,22 @@ def get_stratigraphy_summary(site_id: str, db: Session = Depends(get_db)):
     return summary
 
 
+@router.get("/site/{site_id}/surface-heatmap")
+def get_surface_heatmap(
+    site_id: str,
+    attribute: str = "strip_ratio",
+    seam_name: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """Return gridded Minex spatial heatmap (strip ratio, cover depth, thickness, ash, CV) for 3D terrain."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    try:
+        return SeamModelingService(db).get_surface_heatmap(site_id, attribute=attribute, seam_name=seam_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/contours")
 def generate_geology_contours(payload: ContourRequest, db: Session = Depends(get_db)):
     """Generate marching-squares contour lines for elevation, isopach, overburden, strip ratio, or coal quality."""

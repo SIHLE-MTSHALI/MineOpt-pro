@@ -1,8 +1,31 @@
-import React from 'react';
-import { Eye, EyeOff, Folder, Layers } from 'lucide-react';
+import React, { useState } from 'react';
+import { ChevronDown, ChevronRight, Crosshair, Eye, EyeOff, Folder, Layers } from 'lucide-react';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
 
 const GROUPS = ['Geology', 'Design', 'Schedule', 'Flow & Plant'];
+
+const SEAM_SWATCH = {
+  ANDERSON: '#f59e0b',
+  'DIETZ 2': '#fb923c',
+  'DIETZ 3': '#ef4444',
+  CANYON: '#ec4899',
+  'LOWER CANYON': '#c084fc',
+  SMITH: '#38bdf8',
+  ROLAND: '#2dd4bf',
+};
+
+function surfaceSwatch(surf) {
+  const st = surf.surface_type || 'terrain';
+  if (st === 'pit_design') return '#38bdf8';
+  if (st === 'dump_design') return '#a855f7';
+  if (st === 'seam_roof' || st === 'seam_floor') {
+    const key = String(surf.seam_name || '').toUpperCase().trim();
+    return SEAM_SWATCH[key] || '#f59e0b';
+  }
+  return /excavated/i.test(surf.name || '') || surf.source_type === 'pit_carved'
+    ? '#22c55e'
+    : '#94a3b8';
+}
 
 export default function LayerTreePanel() {
   const layers = useWorkspaceStore((s) => s.layers);
@@ -10,9 +33,16 @@ export default function LayerTreePanel() {
   const setActiveLayer = useWorkspaceStore((s) => s.setActiveLayer);
   const setLayerOpacity = useWorkspaceStore((s) => s.setLayerOpacity);
   const colorBy = useWorkspaceStore((s) => s.colorBy);
+  const sceneCatalog = useWorkspaceStore((s) => s.sceneCatalog);
+  const hiddenSurfaceIds = useWorkspaceStore((s) => s.hiddenSurfaceIds);
+  const toggleSurfaceVisibility = useWorkspaceStore((s) => s.toggleSurfaceVisibility);
+  const requestCameraFocus = useWorkspaceStore((s) => s.requestCameraFocus);
+
+  const [surfacesOpen, setSurfacesOpen] = useState(true);
 
   const layerList = Object.values(layers);
   const activeLayer = layerList.find((l) => l.active) || layerList[0];
+  const surfaces = sceneCatalog?.surfaces || [];
 
   return (
     <div className="flex h-full flex-col bg-[var(--surface-1)] text-[var(--text-primary)] text-xs">
@@ -79,6 +109,75 @@ export default function LayerTreePanel() {
             </div>
           );
         })}
+
+        {/* Hierarchical Surfaces & Seams Explorer */}
+        {surfaces.length > 0 && (
+          <div className="border-t border-[var(--border-hairline)] pt-2">
+            <button
+              type="button"
+              onClick={() => setSurfacesOpen((o) => !o)}
+              className="mb-1 flex w-full items-center justify-between px-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              <span className="flex items-center gap-1">
+                {surfacesOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                Surfaces &amp; Seams
+              </span>
+              <span className="tabular-nums text-[10px]">
+                {surfaces.filter((sf) => !hiddenSurfaceIds[sf.surface_id]).length}/{surfaces.length}
+              </span>
+            </button>
+
+            {surfacesOpen && (
+              <div className="space-y-0.5">
+                {surfaces.map((surf) => {
+                  const isHidden = Boolean(hiddenSurfaceIds[surf.surface_id]);
+                  const col = surfaceSwatch(surf);
+                  return (
+                    <div
+                      key={surf.surface_id}
+                      className="flex items-center justify-between rounded-md px-2 py-1 hover:bg-[var(--surface-2)] text-[11px] text-[var(--text-secondary)]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          surf.surface_type === 'pit_design'
+                            ? requestCameraFocus({ mode: 'pit' })
+                            : surf.center
+                              ? requestCameraFocus({ mode: 'point', point: surf.center, radius: surf.radius || 900 })
+                              : requestCameraFocus({ mode: 'lease' })
+                        }
+                        title={`Zoom to ${surf.name}`}
+                        className="flex flex-1 items-center gap-1.5 text-left min-w-0 group"
+                      >
+                        <span
+                          className="h-2.5 w-2.5 rounded-sm shrink-0 border border-white/15"
+                          style={{ backgroundColor: col, opacity: isHidden ? 0.35 : 1 }}
+                        />
+                        <span className={`truncate ${isHidden ? 'text-[var(--text-muted)] line-through' : ''}`}>
+                          {surf.name}
+                        </span>
+                        <Crosshair className="h-2.5 w-2.5 opacity-0 group-hover:opacity-75 shrink-0 text-[var(--accent-primary)]" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => toggleSurfaceVisibility(surf.surface_id)}
+                        aria-label={`Toggle surface ${surf.name}`}
+                        className="ml-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        {!isHidden ? (
+                          <Eye className="h-3.5 w-3.5" />
+                        ) : (
+                          <EyeOff className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Active Layer Opacity & Attribute Legend */}
@@ -112,16 +211,16 @@ export default function LayerTreePanel() {
           </div>
           <div className="grid grid-cols-2 gap-1 text-[11px] text-[var(--text-secondary)]">
             <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-sm bg-[#2d3748]" /> Coal Seam
+              <span className="h-2.5 w-2.5 rounded-sm bg-[#0f172a] border border-[#fbbf24]" /> Coal Seam
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-sm bg-[#7c6f64]" /> Overburden
+              <span className="h-2.5 w-2.5 rounded-sm bg-[#b08d6a]" /> Overburden
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-sm bg-[#0a84ff]" /> Active Bench
+              <span className="h-2.5 w-2.5 rounded-sm bg-[#38bdf8]" /> Pit Shell
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-sm bg-[#ff9f0a]" /> ROM / CHPP
+              <span className="h-2.5 w-2.5 rounded-sm bg-[#f59e0b]" /> Haul / ROM
             </span>
           </div>
         </div>
