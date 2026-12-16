@@ -681,6 +681,12 @@ export const reportingAPI = {
         responseType: format === 'json' ? 'json' : 'text',
       })
     ).data,
+  generateComplianceReport: async (siteId, payload) =>
+    (
+      await api.post(`/reporting/site/${siteId}/compliance-report`, payload, {
+        responseType: payload?.format && payload.format !== 'json' ? 'text' : 'json',
+      })
+    ).data,
 };
 
 export const reconciliationAPI = {

@@ -282,3 +282,74 @@ def test_minex_stratigraphy_contours_fence_and_vulcan_mining_model(mv_client):
     )
     assert pit_carved.status_code == 200
     assert pit_carved.json()["carved_surface_id"] is not None
+
+    # 9. SAMREC / JORC Compliance Report Generation (JSON, HTML, CSV)
+    rep_json = client.post(
+        f"/reporting/site/{sid}/compliance-report",
+        json={
+            "standard": "DUAL_JORC_SAMREC",
+            "format": "json",
+            "cp_metadata": {
+                "cp_name": "Dr. Thabo Mokoena",
+                "cp_registration_body": "SACNASP / SAIMM",
+                "cp_registration_number": "400123/12",
+                "company_name": "PRB Technical Audits",
+                "attribution_pct": 100.0,
+            },
+            "modifying_overrides": {"geological_loss_pct": 5.0},
+        },
+        headers=headers,
+    )
+    assert rep_json.status_code == 200, rep_json.text
+    rj = rep_json.json()
+    assert rj["totals"]["gtis_tonnes"] >= rj["totals"]["ttis_tonnes"] > 0
+    assert rj["totals"]["total_rom_reserves_tonnes"] == pytest.approx(
+        rj["totals"]["proved_rom_tonnes"] + rj["totals"]["probable_rom_tonnes"], rel=1e-3
+    )
+    assert rj["totals"]["saleable_product_tonnes"] <= rj["totals"]["total_rom_reserves_tonnes"]
+    assert len(rj["table_1"]) == 4
+    assert len(rj["sha256_digest"]) == 64
+
+    rep_html = client.post(
+        f"/reporting/site/{sid}/compliance-report",
+        json={"standard": "SAMREC_2016", "format": "html"},
+        headers=headers,
+    )
+    assert rep_html.status_code == 200 and "SAMREC" in rep_html.text and "Table 1" in rep_html.text
+
+    rep_csv = client.post(
+        f"/reporting/site/{sid}/compliance-report",
+        json={"standard": "JORC_2012", "format": "csv"},
+        headers=headers,
+    )
+    assert rep_csv.status_code == 200 and "GTIS (t)" in rep_csv.text
+
+    # 10. Flow Canvas Sanitization Guard against 3D UTM Stockpile Coordinates
+    net = client.post(f"/flow/networks?site_id={sid}&name=Test+Flow", headers=headers).json()
+    nid = net["network_id"]
+    sp_node = client.post(
+        f"/flow/networks/{nid}/nodes",
+        json={
+            "name": "UTM Stockpile",
+            "node_type": "Stockpile",
+            "position_x": 356660.0,
+            "position_y": 4989220.0,
+            "capacity_tonnes": 500000.0,
+        },
+        headers=headers,
+    ).json()
+    full_net = client.get(f"/flow/networks/{nid}/full", headers=headers).json()
+    fetched_sp = next(n for n in full_net["nodes"] if n["node_id"] == sp_node["node_id"])
+    assert 0 <= fetched_sp["position_x"] <= 2000
+    assert 0 <= fetched_sp["position_y"] <= 2000
+    # Saving dragged layout preserves 3D UTM position while storing 2D canvas_position
+    save_res = client.put(
+        f"/flow/networks/{nid}/layout",
+        json={"nodes": [{"node_id": sp_node["node_id"], "position_x": 512.0, "position_y": 144.0}], "arcs": []},
+        headers=headers,
+    )
+    assert save_res.status_code == 200
+    full_after = client.get(f"/flow/networks/{nid}/full", headers=headers).json()
+    upd_sp = next(n for n in full_after["nodes"] if n["node_id"] == sp_node["node_id"])
+    assert upd_sp["position_x"] == 512.0 and upd_sp["position_y"] == 144.0
+    assert upd_sp["location_geometry"]["position"][0] == 356660.0

@@ -132,16 +132,50 @@ class CircuitSimulationRequest(BaseModel):
 # =============================================================================
 
 
-def _node_coords(node: FlowNode) -> tuple[float, float]:
+_STAGE_COLUMN_X = {
+    "source": 50.0,
+    "sourcepit": 50.0,
+    "pit": 50.0,
+    "crusher": 290.0,
+    "stockpile": 540.0,
+    "stagedstockpile": 540.0,
+    "rom": 540.0,
+    "washplant": 800.0,
+    "chpp": 800.0,
+    "productsink": 1070.0,
+    "destination": 1070.0,
+    "loadout": 1070.0,
+    "dump": 800.0,
+}
+
+
+def _node_coords(node: FlowNode, lane_counters: Optional[Dict[float, int]] = None) -> tuple[float, float]:
     geom = node.location_geometry or {}
+    cpos = geom.get("canvas_position")
+    if isinstance(cpos, (list, tuple)) and len(cpos) >= 2:
+        cx, cy = float(cpos[0] or 0.0), float(cpos[1] or 0.0)
+        if abs(cx) <= 5000.0 and abs(cy) <= 5000.0:
+            return cx, cy
+
     pos = geom.get("position")
     if isinstance(pos, (list, tuple)) and len(pos) >= 2:
-        return float(pos[0] or 0.0), float(pos[1] or 0.0)
-    return 100.0, 100.0
+        px, py = float(pos[0] or 0.0), float(pos[1] or 0.0)
+        if abs(px) <= 5000.0 and abs(py) <= 5000.0:
+            return px, py
+
+    key = (node.node_type or "").strip().lower().replace("_", "").replace(" ", "")
+    col_x = _STAGE_COLUMN_X.get(key, 540.0)
+    idx = 0
+    if lane_counters is not None:
+        idx = lane_counters.get(col_x, 0)
+        lane_counters[col_x] = idx + 1
+    if key == "dump":
+        return col_x, 260.0 + idx * 120.0
+    return col_x, 55.0 + idx * 125.0
 
 
-def _serialize_node(node: FlowNode) -> Dict[str, Any]:
-    px, py = _node_coords(node)
+def _serialize_node(node: FlowNode, lane_counters: Optional[Dict[float, int]] = None) -> Dict[str, Any]:
+    px, py = _node_coords(node, lane_counters)
     sc = node.stockpile_config
     wpc = node.wash_plant_config
     return {
@@ -253,13 +287,14 @@ def get_network_full(network_id: str, db: Session = Depends(get_db)):
 
     nodes = db.query(FlowNode).filter(FlowNode.network_id == network_id).all()
     arcs = db.query(FlowArc).filter(FlowArc.network_id == network_id).all()
+    lane_counters: Dict[float, int] = {}
     return {
         "network_id": network.network_id,
         "site_id": network.site_id,
         "name": network.name,
         "description": network.description,
         "is_active": network.is_active,
-        "nodes": [_serialize_node(n) for n in nodes],
+        "nodes": [_serialize_node(n, lane_counters) for n in nodes],
         "arcs": [_serialize_arc(a) for a in arcs],
     }
 
@@ -343,7 +378,9 @@ def update_node(node_id: str, updates: FlowNodeUpdate, db: Session = Depends(get
         px, py = _node_coords(node)
         nx = updates.position_x if updates.position_x is not None else px
         ny = updates.position_y if updates.position_y is not None else py
-        node.location_geometry = {"position": [nx, ny, 0.0]}
+        geom_prev = dict(node.location_geometry or {})
+        geom_prev["canvas_position"] = [nx, ny]
+        node.location_geometry = geom_prev
         flag_modified(node, "location_geometry")
 
     cap = updates.capacity_tonnes if updates.capacity_tonnes is not None else updates.capacity
@@ -366,7 +403,9 @@ def update_node_position(node_id: str, x: float, y: float, db: Session = Depends
     node = db.query(FlowNode).filter(FlowNode.node_id == node_id).first()
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
-    node.location_geometry = {"position": [x, y, 0.0]}
+    geom_prev = dict(node.location_geometry or {})
+    geom_prev["canvas_position"] = [x, y]
+    node.location_geometry = geom_prev
     flag_modified(node, "location_geometry")
     db.commit()
     return {"node_id": node_id, "x": x, "y": y}
@@ -587,7 +626,9 @@ def save_network_layout(
                 "node_type", node.node_type
             )
             if nx is not None and ny is not None:
-                node.location_geometry = {"position": [nx, ny, 0.0]}
+                geom_prev = dict(node.location_geometry or {})
+                geom_prev["canvas_position"] = [float(nx), float(ny)]
+                node.location_geometry = geom_prev
                 flag_modified(node, "location_geometry")
             if cap is not None:
                 node.capacity_tonnes = cap

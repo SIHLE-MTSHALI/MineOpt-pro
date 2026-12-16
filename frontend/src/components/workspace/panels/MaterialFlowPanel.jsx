@@ -1,16 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Background, Controls, ReactFlow } from '@xyflow/react';
+import { Background, Controls, MarkerType, MiniMap, ReactFlow } from '@xyflow/react';
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
+  ClipboardCheck,
+  FileSpreadsheet,
   FlaskConical,
   GitBranch,
   Layers,
+  LayoutGrid,
   Play,
   Plus,
   Settings2,
   Trash2,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
 import { flowAPI, washTableAPI } from '../../../services/api';
@@ -24,9 +29,17 @@ const SUB_TABS = [
   { id: 'stockpiles', label: 'Stockpiles & Blend' },
 ];
 
+const OPS_MODULES = [
+  { id: 'flow', label: 'Material Flow & CHPP', icon: GitBranch },
+  { id: 'shifts', label: 'Shift Roster', icon: Users },
+  { id: 'reconciliation', label: 'Reconciliation', icon: ClipboardCheck },
+  { id: 'admin', label: 'SAMREC / JORC Reports', icon: FileSpreadsheet },
+];
+
 const NODE_BORDER = {
   Source: '#38bdf8',
   SourcePit: '#38bdf8',
+  Crusher: '#fb7185',
   Stockpile: '#f59e0b',
   StagedStockpile: '#f59e0b',
   WashPlant: '#a855f7',
@@ -37,9 +50,50 @@ const NODE_BORDER = {
   Dump: '#64748b',
 };
 
+const STAGE_COLUMN_X = {
+  source: 30,
+  sourcepit: 30,
+  pit: 30,
+  crusher: 265,
+  stockpile: 510,
+  stagedstockpile: 510,
+  rom: 510,
+  washplant: 770,
+  chpp: 770,
+  productsink: 1045,
+  destination: 1045,
+  loadout: 1045,
+  dump: 770,
+};
+
+function computeStageLayout(nodes) {
+  const lanes = {};
+  const out = {};
+  (nodes || []).forEach((n) => {
+    const k = String(n.node_type || 'stockpile').toLowerCase().replace(/[_\s]/g, '');
+    const colX = STAGE_COLUMN_X[k] ?? 510;
+    const idx = lanes[colX] || 0;
+    lanes[colX] = idx + 1;
+    out[n.node_id] = {
+      x: colX,
+      y: k === 'dump' ? 255 + Math.max(0, idx - 1) * 115 : 40 + idx * 125,
+    };
+  });
+  return out;
+}
+
+function formatTonnesShort(val) {
+  const num = Number(val || 0);
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)} Mt`;
+  if (num >= 1_000) return `${Math.round(num / 1000).toLocaleString()} kt`;
+  return `${Math.round(num).toLocaleString()} t`;
+}
+
 export default function MaterialFlowPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
+  const activeMode = useWorkspaceStore((s) => s.activeMode);
+  const setActiveMode = useWorkspaceStore((s) => s.setActiveMode);
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
   const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
@@ -47,6 +101,8 @@ export default function MaterialFlowPanel() {
   const [networks, setNetworks] = useState([]);
   const [activeNetworkId, setActiveNetworkId] = useState(null);
   const [networkFull, setNetworkFull] = useState(null);
+  const [dragPositions, setDragPositions] = useState({});
+  const [rfInstance, setRfInstance] = useState(null);
   const [flowResults, setFlowResults] = useState(null);
   const [activeSubTab, setActiveSubTab] = useState('canvas');
   const [optMode, setOptMode] = useState('schedule_locked');
@@ -56,6 +112,11 @@ export default function MaterialFlowPanel() {
   const [showAddForm, setShowAddForm] = useState(false);
   const [newNodeName, setNewNodeName] = useState('');
   const [newNodeType, setNewNodeType] = useState('Stockpile');
+  const [showArcForm, setShowArcForm] = useState(false);
+  const [arcFromId, setArcFromId] = useState('');
+  const [arcToId, setArcToId] = useState('');
+  const [arcCap, setArcCap] = useState('1500000');
+
   const [selectedArcId, setSelectedArcId] = useState(null);
   const [arcForm, setArcForm] = useState({ capacity: 50000, cost_per_tonne: 1.5, benefit_per_tonne: 0 });
   const [arcObjectives, setArcObjectives] = useState([]);
@@ -68,6 +129,7 @@ export default function MaterialFlowPanel() {
   const [circuitFeedTonnes, setCircuitFeedTonnes] = useState(12000);
   const [circuitFeedAsh, setCircuitFeedAsh] = useState(24.0);
   const [circuitFeedCv, setCircuitFeedCv] = useState(21.5);
+  const [circuitTargetRd, setCircuitTargetRd] = useState(1.5);
   const [circuitResult, setCircuitResult] = useState(null);
 
   const refreshResults = useCallback(async (versionId) => {
@@ -144,7 +206,10 @@ export default function MaterialFlowPanel() {
     flowAPI
       .getNetworkFull(effectiveNetworkId)
       .then((net) => {
-        if (!cancelled) setNetworkFull(net || null);
+        if (!cancelled) {
+          setNetworkFull(net || null);
+          setDragPositions({});
+        }
       })
       .catch(() => {
         if (!cancelled) setNetworkFull(null);
@@ -179,49 +244,6 @@ export default function MaterialFlowPanel() {
     return map;
   }, [activeResults]);
 
-  const rfGraph = useMemo(() => {
-    if (!effectiveNetworkId || !networkFull) return { nodes: [], edges: [] };
-    const rfNodes = (networkFull.nodes || []).map((n, idx) => ({
-      id: n.node_id,
-      position: {
-        x: typeof n.position_x === 'number' ? n.position_x : (idx % 4) * 210 + 30,
-        y: typeof n.position_y === 'number' ? n.position_y : Math.floor(idx / 4) * 110 + 30,
-      },
-      data: {
-        label: `${n.name} (${n.node_type})`,
-        raw: n,
-      },
-      style: {
-        background: 'var(--surface-2)',
-        color: 'var(--text-primary)',
-        border: `1.5px solid ${NODE_BORDER[n.node_type] || 'var(--border-strong)'}`,
-        borderRadius: '10px',
-        fontSize: '11px',
-        padding: '6px 10px',
-      },
-    }));
-
-    const rfEdges = (networkFull.arcs || []).map((a) => {
-      const moved = flowTonnesByArc[a.arc_id];
-      const capLabel = a.capacity_tonnes_per_period || a.max_throughput_tph;
-      const edgeLabel = moved
-        ? `${Math.round(moved).toLocaleString()} t`
-        : capLabel
-          ? `${capLabel} t/p`
-          : undefined;
-      return {
-        id: a.arc_id,
-        source: a.from_node_id,
-        target: a.to_node_id,
-        label: edgeLabel,
-        animated: Boolean(moved && moved > 0),
-        style: { stroke: 'var(--accent-primary)' },
-      };
-    });
-
-    return { nodes: rfNodes, edges: rfEdges };
-  }, [effectiveNetworkId, networkFull, flowTonnesByArc]);
-
   const washOps = useMemo(
     () => activeResults?.wash_plant_operating_points || [],
     [activeResults]
@@ -230,6 +252,130 @@ export default function MaterialFlowPanel() {
     () => activeResults?.inventory_balances || [],
     [activeResults]
   );
+
+  const rfGraph = useMemo(() => {
+    if (!effectiveNetworkId || !networkFull) return { nodes: [], edges: [] };
+    const rawNodes = networkFull.nodes || [];
+    const fallbackLayout = computeStageLayout(rawNodes);
+
+    const nodeInflow = {};
+    const nodeOutflow = {};
+    for (const a of networkFull.arcs || []) {
+      const t = flowTonnesByArc[a.arc_id] || 0;
+      nodeOutflow[a.from_node_id] = (nodeOutflow[a.from_node_id] || 0) + t;
+      nodeInflow[a.to_node_id] = (nodeInflow[a.to_node_id] || 0) + t;
+    }
+
+    const closingByNode = {};
+    for (const b of invBalances) {
+      closingByNode[b.node_id || b.node_name] = b;
+    }
+
+    const chppSummary = {};
+    for (const op of washOps) {
+      const k = op.plant_name;
+      const rec = chppSummary[k] || { feed: 0, prod: 0, rdSum: 0, cnt: 0 };
+      rec.feed += Number(op.feed_tonnes || 0);
+      rec.prod += Number(op.product_tonnes || 0);
+      rec.rdSum += Number(op.selected_rd_cutpoint || 0);
+      rec.cnt += 1;
+      chppSummary[k] = rec;
+    }
+
+    const rfNodes = rawNodes.map((n) => {
+      const dragged = dragPositions[n.node_id];
+      const rawX = typeof n.position_x === 'number' ? n.position_x : null;
+      const rawY = typeof n.position_y === 'number' ? n.position_y : null;
+      const sanePos =
+        rawX !== null && rawY !== null && Math.abs(rawX) <= 4500 && Math.abs(rawY) <= 4500
+          ? { x: rawX, y: rawY }
+          : fallbackLayout[n.node_id] || { x: 100, y: 100 };
+      const pos = dragged || sanePos;
+
+      const borderCol = NODE_BORDER[n.node_type] || 'var(--border-strong)';
+      const throughput = Math.max(nodeInflow[n.node_id] || 0, nodeOutflow[n.node_id] || 0);
+      const spBal = closingByNode[n.node_id] || closingByNode[n.name];
+      const chppInfo = chppSummary[n.name];
+
+      let metricLine = n.capacity_tonnes ? `Cap ${formatTonnesShort(n.capacity_tonnes)}` : 'Route Node';
+      if (chppInfo && chppInfo.feed > 0) {
+        const yPct = ((chppInfo.prod / chppInfo.feed) * 100).toFixed(1);
+        const avgRd = (chppInfo.rdSum / Math.max(1, chppInfo.cnt)).toFixed(2);
+        metricLine = `RD ${avgRd} · Yield ${yPct}% · ${formatTonnesShort(chppInfo.prod)}`;
+      } else if (spBal) {
+        metricLine = `Stock: ${formatTonnesShort(spBal.closing_tonnes)} (${spBal.utilization_percent ?? 0}%)`;
+      } else if (throughput > 0) {
+        metricLine = `Flow: ${formatTonnesShort(throughput)}`;
+      }
+
+      return {
+        id: n.node_id,
+        position: pos,
+        sourcePosition: 'right',
+        targetPosition: 'left',
+        data: {
+          label: (
+            <div className="text-left leading-snug min-w-[155px]">
+              <div className="flex items-center justify-between gap-2 mb-0.5">
+                <span
+                  className="rounded px-1.5 py-0.2 text-[9px] font-bold uppercase tracking-wider text-white"
+                  style={{ backgroundColor: borderCol }}
+                >
+                  {n.node_type}
+                </span>
+                {throughput > 0 && (
+                  <span className="text-[9px] font-semibold text-emerald-400 tabular-nums">
+                    {formatTonnesShort(throughput)}
+                  </span>
+                )}
+              </div>
+              <div className="font-semibold text-[11px] text-[var(--text-primary)] truncate">
+                {n.name}
+              </div>
+              <div className="text-[10px] text-[var(--text-secondary)] tabular-nums truncate">
+                {metricLine}
+              </div>
+            </div>
+          ),
+          raw: n,
+        },
+        style: {
+          background: 'var(--surface-1)',
+          color: 'var(--text-primary)',
+          border: `1.5px solid ${borderCol}`,
+          borderRadius: '10px',
+          padding: '7px 10px',
+          boxShadow: '0 4px 12px rgba(0, 0, 0, 0.28)',
+        },
+      };
+    });
+
+    const rfEdges = (networkFull.arcs || []).map((a) => {
+      const moved = flowTonnesByArc[a.arc_id];
+      const capLabel = a.capacity_tonnes_per_period || a.max_throughput_tph;
+      const edgeLabel = moved
+        ? formatTonnesShort(moved)
+        : capLabel
+          ? `Max ${formatTonnesShort(capLabel)}`
+          : undefined;
+      return {
+        id: a.arc_id,
+        source: a.from_node_id,
+        target: a.to_node_id,
+        label: edgeLabel,
+        animated: Boolean(moved && moved > 0),
+        markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16, color: '#38bdf8' },
+        style: {
+          stroke: moved && moved > 0 ? '#38bdf8' : 'var(--accent-primary)',
+          strokeWidth: moved && moved > 0 ? 2.2 : 1.5,
+        },
+        labelStyle: { fill: '#e2e8f0', fontSize: 10, fontWeight: 600 },
+        labelBgStyle: { fill: '#0f172a', fillOpacity: 0.85 },
+      };
+    });
+
+    return { nodes: rfNodes, edges: rfEdges };
+  }, [effectiveNetworkId, networkFull, dragPositions, flowTonnesByArc, invBalances, washOps]);
 
   const kpis = useMemo(() => {
     const prod =
@@ -254,6 +400,57 @@ export default function MaterialFlowPanel() {
       massErr,
     };
   }, [lastOptMeta, washOps]);
+
+  const handleNodesChange = useCallback((changes) => {
+    const posUpdates = {};
+    for (const ch of changes || []) {
+      if (ch.type === 'position' && ch.position) {
+        posUpdates[ch.id] = ch.position;
+      }
+    }
+    if (Object.keys(posUpdates).length > 0) {
+      setDragPositions((prev) => ({ ...prev, ...posUpdates }));
+    }
+  }, []);
+
+  const handleNodeDragStop = useCallback(
+    async (_, node) => {
+      if (!effectiveNetworkId || !flowAPI?.saveLayout || !node?.id) return;
+      try {
+        await flowAPI.saveLayout(effectiveNetworkId, {
+          nodes: [{ node_id: node.id, position_x: node.position.x, position_y: node.position.y }],
+          arcs: [],
+        });
+      } catch {
+        // Non-blocking background layout save
+      }
+    },
+    [effectiveNetworkId]
+  );
+
+  const handleAutoLayout = async () => {
+    if (!networkFull?.nodes?.length) return;
+    const laid = computeStageLayout(networkFull.nodes);
+    setDragPositions(laid);
+    if (effectiveNetworkId && flowAPI?.saveLayout) {
+      try {
+        await flowAPI.saveLayout(effectiveNetworkId, {
+          nodes: Object.entries(laid).map(([id, pt]) => ({
+            node_id: id,
+            position_x: pt.x,
+            position_y: pt.y,
+          })),
+          arcs: [],
+        });
+      } catch {
+        // Ignore if layout persist fails
+      }
+    }
+    setTimeout(() => {
+      rfInstance?.fitView?.({ padding: 0.16, duration: 250 });
+    }, 30);
+    showToast('Flowsheet staged cleanly (Source → CHPP → Product)', 'success');
+  };
 
   const handleOptimizeFlow = async () => {
     if (!currentSiteId || !activeScheduleVersionId) {
@@ -286,11 +483,13 @@ export default function MaterialFlowPanel() {
     e.preventDefault();
     if (!effectiveNetworkId || !newNodeName.trim() || !flowAPI.addNode) return;
     try {
+      const k = String(newNodeType).toLowerCase().replace(/[_\s]/g, '');
+      const colX = STAGE_COLUMN_X[k] ?? 510;
       await flowAPI.addNode(effectiveNetworkId, {
         name: newNodeName.trim(),
         node_type: newNodeType,
-        position_x: 120 + rfGraph.nodes.length * 40,
-        position_y: 120,
+        position_x: colX,
+        position_y: 60 + ((rfGraph.nodes.length % 3) * 115),
       });
       setNewNodeName('');
       setShowAddForm(false);
@@ -299,6 +498,28 @@ export default function MaterialFlowPanel() {
       showToast('Added flow node', 'success');
     } catch (err) {
       showToast(err?.response?.data?.detail || 'Failed to add node', 'error');
+    }
+  };
+
+  const handleCreateArcSubmit = async (e) => {
+    e.preventDefault();
+    if (!effectiveNetworkId || !flowAPI?.createArc || !arcFromId || !arcToId || arcFromId === arcToId) {
+      showToast('Select two distinct From / To nodes', 'warning');
+      return;
+    }
+    try {
+      await flowAPI.createArc(effectiveNetworkId, {
+        from_node_id: arcFromId,
+        to_node_id: arcToId,
+        capacity_tonnes_per_period: Number(arcCap) || 1000000,
+        cost_per_tonne: 1.0,
+      });
+      setShowArcForm(false);
+      const refreshed = await flowAPI.getNetworkFull(effectiveNetworkId);
+      setNetworkFull(refreshed);
+      showToast('Connected flow arc', 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to connect nodes', 'error');
     }
   };
 
@@ -424,18 +645,25 @@ export default function MaterialFlowPanel() {
     }
   };
 
-  const handleSimulateCircuit = async () => {
+  const handleSimulateCircuit = async (overrideRd = null) => {
     if (!flowAPI?.simulateCircuit) return;
+    const rd = overrideRd != null ? Number(overrideRd) : Number(circuitTargetRd);
     try {
       const res = await flowAPI.simulateCircuit({
         feed_tonnes: Number(circuitFeedTonnes) || 10000,
         feed_ash: Number(circuitFeedAsh) || 24.0,
         feed_cv: Number(circuitFeedCv) || 21.5,
         wash_table_id: selectedTableId || undefined,
+        stages: [
+          { stage_name: 'Coarse DMC (50x16mm)', stream_type: 'dmc', feed_fraction: 0.48, cutpoint_rd: rd, tromp_ep: 0.025, product_moisture_pct: 7.0 },
+          { stage_name: 'Middlings / Spirals (16x0.5mm)', stream_type: 'spirals', feed_fraction: 0.3, cutpoint_rd: Math.min(1.85, rd + 0.12), tromp_ep: 0.06, product_moisture_pct: 10.5 },
+          { stage_name: 'Ultrafine Flotation (<0.5mm)', stream_type: 'flotation', feed_fraction: 0.12, cutpoint_rd: Math.max(1.3, rd - 0.05), tromp_ep: 0.085, product_moisture_pct: 18.0 },
+          { stage_name: 'Raw Coal Bypass', stream_type: 'bypass', feed_fraction: 0.1, cutpoint_rd: null, tromp_ep: 0.0, product_moisture_pct: 6.5 },
+        ],
       });
       setCircuitResult(res);
       showToast(
-        `CHPP Circuit: ${res.overall_dry_yield_pct}% dry yield · Ash ${res.blended_product_ash_pct}%`,
+        `CHPP Circuit (RD ${rd.toFixed(2)}): ${res.overall_dry_yield_pct}% dry yield · Ash ${res.blended_product_ash_pct}%`,
         'success'
       );
     } catch (err) {
@@ -447,6 +675,38 @@ export default function MaterialFlowPanel() {
 
   return (
     <div className="flex h-full flex-col bg-[var(--surface-1)] text-[var(--text-primary)] text-xs">
+      {/* Ops Discipline Quick-Switcher Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--surface-0)]/80 px-3 py-1">
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mr-1">
+            5. Plant &amp; Ops:
+          </span>
+          {OPS_MODULES.map((m) => {
+            const Icon = m.icon;
+            const active = activeMode === m.id || (m.id === 'flow' && !['shifts', 'reconciliation', 'admin'].includes(activeMode));
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setActiveMode(m.id)}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  active
+                    ? 'bg-[var(--accent-primary)]/20 text-[var(--accent-primary)] border border-[var(--accent-primary)]/40'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Icon className="h-3 w-3" />
+                {m.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <span className="text-[10px] text-[var(--text-muted)]">
+          Drag nodes to customize circuit · Click edges for contract specs
+        </span>
+      </div>
+
       {/* Header Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-1.5">
         <div className="flex flex-wrap items-center gap-2">
@@ -487,13 +747,30 @@ export default function MaterialFlowPanel() {
           </div>
 
           {effectiveNetworkId && activeSubTab === 'canvas' && (
-            <button
-              type="button"
-              onClick={() => setShowAddForm((v) => !v)}
-              className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]"
-            >
-              <Plus className="h-3 w-3" /> Add Node
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setShowAddForm((v) => !v)}
+                className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]"
+              >
+                <Plus className="h-3 w-3" /> Add Node
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowArcForm((v) => !v)}
+                className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]"
+              >
+                <ArrowRight className="h-3 w-3" /> Connect Arc
+              </button>
+              <button
+                type="button"
+                onClick={handleAutoLayout}
+                title="Arrange flowsheet left-to-right cleanly"
+                className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]"
+              >
+                <LayoutGrid className="h-3 w-3" /> Auto-Layout
+              </button>
+            </>
           )}
         </div>
 
@@ -571,6 +848,7 @@ export default function MaterialFlowPanel() {
                   className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-2 text-[11px]"
                 >
                   <option value="Source">Source</option>
+                  <option value="Crusher">Crusher</option>
                   <option value="Stockpile">Stockpile</option>
                   <option value="WashPlant">WashPlant</option>
                   <option value="ProductSink">ProductSink</option>
@@ -584,7 +862,39 @@ export default function MaterialFlowPanel() {
                 </button>
               </form>
             )}
-            <div className="flex-1 min-h-[140px] flex">
+
+            {showArcForm && effectiveNetworkId && (
+              <form
+                onSubmit={handleCreateArcSubmit}
+                className="flex flex-wrap items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--surface-0)]/40 px-3 py-1 text-[11px]"
+              >
+                <select value={arcFromId} onChange={(e) => setArcFromId(e.target.value)} className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5">
+                  <option value="">From Node…</option>
+                  {(networkFull?.nodes || []).map((n) => (
+                    <option key={n.node_id} value={n.node_id}>{n.name}</option>
+                  ))}
+                </select>
+                <ArrowRight className="h-3 w-3 text-[var(--text-muted)]" />
+                <select value={arcToId} onChange={(e) => setArcToId(e.target.value)} className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5">
+                  <option value="">To Node…</option>
+                  {(networkFull?.nodes || []).map((n) => (
+                    <option key={n.node_id} value={n.node_id}>{n.name}</option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  value={arcCap}
+                  onChange={(e) => setArcCap(e.target.value)}
+                  placeholder="Capacity t/period"
+                  className="h-6 w-24 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 tabular-nums"
+                />
+                <button type="submit" className="h-6 rounded bg-[var(--accent-primary)] px-2.5 text-white font-medium">
+                  Save Arc
+                </button>
+              </form>
+            )}
+
+            <div className="flex-1 min-h-[160px] flex">
               <div className="flex-1 min-w-0">
                 {rfGraph.nodes.length === 0 ? (
                   <div className="flex h-full items-center justify-center text-[var(--text-muted)]">
@@ -594,8 +904,11 @@ export default function MaterialFlowPanel() {
                   <ReactFlow
                     nodes={rfGraph.nodes}
                     edges={rfGraph.edges}
+                    onInit={setRfInstance}
+                    onNodesChange={handleNodesChange}
+                    onNodeDragStop={handleNodeDragStop}
                     fitView
-                    fitViewOptions={{ padding: 0.2 }}
+                    fitViewOptions={{ padding: 0.16 }}
                     minZoom={0.25}
                     onConnect={handleConnect}
                     onEdgeClick={handleSelectEdge}
@@ -603,12 +916,18 @@ export default function MaterialFlowPanel() {
                       setSelectedEntity({
                         type: 'Flow Node',
                         id: node.id,
-                        label: node.data.label,
-                        data: node.data.raw || {},
+                        label: node.data?.raw?.name || 'Flow Node',
+                        data: node.data?.raw || {},
                       })
                     }
                   >
-                    <Background gap={20} size={1} color="var(--border-hairline)" />
+                    <Background gap={22} size={1} color="rgba(148,163,184,0.16)" />
+                    <MiniMap
+                      pannable
+                      zoomable
+                      style={{ height: 68, width: 112, background: 'rgba(15,23,42,0.85)' }}
+                      nodeColor={(n) => NODE_BORDER[n.data?.raw?.node_type] || '#38bdf8'}
+                    />
                     <Controls showInteractive={false} />
                   </ReactFlow>
                 )}
@@ -698,7 +1017,6 @@ export default function MaterialFlowPanel() {
 
         {activeSubTab === 'washplant' && (
           <div className="flex-1 overflow-auto p-3 space-y-3">
-            {/* Multi-Stage CHPP Circuit & Float-Sink Washability Workbench */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/40 p-2.5 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -728,15 +1046,20 @@ export default function MaterialFlowPanel() {
                   </div>
                 </div>
                 {washTableDetail?.rows?.length >= 2 ? (
-                  <svg viewBox="0 0 320 120" className="w-full h-28 rounded bg-black/15 border border-[var(--border-hairline)]">
+                  <svg viewBox="0 0 340 135" className="w-full h-32 rounded bg-[#090d16] border border-[var(--border-hairline)]">
+                    <line x1="28" y1="15" x2="28" y2="112" stroke="#334155" strokeWidth="1" />
+                    <line x1="28" y1="112" x2="322" y2="112" stroke="#334155" strokeWidth="1" />
+                    {[0.25, 0.5, 0.75, 1.0].map((g) => (
+                      <line key={g} x1="28" y1={112 - g * 92} x2="322" y2={112 - g * 92} stroke="#1e293b" strokeDasharray="3 3" strokeWidth="1" />
+                    ))}
                     <polyline
                       fill="none"
                       stroke="#10b981"
-                      strokeWidth="2"
+                      strokeWidth="2.2"
                       points={washTableDetail.rows
                         .map((r, idx, arr) => {
-                          const x = 20 + (idx / Math.max(1, arr.length - 1)) * 280;
-                          const y = 105 - Math.min(1, Math.max(0, r.cumulative_yield || 0)) * 90;
+                          const x = 28 + (idx / Math.max(1, arr.length - 1)) * 290;
+                          const y = 112 - Math.min(1, Math.max(0, r.cumulative_yield || 0)) * 92;
                           return `${x},${y}`;
                         })
                         .join(' ')}
@@ -744,19 +1067,43 @@ export default function MaterialFlowPanel() {
                     <polyline
                       fill="none"
                       stroke="#f59e0b"
-                      strokeWidth="1.5"
-                      strokeDasharray="3 2"
+                      strokeWidth="1.8"
+                      strokeDasharray="4 2"
                       points={washTableDetail.rows
                         .map((r, idx, arr) => {
-                          const x = 20 + (idx / Math.max(1, arr.length - 1)) * 280;
+                          const x = 28 + (idx / Math.max(1, arr.length - 1)) * 290;
                           const ash = Number(r.product_quality?.Ash ?? 15);
-                          const y = 105 - Math.min(1, Math.max(0, ash / 40)) * 90;
+                          const y = 112 - Math.min(1, Math.max(0, ash / 30)) * 92;
                           return `${x},${y}`;
                         })
                         .join(' ')}
                     />
-                    <text x="22" y="14" fill="#10b981" fontSize="9">Yield %</text>
-                    <text x="72" y="14" fill="#f59e0b" fontSize="9">Product Ash %</text>
+                    {/* Live RD Cutpoint Marker */}
+                    {(() => {
+                      const rds = washTableDetail.rows.map((r) => Number(r.rd_cutpoint));
+                      const minRd = Math.min(...rds);
+                      const maxRd = Math.max(...rds);
+                      const t = Math.max(0, Math.min(1, (circuitTargetRd - minRd) / Math.max(0.05, maxRd - minRd)));
+                      const cx = 28 + t * 290;
+                      return (
+                        <g>
+                          <line x1={cx} y1="14" x2={cx} y2="112" stroke="#38bdf8" strokeWidth="1.5" strokeDasharray="3 2" />
+                          <text x={Math.min(268, cx + 4)} y="24" fill="#38bdf8" fontSize="8.5" fontWeight="700">
+                            RD {circuitTargetRd.toFixed(2)}
+                          </text>
+                        </g>
+                      );
+                    })()}
+                    <text x="32" y="12" fill="#10b981" fontSize="8.5">Yield %</text>
+                    <text x="84" y="12" fill="#f59e0b" fontSize="8.5">Product Ash %</text>
+                    {washTableDetail.rows.map((r, idx, arr) => {
+                      const x = 28 + (idx / Math.max(1, arr.length - 1)) * 290;
+                      return (
+                        <text key={idx} x={x} y="126" textAnchor="middle" fill="#94a3b8" fontSize="8">
+                          {Number(r.rd_cutpoint).toFixed(2)}
+                        </text>
+                      );
+                    })}
                   </svg>
                 ) : (
                   <div className="rounded border border-dashed border-[var(--border-hairline)] p-4 text-center text-[11px] text-[var(--text-muted)]">
@@ -770,13 +1117,13 @@ export default function MaterialFlowPanel() {
                   <span className="font-semibold text-[11px]">Multi-Stage CHPP Circuit (DMC + Spirals + Flotation)</span>
                   <button
                     type="button"
-                    onClick={handleSimulateCircuit}
+                    onClick={() => handleSimulateCircuit()}
                     className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
                   >
                     <FlaskConical className="h-3 w-3" /> Simulate Circuit
                   </button>
                 </div>
-                <div className="grid grid-cols-3 gap-2 text-[11px]">
+                <div className="grid grid-cols-4 gap-2 text-[11px]">
                   <label className="block">
                     <span className="text-[var(--text-muted)]">Feed (t)</span>
                     <input type="number" value={circuitFeedTonnes} onChange={(e) => setCircuitFeedTonnes(e.target.value)} className="mt-0.5 h-6 w-full rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] px-1.5 tabular-nums" />
@@ -786,8 +1133,21 @@ export default function MaterialFlowPanel() {
                     <input type="number" step="0.5" value={circuitFeedAsh} onChange={(e) => setCircuitFeedAsh(e.target.value)} className="mt-0.5 h-6 w-full rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] px-1.5 tabular-nums" />
                   </label>
                   <label className="block">
-                    <span className="text-[var(--text-muted)]">ROM CV MJ/kg</span>
+                    <span className="text-[var(--text-muted)]">ROM CV</span>
                     <input type="number" step="0.5" value={circuitFeedCv} onChange={(e) => setCircuitFeedCv(e.target.value)} className="mt-0.5 h-6 w-full rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] px-1.5 tabular-nums" />
+                  </label>
+                  <label className="block">
+                    <span className="text-[var(--text-muted)]">Cut RD: {circuitTargetRd.toFixed(2)}</span>
+                    <input
+                      type="range"
+                      aria-label="DMC Cutpoint RD"
+                      min="1.30"
+                      max="1.75"
+                      step="0.05"
+                      value={circuitTargetRd}
+                      onChange={(e) => setCircuitTargetRd(parseFloat(e.target.value))}
+                      className="mt-1.5 w-full accent-[var(--accent-primary)]"
+                    />
                   </label>
                 </div>
                 {circuitResult && (
@@ -831,23 +1191,16 @@ export default function MaterialFlowPanel() {
                 </thead>
                 <tbody>
                   {washOps.map((op) => (
-                    <tr
-                      key={op.operating_point_id}
-                      className="border-b border-[var(--border-hairline)]"
-                    >
+                    <tr key={op.operating_point_id} className="border-b border-[var(--border-hairline)]">
                       <td className="py-1.5 px-2 font-medium">{op.plant_name}</td>
                       <td className="py-1.5 px-2 text-violet-400 font-semibold">
                         RD {Number(op.selected_rd_cutpoint).toFixed(2)}
                       </td>
-                      <td className="py-1.5 px-2 text-right">
-                        {Number(op.feed_tonnes || 0).toLocaleString()}
-                      </td>
+                      <td className="py-1.5 px-2 text-right">{Number(op.feed_tonnes || 0).toLocaleString()}</td>
                       <td className="py-1.5 px-2 text-right font-medium text-emerald-400">
                         {(Number(op.yield_fraction || 0) * 100).toFixed(1)}%
                       </td>
-                      <td className="py-1.5 px-2 text-right">
-                        {Number(op.product_tonnes || 0).toLocaleString()}
-                      </td>
+                      <td className="py-1.5 px-2 text-right">{Number(op.product_tonnes || 0).toLocaleString()}</td>
                       <td className="py-1.5 px-2 text-right text-amber-400">
                         {Number(op.reject_tonnes || 0).toLocaleString()}
                       </td>
@@ -886,14 +1239,9 @@ export default function MaterialFlowPanel() {
                 </thead>
                 <tbody>
                   {invBalances.map((b) => (
-                    <tr
-                      key={b.balance_id}
-                      className="border-b border-[var(--border-hairline)]"
-                    >
+                    <tr key={b.balance_id} className="border-b border-[var(--border-hairline)]">
                       <td className="py-1.5 px-2 font-medium">{b.node_name}</td>
-                      <td className="py-1.5 px-2 text-right">
-                        {Number(b.opening_tonnes || 0).toLocaleString()}
-                      </td>
+                      <td className="py-1.5 px-2 text-right">{Number(b.opening_tonnes || 0).toLocaleString()}</td>
                       <td className="py-1.5 px-2 text-right text-emerald-400">
                         +{Number(b.additions_tonnes || 0).toLocaleString()}
                       </td>
@@ -904,7 +1252,17 @@ export default function MaterialFlowPanel() {
                         {Number(b.closing_tonnes || 0).toLocaleString()}
                       </td>
                       <td className="py-1.5 px-2 text-right">
-                        {b.utilization_percent != null ? `${b.utilization_percent}%` : '—'}
+                        <div className="inline-flex items-center gap-1.5">
+                          <span>{b.utilization_percent != null ? `${b.utilization_percent}%` : '—'}</span>
+                          {b.utilization_percent != null && (
+                            <div className="h-1.5 w-12 rounded bg-[var(--surface-3)] overflow-hidden">
+                              <div
+                                className="h-full bg-amber-400"
+                                style={{ width: `${Math.min(100, Math.max(0, Number(b.utilization_percent)))}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td className="py-1.5 px-2 text-[var(--text-secondary)]">
                         {Object.entries(b.closing_quality_vector || {})

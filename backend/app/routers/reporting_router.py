@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 from ..database import get_db
 from ..domain import models_scheduling, models_resource, models_calendar
+from ..services.compliance_report_service import ComplianceReportService
 from ..services.report_generator_service import ReportGeneratorService
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
@@ -165,6 +166,16 @@ class ReportPackRequest(BaseModel):
     """Request for generating full report pack."""
     schedule_version_id: str
     period_ids: Optional[List[str]] = None
+
+
+class ComplianceReportRequest(BaseModel):
+    """Request for generating SAMREC (2016) / JORC (2012) compliance report."""
+    standard: str = "DUAL_JORC_SAMREC"
+    format: str = "json"
+    schedule_version_id: Optional[str] = None
+    cp_metadata: Optional[Dict[str, Any]] = None
+    modifying_overrides: Optional[Dict[str, Any]] = None
+    section_overrides: Optional[Dict[str, str]] = None
 
 
 # =============================================================================
@@ -671,4 +682,39 @@ td,th{{border:1px solid #e2e8f0;padding:8px;text-align:left}}th{{background:#f8f
         content=html_doc,
         headers={"Content-Disposition": f"attachment; filename=executive_pack_{site_id[:8]}.html"},
     )
+
+
+@router.post("/site/{site_id}/compliance-report")
+def generate_compliance_report(
+    site_id: str,
+    payload: ComplianceReportRequest,
+    db: Session = Depends(get_db),
+):
+    """Generate a SAMREC (2016) / SANS 10320 & JORC (2012) Table 1 compliant Coal Technical Report."""
+    svc = ComplianceReportService(db)
+    try:
+        report = svc.generate_report(
+            site_id=site_id,
+            standard=payload.standard,
+            schedule_version_id=payload.schedule_version_id,
+            cp_metadata=payload.cp_metadata,
+            modifying_overrides=payload.modifying_overrides,
+            section_overrides=payload.section_overrides,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    fmt = (payload.format or "json").strip().lower()
+    if fmt == "html":
+        return HTMLResponse(
+            content=svc.render_html(report),
+            headers={"Content-Disposition": f"attachment; filename=samrec_jorc_report_{site_id[:8]}.html"},
+        )
+    if fmt == "csv":
+        return PlainTextResponse(
+            content=svc.render_csv(report),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=samrec_jorc_report_{site_id[:8]}.csv"},
+        )
+    return report
 

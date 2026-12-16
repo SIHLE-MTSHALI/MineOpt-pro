@@ -270,9 +270,10 @@ export default function WorkspaceDock({ resetSignal }) {
     } else if (layoutPreset === 'workbench-focus' && vpGrp?.api?.setSize) {
       vpGrp.api.setSize({ height: 150 });
     } else if (bottomGrp?.api?.setSize) {
-      bottomGrp.api.setSize({ height: 310 });
+      const targetH = workflowStage === 'ops' ? 430 : 310;
+      bottomGrp.api.setSize({ height: targetH });
     }
-  }, [layoutPreset]);
+  }, [layoutPreset, workflowStage]);
 
   useEffect(() => {
     if (resetSignal > 0) {

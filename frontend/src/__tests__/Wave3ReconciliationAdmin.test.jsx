@@ -24,6 +24,50 @@ const mockGetExecutivePack = jest.fn().mockResolvedValue({
   haulage: { peak_trucks_required: 5 },
   chpp: { total_product_tonnes: 32000 },
 });
+const mockComplianceReport = jest.fn().mockResolvedValue({
+  report_title: 'SAMREC / JORC Report',
+  sha256_digest: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
+  totals: {
+    gtis_tonnes: 100000000,
+    ttis_tonnes: 95000000,
+    mtis_tonnes: 90000000,
+    proved_rom_tonnes: 60000000,
+    probable_rom_tonnes: 22000000,
+    total_rom_reserves_tonnes: 82000000,
+    saleable_product_tonnes: 70520000,
+    chpp_yield_pct: 86.0,
+    overall_strip_ratio_bcm_t: 2.1,
+  },
+  seams: [
+    {
+      seam_name: 'ANDERSON',
+      gtis_tonnes: 100000000,
+      ttis_tonnes: 95000000,
+      measured_tonnes: 60000000,
+      indicated_tonnes: 22000000,
+      inferred_tonnes: 8000000,
+      proved_rom_tonnes: 60000000,
+      probable_rom_tonnes: 22000000,
+      saleable_tonnes: 70520000,
+      rom_ash_pct: 7.4,
+      rom_cv_mj_kg: 22.1,
+    },
+  ],
+  table_1: [
+    {
+      section_id: 'section_1',
+      title: 'Section 1 — Sampling Techniques & Data',
+      criteria: [
+        {
+          criterion: 'Drilling & Survey Control',
+          code_ref: 'SAMREC T1.1',
+          status: 'Data Populated',
+          commentary: '391 holes validated.',
+        },
+      ],
+    },
+  ],
+});
 
 jest.mock('../context/SiteContext', () => ({
   useSite: () => ({ currentSiteId: 'site-1' }),
@@ -71,6 +115,7 @@ jest.mock('../services/api', () => ({
   },
   reportingAPI: {
     getExecutivePack: (...args) => mockGetExecutivePack(...args),
+    generateComplianceReport: (...args) => mockComplianceReport(...args),
   },
 }));
 
@@ -107,5 +152,11 @@ describe('Wave 3 Reconciliation & Enterprise Admin Workbenches', () => {
     fireEvent.click(screen.getByRole('button', { name: /Preview Executive Pack/i }));
     await waitFor(() => expect(mockGetExecutivePack).toHaveBeenCalledWith('site-1', 'ver-1', 'json'));
     expect(await screen.findByText(/Executive Pack — Optimum Colliery/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Open SAMREC \/ JORC Studio/i }));
+    await waitFor(() => expect(mockComplianceReport).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/Coal Resource & Reserve Waterfall by Seam/i)).toBeInTheDocument();
+    expect(screen.getByText('ANDERSON')).toBeInTheDocument();
+    expect(screen.getByText(/Section 1 — Sampling Techniques & Data/i)).toBeInTheDocument();
   });
 });
