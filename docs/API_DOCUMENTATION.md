@@ -52,19 +52,19 @@ Auth routes live under `/auth`.
 Login example:
 
 ```bash
-curl -X POST http://localhost:8000/auth/token \
+curl -X POST http://127.0.0.1:8000/auth/token \
   -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "username=admin&password=admin"
+  -d "username=<your_username>&password=<your_password>"
 ```
 
 Authenticated request example:
 
 ```bash
-curl http://localhost:8000/auth/users/me \
+curl http://127.0.0.1:8000/auth/users/me \
   -H "Authorization: Bearer <access_token>"
 ```
 
-Not every current endpoint is uniformly protected. Review router dependencies before treating an endpoint as production-secured.
+All 33 business and engineering routers enforce verified JWT bearer authentication alongside active database session checks (`get_current_user`). Only `/health*`, `/`, and public `/auth/register`, `/auth/token`, `/auth/token/refresh` routes are unauthenticated.
 
 ## Configuration and Seed Data
 

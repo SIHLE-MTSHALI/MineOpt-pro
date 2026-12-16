@@ -2,9 +2,9 @@ name: MineOpt Pro CI
 
 on:
   push:
-    branches: [main, rebuild/v2-rc]
+    branches: [main]
   pull_request:
-    branches: [main, rebuild/v2-rc]
+    branches: [main]
 
 jobs:
   backend:

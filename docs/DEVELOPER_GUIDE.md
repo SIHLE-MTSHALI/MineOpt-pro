@@ -8,7 +8,7 @@
 
 # MineOpt Pro — Developer Guide
 
-This guide is for contributors working on the FastAPI + React codebase. It describes repository structure, brand & report styling standards ([Brand Guidelines](brand/BRAND_GUIDELINES.md), `backend/app/services/report_branding.py`, `frontend/src/components/common/BrandLogo.jsx`), local setup, and automated test gates.
+This guide is for contributors working on the FastAPI + React codebase. It describes repository structure, report styling conventions (`backend/app/services/report_branding.py`, `frontend/src/components/common/BrandLogo.jsx`), local setup, and automated test gates.
 
 ## Prerequisites
 
@@ -283,22 +283,15 @@ SMTP_HOST=smtp.example.com
 SMTP_PORT=587
 SMTP_USER=
 SMTP_PASSWORD=
-SMTP_FROM=noreply@mineopt.com
+SMTP_FROM=noreply@example.com
 REDIS_URL=redis://redis:6379/0
-```
-
-Frontend `.env.example`:
-
-```text
-VITE_API_BASE_URL=http://localhost:8000
 ```
 
 ## Dependency Notes
 
-- Use npm for frontend dependencies because `frontend/package-lock.json` is present.
+- Use npm (`npm ci` / `npm install`) for frontend dependencies because `frontend/package-lock.json` is committed.
 - Use `backend/requirements.txt` for the FastAPI backend.
-- Root `requirements.txt` is for the older Dash/SimPy code under `src/`.
-- Spatial/PDF dependencies such as Rasterio, PyProj, Shapely, and WeasyPrint may require system libraries depending on OS.
+- Spatial and PDF dependencies (`rasterio`, `pyproj`, `shapely`, `weasyprint`) may require system Pango/GDAL packages on Linux (handled automatically in `backend/Dockerfile` and `.github/workflows/ci.yml`).
 
 ## Pull Request Checklist
 

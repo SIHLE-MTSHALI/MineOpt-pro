@@ -414,7 +414,8 @@ def populate_usgs_mine(
     db.add_all([admin_role, planner_role, geo_role])
     db.flush()
 
-    pw_hash = AuthService.get_password_hash("StrongPassword!999")
+    demo_pw = os.environ.get("MINEOPT_DEMO_PASSWORD", "ChangeMe!Demo2026")
+    pw_hash = AuthService.get_password_hash(demo_pw)
     u_admin = User(username="admin", display_name="Mine Technical Manager", password_hash=pw_hash, is_active=True)
     u_admin.roles = [admin_role]
     u_planner = User(username="planner_v3", display_name="Lead Mining Engineer", password_hash=pw_hash, is_active=True)
