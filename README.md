@@ -11,7 +11,6 @@
 </p>
 
 <p align="center">
-  <a href="docs/brand/BRAND_GUIDELINES.md">Brand Guidelines</a> &middot;
   <a href="docs/USER_GUIDE.md">User Guide</a> &middot;
   <a href="docs/API_DOCUMENTATION.md">API Reference</a> &middot;
   <a href="docs/DEVELOPER_GUIDE.md">Developer Guide</a> &middot;
@@ -21,18 +20,6 @@
 ---
 
 **MineOpt Pro** is a CAD-first, 3D visual-centric open-cast mine planning platform uniting **Geological & Stratigraphic Modeling**, **Ultimate Pit Optimization**, **Kuz-Ram Drill & Blast Engineering**, **OR-Tools MILP Production Scheduling**, **Coupled Material Flow & CHPP Wash Plant Optimization**, **OR-Tools CP-SAT Shift Rostering**, **Life-of-Mine Budgeting & Monte Carlo NPV Risk**, and **SAMREC (2016) / SANS 10320 & JORC (2012) Compliance Reporting** inside a unified dockable engineering workspace.
-
----
-
-## Brand Identity System
-
-MineOpt Pro uses a flat Swiss geometric identity built on a **64×64 integer coordinate grid** (*Terraced M*: monolithic `M` typography + symmetric open-cast pit benches in upper negative space + Geodetic Amber `45°` mineral datum wedge). All primary marks, app icons, favicons, documentation, and HTML/PDF engineering reports share the exact vector geometry and monochrome-first discipline.
-
-<p align="center">
-  <img src="docs/brand/brand-sheet.png" alt="MineOpt Pro Brand Identity System" width="820" />
-</p>
-
-See [Brand Identity Guidelines](docs/brand/BRAND_GUIDELINES.md) for clear-space rules, color tokens (`#0F172A`, `#F8FAFC`, `#F59E0B`, `#D97706`), typography, and standalone SVG/PNG asset usage.
 
 ---
 
@@ -56,9 +43,7 @@ Workspace navigation follows a progressive 7-stage engineering ribbon backed by 
 
 - **Backend (`backend/`)**: FastAPI, SQLAlchemy 2, Alembic (`69`-table schema), PostgreSQL (primary production DB) / SQLite (portable dev/demo/unit tests), Google OR-Tools (`ortools`), NumPy, SciPy, PyKrige, Shapely, Rasterio, PyProj, ezdxf, WeasyPrint, `bcrypt` + `PyJWT` HS256 auth + DB-backed session revocation & audit logs. **35 mounted API routers** (`auth`, `health`, + 33 JWT-protected engineering/domain routers) and shared vector report letterhead engine (`report_branding.py`).
 - **Frontend (`frontend/`)**: React 19, Vite 7, Tailwind CSS v4, Dockview (`dockview`), Three.js + React Three Fiber (`@react-three/fiber`, `@react-three/drei`, `three-mesh-bvh`), XYFlow (`@xyflow/react`), Zustand (`workspaceStore.js`), and Lucide icons.
-- **Branded Reporting Layer**:
-  - `backend/app/services/report_branding.py` (`ComplianceReportService`, `BudgetService`, `ReportGeneratorService`, `reporting_router.py` Executive Pack)
-  - `frontend/src/components/common/BrandLogo.jsx` (`BrandMark`, `BrandLogo`, `renderBrandedPrintDocument` for Shift Handover sheets and UI report previews)
+- **Reporting & Exports**: SAMREC (2016) / SANS 10320 & JORC (2012) Table 1 Compliance Reports, Executive Mine Planning Packs, LOM Financial Budget Printouts, and Operational Schedule reports (JSON, CSV, HTML, Print-to-PDF).
 
 ---
 
