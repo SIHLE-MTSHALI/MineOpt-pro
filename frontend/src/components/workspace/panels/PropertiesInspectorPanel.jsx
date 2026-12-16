@@ -18,7 +18,7 @@ function Row({ label, value }) {
 const VIEW_MODES = [
   { id: 'pit', label: 'Carved Pit', desc: 'Open pit excavation & ramp', icon: Mountain },
   { id: 'xray', label: 'Subsurface X-Ray', desc: 'Translucent topo + coal seams', icon: Eye },
-  { id: 'heatmap', label: 'Strip Ratio Map', desc: 'Minex gridded BCM/t & quality', icon: Flame },
+  { id: 'heatmap', label: 'Strip Ratio Map', desc: 'Gridded BCM/t & quality', icon: Flame },
   { id: 'fence', label: '3D Fence Cutaway', desc: 'Vertical seam correlation', icon: Layers },
   { id: 'lease', label: 'Full USGS Lease', desc: 'All drillholes & relief bounds', icon: Globe },
 ];

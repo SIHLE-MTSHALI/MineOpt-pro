@@ -1092,6 +1092,178 @@ class CADStringService:
             for t in StringType
         ]
     
+    def fillet_string(
+        self,
+        string_id: str,
+        radius_m: float = 15.0,
+        segments: int = 4,
+    ) -> Optional[CADString]:
+        """Round sharp corners on a CAD string using circular-arc tangent fillets."""
+        string = self.get_string(string_id)
+        if not string:
+            return None
+        verts = self._get_vertices(string)
+        n = len(verts)
+        if n < 3 or radius_m <= 0.0:
+            return string
+
+        segs = max(2, min(16, int(segments)))
+        out: List[Tuple[float, float, float]] = []
+        is_closed = bool(string.is_closed)
+
+        for i in range(n):
+            if not is_closed and (i == 0 or i == n - 1):
+                out.append(verts[i])
+                continue
+            p_prev = verts[(i - 1) % n]
+            p_curr = verts[i]
+            p_next = verts[(i + 1) % n]
+
+            v1 = (p_prev[0] - p_curr[0], p_prev[1] - p_curr[1], p_prev[2] - p_curr[2])
+            v2 = (p_next[0] - p_curr[0], p_next[1] - p_curr[1], p_next[2] - p_curr[2])
+            l1 = math.sqrt(v1[0] ** 2 + v1[1] ** 2)
+            l2 = math.sqrt(v2[0] ** 2 + v2[1] ** 2)
+            if l1 < 1e-3 or l2 < 1e-3:
+                out.append(p_curr)
+                continue
+
+            u1 = (v1[0] / l1, v1[1] / l1, v1[2] / l1)
+            u2 = (v2[0] / l2, v2[1] / l2, v2[2] / l2)
+            dot = max(-0.999, min(0.999, u1[0] * u2[0] + u1[1] * u2[1]))
+            angle = math.acos(dot)
+            if angle < 0.08 or angle > math.pi - 0.05:
+                out.append(p_curr)
+                continue
+
+            tan_dist = radius_m / math.tan(angle / 2.0)
+            max_trim = 0.4 * min(l1, l2)
+            t_d = min(tan_dist, max_trim)
+            a_pt = (p_curr[0] + u1[0] * t_d, p_curr[1] + u1[1] * t_d, p_curr[2] + u1[2] * t_d)
+            b_pt = (p_curr[0] + u2[0] * t_d, p_curr[1] + u2[1] * t_d, p_curr[2] + u2[2] * t_d)
+
+            for s in range(segs + 1):
+                t = s / segs
+                # Quadratic Bezier corner blend tangent to both edges
+                omt = 1.0 - t
+                qx = omt * omt * a_pt[0] + 2 * omt * t * p_curr[0] + t * t * b_pt[0]
+                qy = omt * omt * a_pt[1] + 2 * omt * t * p_curr[1] + t * t * b_pt[1]
+                qz = omt * omt * a_pt[2] + 2 * omt * t * p_curr[2] + t * t * b_pt[2]
+                out.append((round(qx, 3), round(qy, 3), round(qz, 3)))
+
+        string.vertex_data = [list(v) for v in out]
+        string.updated_at = datetime.datetime.utcnow()
+        self.db.commit()
+        self.db.refresh(string)
+        return string
+
+    def drape_string_to_surface(
+        self,
+        string_id: str,
+        surface_id: str,
+        z_offset: float = 0.0,
+    ) -> Optional[CADString]:
+        """Drape every vertex Z of a CAD string onto a persisted TIN Surface."""
+        from .surface_service import SurfaceService
+
+        string = self.get_string(string_id)
+        if not string:
+            return None
+        surf_svc = SurfaceService(self.db)
+        tin = surf_svc.load_surface(surface_id)
+        if not tin:
+            raise ValueError("Target surface not found")
+
+        verts = self._get_vertices(string)
+        new_verts: List[List[float]] = []
+        draped_count = 0
+        for vx, vy, vz in verts:
+            elev = surf_svc.query_elevation(tin, vx, vy)
+            if elev is not None:
+                draped_count += 1
+                new_z = float(elev) + float(z_offset)
+            else:
+                new_z = float(vz)
+            new_verts.append([float(vx), float(vy), round(new_z, 3)])
+
+        if draped_count == 0 and new_verts:
+            # Fallback to nearest TIN vertex elevation if wholly outside hull
+            for row in new_verts:
+                vx, vy = row[0], row[1]
+                nearest = min(tin.vertices, key=lambda v: (v.x - vx) ** 2 + (v.y - vy) ** 2)
+                row[2] = round(float(nearest.z) + float(z_offset), 3)
+
+        string.vertex_data = new_verts
+        string.surface_id = surface_id
+        string.updated_at = datetime.datetime.utcnow()
+        self.db.commit()
+        self.db.refresh(string)
+        return string
+
+    def compute_string_metrics(
+        self,
+        string_id: str,
+        max_allowed_grade_pct: float = 10.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Return full 2D/3D length, polygon area, centroid, min/max/avg gradient, and grade compliance."""
+        string = self.get_string(string_id)
+        if not string:
+            return None
+        verts = self._get_vertices(string)
+        geom = StringGeometry(vertices=verts, is_closed=bool(string.is_closed))
+        area_m2 = geom.area or 0.0
+
+        segs = []
+        n = len(verts)
+        pairs = list(range(n - 1))
+        if string.is_closed and n >= 3:
+            pairs.append(n - 1)
+        for i in pairs:
+            p1 = verts[i]
+            p2 = verts[(i + 1) % n]
+            dx, dy, dz = p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]
+            hd = math.sqrt(dx * dx + dy * dy)
+            d3 = math.sqrt(hd * hd + dz * dz)
+            grade = (dz / hd * 100.0) if hd > 0.05 else 0.0
+            az = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0 if hd > 0.05 else 0.0
+            segs.append({
+                "segment_index": i,
+                "length_2d_m": round(hd, 2),
+                "length_3d_m": round(d3, 2),
+                "delta_z_m": round(dz, 2),
+                "azimuth_deg": round(az, 1),
+                "grade_pct": round(grade, 2),
+                "exceeds_max_grade": abs(grade) > float(max_allowed_grade_pct),
+            })
+
+        grades = [s["grade_pct"] for s in segs]
+        flagged = [s for s in segs if s["exceeds_max_grade"]]
+        cx = sum(v[0] for v in verts) / max(1, len(verts))
+        cy = sum(v[1] for v in verts) / max(1, len(verts))
+        cz = sum(v[2] for v in verts) / max(1, len(verts))
+
+        return {
+            "string_id": string.string_id,
+            "name": string.name,
+            "layer": string.layer,
+            "string_type": string.string_type,
+            "is_closed": bool(string.is_closed),
+            "vertex_count": len(verts),
+            "length_2d_m": round(geom.length_2d, 2),
+            "length_3d_m": round(geom.length_3d, 2),
+            "area_m2": round(area_m2, 2),
+            "area_ha": round(area_m2 / 10000.0, 4),
+            "centroid": [round(cx, 2), round(cy, 2), round(cz, 2)],
+            "min_z_m": round(min((v[2] for v in verts), default=0.0), 2),
+            "max_z_m": round(max((v[2] for v in verts), default=0.0), 2),
+            "min_grade_pct": min(grades, default=0.0),
+            "max_grade_pct": max(grades, default=0.0),
+            "avg_abs_grade_pct": round(sum(abs(g) for g in grades) / max(1, len(grades)), 2),
+            "max_allowed_grade_pct": float(max_allowed_grade_pct),
+            "grade_compliant": len(flagged) == 0,
+            "flagged_segments": len(flagged),
+            "segments": segs,
+        }
+
     def export_to_dxf_entities(
         self,
         string_id: str

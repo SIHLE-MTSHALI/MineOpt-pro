@@ -920,6 +920,31 @@ function MeasureLineOverlay({ points, origin }) {
   );
 }
 
+function BlastHolesOverlay({ holes, origin }) {
+  const segObj = useMemo(() => {
+    if (!holes || holes.length === 0) return null;
+    const pts = [];
+    for (const h of holes.slice(0, 1200)) {
+      const pTop = worldToScene([h.x, h.y, h.collar_z], origin);
+      const pBot = worldToScene([h.x, h.y, h.toe_z], origin);
+      pts.push(new THREE.Vector3(...pTop), new THREE.Vector3(...pBot));
+    }
+    const geom = new THREE.BufferGeometry().setFromPoints(pts);
+    const mat = new THREE.LineBasicMaterial({ color: '#f59e0b' });
+    return { segs: new THREE.LineSegments(geom, mat), geom, mat };
+  }, [holes, origin]);
+
+  useEffect(() => {
+    return () => {
+      segObj?.geom?.dispose();
+      segObj?.mat?.dispose();
+    };
+  }, [segObj]);
+
+  if (!segObj) return null;
+  return <primitive object={segObj.segs} />;
+}
+
 export default function Viewport3DPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
@@ -980,6 +1005,8 @@ export default function Viewport3DPanel() {
   const setLayerVisible = useWorkspaceStore((s) => s.setLayerVisible);
   const isPlaying = useWorkspaceStore((s) => s.isPlaying);
   const setIsPlaying = useWorkspaceStore((s) => s.setIsPlaying);
+  const blastPreviewHoles = useWorkspaceStore((s) => s.blastPreviewHoles);
+  const customHeatmapData = useWorkspaceStore((s) => s.customHeatmapData);
 
   const [sceneData, setSceneData] = useState({
     areas: [],
@@ -1798,7 +1825,7 @@ export default function Viewport3DPanel() {
           </button>
         </div>
 
-        {/* Selected Closed Polygon Quick Minex Reserve Evaluator */}
+        {/* Selected Closed Polygon Quick Stratigraphic Reserve Evaluator */}
         {selectedEntity?.type === 'CAD String' &&
           Array.isArray(selectedEntity?.data?.raw_vertices) &&
           selectedEntity.data.raw_vertices.length >= 3 && (
@@ -1811,7 +1838,7 @@ export default function Viewport3DPanel() {
                 onClick={handleEvaluateSelectedPolygon}
                 className="inline-flex items-center gap-1 rounded bg-[var(--accent-primary)] px-2 py-0.5 text-[10px] font-medium text-white hover:opacity-90"
               >
-                <Calculator className="h-3 w-3" /> Eval Minex Reserves
+                <Calculator className="h-3 w-3" /> Eval Polygon Reserves
               </button>
               <button
                 type="button"
@@ -2023,7 +2050,7 @@ export default function Viewport3DPanel() {
                     opacity={surfaceOpacities[surf.surface_id] ?? layers.topography.opacity}
                     drapedTexture={layers.aerialImagery?.visible ? drapedTexture : null}
                     drapedBounds={primaryRaster?.bounds}
-                    heatmapGrid={viewMode === 'heatmap' ? heatmapData : null}
+                    heatmapGrid={viewMode === 'heatmap' ? (customHeatmapData || heatmapData) : null}
                     clippingPlanes={clippingPlanes}
                     onSelect={setSelectedEntity}
                     onHover={handleScenePointerMove}
@@ -2155,6 +2182,7 @@ export default function Viewport3DPanel() {
             />
 
             <MeasureLineOverlay points={measurePoints} origin={worldOrigin} />
+            <BlastHolesOverlay holes={blastPreviewHoles} origin={worldOrigin} />
           </group>
 
           <OrbitControls

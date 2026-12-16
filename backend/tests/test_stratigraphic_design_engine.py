@@ -1,12 +1,12 @@
 """
-Verification Suite for GEOVIA Minex Stratigraphic & Maptek Vulcan 3D Mine Design Engines:
+Verification Suite for Conformable Stratigraphic & 3D Open-Cast Mine Design Engines:
 - 3D scene-pack interval_segments & UTM bounds
 - Multi-borehole Fence Correlation (with seam ribbons & pinch-out flags)
 - Multi-Seam Conformable Stratigraphic Gridding, Loss/Dilution & JORC classification
 - Marching-Squares Contour generation (Elevation, Thickness, Strip Ratio, Ash)
 - Polygon Reserve Evaluation
-- Vulcan Pit + Helical Haul Ramp Projection (OSA, Pit Depth, Ramp Length)
-- Vulcan Geo-Model -> Mining Model block generation & Cut/Fill surface volume calculation
+- 3D Pit + Helical Haul Ramp Projection (OSA, Pit Depth, Ramp Length)
+- Geo-Model -> Mining Model block generation & Cut/Fill surface volume calculation
 """
 
 import io
@@ -26,7 +26,7 @@ from app.main import app
 
 @pytest.fixture()
 def mv_client(tmp_path, monkeypatch):
-    db_file = tmp_path / "minex_vulcan.db"
+    db_file = tmp_path / "strat_design.db"
     monkeypatch.setenv("RASTER_STORAGE_DIR", str(tmp_path / "rasters"))
     engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -88,7 +88,7 @@ def _seed_multi_seam_boreholes(client, headers):
     return sid
 
 
-def test_minex_stratigraphy_contours_fence_and_vulcan_mining_model(mv_client):
+def test_stratigraphy_contours_fence_and_mining_model(mv_client):
     client, headers = mv_client
     sid = _seed_multi_seam_boreholes(client, headers)
 
@@ -101,7 +101,7 @@ def test_minex_stratigraphy_contours_fence_and_vulcan_mining_model(mv_client):
     assert pd["bounds"]["max_rl"] - pd["bounds"]["min_rl"] >= 60.0
     assert "ANDERSON" in pd["seams"]
 
-    # 2. Minex Multi-Seam Stratigraphic Build & Summary
+    # 2. Multi-Seam Stratigraphic Build & Summary
     sb = client.post(
         "/geology/stratigraphy/build",
         json={
@@ -162,7 +162,7 @@ def test_minex_stratigraphy_contours_fence_and_vulcan_mining_model(mv_client):
     assert len(fdata["holes"]) >= 3
     assert len(fdata["seam_correlations"]) >= 2
 
-    # 5. Vulcan 3D Pit Shell + Helical Haul Ramp & Cut/Fill Volume
+    # 5. 3D Pit Shell + Helical Haul Ramp & Cut/Fill Volume
     surfs = client.get(f"/surfaces/site/{sid}", headers=headers).json()
     roof_id = surfs[0]["surface_id"]
     pit = client.post(
@@ -197,7 +197,7 @@ def test_minex_stratigraphy_contours_fence_and_vulcan_mining_model(mv_client):
     )
     assert cf.status_code == 200 and (cf.json()["cut_volume_bcm"] + cf.json()["fill_volume_bcm"]) > 0
 
-    # 6. Vulcan Geo-Model -> Mining Model Block Generator
+    # 6. Geo-Model -> Mining Model Block Generator
     mm = client.post(
         "/design/generate-mining-model",
         json={

@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
-import { Check, CornerDownLeft, RotateCcw, Terminal, X } from 'lucide-react';
+import { Check, CornerDownLeft, Lock, RotateCcw, Terminal, Unlock, X } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 
 /**
- * Interactive CAD Command Line Bar supporting absolute coordinates (x,y,z),
- * relative offsets (@dx,dy,dz), polar bearing/distance (@100<045), C/U/Enter/Esc.
+ * Precision CAD Drafting Bar supporting:
+ * - Absolute / relative command line (x,y,z | @dx,dy,dz | @100<045 | C | U)
+ * - Direct precision inputs (Bearing Az° / Horizontal Dist m / Grade %)
+ * - Lock Z elevation & Ortho 90° constraints
  */
 export default function CadCommandBar({ onCommitDraft }) {
   const cadTool = useWorkspaceStore((s) => s.cadTool);
@@ -19,8 +21,32 @@ export default function CadCommandBar({ onCommitDraft }) {
   const setCadTool = useWorkspaceStore((s) => s.setCadTool);
 
   const [cmd, setCmd] = useState('');
+  const [azDeg, setAzDeg] = useState('090');
+  const [distM, setDistM] = useState('150');
+  const [gradePct, setGradePct] = useState('0');
+  const [lockZ, setLockZ] = useState(false);
+  const [ortho90, setOrtho90] = useState(false);
 
   if (cadTool !== 'draw-string') return null;
+
+  const last = draftStringPoints[draftStringPoints.length - 1] || [355500, 4989200, 1020];
+
+  const applyPolarStep = () => {
+    let az = parseFloat(azDeg);
+    const d = parseFloat(distM);
+    const gr = parseFloat(gradePct) || 0;
+    if (!Number.isFinite(az) || !Number.isFinite(d) || d === 0) return;
+    if (ortho90) {
+      az = Math.round(az / 90) * 90;
+    }
+    const rad = (az * Math.PI) / 180;
+    const dz = lockZ ? 0 : d * (gr / 100);
+    addDraftPoint([
+      Number((last[0] + d * Math.sin(rad)).toFixed(2)),
+      Number((last[1] + d * Math.cos(rad)).toFixed(2)),
+      Number((last[2] + dz).toFixed(2)),
+    ]);
+  };
 
   const parseAndApply = (raw) => {
     const text = raw.trim();
@@ -46,13 +72,12 @@ export default function CadCommandBar({ onCommitDraft }) {
       return;
     }
 
-    const last = draftStringPoints[draftStringPoints.length - 1] || [0, 0, 0];
-    // Polar @distance<azimuthDegrees
     if (text.startsWith('@') && text.includes('<')) {
       const parts = text.slice(1).split('<');
       const dist = parseFloat(parts[0]);
-      const az = parseFloat(parts[1]);
+      let az = parseFloat(parts[1]);
       if (Number.isFinite(dist) && Number.isFinite(az)) {
+        if (ortho90) az = Math.round(az / 90) * 90;
         const rad = (az * Math.PI) / 180;
         addDraftPoint([
           last[0] + dist * Math.sin(rad),
@@ -70,17 +95,23 @@ export default function CadCommandBar({ onCommitDraft }) {
       .map((n) => parseFloat(n))
       .filter((n) => Number.isFinite(n));
     if (nums.length >= 2) {
+      let dx = nums[0];
+      let dy = nums[1];
+      if (isRel && ortho90) {
+        if (Math.abs(dx) >= Math.abs(dy)) dy = 0;
+        else dx = 0;
+      }
       const pt = isRel
-        ? [last[0] + nums[0], last[1] + nums[1], last[2] + (nums[2] || 0)]
-        : [nums[0], nums[1], nums[2] ?? last[2]];
+        ? [last[0] + dx, last[1] + dy, lockZ ? last[2] : last[2] + (nums[2] || 0)]
+        : [dx, dy, lockZ ? last[2] : (nums[2] ?? last[2])];
       addDraftPoint(pt);
       setCmd('');
     }
   };
 
   return (
-    <div className="pointer-events-auto absolute bottom-12 left-3 right-3 z-20 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/95 backdrop-blur-md px-2.5 py-1.5 text-[11px] shadow-xl">
-      <div className="flex items-center gap-1.5 text-[var(--accent-primary)] font-medium">
+    <div className="pointer-events-auto absolute bottom-12 left-3 right-3 z-20 flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/95 backdrop-blur-md px-2.5 py-1.5 text-[11px] shadow-xl">
+      <div className="flex items-center gap-1 text-[var(--accent-primary)] font-semibold">
         <Terminal className="h-3.5 w-3.5" />
         <span>CAD ({draftStringPoints.length} pts)</span>
       </div>
@@ -99,6 +130,40 @@ export default function CadCommandBar({ onCommitDraft }) {
         <option value="fault">Fault</option>
       </select>
 
+      <div className="flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/70 px-1.5 py-0.5 tabular-nums">
+        <span className="text-[10px] text-[var(--text-muted)]">Az°</span>
+        <input aria-label="Azimuth degrees" value={azDeg} onChange={(e) => setAzDeg(e.target.value)} className="h-5 w-10 rounded bg-[var(--surface-1)] px-1 text-[11px]" />
+        <span className="text-[10px] text-[var(--text-muted)]">Dist</span>
+        <input aria-label="Distance meters" value={distM} onChange={(e) => setDistM(e.target.value)} className="h-5 w-11 rounded bg-[var(--surface-1)] px-1 text-[11px]" />
+        <span className="text-[10px] text-[var(--text-muted)]">Gr%</span>
+        <input aria-label="Grade percent" value={gradePct} onChange={(e) => setGradePct(e.target.value)} className="h-5 w-9 rounded bg-[var(--surface-1)] px-1 text-[11px]" />
+        <button type="button" onClick={applyPolarStep} className="h-5 rounded bg-[var(--accent-primary)]/20 px-1.5 text-[10px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white">
+          +Pt
+        </button>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => setLockZ(!lockZ)}
+        title="Lock Z elevation"
+        className={`inline-flex h-6 items-center gap-1 rounded border px-1.5 text-[10px] ${
+          lockZ ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]' : 'border-[var(--border-hairline)] text-[var(--text-secondary)]'
+        }`}
+      >
+        {lockZ ? <Lock className="h-2.5 w-2.5" /> : <Unlock className="h-2.5 w-2.5" />} Lock Z
+      </button>
+
+      <button
+        type="button"
+        onClick={() => setOrtho90(!ortho90)}
+        title="Orthogonal 90 deg step lock"
+        className={`inline-flex h-6 items-center rounded border px-1.5 text-[10px] ${
+          ortho90 ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]' : 'border-[var(--border-hairline)] text-[var(--text-secondary)]'
+        }`}
+      >
+        Ortho 90°
+      </button>
+
       <label className="flex items-center gap-1 select-none cursor-pointer">
         <input
           type="checkbox"
@@ -114,13 +179,13 @@ export default function CadCommandBar({ onCommitDraft }) {
           e.preventDefault();
           parseAndApply(cmd);
         }}
-        className="flex flex-1 items-center gap-1 min-w-[200px]"
+        className="flex flex-1 items-center gap-1 min-w-[165px]"
       >
         <input
           type="text"
           value={cmd}
           onChange={(e) => setCmd(e.target.value)}
-          placeholder="Click 3D or type: x,y,z | @dx,dy,dz | @100<045"
+          placeholder="x,y,z | @dx,dy,dz | @100<045"
           className="h-6 flex-1 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 text-[11px] focus:border-[var(--accent-primary)] focus:outline-none tabular-nums"
         />
         <button
@@ -138,7 +203,7 @@ export default function CadCommandBar({ onCommitDraft }) {
         disabled={draftStringPoints.length === 0}
         className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] px-2 disabled:opacity-40"
       >
-        <RotateCcw className="h-3 w-3" /> Undo Pt
+        <RotateCcw className="h-3 w-3" /> Undo
       </button>
 
       <button
@@ -147,7 +212,7 @@ export default function CadCommandBar({ onCommitDraft }) {
         disabled={draftStringPoints.length < 2}
         className="inline-flex h-6 items-center gap-1 rounded bg-[var(--status-ok)] px-2.5 font-medium text-white disabled:opacity-40"
       >
-        <Check className="h-3 w-3" /> Save String
+        <Check className="h-3 w-3" /> Save
       </button>
 
       <button
@@ -156,7 +221,7 @@ export default function CadCommandBar({ onCommitDraft }) {
           clearDraftPoints();
           setCadTool('orbit');
         }}
-        className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] px-2 text-[var(--text-secondary)]"
+        className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] px-1.5 text-[var(--text-secondary)]"
       >
         <X className="h-3 w-3" />
       </button>

@@ -1,7 +1,7 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import GeologyToolsPanel from '../components/workspace/panels/GeologyToolsPanel';
-import VulcanMineDesignPanel from '../components/workspace/panels/VulcanMineDesignPanel';
+import MineDesignPanel from '../components/workspace/panels/MineDesignPanel';
 
 const mockShowToast = jest.fn();
 const mockBuildStratigraphy = jest.fn().mockResolvedValue({
@@ -136,25 +136,53 @@ jest.mock('../services/api', () => ({
     getStratigraphySummary: jest.fn().mockResolvedValue({ seams_modeled: 0, seams: [] }),
     buildStratigraphy: (...args) => mockBuildStratigraphy(...args),
     generateContours: (...args) => mockContours(...args),
+    evaluateGridMath: jest.fn().mockResolvedValue({
+      label: 'Economic Cut-Off Corridor',
+      unit: 'BCM/t',
+      min_val: 1.8,
+      max_val: 7.9,
+      mean_val: 4.3,
+      economic_area_ha: 95.0,
+      economic_pct: 74.2,
+      economic_coal_tonnes: 12500000,
+      economic_waste_bcm: 53750000,
+      economic_avg_sr: 4.3,
+    }),
+    getSeamCorrelation: jest.fn().mockResolvedValue({ hole_count: 2, seams: ['ANDERSON'], rows: [] }),
   },
   pitDesignAPI: {
     projectPit: (...args) => mockProjectPit(...args),
     generateMiningModel: (...args) => mockGenMiningModel(...args),
     cutFillVolume: (...args) => mockCutFill(...args),
     designDump: jest.fn(),
+    generatePushbacks: jest.fn().mockResolvedValue({
+      phases_created: 3,
+      ultimate_strip_ratio: 4.1,
+      phases: [{ phase_index: 1, name: 'Phase_1', color: '#38bdf8', area_ha: 25, incremental_coal_tonnes: 2200000, incremental_waste_bcm: 7100000, incremental_sr_bcm_t: 3.23, cumulative_coal_tonnes: 2200000, cumulative_sr_bcm_t: 3.23 }],
+    }),
+    designBlastPattern: jest.fn().mockResolvedValue({
+      total_holes: 180,
+      total_drill_metres: 2340,
+      powder_factor_kg_bcm: 0.62,
+      total_explosive_kg: 18500,
+      total_blast_cost: 59500,
+      unit_cost_per_bcm: 0.92,
+      bounds: [355100, 4989100, 355800, 4989600],
+      holes: [{ hole_id: 'R01-H001', row: 1, col: 1, x: 355150, y: 4989150, collar_z: 1020, toe_z: 1007, depth_m: 13, charge_kg: 102 }],
+    }),
   },
 }));
 
-describe('Minex & Vulcan Engineering Workbenches', () => {
+describe('Geology & 3D Mine Design Workbenches', () => {
   beforeEach(() => {
     jest.clearAllMocks();
   });
 
-  test('GeologyToolsPanel runs Minex Multi-Seam Stratigraphy, Contours, and Fence Correlation', async () => {
+  test('GeologyToolsPanel runs Multi-Seam Stratigraphy, Contours, and Fence Correlation', async () => {
     render(<GeologyToolsPanel />);
 
-    fireEvent.click(await screen.findByRole('button', { name: /Minex Stratigraphy/i }));
-    fireEvent.click(screen.getByRole('button', { name: /Build Multi-Seam Minex Model/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Stratigraphic Modeling/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Build Multi-Seam Stratigraphy/i }));
     await waitFor(() => expect(mockBuildStratigraphy).toHaveBeenCalledTimes(1));
     expect(await screen.findByText('ANDERSON')).toBeInTheDocument();
 
@@ -164,16 +192,28 @@ describe('Minex & Vulcan Engineering Workbenches', () => {
     fireEvent.click(screen.getByRole('button', { name: /Fence Correlation/i }));
     await waitFor(() => expect(mockFence).toHaveBeenCalledTimes(1));
     expect(await screen.findByRole('img', { name: /Stratigraphic Fence Correlation Diagram/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Grid Math & Cut-Off/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Evaluate Grid Math/i }));
+    expect(await screen.findByText(/12\.50 Mt/i)).toBeInTheDocument();
   });
 
-  test('VulcanMineDesignPanel projects Pit+Ramp, generates Mining Model, and computes Cut/Fill', async () => {
-    render(<VulcanMineDesignPanel />);
+  test('MineDesignPanel projects Pit+Ramp, generates Mining Model, and computes Cut/Fill', async () => {
+    render(<MineDesignPanel />);
 
-    expect(await screen.findByText(/Vulcan 3D Mine Design/i)).toBeInTheDocument();
+    expect(await screen.findByText(/3D Mine Design/i)).toBeInTheDocument();
     await screen.findByText(/Decker_Boundary/i);
     fireEvent.click(screen.getByRole('button', { name: /Project 3D Pit Shell & Ramp/i }));
     await waitFor(() => expect(mockProjectPit).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/49.2°/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Pushback Phases/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Generate Nested Pushbacks/i }));
+    expect(await screen.findByText(/Phase_1/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Drill & Blast/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Generate Blast Pattern/i }));
+    expect(await screen.findByText(/0\.62 kg\/BCM/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Geo → Mining Model/i }));
     fireEvent.click(screen.getByRole('button', { name: /Generate Mining Model Blocks/i }));

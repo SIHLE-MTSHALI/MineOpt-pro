@@ -267,7 +267,7 @@ def list_formats():
             format="csv",
             name="CSV",
             extensions=[".csv"],
-            description="Comma-separated values (Vulcan, Minex, GeoBank exports)",
+            description="Comma-separated values (multi-table borehole & survey exports)",
             supports_read=True,
             supports_write=True
         ),

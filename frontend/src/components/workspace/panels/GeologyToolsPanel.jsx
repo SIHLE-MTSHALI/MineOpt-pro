@@ -7,7 +7,10 @@ import {
   Compass,
   Database,
   Download,
+  Eye,
+  Grid,
   Layers,
+  ListChecks,
   Play,
   Plus,
   Search,
@@ -26,7 +29,9 @@ import { useWorkspaceStore } from '../../../store/workspaceStore';
 const SUB_TABS = [
   { id: 'modeling', label: 'Block Model & Kriging' },
   { id: 'boreholes', label: 'Boreholes & Strip Log' },
-  { id: 'seams', label: 'Minex Stratigraphy' },
+  { id: 'seams', label: 'Stratigraphic Modeling' },
+  { id: 'grid-math', label: 'Grid Math & Cut-Off' },
+  { id: 'correlation', label: 'Seam Correlation' },
   { id: 'fence', label: 'Fence Correlation' },
   { id: 'variography', label: 'Variography & Reserves' },
 ];
@@ -64,9 +69,18 @@ export default function GeologyToolsPanel() {
   const workflowStage = useWorkspaceStore((s) => s.workflowStage);
   const inspectedBoreholeId = useWorkspaceStore((s) => s.inspectedBoreholeId);
   const setInspectedBoreholeId = useWorkspaceStore((s) => s.setInspectedBoreholeId);
+  const activeSubTabIntent = useWorkspaceStore((s) => s.activeSubTabIntent);
+  const setCustomHeatmapData = useWorkspaceStore((s) => s.setCustomHeatmapData);
+  const setViewMode = useWorkspaceStore((s) => s.setViewMode);
 
   const [subTab, setSubTab] = useState('modeling');
   const prevStageRef = useRef(workflowStage);
+
+  useEffect(() => {
+    if (activeSubTabIntent?.mode === 'geology' && activeSubTabIntent?.subTab) {
+      setSubTab(activeSubTabIntent.subTab);
+    }
+  }, [activeSubTabIntent]);
 
   useEffect(() => {
     if (prevStageRef.current === workflowStage) return;
@@ -93,7 +107,7 @@ export default function GeologyToolsPanel() {
   const [qaqcData, setQaqcData] = useState(null);
   const [stripLogHole, setStripLogHole] = useState(null);
 
-  // Stratigraphic Seam Modeling & Minex Multi-Seam Reserve Engine
+  // Stratigraphic Seam Modeling & Multi-Seam Reserve Engine
   const [seams, setSeams] = useState([]);
   const [selectedSeam, setSelectedSeam] = useState('');
   const [bowDepth, setBowDepth] = useState(4.0);
@@ -115,6 +129,56 @@ export default function GeologyToolsPanel() {
   const [variogram, setVariogram] = useState(null);
   const [swathData, setSwathData] = useState(null);
   const [reserves, setReserves] = useState(null);
+
+  // Stratigraphic Grid Math & Seam Correlation Matrix
+  const [gmOp, setGmOp] = useState('economic_sr_mask');
+  const [gmSeamA, setGmSeamA] = useState('');
+  const [gmSeamB, setGmSeamB] = useState('');
+  const [gmMaxSr, setGmMaxSr] = useState(8.0);
+  const [gmMinThk, setGmMinThk] = useState(0.6);
+  const [gmResult, setGmResult] = useState(null);
+  const [corrMatrix, setCorrMatrix] = useState(null);
+
+  const handleEvaluateGridMath = async () => {
+    if (!currentSiteId || !geologyStudioAPI?.evaluateGridMath) return;
+    setBusy(true);
+    try {
+      const res = await geologyStudioAPI.evaluateGridMath({
+        site_id: currentSiteId,
+        operation: gmOp,
+        seam_a: gmSeamA || seams[0]?.seam_name || null,
+        seam_b: gmSeamB || seams[1]?.seam_name || seams[0]?.seam_name || null,
+        max_strip_ratio: Number(gmMaxSr) || 8.0,
+        min_thickness_m: Number(gmMinThk) || 0.6,
+      });
+      setGmResult(res);
+      showToast(`${res.label}: Mean ${res.mean_val} ${res.unit} · Econ ${res.economic_pct}%`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Grid math evaluation failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLoadCorrelation = async () => {
+    if (!currentSiteId || !geologyStudioAPI?.getSeamCorrelation) return;
+    setBusy(true);
+    try {
+      const res = await geologyStudioAPI.getSeamCorrelation(currentSiteId, 60);
+      setCorrMatrix(res);
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to load seam correlation matrix', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (subTab === 'correlation' && currentSiteId && !corrMatrix) {
+      handleLoadCorrelation();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subTab, currentSiteId]);
 
   const refreshData = () => {
     if (!currentSiteId) return;
@@ -412,7 +476,7 @@ export default function GeologyToolsPanel() {
       refreshData();
       bumpSceneRevision();
       showToast(
-        `Built Minex stack (${res.seams_modeled} seams · ${Math.round(res.totals?.rom_tonnes || 0).toLocaleString()} t ROM · SR ${res.totals?.overall_strip_ratio_bcm_t})`,
+        `Built stratigraphic stack (${res.seams_modeled} seams · ${Math.round(res.totals?.rom_tonnes || 0).toLocaleString()} t ROM · SR ${res.totals?.overall_strip_ratio_bcm_t})`,
         'success'
       );
     } catch (err) {
@@ -870,7 +934,7 @@ export default function GeologyToolsPanel() {
 
       {subTab === 'seams' && (
         <div className="flex-1 overflow-auto p-3 space-y-2.5">
-          {/* Minex Controls Bar */}
+          {/* Stratigraphic Controls Bar */}
           <div className="flex flex-wrap items-end gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
             <label className="space-y-0.5">
               <span className="block text-[10px] text-[var(--text-secondary)]">Single Seam</span>
@@ -916,7 +980,7 @@ export default function GeologyToolsPanel() {
               <input type="number" step="0.02" value={dilTotalM} onChange={(e) => setDilTotalM(e.target.value)} className="h-6 w-12 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1 tabular-nums" />
             </label>
             <button type="button" onClick={handleBuildMultiSeamStratigraphy} disabled={seams.length === 0 || busy} className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white disabled:opacity-40">
-              <Database className="h-3 w-3" /> Build Multi-Seam Minex Model
+              <Database className="h-3 w-3" /> Build Multi-Seam Stratigraphy
             </button>
             <button type="button" onClick={handleBuildSeam} disabled={!selectedSeam || busy} className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[11px] disabled:opacity-40">
               Build Single Seam
@@ -960,7 +1024,7 @@ export default function GeologyToolsPanel() {
             </div>
           )}
 
-          {/* Minex Multi-Seam Reserve & JORC Statement Table */}
+          {/* Multi-Seam Reserve & JORC Statement Table */}
           {stratSummary?.seams?.length > 0 && (
             <div className="rounded border border-[var(--border-hairline)] overflow-auto max-h-44">
               <table className="w-full text-left text-[11px] tabular-nums">
@@ -1004,7 +1068,7 @@ export default function GeologyToolsPanel() {
       {subTab === 'fence' && (
         <div className="flex-1 overflow-auto p-3 flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
-            <span className="font-semibold">Minex Multi-Borehole Stratigraphic Fence Diagram</span>
+            <span className="font-semibold">Multi-Borehole Stratigraphic Fence Diagram</span>
             <label className="flex items-center gap-1 text-[var(--text-secondary)]">
               Swath (m):
               <input type="number" value={fenceSwath} onChange={(e) => setFenceSwath(e.target.value)} className="h-6 w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1.5 tabular-nums" />
@@ -1213,6 +1277,147 @@ export default function GeologyToolsPanel() {
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Sub-Tab: Stratigraphic Grid Math & Cut-Off Evaluator */}
+      {subTab === 'grid-math' && (
+        <div className="flex-1 overflow-auto p-3 space-y-2.5 tabular-nums">
+          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2.5 text-[11px]">
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-muted)]">Grid Operation</span>
+              <select aria-label="Grid Math operation" value={gmOp} onChange={(e) => setGmOp(e.target.value)} className="h-6 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5">
+                <option value="economic_sr_mask">Economic Strip Ratio Corridor</option>
+                <option value="interburden">Interburden / Parting Thickness</option>
+                <option value="cumulative_coal">Cumulative Coal Isopach</option>
+                <option value="overburden_ratio">First-Seam Insitu Strip Ratio</option>
+              </select>
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-muted)]">Upper Seam</span>
+              <select value={gmSeamA || seams[0]?.seam_name || ''} onChange={(e) => setGmSeamA(e.target.value)} className="h-6 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5">
+                {seams.map((s) => <option key={s.seam_name} value={s.seam_name}>{s.seam_name}</option>)}
+              </select>
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-muted)]">Lower Seam</span>
+              <select value={gmSeamB || seams[1]?.seam_name || seams[0]?.seam_name || ''} onChange={(e) => setGmSeamB(e.target.value)} className="h-6 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5">
+                {seams.map((s) => <option key={s.seam_name} value={s.seam_name}>{s.seam_name}</option>)}
+              </select>
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-muted)]">Max SR Cut-Off</span>
+              <input type="number" step="0.5" value={gmMaxSr} onChange={(e) => setGmMaxSr(e.target.value)} className="h-6 w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" />
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-muted)]">Min Thk (m)</span>
+              <input type="number" step="0.1" value={gmMinThk} onChange={(e) => setGmMinThk(e.target.value)} className="h-6 w-14 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" />
+            </label>
+            <button type="button" onClick={handleEvaluateGridMath} disabled={busy || !currentSiteId} className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white disabled:opacity-40">
+              <Grid className="h-3 w-3" /> Evaluate Grid Math
+            </button>
+            {gmResult && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomHeatmapData?.(gmResult);
+                  setViewMode?.('heatmap');
+                  showToast('Draped Grid Math result onto 3D Terrain', 'success');
+                }}
+                className="inline-flex h-6 items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 font-medium text-emerald-300"
+              >
+                <Eye className="h-3 w-3" /> Overlay on 3D Terrain
+              </button>
+            )}
+          </div>
+
+          {gmResult ? (
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+              <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                <div className="text-[9px] text-[var(--text-muted)] uppercase">Range ({gmResult.unit})</div>
+                <div className="font-semibold">{gmResult.min_val} – {gmResult.max_val}</div>
+              </div>
+              <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                <div className="text-[9px] text-[var(--text-muted)] uppercase">Mean Value</div>
+                <div className="font-semibold text-sky-400">{gmResult.mean_val} {gmResult.unit}</div>
+              </div>
+              <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                <div className="text-[9px] text-[var(--text-muted)] uppercase">Economic Area</div>
+                <div className="font-semibold">{gmResult.economic_area_ha} ha ({gmResult.economic_pct}%)</div>
+              </div>
+              <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                <div className="text-[9px] text-[var(--text-muted)] uppercase">Cut-Off Coal</div>
+                <div className="font-semibold text-emerald-400">{(gmResult.economic_coal_tonnes / 1e6).toFixed(2)} Mt</div>
+              </div>
+              <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                <div className="text-[9px] text-[var(--text-muted)] uppercase">Overburden</div>
+                <div className="font-semibold">{(gmResult.economic_waste_bcm / 1e6).toFixed(2)} Mbcm</div>
+              </div>
+              <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
+                <div className="text-[9px] text-[var(--text-muted)] uppercase">Avg Econ SR</div>
+                <div className="font-semibold text-amber-400">{gmResult.economic_avg_sr} BCM/t</div>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-dashed border-[var(--border-hairline)] p-5 text-center text-[var(--text-muted)]">
+              Select a multi-seam grid algebra operation (Economic Cut-Off SR Corridor, Interburden Parting, or Cumulative Coal) and click <strong>Evaluate Grid Math</strong>.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sub-Tab: Borehole-by-Borehole Seam Correlation Matrix */}
+      {subTab === 'correlation' && (
+        <div className="flex-1 overflow-auto p-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-[11px] flex items-center gap-1.5">
+              <ListChecks className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              Stratigraphic Seam Intercept Correlation Matrix ({corrMatrix?.hole_count || 0} holes)
+            </span>
+            <button type="button" onClick={handleLoadCorrelation} className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px]">
+              Refresh Matrix
+            </button>
+          </div>
+          {corrMatrix?.rows?.length > 0 ? (
+            <div className="rounded border border-[var(--border-hairline)] overflow-auto max-h-56">
+              <table className="w-full text-left text-[10px] tabular-nums">
+                <thead className="bg-[var(--surface-0)] border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                  <tr>
+                    <th className="py-1 px-2">Hole ID</th>
+                    <th className="py-1 px-2 text-right">Collar RL</th>
+                    {(corrMatrix.seams || []).map((sn) => (
+                      <th key={sn} className="py-1 px-2">{sn} (Roof/Thk)</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]/50">
+                  {corrMatrix.rows.map((r) => (
+                    <tr key={r.collar_id} onClick={() => setInspectedBoreholeId(r.collar_id)} className="cursor-pointer hover:bg-[var(--surface-2)]">
+                      <td className="py-1 px-2 font-semibold">{r.hole_id}</td>
+                      <td className="py-1 px-2 text-right">{r.collar_rl} m</td>
+                      {(corrMatrix.seams || []).map((sn) => {
+                        const cell = r.seams?.[sn];
+                        return (
+                          <td key={sn} className="py-1 px-2">
+                            {cell ? (
+                              <span>
+                                <strong>{cell.roof_rl}m</strong> · {cell.thickness_m}m
+                                {cell.ash_pct != null ? ` · ${cell.ash_pct}% Ash` : ''}
+                              </span>
+                            ) : (
+                              <span className="text-[var(--text-muted)]">—</span>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="text-[var(--text-muted)] text-center p-4">No correlated seam intercepts found.</div>
+          )}
         </div>
       )}
     </div>

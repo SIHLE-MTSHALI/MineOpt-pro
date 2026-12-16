@@ -234,6 +234,70 @@ class PitDesignService:
             "cutout_area_ha": round(float(outer_poly.area) / 10000.0, 2),
         }
 
+    @staticmethod
+    def _sector_offset_ring(
+        coords_2d: List[Tuple[float, float]],
+        cx: float,
+        cy: float,
+        sign: float,
+        bench_height_m: float,
+        default_batter: float,
+        default_berm: float,
+        is_berm: bool,
+        extra_berm: float,
+        slope_domains: List[Dict[str, Any]],
+    ) -> List[Tuple[float, float]]:
+        """Offset a CCW polygon ring outward/inward using sector-specific batter angles and berms."""
+        n = len(coords_2d)
+        out: List[Tuple[float, float]] = []
+        for i in range(n):
+            p_prev = coords_2d[(i - 1) % n]
+            p_curr = coords_2d[i]
+            p_next = coords_2d[(i + 1) % n]
+
+            # Outward edge normals (CCW ring => right-hand normal (dy, -dx))
+            e1x, e1y = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+            e2x, e2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+            l1 = math.hypot(e1x, e1y) or 1.0
+            l2 = math.hypot(e2x, e2y) or 1.0
+            n1 = (e1y / l1, -e1x / l1)
+            n2 = (e2y / l2, -e2x / l2)
+            nx = n1[0] + n2[0]
+            ny = n1[1] + n2[1]
+            nl = math.hypot(nx, ny)
+            if nl < 1e-6:
+                dx_c, dy_c = p_curr[0] - cx, p_curr[1] - cy
+                cl = math.hypot(dx_c, dy_c) or 1.0
+                nx, ny = dx_c / cl, dy_c / cl
+            else:
+                nx, ny = nx / nl, ny / nl
+                # Miter scale clamped to avoid extreme sharp-corner spikes
+                miter = max(0.75, min(1.85, 2.0 / max(0.6, 1.0 + n1[0] * n2[0] + n1[1] * n2[1])))
+                nx *= miter
+                ny *= miter
+
+            # Compass azimuth from centroid (0=North, 90=East, 180=South, 270=West)
+            az = (math.degrees(math.atan2(p_curr[0] - cx, p_curr[1] - cy)) + 360.0) % 360.0
+            batter = default_batter
+            berm = default_berm
+            for dom in slope_domains:
+                a0 = float(dom.get("azimuth_start_deg", 0.0)) % 360.0
+                a1 = float(dom.get("azimuth_end_deg", 360.0)) % 360.0
+                in_sec = (a0 <= az <= a1) if a0 <= a1 else (az >= a0 or az <= a1)
+                if in_sec or float(dom.get("azimuth_end_deg", 0.0)) - float(dom.get("azimuth_start_deg", 0.0)) >= 360.0:
+                    batter = float(dom.get("batter_angle_deg", default_batter))
+                    berm = float(dom.get("berm_width_m", default_berm))
+                    break
+
+            if is_berm:
+                step = berm + extra_berm
+            else:
+                ang = math.radians(max(15.0, min(89.5, batter)))
+                step = bench_height_m / math.tan(ang)
+
+            out.append((p_curr[0] + sign * step * nx, p_curr[1] + sign * step * ny))
+        return out
+
     def project_pit_benches(
         self,
         site_id: str,
@@ -249,6 +313,7 @@ class PitDesignService:
         ramp_clockwise: bool = True,
         clip_to_surface_id: Optional[str] = None,
         carve_into_surface_id: Optional[str] = None,
+        slope_domains: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Project multi-bench pit crest/toe CADStrings, optional helical haul ramp, and PIT_DESIGN TIN."""
         if len(base_vertices) < 3:
@@ -300,9 +365,23 @@ class PitDesignService:
 
         cur_poly = poly
         cur_z = base_z
+        cx_cent = poly.centroid.x
+        cy_cent = poly.centroid.y
+        domains = [d for d in (slope_domains or []) if isinstance(d, dict)]
+
         for b in range(1, num_benches + 1):
-            face_offset = sign * dx_face
-            next_poly = cur_poly.buffer(face_offset, join_style=2, mitre_limit=5.0)
+            if domains:
+                ext_src = list(cur_poly.exterior.coords)[:-1]
+                ext_face = self._sector_offset_ring(
+                    ext_src, cx_cent, cy_cent, sign, bench_height_m,
+                    batter_angle_deg, berm_width_m, False, 0.0, domains,
+                )
+                next_poly = ShapelyPolygon(ext_face)
+                if not next_poly.is_valid:
+                    next_poly = next_poly.buffer(0)
+            else:
+                face_offset = sign * dx_face
+                next_poly = cur_poly.buffer(face_offset, join_style=2, mitre_limit=5.0)
             if next_poly.is_empty:
                 break
             if hasattr(next_poly, "geoms"):
@@ -327,9 +406,19 @@ class PitDesignService:
             self.db.add(st_face)
             created_strings.append(st_face)
 
-            berm_step = berm_width_m + (ramp_width_m * 0.45 if (ramp_width_m > 0 and b % 2 == 1) else 0.0)
-            if berm_step > 0 and b < num_benches:
-                berm_poly = next_poly.buffer(sign * berm_step, join_style=2, mitre_limit=5.0)
+            extra_ramp = ramp_width_m * 0.45 if (ramp_width_m > 0 and b % 2 == 1) else 0.0
+            berm_step = berm_width_m + extra_ramp
+            if (berm_step > 0 or domains) and b < num_benches:
+                if domains:
+                    ext_b = self._sector_offset_ring(
+                        ext_face, cx_cent, cy_cent, sign, bench_height_m,
+                        batter_angle_deg, berm_width_m, True, extra_ramp, domains,
+                    )
+                    berm_poly = ShapelyPolygon(ext_b)
+                    if not berm_poly.is_valid:
+                        berm_poly = berm_poly.buffer(0)
+                else:
+                    berm_poly = next_poly.buffer(sign * berm_step, join_style=2, mitre_limit=5.0)
                 if not berm_poly.is_empty:
                     if hasattr(berm_poly, "geoms"):
                         berm_poly = max(berm_poly.geoms, key=lambda g: g.area)
@@ -445,6 +534,7 @@ class PitDesignService:
             "excavation_volume_bcm": round(excav_bcm, 1),
             "ramp_length_m": round(ramp_length_m, 1),
             "ramp_gradient_pct": float(ramp_gradient_pct) if ramp_width_m > 0 else 0.0,
+            "slope_domains_applied": len(domains),
         }
 
     def slice_polygon_into_blocks(
@@ -891,7 +981,7 @@ class PitDesignService:
         }
 
     # =========================================================================
-    # VULCAN GEO-MODEL -> MINING MODEL & CUT/FILL SURFACE VOLUMES
+    # GEO-MODEL -> MINING MODEL & CUT/FILL SURFACE VOLUMES
     # =========================================================================
 
     def compute_cut_fill_volume(
@@ -1007,9 +1097,9 @@ class PitDesignService:
         auto_precedence: bool = True,
     ) -> Dict[str, Any]:
         """
-        Vulcan Geo-Model -> Mining Model workflow:
-        Clips a pit/panel polygon into oriented strips x blocks, queries Topography + Minex
-        seam surfaces (or borehole IDW if seam TINs not built yet), applies Minex loss & dilution,
+        Geo-Model -> Mining Model workflow:
+        Clips a pit/panel polygon into oriented strips x blocks, queries Topography + stratigraphic
+        seam surfaces (or borehole IDW if seam TINs not built yet), applies mining loss & dilution,
         and generates multi-bench Waste + Coal ActivityArea blocks ready for OR-Tools scheduling.
         """
         import numpy as np
@@ -1310,7 +1400,7 @@ class PitDesignService:
                             self.db.add(ar_w)
                             created_areas.append(ar_w)
 
-                    # Coal Seam Block with Minex Loss & Dilution
+                    # Coal Seam Block with Mining Loss & Dilution
                     raw_thk = max(min_coal_thickness_m, s_roof - s_floor)
                     rec_thk = max(0.2, raw_thk - loss_tot_m)
                     rec_t = area_m2 * rec_thk * coal_density
@@ -1383,4 +1473,347 @@ class PitDesignService:
             "avg_cv_mj_kg": round(cv_num / max(1.0, tot_coal_t), 2),
             "precedence_rules_created": prec_created,
             "areas": [{"area_id": a.area_id, "name": a.name} for a in created_areas],
+        }
+
+    # =========================================================================
+    # PUSHBACK PHASING, DRILL & BLAST PATTERNS & HAUL RAMP AUDIT
+    # =========================================================================
+
+    def generate_pushback_phases(
+        self,
+        site_id: str,
+        ultimate_vertices: List[List[float]],
+        num_phases: int = 3,
+        starter_scale_pct: float = 45.0,
+        bench_height_m: float = 15.0,
+        batter_angle_deg: float = 65.0,
+        berm_width_m: float = 8.0,
+        top_surface_id: Optional[str] = None,
+        name_prefix: str = "Phase",
+    ) -> Dict[str, Any]:
+        """Generate nested starter-to-ultimate open-cast pushbacks with incremental coal/waste & SR."""
+        from ..services.seam_modeling_service import SeamModelingService
+
+        if len(ultimate_vertices) < 3:
+            raise ValueError("Ultimate boundary polygon requires at least 3 vertices")
+
+        ring_2d = self._ensure_ccw_ring([(float(v[0]), float(v[1])) for v in ultimate_vertices])
+        ult_poly = ShapelyPolygon(ring_2d)
+        if not ult_poly.is_valid:
+            ult_poly = ult_poly.buffer(0)
+        base_z = float(sum(float(v[2]) if len(v) > 2 else 995.0 for v in ultimate_vertices) / len(ultimate_vertices))
+        cx, cy = ult_poly.centroid.x, ult_poly.centroid.y
+
+        k = max(2, min(8, int(num_phases)))
+        s0 = max(20.0, min(85.0, float(starter_scale_pct))) / 100.0
+        lin_scales = [math.sqrt(s0 + (1.0 - s0) * (i / (k - 1))) for i in range(k)]
+        colors = ["#38bdf8", "#0ea5e9", "#f59e0b", "#10b981", "#a78bfa", "#fb7185", "#2dd4bf", "#facc15"]
+
+        seam_svc = SeamModelingService(self.db)
+        prev_cum_coal = 0.0
+        prev_cum_waste = 0.0
+        prev_area_ha = 0.0
+        phases: List[Dict[str, Any]] = []
+
+        # Remove old pushbacks with the same layer prefix so reruns stay clean
+        layer_name = "PUSHBACK_PHASES"
+        self.db.query(CADString).filter(
+            CADString.site_id == site_id,
+            CADString.layer == layer_name,
+            CADString.name.like(f"{name_prefix}_%"),
+        ).delete(synchronize_session=False)
+
+        for idx, sc in enumerate(lin_scales, start=1):
+            phase_ring = [
+                (cx + (vx - cx) * sc, cy + (vy - cy) * sc, base_z)
+                for vx, vy in ring_2d
+            ]
+            p_poly = ShapelyPolygon([(p[0], p[1]) for p in phase_ring])
+            if not p_poly.is_valid:
+                p_poly = p_poly.buffer(0)
+            p_poly = p_poly.intersection(ult_poly)
+            if hasattr(p_poly, "geoms"):
+                p_poly = max(p_poly.geoms, key=lambda g: g.area)
+            ext = list(p_poly.exterior.coords)[:-1]
+            verts_3d = [[round(float(x), 2), round(float(y), 2), round(base_z, 2)] for x, y in ext]
+
+            cs = CADString(
+                site_id=site_id,
+                name=f"{name_prefix}_{idx}",
+                layer=layer_name,
+                string_type=StringType.PIT_BOUNDARY.value,
+                vertex_data=verts_3d,
+                is_closed=True,
+                elevation=base_z,
+                color=colors[(idx - 1) % len(colors)],
+            )
+            self.db.add(cs)
+            self.db.flush()
+
+            area_ha = round(float(p_poly.area) / 10000.0, 2)
+            # Prefer real stratigraphic grid integration; fallback cleanly to bench geometry if not built
+            try:
+                res = seam_svc.evaluate_polygon_reserves(site_id, verts_3d)
+                cum_coal = float(res["rom_tonnes"])
+                cum_waste = float(res["waste_bcm"])
+                meas_t = float(res["measured_tonnes"])
+                ind_t = float(res["indicated_tonnes"])
+            except ValueError:
+                est_depth = max(bench_height_m, 3.0 * bench_height_m)
+                cum_waste = float(p_poly.area) * est_depth * 0.78
+                cum_coal = float(p_poly.area) * est_depth * 0.22 * 1.38
+                meas_t = cum_coal * 0.7
+                ind_t = cum_coal * 0.3
+
+            inc_coal = max(0.0, cum_coal - prev_cum_coal)
+            inc_waste = max(0.0, cum_waste - prev_cum_waste)
+            inc_sr = round(inc_waste / max(1.0, inc_coal), 2) if inc_coal > 0 else 0.0
+            cum_sr = round(cum_waste / max(1.0, cum_coal), 2) if cum_coal > 0 else 0.0
+
+            prev_cum_coal = cum_coal
+            prev_cum_waste = cum_waste
+            inc_area_ha = max(0.0, round(area_ha - prev_area_ha, 2))
+            prev_area_ha = area_ha
+
+            phases.append({
+                "phase_index": idx,
+                "name": cs.name,
+                "string_id": cs.string_id,
+                "color": cs.color,
+                "scale_pct": round(sc * sc * 100.0, 1),
+                "area_ha": area_ha,
+                "incremental_area_ha": inc_area_ha,
+                "incremental_coal_tonnes": round(inc_coal, 1),
+                "incremental_waste_bcm": round(inc_waste, 1),
+                "incremental_sr_bcm_t": inc_sr,
+                "cumulative_coal_tonnes": round(cum_coal, 1),
+                "cumulative_waste_bcm": round(cum_waste, 1),
+                "cumulative_sr_bcm_t": cum_sr,
+                "measured_tonnes": round(meas_t, 1),
+                "indicated_tonnes": round(ind_t, 1),
+                "vertices": verts_3d,
+            })
+
+        self.db.commit()
+        return {
+            "site_id": site_id,
+            "phases_created": len(phases),
+            "ultimate_area_ha": phases[-1]["area_ha"] if phases else 0.0,
+            "ultimate_coal_tonnes": phases[-1]["cumulative_coal_tonnes"] if phases else 0.0,
+            "ultimate_waste_bcm": phases[-1]["cumulative_waste_bcm"] if phases else 0.0,
+            "ultimate_strip_ratio": phases[-1]["cumulative_sr_bcm_t"] if phases else 0.0,
+            "phases": phases,
+        }
+
+    def design_blast_pattern(
+        self,
+        site_id: str,
+        boundary_vertices: List[List[float]],
+        bench_height_m: float = 12.0,
+        burden_m: float = 4.5,
+        spacing_m: float = 5.5,
+        pattern_type: str = "staggered",
+        azimuth_deg: float = 0.0,
+        hole_diameter_mm: float = 165.0,
+        subdrill_m: float = 1.0,
+        stemming_m: float = 3.5,
+        explosive_density_g_cc: float = 0.85,
+        explosive_cost_per_kg: float = 1.45,
+        drilling_cost_per_m: float = 14.0,
+    ) -> Dict[str, Any]:
+        """Lay out rectangular or staggered drill & blast holes inside a bench polygon with powder factor & costs."""
+        from shapely.geometry import Point as ShapelyPoint
+        from shapely.prepared import prep
+
+        if len(boundary_vertices) < 3:
+            raise ValueError("Blast block boundary requires at least 3 vertices")
+
+        pts_2d = [(float(v[0]), float(v[1])) for v in boundary_vertices]
+        collar_z = float(sum(float(v[2]) if len(v) > 2 else 1020.0 for v in boundary_vertices) / len(boundary_vertices))
+        poly = ShapelyPolygon(pts_2d)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        # Keep slight collar inset if feasible so holes stay cleanly inside bench crest
+        inset = poly.buffer(-0.35 * min(burden_m, spacing_m))
+        target_poly = inset if (not inset.is_empty and inset.area > poly.area * 0.25) else poly
+
+        cx, cy = target_poly.centroid.x, target_poly.centroid.y
+        rad = math.radians(azimuth_deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+
+        def to_local(x: float, y: float) -> Tuple[float, float]:
+            dx, dy = x - cx, y - cy
+            return (dx * ca + dy * sa, -dx * sa + dy * ca)
+
+        def to_world(u: float, v: float) -> Tuple[float, float]:
+            return (cx + u * ca - v * sa, cy + u * sa + v * ca)
+
+        local_pts = [to_local(x, y) for x, y in target_poly.exterior.coords]
+        umin = min(p[0] for p in local_pts)
+        umax = max(p[0] for p in local_pts)
+        vmin = min(p[1] for p in local_pts)
+        vmax = max(p[1] for p in local_pts)
+
+        # Cap grid density so huge pits don't emit > 2,500 blast holes on screen
+        eff_burden = max(1.5, float(burden_m))
+        eff_spacing = max(1.5, float(spacing_m))
+        nx_est = int((umax - umin) / eff_spacing) + 1
+        ny_est = int((vmax - vmin) / eff_burden) + 1
+        scale_up = 1.0
+        if nx_est * ny_est > 2400:
+            scale_up = math.sqrt((nx_est * ny_est) / 2400.0)
+            eff_burden *= scale_up
+            eff_spacing *= scale_up
+
+        pp = prep(target_poly)
+        hole_depth = float(bench_height_m) + float(subdrill_m)
+        charge_len = max(0.5, hole_depth - float(stemming_m))
+        hole_radius_m = (float(hole_diameter_mm) / 1000.0) / 2.0
+        # kg/m = pi * r^2 * density(g/cc) * 1000 kg/m3
+        kg_per_m = math.pi * (hole_radius_m ** 2) * float(explosive_density_g_cc) * 1000.0
+        charge_per_hole_kg = charge_len * kg_per_m
+
+        holes: List[Dict[str, Any]] = []
+        row_idx = 0
+        v_cur = vmin + 0.5 * eff_burden
+        is_stag = (pattern_type or "staggered").lower() == "staggered"
+        while v_cur <= vmax:
+            row_idx += 1
+            u_offset = (0.5 * eff_spacing) if (is_stag and row_idx % 2 == 0) else 0.0
+            u_cur = umin + 0.5 * eff_spacing + u_offset
+            col_idx = 0
+            while u_cur <= umax:
+                col_idx += 1
+                wx, wy = to_world(u_cur, v_cur)
+                if pp.covers(ShapelyPoint(wx, wy)):
+                    holes.append({
+                        "hole_id": f"R{row_idx:02d}-H{col_idx:03d}",
+                        "row": row_idx,
+                        "col": col_idx,
+                        "x": round(wx, 2),
+                        "y": round(wy, 2),
+                        "collar_z": round(collar_z, 2),
+                        "toe_z": round(collar_z - hole_depth, 2),
+                        "depth_m": round(hole_depth, 2),
+                        "charge_kg": round(charge_per_hole_kg, 1),
+                    })
+                u_cur += eff_spacing
+            v_cur += eff_burden
+
+        block_area_m2 = float(poly.area)
+        blast_bcm = block_area_m2 * float(bench_height_m)
+        total_holes = len(holes)
+        total_drill_m = total_holes * hole_depth
+        total_exp_kg = total_holes * charge_per_hole_kg
+        powder_factor = total_exp_kg / max(1.0, blast_bcm)
+        specific_drill = total_drill_m / max(1.0, blast_bcm)
+        drill_cost = total_drill_m * float(drilling_cost_per_m)
+        exp_cost = total_exp_kg * float(explosive_cost_per_kg)
+        total_cost = drill_cost + exp_cost
+
+        return {
+            "site_id": site_id,
+            "pattern_type": "staggered" if is_stag else "rectangular",
+            "burden_m": round(eff_burden, 2),
+            "spacing_m": round(eff_spacing, 2),
+            "bench_height_m": float(bench_height_m),
+            "subdrill_m": float(subdrill_m),
+            "stemming_m": float(stemming_m),
+            "hole_diameter_mm": float(hole_diameter_mm),
+            "total_holes": total_holes,
+            "total_drill_metres": round(total_drill_m, 1),
+            "block_area_ha": round(block_area_m2 / 10000.0, 2),
+            "blasted_volume_bcm": round(blast_bcm, 1),
+            "total_explosive_kg": round(total_exp_kg, 1),
+            "powder_factor_kg_bcm": round(powder_factor, 3),
+            "specific_drilling_m_bcm": round(specific_drill, 4),
+            "drilling_cost": round(drill_cost, 2),
+            "explosive_cost": round(exp_cost, 2),
+            "total_blast_cost": round(total_cost, 2),
+            "unit_cost_per_bcm": round(total_cost / max(1.0, blast_bcm), 3),
+            "bounds": [round(float(x), 2) for x in poly.bounds],
+            "holes": holes[:1200],
+        }
+
+    def audit_haul_ramp(
+        self,
+        site_id: str,
+        string_id: str,
+        max_grade_pct: float = 10.0,
+        min_turn_radius_m: float = 25.0,
+    ) -> Dict[str, Any]:
+        """Audit a ramp/haul-road CAD string for segment gradients (%) and horizontal corner turning radii."""
+        cs = (
+            self.db.query(CADString)
+            .filter(CADString.site_id == site_id, CADString.string_id == string_id)
+            .first()
+        )
+        if not cs:
+            raise ValueError("Haul ramp CAD string not found")
+        verts = cs.vertices
+        if len(verts) < 2:
+            raise ValueError("Haul ramp string requires at least 2 vertices")
+
+        segments = []
+        cum_len = 0.0
+        max_abs_grade = 0.0
+        grade_violations = 0
+        min_radius_obs = None
+        radius_violations = 0
+
+        for i in range(len(verts) - 1):
+            p1 = verts[i]
+            p2 = verts[i + 1]
+            dx, dy, dz = float(p2[0]) - float(p1[0]), float(p2[1]) - float(p1[1]), float(p2[2]) - float(p1[2])
+            hd = math.hypot(dx, dy)
+            d3 = math.hypot(hd, dz)
+            cum_len += d3
+            grade = (dz / hd * 100.0) if hd > 0.05 else 0.0
+            max_abs_grade = max(max_abs_grade, abs(grade))
+            g_fail = abs(grade) > float(max_grade_pct)
+            if g_fail:
+                grade_violations += 1
+
+            turn_radius = None
+            r_fail = False
+            if 0 < i < len(verts) - 1:
+                p0 = verts[i - 1]
+                ax, ay = float(p1[0]) - float(p0[0]), float(p1[1]) - float(p0[1])
+                bx, by = dx, dy
+                la = math.hypot(ax, ay)
+                lb = hd
+                if la > 0.5 and lb > 0.5:
+                    dot = max(-0.9999, min(0.9999, (ax * bx + ay * by) / (la * lb)))
+                    theta = math.acos(dot)  # deflection angle
+                    if theta > 0.08:
+                        # Effective inscribed curve radius based on half-chord & deflection
+                        turn_radius = round(min(la, lb) * 0.5 / math.tan(theta / 2.0), 1)
+                        min_radius_obs = turn_radius if min_radius_obs is None else min(min_radius_obs, turn_radius)
+                        if turn_radius < float(min_turn_radius_m):
+                            r_fail = True
+                            radius_violations += 1
+
+            segments.append({
+                "segment_index": i,
+                "length_3d_m": round(d3, 2),
+                "cum_chainage_m": round(cum_len, 2),
+                "grade_pct": round(grade, 2),
+                "turn_radius_m": turn_radius,
+                "grade_ok": not g_fail,
+                "radius_ok": not r_fail,
+            })
+
+        return {
+            "string_id": cs.string_id,
+            "name": cs.name,
+            "total_length_3d_m": round(cum_len, 2),
+            "elevation_change_m": round(float(verts[-1][2]) - float(verts[0][2]), 2),
+            "max_abs_grade_pct": round(max_abs_grade, 2),
+            "max_allowed_grade_pct": float(max_grade_pct),
+            "min_turn_radius_m": min_radius_obs,
+            "min_allowed_turn_radius_m": float(min_turn_radius_m),
+            "grade_violations": grade_violations,
+            "radius_violations": radius_violations,
+            "compliant": (grade_violations == 0 and radius_violations == 0),
+            "segments": segments,
         }

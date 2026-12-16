@@ -317,7 +317,7 @@ class TestTabularParser:
     
     @pytest.fixture
     def sample_collar_csv(self):
-        """Sample Vulcan-style collar CSV."""
+        """Sample standard drillhole collar CSV."""
         return """HoleID,Easting,Northing,Elevation,TotalDepth
 BH001,524150.50,7145230.25,1245.5,85.0
 BH002,524200.75,7145280.10,1248.2,92.5
@@ -424,14 +424,14 @@ BH002,42.8,46.2,Upper,25.1,11.8,8.1,0.42
         """Test that import templates are available."""
         templates = tabular_parser.list_templates()
         
-        assert "vulcan_collar" in templates
-        assert "vulcan_survey" in templates
-        assert "vulcan_assay" in templates
-        assert "minex_collar" in templates
+        assert "standard_collar" in templates
+        assert "standard_survey" in templates
+        assert "standard_assay" in templates
+        assert "stratigraphic_collar" in templates
     
     def test_get_template(self, tabular_parser):
         """Test retrieving a specific template."""
-        template = tabular_parser.get_template("vulcan_collar")
+        template = tabular_parser.get_template("standard_collar")
         
         assert template is not None
         assert "HoleID" in template.required_columns
@@ -508,13 +508,13 @@ class TestFileParserIntegration:
         
         parser = get_tabular_parser()
         
-        # Minex-style input with different column names
+        # Stratigraphic-style input with different column names
         csv_content = """BH_NAME,EAST,NORTH,COLLAR_RL,DEPTH
 BH001,100,200,50,80
 BH002,150,250,55,90
 """
         
-        result = parser.parse_string(csv_content, "minex_collar.csv")
+        result = parser.parse_string(csv_content, "stratigraphic_collar.csv")
         assert result.success
         
         # Apply standard mappings

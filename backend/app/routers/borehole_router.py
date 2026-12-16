@@ -287,7 +287,7 @@ def get_borehole_scene_pack(site_id: str, db: Session = Depends(get_db)):
     """
     Compact packed geometry payload for high-speed WebGL rendering of 5,000+ boreholes.
     Returns collars, minimum-curvature trace line segments, site UTM bounds, and
-    3D downhole lithology/seam interval segments for Vulcan/Minex cylindrical borehole rendering.
+    3D downhole lithology/seam interval segments for cylindrical 3D borehole rendering.
     """
     from ..services.compositing_service import interpolate_point_on_trace
 
@@ -439,7 +439,7 @@ def compute_fence_correlation(
     db: Session = Depends(get_db),
 ):
     """
-    Build a Minex-style multi-borehole stratigraphic correlation fence diagram.
+    Build a multi-borehole stratigraphic correlation fence diagram.
     Projects holes within `swath_width_m` of an arbitrary E-W/N-S/oblique line (or ordered explicit `collar_ids`),
     samples the site topography TIN if available, and builds seam-by-seam roof/floor correlation polygons.
     """

@@ -17,10 +17,24 @@ const getInitialTheme = () => {
   return 'dark';
 };
 
+const loadSavedViews = () => {
+  if (typeof window === 'undefined') return {};
+  try {
+    return JSON.parse(localStorage.getItem('mineopt_saved_views') || '{}');
+  } catch {
+    return {};
+  }
+};
+
 export const useWorkspaceStore = create((set) => ({
   theme: getInitialTheme(),
-  activeMode: 'geology', // 'geology' | 'schedule' | 'haulage' | 'flow' | 'shifts' | 'reconciliation' | 'admin'
-  workflowStage: 'geomodel', // 'data' | 'geomodel' | 'design' | 'schedule' | 'ops'
+  activeMode: 'geology', // 'cad' | 'geology' | 'design' | 'schedule' | 'haulage' | 'flow' | 'budget' | 'shifts' | 'reconciliation' | 'admin'
+  workflowStage: 'geomodel', // 'data' | 'geomodel' | 'design' | 'schedule' | 'plant' | 'budget' | 'ops'
+  activeSubTabIntent: null, // { mode, subTab, seq }
+  workflowGuideOpen: false,
+  savedViewsBySite: loadSavedViews(),
+  blastPreviewHoles: [],
+  customHeatmapData: null,
   layoutPreset: 'split', // 'split' | 'cad-focus' | 'workbench-focus'
   cadTool: 'orbit', // 'select' | 'orbit' | 'measure' | 'section' | 'draw-string' | 'slice-bench'
   displayMode: 'shaded-edges', // 'solid' | 'wireframe' | 'shaded-edges'
@@ -79,11 +93,13 @@ export const useWorkspaceStore = create((set) => ({
   setActiveMode: (activeMode) =>
     set((state) => {
       const modeToStage = {
+        cad: 'data',
         geology: state.workflowStage === 'data' ? 'data' : 'geomodel',
         design: 'design',
         schedule: 'schedule',
         haulage: 'schedule',
-        flow: 'ops',
+        flow: 'plant',
+        budget: 'budget',
         shifts: 'ops',
         reconciliation: 'ops',
         admin: 'ops',
@@ -92,14 +108,56 @@ export const useWorkspaceStore = create((set) => ({
     }),
   setWorkflowStage: (workflowStage) => {
     const stageToMode = {
-      data: 'geology',
+      data: 'cad',
       geomodel: 'geology',
       design: 'design',
       schedule: 'schedule',
-      ops: 'flow',
+      plant: 'flow',
+      budget: 'budget',
+      ops: 'reconciliation',
     };
     set({ workflowStage, activeMode: stageToMode[workflowStage] || 'geology' });
   },
+  openPanelSubTab: (mode, subTab) =>
+    set((state) => ({
+      activeMode: mode,
+      activeSubTabIntent: {
+        mode,
+        subTab,
+        seq: (state.activeSubTabIntent?.seq || 0) + 1,
+      },
+    })),
+  toggleWorkflowGuide: () => set((s) => ({ workflowGuideOpen: !s.workflowGuideOpen })),
+  setWorkflowGuideOpen: (workflowGuideOpen) => set({ workflowGuideOpen: Boolean(workflowGuideOpen) }),
+  saveCameraView: (siteId, view) =>
+    set((state) => {
+      if (!siteId || !view?.name) return state;
+      const prev = state.savedViewsBySite[siteId] || [];
+      const nextList = [
+        ...prev.filter((v) => v.name !== view.name),
+        { ...view, id: view.id || `view_${Date.now()}` },
+      ];
+      const nextMap = { ...state.savedViewsBySite, [siteId]: nextList };
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('mineopt_saved_views', JSON.stringify(nextMap));
+      }
+      return { savedViewsBySite: nextMap };
+    }),
+  deleteCameraView: (siteId, viewId) =>
+    set((state) => {
+      const prev = state.savedViewsBySite[siteId] || [];
+      const nextMap = {
+        ...state.savedViewsBySite,
+        [siteId]: prev.filter((v) => v.id !== viewId),
+      };
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('mineopt_saved_views', JSON.stringify(nextMap));
+      }
+      return { savedViewsBySite: nextMap };
+    }),
+  setBlastPreviewHoles: (blastPreviewHoles) =>
+    set({ blastPreviewHoles: Array.isArray(blastPreviewHoles) ? blastPreviewHoles : [] }),
+  setCustomHeatmapData: (customHeatmapData) => set({ customHeatmapData }),
   setLayoutPreset: (layoutPreset) => set({ layoutPreset }),
   setVerticalExaggeration: (verticalExaggeration) =>
     set({ verticalExaggeration: Math.max(1, Math.min(10, Number(verticalExaggeration) || 1)) }),

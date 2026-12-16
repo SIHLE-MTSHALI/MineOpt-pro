@@ -619,7 +619,7 @@ class ComplianceReportService:
       </tr>
     </thead>
     <tbody>
-      {seam_trs or "<tr><td colspan='12'>No seams modeled yet. Run Minex Stratigraphy to populate.</td></tr>"}
+      {seam_trs or "<tr><td colspan='12'>No seams modeled yet. Run Stratigraphic Modeling to populate.</td></tr>"}
       <tr class="tot">
         <td>TOTAL / WEIGHTED AVG</td><td class="num">—</td>
         <td class="num">{t['gtis_tonnes']/1e6:.2f}</td><td class="num">{t['ttis_tonnes']/1e6:.2f}</td>

@@ -7,8 +7,8 @@ SQLAlchemy models for borehole data management:
 - BoreholeInterval: Depth intervals for lithology/quality
 - BoreholeAssay: Quality measurements by interval
 
-These models support importing data from Surpac, Vulcan, Minex, GeoBank,
-and generic CSV formats.
+These models support importing data from standard collar/survey/assay CSV tables,
+stratigraphic interval tables, and delimited geological database formats.
 """
 
 from sqlalchemy import Column, String, Float, DateTime, ForeignKey, Integer, JSON, Boolean, Text
@@ -61,7 +61,7 @@ class BoreholeCollar(Base):
     
     # Source tracking
     source_file = Column(String, nullable=True)
-    source_format = Column(String, nullable=True)  # Vulcan, Minex, Surpac, CSV
+    source_format = Column(String, nullable=True)  # Standard CSV, Stratigraphic CSV, Surpac, Generic
     import_date = Column(DateTime, default=datetime.utcnow)
     
     # Notes

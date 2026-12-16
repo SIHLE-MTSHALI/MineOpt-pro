@@ -1,6 +1,6 @@
 """Pit, Ramp, Strip Block Cutting & 2D Cross-Section API Router (Phase 2)."""
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -26,6 +26,7 @@ class ProjectPitRequest(BaseModel):
     clip_to_surface_id: Optional[str] = None
     carve_into_surface_id: Optional[str] = None
     name_prefix: str = "Pit"
+    slope_domains: Optional[List[Dict[str, Any]]] = None
 
 
 class CarvePitRequest(BaseModel):
@@ -90,6 +91,41 @@ class DesignDumpRequest(BaseModel):
     name_prefix: str = "Dump"
 
 
+class PushbackRequest(BaseModel):
+    site_id: str
+    ultimate_vertices: List[List[float]] = Field(..., min_length=3)
+    num_phases: int = Field(3, ge=2, le=8)
+    starter_scale_pct: float = Field(45.0, ge=20.0, le=85.0)
+    bench_height_m: float = Field(15.0, gt=1.0, le=50.0)
+    batter_angle_deg: float = Field(65.0, ge=15.0, le=89.5)
+    berm_width_m: float = Field(8.0, ge=0.0, le=40.0)
+    top_surface_id: Optional[str] = None
+    name_prefix: str = "Phase"
+
+
+class BlastPatternRequest(BaseModel):
+    site_id: str
+    boundary_vertices: List[List[float]] = Field(..., min_length=3)
+    bench_height_m: float = Field(12.0, gt=1.0, le=40.0)
+    burden_m: float = Field(4.5, gt=1.0, le=20.0)
+    spacing_m: float = Field(5.5, gt=1.0, le=25.0)
+    pattern_type: str = "staggered"
+    azimuth_deg: float = 0.0
+    hole_diameter_mm: float = Field(165.0, gt=50.0, le=450.0)
+    subdrill_m: float = Field(1.0, ge=0.0, le=5.0)
+    stemming_m: float = Field(3.5, ge=0.5, le=12.0)
+    explosive_density_g_cc: float = Field(0.85, gt=0.4, le=1.6)
+    explosive_cost_per_kg: float = Field(1.45, ge=0.1, le=20.0)
+    drilling_cost_per_m: float = Field(14.0, ge=0.5, le=200.0)
+
+
+class AuditRampRequest(BaseModel):
+    site_id: str
+    string_id: str
+    max_grade_pct: float = Field(10.0, gt=1.0, le=30.0)
+    min_turn_radius_m: float = Field(25.0, gt=2.0, le=200.0)
+
+
 class SectionSliceRequest(BaseModel):
     site_id: str
     start: List[float] = Field(..., min_length=2)
@@ -123,6 +159,7 @@ def project_pit(payload: ProjectPitRequest, db: Session = Depends(get_db)):
             ramp_clockwise=payload.ramp_clockwise,
             clip_to_surface_id=payload.clip_to_surface_id,
             carve_into_surface_id=payload.carve_into_surface_id,
+            slope_domains=payload.slope_domains,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -140,7 +177,7 @@ def carve_pit_surface(payload: CarvePitRequest, db: Session = Depends(get_db)):
 
 @router.post("/generate-mining-model")
 def generate_mining_model(payload: GenerateMiningModelRequest, db: Session = Depends(get_db)):
-    """Vulcan Geo-Model -> Mining Model: slice pit boundary across modeled coal seams into ActivityAreas."""
+    """Geo-Model -> Mining Model: slice pit boundary across modeled coal seams into ActivityAreas."""
     _ensure_site(db, payload.site_id)
     try:
         return PitDesignService(db).generate_mining_model_from_geomodel(**payload.model_dump())
@@ -212,5 +249,35 @@ def section_slice(payload: SectionSliceRequest, db: Session = Depends(get_db)):
             surface_ids=payload.surface_ids,
             block_model_id=payload.block_model_id,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/generate-pushbacks")
+def generate_pushbacks(payload: PushbackRequest, db: Session = Depends(get_db)):
+    """Generate nested starter-to-ultimate open-cast pushback phases with incremental strip ratio."""
+    _ensure_site(db, payload.site_id)
+    try:
+        return PitDesignService(db).generate_pushback_phases(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/blast-pattern")
+def design_blast_pattern(payload: BlastPatternRequest, db: Session = Depends(get_db)):
+    """Design rectangular or staggered drill & blast hole layout with powder factor and unit cost."""
+    _ensure_site(db, payload.site_id)
+    try:
+        return PitDesignService(db).design_blast_pattern(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/audit-ramp")
+def audit_haul_ramp(payload: AuditRampRequest, db: Session = Depends(get_db)):
+    """Audit haul ramp CAD string for gradient compliance and horizontal turning radii."""
+    _ensure_site(db, payload.site_id)
+    try:
+        return PitDesignService(db).audit_haul_ramp(**payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

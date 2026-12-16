@@ -403,8 +403,41 @@ export const cadStringAPI = {
     (await api.put(`/strings/${stringId}/vertices`, { vertices })).data,
   offset: async (stringId, distance, side = 'left') =>
     (
-      await api.post(`/strings/${stringId}/buffer`, null, {
+      await api.post(`/strings/${stringId}/offset`, null, {
         params: { distance, side },
+      })
+    ).data,
+  bufferPolygon: async (stringId, distance) =>
+    (
+      await api.post(`/strings/${stringId}/buffer`, null, {
+        params: { distance },
+      })
+    ).data,
+  fillet: async (stringId, radiusM = 15, segments = 4) =>
+    (
+      await api.post(`/strings/${stringId}/fillet`, null, {
+        params: { radius_m: radiusM, segments },
+      })
+    ).data,
+  smooth: async (stringId, factor = 0.5) =>
+    (await api.post(`/strings/${stringId}/smooth`, null, { params: { factor } })).data,
+  simplify: async (stringId, tolerance = 2.0) =>
+    (await api.post(`/strings/${stringId}/simplify`, null, { params: { tolerance } })).data,
+  densify: async (stringId, maxSegment = 25.0) =>
+    (await api.post(`/strings/${stringId}/densify`, null, { params: { max_segment: maxSegment } })).data,
+  drape: async (stringId, surfaceId, zOffset = 0.0) =>
+    (
+      await api.post(`/strings/${stringId}/drape`, null, {
+        params: { surface_id: surfaceId, z_offset: zOffset },
+      })
+    ).data,
+  reverse: async (stringId) => (await api.post(`/strings/${stringId}/reverse`)).data,
+  close: async (stringId) => (await api.post(`/strings/${stringId}/close`)).data,
+  open: async (stringId) => (await api.post(`/strings/${stringId}/open`)).data,
+  getMetrics: async (stringId, maxAllowedGradePct = 10.0) =>
+    (
+      await api.get(`/strings/${stringId}/metrics`, {
+        params: { max_allowed_grade_pct: maxAllowedGradePct },
       })
     ).data,
   remove: async (stringId) => (await api.delete(`/strings/${stringId}`)).data,
@@ -430,6 +463,12 @@ export const pitDesignAPI = {
     (await api.post('/design/cut-fill-volume', payload)).data,
   carvePit: async (payload) =>
     (await api.post('/design/carve-pit', payload)).data,
+  generatePushbacks: async (payload) =>
+    (await api.post('/design/generate-pushbacks', payload, { timeout: 120000 })).data,
+  designBlastPattern: async (payload) =>
+    (await api.post('/design/blast-pattern', payload)).data,
+  auditRamp: async (payload) =>
+    (await api.post('/design/audit-ramp', payload)).data,
 };
 
 export const geologyStudioAPI = {
@@ -450,6 +489,10 @@ export const geologyStudioAPI = {
     (await api.post('/geology/contours', payload)).data,
   evaluatePolygonReserves: async (payload) =>
     (await api.post('/geology/reserves/evaluate-polygon', payload)).data,
+  evaluateGridMath: async (payload) =>
+    (await api.post('/geology/grid-math', payload)).data,
+  getSeamCorrelation: async (siteId, limit = 80) =>
+    (await api.get(`/geology/site/${siteId}/seam-correlation`, { params: { limit } })).data,
 };
 
 export const annotationAPI = {
@@ -717,6 +760,25 @@ export const adminAPI = {
   getAuditLogs: async (limit = 50) =>
     (await api.get('/admin/audit-logs', { params: { limit } })).data,
   getSystemHealth: async () => (await api.get('/admin/system-health')).data,
+};
+
+export const budgetAPI = {
+  listScenarios: async (siteId) => (await api.get(`/budget/site/${siteId}/scenarios`)).data,
+  createScenario: async (siteId, payload) =>
+    (await api.post(`/budget/site/${siteId}/scenarios`, payload)).data,
+  updateScenario: async (scenarioId, payload) =>
+    (await api.put(`/budget/scenarios/${scenarioId}`, payload)).data,
+  deleteScenario: async (scenarioId) =>
+    (await api.delete(`/budget/scenarios/${scenarioId}`)).data,
+  evaluate: async (scenarioId) =>
+    (await api.post(`/budget/scenarios/${scenarioId}/evaluate`)).data,
+  exportReport: async (scenarioId, format = 'csv') =>
+    (
+      await api.get(`/budget/scenarios/${scenarioId}/export`, {
+        params: { format },
+        responseType: 'text',
+      })
+    ).data,
 };
 
 export const csvExportAPI = {

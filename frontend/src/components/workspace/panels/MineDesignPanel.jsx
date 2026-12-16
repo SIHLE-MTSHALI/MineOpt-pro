@@ -3,6 +3,9 @@ import {
   ArrowRight,
   Calculator,
   Compass,
+  Download,
+  Eye,
+  Flame,
   Layers,
   Mountain,
   Pickaxe,
@@ -19,19 +22,55 @@ import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
 
 const SUB_TABS = [
-  { id: 'pit', label: 'Pit & Haul Ramp' },
+  { id: 'pit', label: 'Pit & Slope Domains' },
+  { id: 'pushbacks', label: 'Pushback Phases' },
   { id: 'mining-model', label: 'Geo → Mining Model' },
+  { id: 'blast', label: 'Drill & Blast' },
   { id: 'cutfill', label: 'Dump & Cut/Fill' },
 ];
 
-export default function VulcanMineDesignPanel() {
+const DEFAULT_SLOPE_SECTORS = [
+  { label: 'North Highwall (315–45°)', azimuth_start_deg: 315, azimuth_end_deg: 45, batter_angle_deg: 68, berm_width_m: 8 },
+  { label: 'East Endwall (45–135°)', azimuth_start_deg: 45, azimuth_end_deg: 135, batter_angle_deg: 62, berm_width_m: 9 },
+  { label: 'South Lowwall (135–225°)', azimuth_start_deg: 135, azimuth_end_deg: 225, batter_angle_deg: 55, berm_width_m: 10 },
+  { label: 'West Endwall (225–315°)', azimuth_start_deg: 225, azimuth_end_deg: 315, batter_angle_deg: 65, berm_width_m: 8 },
+];
+
+export default function MineDesignPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
   const setActiveMode = useWorkspaceStore((s) => s.setActiveMode);
   const draftStringPoints = useWorkspaceStore((s) => s.draftStringPoints);
+  const activeSubTabIntent = useWorkspaceStore((s) => s.activeSubTabIntent);
+  const setBlastPreviewHoles = useWorkspaceStore((s) => s.setBlastPreviewHoles);
 
   const [subTab, setSubTab] = useState('pit');
+  const [useSlopeDomains, setUseSlopeDomains] = useState(false);
+  const [slopeSectors, setSlopeSectors] = useState(DEFAULT_SLOPE_SECTORS);
+
+  // Pushback Phases state
+  const [numPhases, setNumPhases] = useState(3);
+  const [starterScalePct, setStarterScalePct] = useState(45);
+  const [phasePrefix, setPhasePrefix] = useState('Phase');
+  const [pushbackRes, setPushbackRes] = useState(null);
+
+  // Drill & Blast state
+  const [blastBenchH, setBlastBenchH] = useState(12);
+  const [blastBurden, setBlastBurden] = useState(4.5);
+  const [blastSpacing, setBlastSpacing] = useState(5.5);
+  const [blastType, setBlastType] = useState('staggered');
+  const [blastAz, setBlastAz] = useState(0);
+  const [blastDiam, setBlastDiam] = useState(165);
+  const [blastSubdrill, setBlastSubdrill] = useState(1.0);
+  const [blastStemming, setBlastStemming] = useState(3.5);
+  const [blastRes, setBlastRes] = useState(null);
+
+  useEffect(() => {
+    if (activeSubTabIntent?.mode === 'design' && activeSubTabIntent?.subTab) {
+      setSubTab(activeSubTabIntent.subTab);
+    }
+  }, [activeSubTabIntent]);
   const [cadStrings, setCadStrings] = useState([]);
   const [surfaces, setSurfaces] = useState([]);
   const [seams, setSeams] = useState([]);
@@ -144,6 +183,7 @@ export default function VulcanMineDesignPanel() {
         ramp_clockwise: rampClockwise,
         clip_to_surface_id: clipToTopo && topoSurfaceId ? topoSurfaceId : null,
         name_prefix: pitPrefix || 'Pit',
+        ...(useSlopeDomains ? { slope_domains: slopeSectors } : {}),
       });
       setPitResult(res);
       setDesignSurfId(res.surface_id);
@@ -256,13 +296,88 @@ export default function VulcanMineDesignPanel() {
     }
   };
 
+  const handleGeneratePushbacks = async () => {
+    const verts = getActivePolygon();
+    if (!currentSiteId || !verts || verts.length < 3) {
+      showToast('Select a closed ultimate pit boundary polygon first', 'warning');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await pitDesignAPI.generatePushbacks({
+        site_id: currentSiteId,
+        ultimate_vertices: verts,
+        num_phases: Number(numPhases),
+        starter_scale_pct: Number(starterScalePct),
+        bench_height_m: Number(benchHeight),
+        batter_angle_deg: Number(batterAngle),
+        berm_width_m: Number(bermWidth),
+        top_surface_id: topoSurfaceId || null,
+        name_prefix: phasePrefix || 'Phase',
+      });
+      setPushbackRes(res);
+      loadDesignAssets();
+      bumpSceneRevision();
+      showToast(`Generated ${res.phases_created} pushback shells (Ult SR ${res.ultimate_strip_ratio} BCM/t)`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Pushback generation failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDesignBlast = async () => {
+    const verts = getActivePolygon();
+    if (!currentSiteId || !verts || verts.length < 3) {
+      showToast('Select a closed blast block polygon first', 'warning');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await pitDesignAPI.designBlastPattern({
+        site_id: currentSiteId,
+        boundary_vertices: verts,
+        bench_height_m: Number(blastBenchH),
+        burden_m: Number(blastBurden),
+        spacing_m: Number(blastSpacing),
+        pattern_type: blastType,
+        azimuth_deg: Number(blastAz),
+        hole_diameter_mm: Number(blastDiam),
+        subdrill_m: Number(blastSubdrill),
+        stemming_m: Number(blastStemming),
+      });
+      setBlastRes(res);
+      setBlastPreviewHoles?.(res.holes || []);
+      showToast(`Designed ${res.total_holes} blast holes (${res.powder_factor_kg_bcm} kg/BCM)`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Blast pattern calculation failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportBlastCsv = () => {
+    if (!blastRes?.holes?.length) return;
+    const hdr = 'Hole_ID,Row,Col,Easting,Northing,Collar_Z,Toe_Z,Depth_m,Charge_kg\n';
+    const body = blastRes.holes
+      .map((h) => `${h.hole_id},${h.row},${h.col},${h.x},${h.y},${h.collar_z},${h.toe_z},${h.depth_m},${h.charge_kg}`)
+      .join('\n');
+    const blob = new Blob([hdr + body], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `blast_pattern_${currentSiteId?.slice(0, 8) || 'block'}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="flex h-full flex-col bg-[var(--surface-1)] text-[var(--text-primary)] text-xs">
       {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-1.5">
         <div className="flex items-center gap-2">
           <Pickaxe className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          <span className="font-semibold">Vulcan 3D Mine Design &amp; Mining Model Studio</span>
+          <span className="font-semibold">3D Mine Design &amp; Mining Model Studio</span>
           <div className="ml-1 flex items-center gap-0.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-0)] p-0.5">
             {SUB_TABS.map((t) => (
               <button
@@ -360,7 +475,7 @@ export default function VulcanMineDesignPanel() {
               </label>
             </div>
 
-            <div className="flex items-center gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
                 onClick={handleProjectPit}
@@ -369,10 +484,48 @@ export default function VulcanMineDesignPanel() {
               >
                 <Layers className="h-3.5 w-3.5" /> Project 3D Pit Shell &amp; Ramp
               </button>
+              <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer ml-1">
+                <input type="checkbox" checked={useSlopeDomains} onChange={(e) => setUseSlopeDomains(e.target.checked)} className="accent-[var(--accent-primary)]" />
+                Multi-Sector Slope Domains
+              </label>
               <span className="text-[10px] text-[var(--text-muted)]">
                 Generates crest/toe CAD strings, helical haul ramp string, and PIT_DESIGN TIN surface.
               </span>
             </div>
+
+            {useSlopeDomains && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1 border-t border-[var(--border-hairline)]/60 text-[10px] tabular-nums">
+                {slopeSectors.map((sec, idx) => (
+                  <div key={sec.label} className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5 space-y-1">
+                    <div className="font-medium truncate">{sec.label}</div>
+                    <div className="flex gap-1">
+                      <input
+                        type="number"
+                        value={sec.batter_angle_deg}
+                        onChange={(e) => {
+                          const next = [...slopeSectors];
+                          next[idx] = { ...next[idx], batter_angle_deg: Number(e.target.value) };
+                          setSlopeSectors(next);
+                        }}
+                        title="Sector Batter deg"
+                        className="h-5 w-1/2 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1"
+                      />
+                      <input
+                        type="number"
+                        value={sec.berm_width_m}
+                        onChange={(e) => {
+                          const next = [...slopeSectors];
+                          next[idx] = { ...next[idx], berm_width_m: Number(e.target.value) };
+                          setSlopeSectors(next);
+                        }}
+                        title="Sector Berm m"
+                        className="h-5 w-1/2 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-3 space-y-1.5 tabular-nums">
@@ -404,7 +557,7 @@ export default function VulcanMineDesignPanel() {
           <div className="lg:col-span-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-3 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                Vulcan Geo-Model → Mining Model Slicer ({seams.length} geological seams detected)
+                Geo-Model → Mining Model Slicer ({seams.length} geological seams detected)
               </span>
             </div>
 
@@ -581,6 +734,138 @@ export default function VulcanMineDesignPanel() {
               <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-2 text-[11px] tabular-nums">
                 Loose Cap: <strong>{dumpResult.total_loose_m3?.toLocaleString()} m³</strong> · Bank Eq:{' '}
                 <strong>{dumpResult.total_bank_m3?.toLocaleString()} BCM</strong>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Sub-Tab: Pushback Phases Designer */}
+      {subTab === 'pushbacks' && (
+        <div className="flex-1 overflow-auto p-3 space-y-2.5 tabular-nums">
+          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2.5 text-[11px]">
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">Pushback Phases</span>
+              <input type="number" min={2} max={8} value={numPhases} onChange={(e) => setNumPhases(e.target.value)} className="h-6 w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" />
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">Starter Box-Cut %</span>
+              <input type="number" min={20} max={85} value={starterScalePct} onChange={(e) => setStarterScalePct(e.target.value)} className="h-6 w-20 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" />
+            </label>
+            <label className="space-y-0.5">
+              <span className="block text-[10px] text-[var(--text-secondary)]">Prefix</span>
+              <input value={phasePrefix} onChange={(e) => setPhasePrefix(e.target.value)} className="h-6 w-24 rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" />
+            </label>
+            <button type="button" onClick={handleGeneratePushbacks} disabled={busy} className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-3 font-medium text-white disabled:opacity-40">
+              <Layers className="h-3 w-3" /> Generate Nested Pushbacks
+            </button>
+          </div>
+
+          {pushbackRes?.phases?.length > 0 ? (
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/45 overflow-auto">
+              <table className="w-full text-left text-[11px]">
+                <thead className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                  <tr>
+                    <th className="py-1 px-2">Phase</th>
+                    <th className="py-1 px-2 text-right">Area (ha)</th>
+                    <th className="py-1 px-2 text-right">Incr. Coal (Mt)</th>
+                    <th className="py-1 px-2 text-right">Incr. Waste (Mbcm)</th>
+                    <th className="py-1 px-2 text-right">Incr. SR</th>
+                    <th className="py-1 px-2 text-right">Cum. Coal (Mt)</th>
+                    <th className="py-1 px-2 text-right">Cum. SR</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]/50">
+                  {pushbackRes.phases.map((ph) => (
+                    <tr key={ph.phase_index}>
+                      <td className="py-1 px-2 font-semibold inline-flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-full" style={{ background: ph.color }} />
+                        {ph.name}
+                      </td>
+                      <td className="py-1 px-2 text-right">{ph.area_ha}</td>
+                      <td className="py-1 px-2 text-right text-emerald-400">{(ph.incremental_coal_tonnes / 1e6).toFixed(2)}</td>
+                      <td className="py-1 px-2 text-right">{(ph.incremental_waste_bcm / 1e6).toFixed(2)}</td>
+                      <td className="py-1 px-2 text-right text-amber-400">{ph.incremental_sr_bcm_t}</td>
+                      <td className="py-1 px-2 text-right">{(ph.cumulative_coal_tonnes / 1e6).toFixed(2)}</td>
+                      <td className="py-1 px-2 text-right font-semibold">{ph.cumulative_sr_bcm_t}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-dashed border-[var(--border-hairline)] p-5 text-center text-[var(--text-muted)]">
+              Click <strong>Generate Nested Pushbacks</strong> to slice the ultimate pit into starter-to-final shells with incremental strip ratios.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sub-Tab: Drill & Blast Pattern Designer */}
+      {subTab === 'blast' && (
+        <div className="flex-1 overflow-auto p-3 grid grid-cols-1 lg:grid-cols-12 gap-3 tabular-nums">
+          <div className="lg:col-span-6 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2.5 space-y-2">
+            <div className="font-semibold text-[11px] text-[var(--text-muted)] uppercase flex items-center gap-1.5">
+              <Flame className="h-3.5 w-3.5 text-amber-400" /> Bench Drill &amp; Blast Layout Parameters
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Bench H (m)</span><input type="number" value={blastBenchH} onChange={(e) => setBlastBenchH(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Burden B (m)</span><input type="number" step="0.2" value={blastBurden} onChange={(e) => setBlastBurden(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Spacing S (m)</span><input type="number" step="0.2" value={blastSpacing} onChange={(e) => setBlastSpacing(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Pattern</span>
+                <select aria-label="Blast pattern geometry" value={blastType} onChange={(e) => setBlastType(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1">
+                  <option value="staggered">Staggered</option>
+                  <option value="rectangular">Rectangular</option>
+                </select>
+              </label>
+              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Hole Ø (mm)</span><input type="number" value={blastDiam} onChange={(e) => setBlastDiam(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Subdrill (m)</span><input type="number" step="0.2" value={blastSubdrill} onChange={(e) => setBlastSubdrill(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Stemming (m)</span><input type="number" step="0.2" value={blastStemming} onChange={(e) => setBlastStemming(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+              <label className="space-y-0.5"><span className="text-[10px] text-[var(--text-muted)] block">Azimuth (°)</span><input type="number" value={blastAz} onChange={(e) => setBlastAz(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5" /></label>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button type="button" onClick={handleDesignBlast} disabled={busy} className="inline-flex h-7 items-center gap-1.5 rounded bg-[var(--accent-primary)] px-3 font-medium text-white disabled:opacity-40">
+                <Calculator className="h-3.5 w-3.5" /> Generate Blast Pattern
+              </button>
+              {blastRes && (
+                <>
+                  <button type="button" onClick={handleExportBlastCsv} className="inline-flex h-7 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px]">
+                    <Download className="h-3 w-3" /> Collar CSV
+                  </button>
+                  <button type="button" onClick={() => setBlastPreviewHoles?.(blastRes.holes || [])} className="inline-flex h-7 items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 text-[11px] text-amber-300">
+                    <Eye className="h-3 w-3" /> Show in 3D
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="lg:col-span-6 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2.5 flex flex-col justify-between">
+            {blastRes ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+                <div className="space-y-1 text-[11px]">
+                  <div className="flex justify-between"><span>Blast Holes:</span><strong>{blastRes.total_holes.toLocaleString()} holes</strong></div>
+                  <div className="flex justify-between"><span>Total Drilling:</span><strong>{blastRes.total_drill_metres.toLocaleString()} m</strong></div>
+                  <div className="flex justify-between"><span>Powder Factor:</span><strong className="text-amber-400">{blastRes.powder_factor_kg_bcm} kg/BCM</strong></div>
+                  <div className="flex justify-between"><span>Explosive Mass:</span><strong>{blastRes.total_explosive_kg.toLocaleString()} kg</strong></div>
+                  <div className="flex justify-between"><span>Blast Cost:</span><strong className="text-emerald-400">${blastRes.total_blast_cost.toLocaleString()} (${blastRes.unit_cost_per_bcm}/BCM)</strong></div>
+                </div>
+                <svg viewBox="0 0 220 130" className="w-full h-32 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)]" role="img" aria-label="Blast Hole Pattern Map">
+                  {(() => {
+                    const [bx0, by0, bx1, by1] = blastRes.bounds || [0, 0, 100, 100];
+                    const w = Math.max(1, bx1 - bx0);
+                    const h = Math.max(1, by1 - by0);
+                    return (blastRes.holes || []).slice(0, 450).map((pt) => {
+                      const cx = 14 + ((pt.x - bx0) / w) * 192;
+                      const cy = 116 - ((pt.y - by0) / h) * 102;
+                      return <circle key={pt.hole_id} cx={cx} cy={cy} r="2" fill="#f59e0b" />;
+                    });
+                  })()}
+                </svg>
+              </div>
+            ) : (
+              <div className="text-[11px] text-[var(--text-muted)] text-center p-5">
+                Configure burden, spacing, and hole diameter, then click <strong>Generate Blast Pattern</strong> to compute powder factor &amp; 3D blast hole collars.
               </div>
             )}
           </div>

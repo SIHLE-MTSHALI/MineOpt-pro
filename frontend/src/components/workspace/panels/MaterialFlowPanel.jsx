@@ -97,6 +97,7 @@ export default function MaterialFlowPanel() {
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
   const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
+  const activeSubTabIntent = useWorkspaceStore((s) => s.activeSubTabIntent);
 
   const [networks, setNetworks] = useState([]);
   const [activeNetworkId, setActiveNetworkId] = useState(null);
@@ -105,6 +106,12 @@ export default function MaterialFlowPanel() {
   const [rfInstance, setRfInstance] = useState(null);
   const [flowResults, setFlowResults] = useState(null);
   const [activeSubTab, setActiveSubTab] = useState('canvas');
+
+  useEffect(() => {
+    if (activeSubTabIntent?.mode === 'flow' && activeSubTabIntent?.subTab) {
+      setActiveSubTab(activeSubTabIntent.subTab);
+    }
+  }, [activeSubTabIntent]);
   const [optMode, setOptMode] = useState('schedule_locked');
   const [isOptimizing, setIsOptimizing] = useState(false);
   const [lastOptMeta, setLastOptMeta] = useState(null);

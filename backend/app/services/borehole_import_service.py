@@ -2,10 +2,10 @@
 Borehole Import Service - Phase 2 Borehole Data Workflows
 
 Service for importing borehole data from various file formats:
-- Vulcan (separate collar/survey/assay CSV files)
-- Minex (CSV with format file concepts)
-- Surpac (CSV exports)
-- GeoBank (CSV/TXT exports)
+- Multi-table CSV (separate collar/survey/assay CSV files)
+- Stratigraphic borehole interval formats
+- Surpac-compatible CSV exports
+- Geological logging database CSV/TXT exports
 - Generic CSV
 
 Features:

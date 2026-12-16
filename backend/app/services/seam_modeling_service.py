@@ -24,7 +24,7 @@ from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
 from shapely.prepared import prep
 from sqlalchemy.orm import Session
 
-from ..domain.models_borehole import Borehole3DTrace, BoreholeCollar, BoreholeInterval
+from ..domain.models_borehole import Borehole3DTrace, BoreholeAssay, BoreholeCollar, BoreholeInterval
 from ..domain.models_surface import CADString, StringType, Surface, SurfaceType
 from .compositing_service import interpolate_point_on_trace
 from .surface_service import Point3D, SurfaceService, TINSurface, Triangle
@@ -274,7 +274,7 @@ class SeamModelingService:
         }
 
     # =========================================================================
-    # MINEX-GRADE MULTI-SEAM STRATIGRAPHIC ENGINE, CONTOURS & RESERVES
+    # MULTI-SEAM STRATIGRAPHIC ENGINE, CONTOURS & RESERVES
     # =========================================================================
 
     @staticmethod
@@ -402,7 +402,7 @@ class SeamModelingService:
         save_surfaces: bool = True,
     ) -> Dict[str, Any]:
         """
-        Full Minex conformable multi-seam stratigraphic modeler:
+        Conformable multi-seam stratigraphic modeler:
         - Auto-orders seams top-down (unless specified)
         - Enforces non-crossing horizons & Base-of-Weathering (BOW / LOX) truncation
         - Supports fault-line domain partitioning
@@ -557,7 +557,7 @@ class SeamModelingService:
                 (topo_grid - roof_clamped) if sname == ordered_seams[0] else np.maximum(0.0, upper_cap - roof_clamped)
             ))
 
-            # Minex loss & dilution calculations per valid cell
+            # Stratigraphic roof/floor loss & dilution calculations per valid cell
             rec_thk_g = np.where(valid_s, np.maximum(0.0, thk_g - loss_m_total), 0.0)
             dil_thk_g = np.where(valid_s & (rec_thk_g > 0), float(dil_m_total), 0.0)
 
@@ -850,7 +850,7 @@ class SeamModelingService:
         interval: float = 10.0,
         save_as_cad: bool = False,
     ) -> Dict[str, Any]:
-        """Generate Minex marching-squares contours for elevation or stratigraphic attributes."""
+        """Generate marching-squares contours for elevation or stratigraphic attributes."""
         cache_dir = self._cache_dir()
         summary_p = cache_dir / f"{site_id}_summary.json"
         npz_p = cache_dir / f"{site_id}_grids.npz"
@@ -939,7 +939,7 @@ class SeamModelingService:
         site_id: str,
         vertices: List[List[float]],
     ) -> Dict[str, Any]:
-        """Clip the modeled stratigraphic grids inside a polygon to compute Minex ROM reserves."""
+        """Clip the modeled stratigraphic grids inside a polygon to compute ROM reserves."""
         if len(vertices) < 3:
             raise ValueError("Polygon requires at least 3 vertices")
         cache_dir = self._cache_dir()
@@ -1119,3 +1119,218 @@ class SeamModelingService:
             "bounds": [round(float(xs[0]), 2), round(float(ys[0]), 2), round(float(xs[-1]), 2), round(float(ys[-1]), 2)],
             "values": values,
         }
+
+    def evaluate_grid_math(
+        self,
+        site_id: str,
+        operation: str = "economic_sr_mask",
+        seam_a: Optional[str] = None,
+        seam_b: Optional[str] = None,
+        max_strip_ratio: float = 8.0,
+        min_thickness_m: float = 0.6,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate stratigraphic grid algebra across modeled seam surfaces:
+        - interburden: parting thickness (Seam A floor RL - Seam B roof RL)
+        - cumulative_coal: total net coal thickness across all modeled seams
+        - economic_sr_mask: binary/marginal headroom (max_strip_ratio - strip_ratio) & economic reserve tonnage
+        - overburden_ratio: strip ratio field weighted with parting dilution
+        """
+        cache_dir = self._cache_dir()
+        summary_p = cache_dir / f"{site_id}_summary.json"
+        npz_p = cache_dir / f"{site_id}_grids.npz"
+        if not summary_p.exists() or not npz_p.exists():
+            raise ValueError("Stratigraphic model has not been built yet for this site")
+
+        summary = json.loads(summary_p.read_text(encoding="utf-8"))
+        data = np.load(npz_p)
+        xs = data["xs"]
+        ys = data["ys"]
+        dx = float(abs(xs[1] - xs[0])) if len(xs) > 1 else 100.0
+        dy = float(abs(ys[1] - ys[0])) if len(ys) > 1 else 100.0
+        cell_area = dx * dy
+        seam_order = summary.get("seam_order") or []
+        op = (operation or "economic_sr_mask").strip().lower()
+
+        def _sk(name: str) -> str:
+            return "".join(c if c.isalnum() else "_" for c in (name or ""))
+
+        coal_dens = float(summary.get("modifying_factors", {}).get("coal_density", 1.38))
+        ny, nx = data["topo"].shape
+        unit = "m"
+        label = ""
+
+        # Always compute cumulative coal thickness
+        cum_thk = np.zeros((ny, nx), dtype=float)
+        has_coal = np.zeros((ny, nx), dtype=bool)
+        for sn in seam_order:
+            k = f"{_sk(sn)}__thickness_m"
+            if k in data:
+                arr = data[k]
+                m = np.isfinite(arr) & (arr >= float(min_thickness_m))
+                cum_thk[m] += arr[m]
+                has_coal |= m
+
+        sr_arr = data["strip_ratio"] if "strip_ratio" in data else np.zeros((ny, nx), dtype=float)
+
+        if op == "interburden":
+            sa = seam_a or (seam_order[0] if seam_order else None)
+            sb = seam_b or (seam_order[1] if len(seam_order) > 1 else sa)
+            ka = f"{_sk(sa)}__floor_rl"
+            kb = f"{_sk(sb)}__roof_rl"
+            if ka not in data or kb not in data:
+                raise ValueError(f"Seam grids missing for interburden ({sa} -> {sb})")
+            field = np.maximum(0.0, data[ka] - data[kb])
+            unit = "m"
+            label = f"Parting / Interburden ({sa} Floor → {sb} Roof)"
+        elif op == "cumulative_coal":
+            field = np.where(has_coal, cum_thk, np.nan)
+            unit = "m"
+            label = f"Cumulative Coal Isopach (>= {min_thickness_m}m)"
+        elif op == "overburden_ratio":
+            ob_key = f"{_sk(seam_a or (seam_order[0] if seam_order else ''))}__overburden_m"
+            ob_arr = data[ob_key] if ob_key in data else np.maximum(0.0, data["topo"] - np.nanmin(data["topo"]))
+            field = np.where((cum_thk > 0.1) & np.isfinite(ob_arr), np.clip(ob_arr / np.maximum(0.25, cum_thk * coal_dens), 0.0, 25.0), np.nan)
+            unit = "BCM/t"
+            label = "First-Seam Insitu Strip Ratio"
+        else:
+            # economic_sr_mask: strip ratio inside economic cut-off & thickness
+            econ_mask = has_coal & np.isfinite(sr_arr) & (sr_arr <= float(max_strip_ratio))
+            field = np.where(econ_mask, np.clip(sr_arr, 0.0, float(max_strip_ratio)), np.nan)
+            unit = "BCM/t"
+            label = f"Economic Cut-Off Corridor (SR <= {max_strip_ratio} & Thk >= {min_thickness_m}m)"
+
+        econ_mask = has_coal & np.isfinite(sr_arr) & (sr_arr <= float(max_strip_ratio))
+        econ_cells = int(np.sum(econ_mask))
+        total_cells = int(np.sum(has_coal))
+        econ_coal_t = float(np.sum(np.where(econ_mask, cum_thk, 0.0)) * cell_area * coal_dens)
+        econ_waste_bcm = float(np.sum(np.where(econ_mask, cum_thk * sr_arr, 0.0)) * cell_area * coal_dens)
+
+        valid_vals = field[np.isfinite(field)]
+        if valid_vals.size == 0:
+            min_v = max_v = mean_v = p5 = p95 = 0.0
+        else:
+            min_v = float(np.min(valid_vals))
+            max_v = float(np.max(valid_vals))
+            mean_v = float(np.mean(valid_vals))
+            p5 = float(np.percentile(valid_vals, 5))
+            p95 = float(np.percentile(valid_vals, 95))
+
+        values = [
+            [round(float(field[iy, ix]), 3) if np.isfinite(field[iy, ix]) else None for ix in range(nx)]
+            for iy in range(ny)
+        ]
+
+        return {
+            "site_id": site_id,
+            "operation": op,
+            "label": label,
+            "unit": unit,
+            "max_strip_ratio": float(max_strip_ratio),
+            "min_thickness_m": float(min_thickness_m),
+            "economic_cells": econ_cells,
+            "modeled_cells": total_cells,
+            "economic_pct": round((econ_cells / max(1, total_cells)) * 100.0, 1),
+            "economic_area_ha": round((econ_cells * cell_area) / 10000.0, 2),
+            "economic_coal_tonnes": round(econ_coal_t, 1),
+            "economic_waste_bcm": round(econ_waste_bcm, 1),
+            "economic_avg_sr": round(econ_waste_bcm / max(1.0, econ_coal_t), 2) if econ_coal_t > 0 else 0.0,
+            "min_val": round(min_v, 3),
+            "max_val": round(max_v, 3),
+            "mean_val": round(mean_v, 3),
+            "p5": round(p5, 3),
+            "p95": round(p95, 3),
+            "nx": int(nx),
+            "ny": int(ny),
+            "bounds": [round(float(xs[0]), 2), round(float(ys[0]), 2), round(float(xs[-1]), 2), round(float(ys[-1]), 2)],
+            "values": values,
+        }
+
+    def get_seam_correlation_matrix(
+        self,
+        site_id: str,
+        limit: int = 80,
+    ) -> Dict[str, Any]:
+        """Return borehole-by-borehole seam intercept matrix (Roof RL, Floor RL, Thickness, Ash, CV)."""
+        collars = (
+            self.db.query(BoreholeCollar)
+            .filter(BoreholeCollar.site_id == site_id)
+            .order_by(BoreholeCollar.hole_id)
+            .limit(max(1, min(300, int(limit))))
+            .all()
+        )
+        if not collars:
+            return {"site_id": site_id, "seams": [], "rows": []}
+
+        c_ids = [c.collar_id for c in collars]
+        intervals = (
+            self.db.query(BoreholeInterval)
+            .filter(BoreholeInterval.collar_id.in_(c_ids))
+            .all()
+        )
+        iv_ids = [iv.interval_id for iv in intervals]
+        assays = (
+            self.db.query(BoreholeAssay)
+            .filter(BoreholeAssay.interval_id.in_(iv_ids))
+            .all()
+        ) if iv_ids else []
+
+        assay_map: Dict[str, Dict[str, float]] = {}
+        for a in assays:
+            if a.quality_field_name and a.value is not None:
+                assay_map.setdefault(a.interval_id, {})[a.quality_field_name] = float(a.value)
+
+        by_hole: Dict[str, Dict[str, Any]] = {}
+        seam_depths: Dict[str, List[float]] = {}
+        for iv in intervals:
+            if not iv.seam_name:
+                continue
+            sn = str(iv.seam_name).strip()
+            seam_depths.setdefault(sn, []).append(float(iv.from_depth))
+            by_hole.setdefault(iv.collar_id, {})[sn] = iv
+
+        ordered_seams = [
+            k for k, _ in sorted(seam_depths.items(), key=lambda kv: sum(kv[1]) / len(kv[1]))
+        ]
+
+        def _pick_q(qvec: Dict[str, Any], *keys: str) -> Optional[float]:
+            low_map = {str(k).lower(): v for k, v in (qvec or {}).items()}
+            for k in keys:
+                if k.lower() in low_map and low_map[k.lower()] is not None:
+                    return round(float(low_map[k.lower()]), 2)
+            return None
+
+        rows = []
+        for c in collars:
+            hole_seams = by_hole.get(c.collar_id, {})
+            if not hole_seams:
+                continue
+            entry: Dict[str, Any] = {
+                "collar_id": c.collar_id,
+                "hole_id": c.hole_id,
+                "easting": round(float(c.easting), 2),
+                "northing": round(float(c.northing), 2),
+                "collar_rl": round(float(c.elevation), 2),
+                "seams": {},
+            }
+            for sn in ordered_seams:
+                iv = hole_seams.get(sn)
+                if not iv:
+                    entry["seams"][sn] = None
+                    continue
+                qv = dict(assay_map.get(iv.interval_id, {}))
+                if isinstance(iv.quality_vector, dict):
+                    qv.update(iv.quality_vector)
+                roof_rl = float(c.elevation) - float(iv.from_depth)
+                floor_rl = float(c.elevation) - float(iv.to_depth)
+                thk = max(0.0, float(iv.to_depth) - float(iv.from_depth))
+                entry["seams"][sn] = {
+                    "roof_rl": round(roof_rl, 2),
+                    "floor_rl": round(floor_rl, 2),
+                    "thickness_m": round(thk, 2),
+                    "ash_pct": _pick_q(qv, "Ash_ADB", "Ash"),
+                    "cv_mj_kg": _pick_q(qv, "CV_ARB", "CV"),
+                }
+            rows.append(entry)
+
+        return {"site_id": site_id, "seams": ordered_seams, "hole_count": len(rows), "rows": rows}

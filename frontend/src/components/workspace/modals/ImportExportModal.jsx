@@ -248,10 +248,10 @@ export default function ImportExportModal({ isOpen, onClose, initialTab = 'boreh
               <div className="flex flex-wrap items-center gap-3">
                 <select value={bhFormat} onChange={(e) => setBhFormat(e.target.value)} className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1">
                   <option value="CSV">Generic CSV</option>
-                  <option value="Vulcan">Vulcan</option>
-                  <option value="Surpac">Surpac</option>
-                  <option value="Minex">Minex</option>
-                  <option value="GeoBank">GeoBank</option>
+                  <option value="StandardCSV">Standard Multi-Table CSV</option>
+                  <option value="Surpac">ASCII String / Assay CSV</option>
+                  <option value="StratigraphicCSV">Stratigraphic Seam CSV</option>
+                  <option value="GeoDB">Geological Database CSV</option>
                 </select>
                 <select value={dtmSurfaceId} onChange={(e) => setDtmSurfaceId(e.target.value)} className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1">
                   <option value="">No DTM RL validation</option>

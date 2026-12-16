@@ -4,14 +4,16 @@ import ErrorBoundary from '../ui/ErrorBoundary';
 import LayerTreePanel from './panels/LayerTreePanel';
 import PropertiesInspectorPanel from './panels/PropertiesInspectorPanel';
 import Viewport3DPanel from './panels/Viewport3DPanel';
+import CadDraftingPanel from './panels/CadDraftingPanel';
 import ScheduleGanttPanel from './panels/ScheduleGanttPanel';
 import MaterialFlowPanel from './panels/MaterialFlowPanel';
 import ShiftRosterPanel from './panels/ShiftRosterPanel';
 import DiagnosticsPanel from './panels/DiagnosticsPanel';
 import GeologyToolsPanel from './panels/GeologyToolsPanel';
-import VulcanMineDesignPanel from './panels/VulcanMineDesignPanel';
+import MineDesignPanel from './panels/MineDesignPanel';
 import SectionViewerPanel from './panels/SectionViewerPanel';
 import HaulagePanel from './panels/HaulagePanel';
+import BudgetingPanel from './panels/BudgetingPanel';
 import ReconciliationPanel from './panels/ReconciliationPanel';
 import AdminPanel from './panels/AdminPanel';
 import { useWorkspaceStore } from '../../store/workspaceStore';
@@ -32,6 +34,11 @@ const PANEL_COMPONENTS = {
       <PropertiesInspectorPanel />
     </ErrorBoundary>
   ),
+  cadTools: () => (
+    <ErrorBoundary fallbackTitle="CAD Drafting Studio Error">
+      <CadDraftingPanel />
+    </ErrorBoundary>
+  ),
   geology: () => (
     <ErrorBoundary fallbackTitle="Geology Tools Error">
       <GeologyToolsPanel />
@@ -39,7 +46,7 @@ const PANEL_COMPONENTS = {
   ),
   mineDesign: () => (
     <ErrorBoundary fallbackTitle="Mine Design Studio Error">
-      <VulcanMineDesignPanel />
+      <MineDesignPanel />
     </ErrorBoundary>
   ),
   gantt: () => (
@@ -50,6 +57,11 @@ const PANEL_COMPONENTS = {
   flow: () => (
     <ErrorBoundary fallbackTitle="Material Flow Error">
       <MaterialFlowPanel />
+    </ErrorBoundary>
+  ),
+  budget: () => (
+    <ErrorBoundary fallbackTitle="Mine Budgeting & Cashflow Error">
+      <BudgetingPanel />
     </ErrorBoundary>
   ),
   roster: () => (
@@ -85,22 +97,27 @@ const PANEL_COMPONENTS = {
 };
 
 const MODE_TO_PANEL = {
+  cad: 'panel-cad-tools',
   geology: 'panel-geology',
   design: 'panel-mine-design',
   schedule: 'panel-gantt',
   haulage: 'panel-haulage',
   flow: 'panel-flow',
+  budget: 'panel-budget',
   shifts: 'panel-roster',
   reconciliation: 'panel-reconciliation',
   admin: 'panel-admin',
+  diagnostics: 'panel-diagnostics',
 };
 
 const PANEL_TO_MODE = {
+  'panel-cad-tools': 'cad',
   'panel-geology': 'geology',
   'panel-mine-design': 'design',
   'panel-gantt': 'schedule',
   'panel-haulage': 'haulage',
   'panel-flow': 'flow',
+  'panel-budget': 'budget',
   'panel-roster': 'shifts',
   'panel-reconciliation': 'reconciliation',
   'panel-admin': 'admin',
@@ -139,16 +156,23 @@ function buildDefaultLayout(api) {
   const geology = api.addPanel({
     id: 'panel-geology',
     component: 'geology',
-    title: 'Geology & Minex Studio',
+    title: 'Geology & Stratigraphy Studio',
     position: { referencePanel: viewport, direction: 'below' },
-    initialHeight: 310,
+    initialHeight: 330,
     minimumHeight: 160,
+  });
+
+  api.addPanel({
+    id: 'panel-cad-tools',
+    component: 'cadTools',
+    title: 'CAD Strings & Drafting',
+    position: { referencePanel: geology, direction: 'within' },
   });
 
   api.addPanel({
     id: 'panel-mine-design',
     component: 'mineDesign',
-    title: 'Mine Design (Vulcan)',
+    title: '3D Mine Design',
     position: { referencePanel: geology, direction: 'within' },
   });
 
@@ -163,6 +187,13 @@ function buildDefaultLayout(api) {
     id: 'panel-flow',
     component: 'flow',
     title: 'Material Flow & CHPP',
+    position: { referencePanel: gantt, direction: 'within' },
+  });
+
+  api.addPanel({
+    id: 'panel-budget',
+    component: 'budget',
+    title: 'Mine Budget & NPV',
     position: { referencePanel: gantt, direction: 'within' },
   });
 
@@ -204,7 +235,7 @@ function buildDefaultLayout(api) {
   api.addPanel({
     id: 'panel-admin',
     component: 'admin',
-    title: 'Admin & Reports',
+    title: 'Admin & Compliance',
     position: { referencePanel: gantt, direction: 'within' },
   });
 
@@ -245,24 +276,6 @@ export default function WorkspaceDock({ resetSignal }) {
   useEffect(() => {
     const api = dockApiRef.current;
     if (!api) return;
-    const stagePanel =
-      workflowStage === 'design'
-        ? 'panel-mine-design'
-        : workflowStage === 'data' || workflowStage === 'geomodel'
-          ? 'panel-geology'
-          : workflowStage === 'schedule'
-            ? 'panel-gantt'
-            : workflowStage === 'ops'
-              ? 'panel-flow'
-              : null;
-    if (stagePanel && (activeMode === 'geology' || activeMode === 'design' || activeMode === 'schedule' || activeMode === 'flow')) {
-      api.getPanel(stagePanel)?.api?.setActive();
-    }
-  }, [workflowStage, activeMode]);
-
-  useEffect(() => {
-    const api = dockApiRef.current;
-    if (!api) return;
     const bottomGrp = api.getPanel('panel-geology')?.group;
     const vpGrp = api.getPanel('panel-viewport')?.group;
     if (layoutPreset === 'cad-focus' && bottomGrp?.api?.setSize) {
@@ -270,8 +283,8 @@ export default function WorkspaceDock({ resetSignal }) {
     } else if (layoutPreset === 'workbench-focus' && vpGrp?.api?.setSize) {
       vpGrp.api.setSize({ height: 150 });
     } else if (bottomGrp?.api?.setSize) {
-      const targetH = workflowStage === 'ops' ? 430 : 310;
-      bottomGrp.api.setSize({ height: targetH });
+      const tallStages = workflowStage === 'plant' || workflowStage === 'budget' || workflowStage === 'ops';
+      bottomGrp.api.setSize({ height: tallStages ? 430 : 340 });
     }
   }, [layoutPreset, workflowStage]);
 

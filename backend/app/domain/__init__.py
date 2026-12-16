@@ -65,6 +65,7 @@ from .models_shift_scheduling import (
     ShiftAssignment,
 )
 from .models_reconciliation import ActualProductionRecord, ReconciliationSnapshot
+from .models_budget import MineBudgetScenario
 
 __all__ = [
     # Core & Security
@@ -152,4 +153,6 @@ __all__ = [
     # Reconciliation
     "ActualProductionRecord",
     "ReconciliationSnapshot",
+    # Budgeting & Economics
+    "MineBudgetScenario",
 ]

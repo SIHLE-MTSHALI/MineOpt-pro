@@ -160,8 +160,8 @@ Likely to require spend unless constrained by architecture:
 1. ECW on server deployment.
 - GDAL ECW/JP2 support requires ECW SDK linking and has licensing constraints for server/compression use.
 
-2. Commercial benchmark products (Vulcan, MinePlanner, MicroStation).
-- These are commercial products; do not depend on them to deliver your own product.
+2. Proprietary third-party commercial mine-planning suites.
+- These are closed-source commercial products; do not depend on them to deliver your own product.
 
 Potentially free path:
 - Use open-source stack by default (FastAPI, pyproj, rasterio+GDAL, ezdxf, scipy, three.js) and keep paid capabilities optional.

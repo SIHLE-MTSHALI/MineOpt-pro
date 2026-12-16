@@ -37,7 +37,7 @@ router = APIRouter(prefix="/csv", tags=["CSV Export"])
 TEMPLATES: Dict[str, Dict[str, Any]] = {
     "borehole_collar": {
         "name": "Borehole Collar",
-        "description": "Drillhole collar locations (Vulcan/Minex compatible)",
+        "description": "Drillhole collar locations (industry standard CSV)",
         "columns": ["HoleID", "Easting", "Northing", "Elevation", "TotalDepth", "Azimuth", "Dip", "Status"],
         "sample_rows": [
             ["BH001", "28500.00", "3150000.00", "1520.50", "120.00", "0.0", "-90.0", "completed"],

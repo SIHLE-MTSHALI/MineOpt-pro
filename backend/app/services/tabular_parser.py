@@ -3,9 +3,9 @@ Tabular Data Parser - Phase 1 File Format Foundation
 
 Generic parser for tabular data files (CSV, TXT, ASCII).
 Supports multiple mining software export formats:
-- Vulcan (CSV with collar/survey/assay files)
-- Minex (CSV with format file concepts)
-- GeoBank (CSV/TXT exports)
+- Standard Mining Database CSVs (separate collar/survey/assay files)
+- Stratigraphic Borehole CSVs (collar/seam/quality formats)
+- Geological Database CSV/TXT exports
 - Generic delimited files
 
 Features:
@@ -114,8 +114,8 @@ class ImportTemplate:
 
 # Pre-defined import templates for common formats
 IMPORT_TEMPLATES = {
-    "vulcan_collar": ImportTemplate(
-        name="Vulcan Collar",
+    "standard_collar": ImportTemplate(
+        name="Standard Drillhole Collar",
         purpose=BoreholeBoreholePurpose.COLLAR,
         required_columns=["HoleID", "Easting", "Northing", "Elevation"],
         optional_columns=["TotalDepth", "Azimuth", "Dip", "Status"],
@@ -137,10 +137,10 @@ IMPORT_TEMPLATES = {
             "MAX_DEPTH": "TotalDepth",
             "EOH": "TotalDepth",
         },
-        description="Standard Vulcan drillhole collar format"
+        description="Standard drillhole collar CSV format"
     ),
-    "vulcan_survey": ImportTemplate(
-        name="Vulcan Survey",
+    "standard_survey": ImportTemplate(
+        name="Standard Downhole Survey",
         purpose=BoreholeBoreholePurpose.SURVEY,
         required_columns=["HoleID", "Depth", "Azimuth", "Dip"],
         optional_columns=["SurveyMethod"],
@@ -155,10 +155,10 @@ IMPORT_TEMPLATES = {
             "INCLINATION": "Dip",
             "DIP_ANGLE": "Dip",
         },
-        description="Standard Vulcan downhole survey format"
+        description="Standard downhole survey CSV format"
     ),
-    "vulcan_assay": ImportTemplate(
-        name="Vulcan Assay",
+    "standard_assay": ImportTemplate(
+        name="Standard Assay / Seam Interval",
         purpose=BoreholeBoreholePurpose.ASSAY,
         required_columns=["HoleID", "From", "To"],
         optional_columns=["SampleID", "Seam"],
@@ -174,10 +174,10 @@ IMPORT_TEMPLATES = {
             "TODEPTH": "To",
             "LENGTH": "Interval",
         },
-        description="Standard Vulcan assay interval format"
+        description="Standard assay & lithology interval format"
     ),
-    "minex_collar": ImportTemplate(
-        name="Minex Collar",
+    "stratigraphic_collar": ImportTemplate(
+        name="Stratigraphic Collar",
         purpose=BoreholeBoreholePurpose.COLLAR,
         required_columns=["BH_NAME", "EAST", "NORTH", "COLLAR_RL"],
         optional_columns=["DEPTH", "AZIMUTH", "DIP", "TYPE"],
@@ -189,7 +189,7 @@ IMPORT_TEMPLATES = {
             "COLLAR_RL": "Elevation",
             "RL": "Elevation",
         },
-        description="GEOVIA Minex borehole collar format"
+        description="Stratigraphic borehole collar CSV format"
     ),
     "generic_xyz": ImportTemplate(
         name="Generic XYZ",

@@ -611,6 +611,53 @@ def get_string_gradient(string_id: str, db: Session = Depends(get_db)):
     )
 
 
+@router.post("/{string_id}/fillet", response_model=StringResponse)
+def fillet_string(
+    string_id: str,
+    radius_m: float = Query(15.0, gt=0.1, le=500.0, description="Corner fillet radius (m)"),
+    segments: int = Query(4, ge=2, le=16, description="Arc segments per corner"),
+    db: Session = Depends(get_db),
+):
+    """Apply tangent circular-arc corner fillets to a CAD string."""
+    service = CADStringService(db)
+    res = service.fillet_string(string_id, radius_m=radius_m, segments=segments)
+    if not res:
+        raise HTTPException(status_code=404, detail="String not found")
+    return string_to_response(res)
+
+
+@router.post("/{string_id}/drape", response_model=StringResponse)
+def drape_string_to_surface(
+    string_id: str,
+    surface_id: str = Query(..., description="Target TIN Surface ID"),
+    z_offset: float = Query(0.0, description="Vertical Z offset (m)"),
+    db: Session = Depends(get_db),
+):
+    """Drape all vertices of a CAD string onto a persisted TIN surface."""
+    service = CADStringService(db)
+    try:
+        res = service.drape_string_to_surface(string_id, surface_id=surface_id, z_offset=z_offset)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res:
+        raise HTTPException(status_code=404, detail="String not found")
+    return string_to_response(res)
+
+
+@router.get("/{string_id}/metrics")
+def get_string_metrics(
+    string_id: str,
+    max_allowed_grade_pct: float = Query(10.0, gt=0.5, le=45.0),
+    db: Session = Depends(get_db),
+):
+    """Return full 2D/3D length, enclosed area (ha), segment gradients, and ramp grade compliance."""
+    service = CADStringService(db)
+    metrics = service.compute_string_metrics(string_id, max_allowed_grade_pct=max_allowed_grade_pct)
+    if metrics is None:
+        raise HTTPException(status_code=404, detail="String not found")
+    return metrics
+
+
 # Utility Endpoints (static routes registered before /{string_id})
 # =============================================================================
 

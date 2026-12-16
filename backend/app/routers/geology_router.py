@@ -72,6 +72,15 @@ class PolygonReservesRequest(BaseModel):
     vertices: List[List[float]] = Field(..., min_length=3)
 
 
+class GridMathRequest(BaseModel):
+    site_id: str
+    operation: str = "economic_sr_mask"
+    seam_a: Optional[str] = None
+    seam_b: Optional[str] = None
+    max_strip_ratio: float = Field(8.0, gt=0.1, le=50.0)
+    min_thickness_m: float = Field(0.6, ge=0.05, le=20.0)
+
+
 @router.get("/site/{site_id}/seams")
 def list_site_seams(site_id: str, db: Session = Depends(get_db)):
     """List distinct geological seams discovered across imported drillhole intervals."""
@@ -115,7 +124,7 @@ def build_seam_surfaces(payload: BuildSeamRequest, db: Session = Depends(get_db)
 
 @router.post("/stratigraphy/build")
 def build_stratigraphic_model(payload: StratigraphicModelRequest, db: Session = Depends(get_db)):
-    """Build conformable multi-seam Minex stratigraphic model with Loss/Dilution & JORC/SAMREC reserves."""
+    """Build conformable multi-seam stratigraphic model with Loss/Dilution & JORC/SAMREC reserves."""
     if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
     try:
@@ -126,7 +135,7 @@ def build_stratigraphic_model(payload: StratigraphicModelRequest, db: Session = 
 
 @router.get("/site/{site_id}/stratigraphy/summary")
 def get_stratigraphy_summary(site_id: str, db: Session = Depends(get_db)):
-    """Retrieve cached Minex stratigraphic summary and reserve statement for a site."""
+    """Retrieve cached stratigraphic summary and reserve statement for a site."""
     if not db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
     summary = SeamModelingService(db).get_stratigraphy_summary(site_id)
@@ -142,7 +151,7 @@ def get_surface_heatmap(
     seam_name: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
-    """Return gridded Minex spatial heatmap (strip ratio, cover depth, thickness, ash, CV) for 3D terrain."""
+    """Return gridded spatial heatmap (strip ratio, cover depth, thickness, ash, CV) for 3D terrain."""
     if not db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
     try:
@@ -164,13 +173,32 @@ def generate_geology_contours(payload: ContourRequest, db: Session = Depends(get
 
 @router.post("/reserves/evaluate-polygon")
 def evaluate_polygon_reserves(payload: PolygonReservesRequest, db: Session = Depends(get_db)):
-    """Evaluate Minex ROM coal reserves, waste BCM, strip ratio, and JORC classification inside a polygon."""
+    """Evaluate ROM coal reserves, waste BCM, strip ratio, and JORC classification inside a polygon."""
     if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
     try:
         return SeamModelingService(db).evaluate_polygon_reserves(payload.site_id, payload.vertices)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/grid-math")
+def evaluate_grid_math(payload: GridMathRequest, db: Session = Depends(get_db)):
+    """Evaluate multi-seam grid algebra (interburden, cumulative coal, economic cut-off corridor)."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    try:
+        return SeamModelingService(db).evaluate_grid_math(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/site/{site_id}/seam-correlation")
+def get_seam_correlation_matrix(site_id: str, limit: int = 80, db: Session = Depends(get_db)):
+    """Return borehole-by-borehole seam intercept correlation matrix."""
+    if not db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    return SeamModelingService(db).get_seam_correlation_matrix(site_id, limit=limit)
 
 
 @router.get("/site/{site_id}/blocks")

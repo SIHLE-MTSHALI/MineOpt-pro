@@ -23,8 +23,15 @@ export default function AdminPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
   const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
+  const activeSubTabIntent = useWorkspaceStore((s) => s.activeSubTabIntent);
 
   const [subTab, setSubTab] = useState('overview');
+
+  useEffect(() => {
+    if (activeSubTabIntent?.mode === 'admin' && activeSubTabIntent?.subTab) {
+      setSubTab(activeSubTabIntent.subTab);
+    }
+  }, [activeSubTabIntent]);
   const [users, setUsers] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
   const [health, setHealth] = useState(null);

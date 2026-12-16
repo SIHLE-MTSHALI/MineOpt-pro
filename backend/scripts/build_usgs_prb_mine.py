@@ -1,6 +1,6 @@
 """
 Real-World USGS Data Series 713 (Powder River Basin — Decker / Big Horn Area)
-Curator & Full Minex/Vulcan Colliery Populator.
+Curator & Full Stratigraphic / Open-Cast Colliery Populator.
 
 Reads public-domain USGS DS-713 drillhole databases:
 - `PRB drill holes - Location.CSV`
@@ -10,7 +10,7 @@ NAD27 UTM Zone 13N (EPSG:26713) to WGS84 UTM Zone 13N (EPSG:32613),
 converts feet -> meters, selects the dense Decker / Big Horn shallow open-cast
 district (~391 real holes, 191.4m natural topographic relief), generates a
 natural topography DTM + shaded-relief aerial orthophoto GeoTIFF, and populates
-a complete Minex Stratigraphic Geo-Model + Vulcan Pit/Ramp/Mining Model +
+a complete Stratigraphic Geo-Model + 3D Pit/Ramp/Mining Model +
 OR-Tools Schedule/Haulage/CHPP/Shift/Reconciliation database.
 """
 
@@ -343,7 +343,7 @@ def populate_usgs_mine(
     raster_dir: Path,
     pack_dir: Path = DEFAULT_PACK_DIR,
 ) -> dict:
-    """Populate clean DB with real USGS DS-713 boreholes, Minex geo-model, Vulcan pit/mining model & schedules."""
+    """Populate clean DB with real USGS DS-713 boreholes, stratigraphic geo-model, pit/mining model & schedules."""
     t0 = time.perf_counter()
     os.environ["DATABASE_URL"] = db_url
     os.environ["RASTER_STORAGE_DIR"] = str(raster_dir)
@@ -475,7 +475,7 @@ def populate_usgs_mine(
         is_dem=False,
     )
 
-    # 5. Minex Multi-Seam Conformable Stratigraphic Geo-Model (ANDERSON, DIETZ 2, DIETZ 3, CANYON)
+    # 5. Multi-Seam Conformable Stratigraphic Geo-Model (ANDERSON, DIETZ 2, DIETZ 3, CANYON)
     seam_svc = SeamModelingService(db)
     strat_res = seam_svc.build_stratigraphic_model(
         site_id=site_id,
@@ -522,7 +522,7 @@ def populate_usgs_mine(
         ),
     )
 
-    # 7. Vulcan 3D Carved Open-Cast Pit Shell + 10% Spiral Haul Ramp + Geo-Model -> Mining Model
+    # 7. 3D Carved Open-Cast Pit Shell + 10% Spiral Haul Ramp + Geo-Model -> Mining Model
     # Centered on real shallow cover valley (~15-35m cover): E 355060..356360, N 4988860..4989760 (~1.3km x 0.9km base)
     pit_toe_verts = [
         [355060.0, 4988860.0, 995.0],
