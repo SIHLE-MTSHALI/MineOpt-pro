@@ -2,9 +2,11 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/mineopt-logo-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/brand/mineopt-logo-light.svg" />
-    <img alt="MineOpt Pro" src="docs/brand/mineopt-logo-dark.svg" width="420" />
+    <img alt="MineOpt Pro" src="docs/brand/mineopt-logo-dark.svg" width="400" />
   </picture>
 </p>
+
+> Flat Swiss geometric identity &amp; usage specification: [Brand Identity Guidelines](docs/brand/BRAND_GUIDELINES.md) · [Visual Brand Sheet](docs/brand/brand-sheet.png)
 
 # MineOpt Pro — Open-Cast Coal Mine Planning & Optimization (v2 RC)
 

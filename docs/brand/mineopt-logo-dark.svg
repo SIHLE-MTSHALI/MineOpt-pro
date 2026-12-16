@@ -1,31 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 96" fill="none">
-  <defs>
-    <linearGradient id="tileBgD" x1="12" y1="8" x2="84" y2="88" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1b2942" />
-      <stop offset="100%" stop-color="#080d18" />
-    </linearGradient>
-    <linearGradient id="cobaltD" x1="18" y1="18" x2="78" y2="78" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7dd3fc" />
-      <stop offset="100%" stop-color="#0284c7" />
-    </linearGradient>
-    <linearGradient id="amberD" x1="36" y1="34" x2="60" y2="62" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#fde68a" />
-      <stop offset="55%" stop-color="#f59e0b" />
-      <stop offset="100%" stop-color="#b45309" />
-    </linearGradient>
-  </defs>
-
-  <!-- Vector Emblem (80x80 at x=8, y=8) -->
-  <rect x="8" y="8" width="80" height="80" rx="19" fill="url(#tileBgD)" stroke="#334155" stroke-width="1.5" />
-  <polygon points="48,18 74,33 74,63 48,78 22,63 22,33" fill="#0b1322" stroke="url(#cobaltD)" stroke-width="2.4" stroke-linejoin="round" />
-  <polyline points="29,37 48,26 67,37 67,59 48,70 29,59 29,43" fill="#0d1729" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" />
-  <polygon points="48,36 58.4,42 58.4,54 48,60 37.6,54 37.6,42" fill="url(#amberD)" />
-  <polygon points="48,36 58.4,42 48,48 37.6,42" fill="#fef08a" fill-opacity="0.75" />
-  <polygon points="48,48 58.4,42 58.4,54 48,60" fill="#92400e" fill-opacity="0.45" />
-
-  <!-- Wordmark -->
-  <text x="106" y="49" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="31" font-weight="700" letter-spacing="-0.8" fill="#f8fafc">MineOpt</text>
-  <rect x="241" y="25" width="46" height="24" rx="6" fill="#0ea5e9" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.2" />
-  <text x="264" y="42" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" letter-spacing="1.4" fill="#38bdf8">PRO</text>
-  <text x="107" y="70" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="600" letter-spacing="2.1" fill="#94a3b8">OPEN-CAST MINE PLANNING &amp; OPTIMIZATION</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 80" fill="none">
+  <!-- Brandmark (48x48 optical mass at x=16..64, y=16..64) -->
+  <g transform="translate(8, 8)">
+    <polygon points="8,8 18,8 18,15 25,15 25,21 32,28 39,21 39,15 46,15 46,8 56,8 56,56 46,56 46,29 32,43 18,29 18,56 8,56" fill="#F8FAFC" />
+    <polygon points="24,56 32,48 40,56" fill="#F59E0B" />
+  </g>
+  <!-- Clear-space 26px -> Wordmark anchored at x=90 -->
+  <text x="90" y="42" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="800" letter-spacing="2.2" fill="#F8FAFC">MINEOPT</text>
+  <rect x="249" y="22" width="42" height="20" rx="3" fill="#F59E0B" />
+  <text x="270" y="36" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="800" letter-spacing="1.8" fill="#0F172A">PRO</text>
+  <text x="91" y="59" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="9" font-weight="600" letter-spacing="2.4" fill="#94A3B8">OPEN-CAST MINE PLANNING &amp; OPTIMIZATION</text>
 </svg>

@@ -40,16 +40,22 @@ export default function LoginPage({ defaultMode = 'login' }) {
   return (
     <div className="flex min-h-screen w-full items-center justify-center bg-[var(--surface-0)] px-4 text-[var(--text-primary)]">
       <div className="w-full max-w-sm rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-1)] p-7 shadow-2xl">
-        <div className="mb-6 flex items-center gap-3">
-          <BrandMark size={42} className="shadow-md" />
+        <div className="mb-6 flex items-center gap-3.5 text-[var(--text-primary)]">
+          <BrandMark size={40} />
           <div>
-            <div className="flex items-center gap-1.5">
-              <h1 className="text-base font-semibold tracking-tight">MineOpt Pro</h1>
-              <span className="rounded border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-sky-400">
-                v2
+            <div className="flex items-center gap-2">
+              <h1 className="text-base font-extrabold tracking-[0.1em] uppercase">
+                <span className="sr-only">MineOpt Pro</span>
+                <span aria-hidden="true">MINEOPT</span>
+              </h1>
+              <span
+                aria-hidden="true"
+                className="rounded-[3px] bg-amber-500 px-1.5 py-0.5 text-[9.5px] font-extrabold uppercase tracking-[0.14em] text-slate-950"
+              >
+                PRO
               </span>
             </div>
-            <p className="text-xs text-[var(--text-secondary)]">
+            <p className="mt-1 text-xs text-[var(--text-secondary)]">
               Open-Cast Mine Planning & Optimization
             </p>
           </div>

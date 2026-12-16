@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160" fill="none">
+  <g transform="translate(88, 16) scale(1)">
+    <polygon points="8,8 18,8 18,15 25,15 25,21 32,28 39,21 39,15 46,15 46,8 56,8 56,56 46,56 46,29 32,43 18,29 18,56 8,56" fill="#0F172A" />
+    <polygon points="24,56 32,48 40,56" fill="#D97706" />
+  </g>
+  <text x="120" y="109" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="24" font-weight="800" letter-spacing="3.2" fill="#0F172A">MINEOPT PRO</text>
+  <text x="120" y="130" text-anchor="middle" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="8.5" font-weight="600" letter-spacing="2.2" fill="#475569">MINE PLANNING &amp; OPTIMIZATION</text>
+</svg>

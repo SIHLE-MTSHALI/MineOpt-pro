@@ -1,26 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#172338" />
-      <stop offset="100%" stop-color="#090f1c" />
-    </linearGradient>
-    <linearGradient id="cyan" x1="12" y1="12" x2="52" y2="52" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38bdf8" />
-      <stop offset="100%" stop-color="#0284c7" />
-    </linearGradient>
-    <linearGradient id="amber" x1="22" y1="22" x2="42" y2="42" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#fcd34d" />
-      <stop offset="55%" stop-color="#f59e0b" />
-      <stop offset="100%" stop-color="#d97706" />
-    </linearGradient>
-  </defs>
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="#334155" stroke-width="1.5" />
-  <!-- Outer stepped pit crest -->
-  <polygon points="32,10 51,21 51,43 32,54 13,43 13,21" fill="#0f172a" stroke="url(#cyan)" stroke-width="2.5" stroke-linejoin="round" />
-  <!-- Middle bench with subtle ramp notch -->
-  <polyline points="20,25 32,18 44,25 44,39 32,46 20,39 20,28" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" opacity="0.88" />
-  <!-- Faceted Amber Mineral Seam Core -->
-  <polygon points="32,23 40,27.6 40,36.4 32,41 24,36.4 24,27.6" fill="url(#amber)" />
-  <polygon points="32,23 40,27.6 32,32 24,27.6" fill="#fde68a" opacity="0.72" />
-  <polygon points="32,32 40,27.6 40,36.4 32,41" fill="#b45309" opacity="0.45" />
+  <style>
+    .bg { fill: #0F172A; }
+    .fg { fill: #F8FAFC; }
+    .core { fill: #F59E0B; }
+    @media (prefers-color-scheme: light) {
+      .bg { fill: #0F172A; }
+      .fg { fill: #FFFFFF; }
+      .core { fill: #F59E0B; }
+    }
+  </style>
+  <rect class="bg" width="64" height="64" rx="14" />
+  <g transform="translate(9.6, 9.6) scale(0.7)">
+    <polygon class="fg" points="8,8 18,8 18,15 25,15 25,21 32,28 39,21 39,15 46,15 46,8 56,8 56,56 46,56 46,29 32,43 18,29 18,56 8,56" />
+    <polygon class="core" points="24,56 32,48 40,56" />
+  </g>
 </svg>

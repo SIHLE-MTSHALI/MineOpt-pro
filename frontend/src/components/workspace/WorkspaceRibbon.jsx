@@ -254,17 +254,17 @@ export default function WorkspaceRibbon({ onResetLayout }) {
       {/* Row 1: Brand + Site + Clean Desktop Menus + Guided Pipeline + Global View */}
       <div className="flex h-9 items-center justify-between gap-2 px-3">
         <div ref={menuBarRef} className="flex items-center gap-2 min-w-0">
-          <div className="flex items-center gap-1.5 shrink-0">
-            <BrandMark size={24} />
+          <div className="flex items-center gap-2 shrink-0 text-[var(--text-primary)]">
+            <BrandMark size={22} />
             <span className="sr-only">MineOpt Pro</span>
-            <span className="text-xs font-semibold tracking-tight whitespace-nowrap" aria-hidden="true">
-              MineOpt
+            <span className="text-[11px] font-extrabold uppercase tracking-[0.14em] whitespace-nowrap" aria-hidden="true">
+              MINEOPT
             </span>
             <span
               aria-hidden="true"
-              className="rounded border border-sky-400/40 bg-sky-500/15 px-1 py-[1px] text-[9px] font-bold uppercase tracking-wider text-sky-400"
+              className="rounded-[3px] bg-amber-500 px-1 py-[1.5px] text-[8.5px] font-extrabold uppercase tracking-[0.14em] text-slate-950"
             >
-              Pro
+              PRO
             </span>
           </div>
 
