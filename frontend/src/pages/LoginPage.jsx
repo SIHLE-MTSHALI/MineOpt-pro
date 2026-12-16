@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Layers, Lock, Mail, User, ArrowRight, AlertCircle } from 'lucide-react';
+import { Lock, Mail, User, ArrowRight, AlertCircle } from 'lucide-react';
+import { BrandMark } from '../components/common/BrandLogo';
 import { useAuth } from '../context/AuthContext';
 
 export default function LoginPage({ defaultMode = 'login' }) {
@@ -40,11 +41,14 @@ export default function LoginPage({ defaultMode = 'login' }) {
     <div className="flex min-h-screen w-full items-center justify-center bg-[var(--surface-0)] px-4 text-[var(--text-primary)]">
       <div className="w-full max-w-sm rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-1)] p-7 shadow-2xl">
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--surface-2)] border border-[var(--border-hairline)]">
-            <Layers className="h-5 w-5 text-[var(--accent-primary)]" />
-          </div>
+          <BrandMark size={42} className="shadow-md" />
           <div>
-            <h1 className="text-base font-semibold tracking-tight">MineOpt Pro</h1>
+            <div className="flex items-center gap-1.5">
+              <h1 className="text-base font-semibold tracking-tight">MineOpt Pro</h1>
+              <span className="rounded border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-sky-400">
+                v2
+              </span>
+            </div>
             <p className="text-xs text-[var(--text-secondary)]">
               Open-Cast Mine Planning & Optimization
             </p>

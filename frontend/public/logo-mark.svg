@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="tileBg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1b2942" />
+      <stop offset="50%" stop-color="#111a2c" />
+      <stop offset="100%" stop-color="#080d18" />
+    </linearGradient>
+    <linearGradient id="tileRim" x1="64" y1="4" x2="64" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0.16" />
+    </linearGradient>
+    <linearGradient id="cobaltRim" x1="20" y1="20" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7dd3fc" />
+      <stop offset="50%" stop-color="#0ea5e9" />
+      <stop offset="100%" stop-color="#0369a1" />
+    </linearGradient>
+    <linearGradient id="benchMid" x1="30" y1="28" x2="98" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+    <linearGradient id="amberFace" x1="46" y1="42" x2="82" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a" />
+      <stop offset="50%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#b45309" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded-square obsidian tile -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#tileBg)" stroke="url(#tileRim)" stroke-width="2" />
+  <rect x="8" y="8" width="112" height="112" rx="24" stroke="#0f172a" stroke-opacity="0.6" stroke-width="1" />
+
+  <!-- Outer Pit Crest Terrace -->
+  <polygon points="64,19 103,41.5 103,86.5 64,109 25,86.5 25,41.5" fill="#0b1322" stroke="url(#cobaltRim)" stroke-width="3.2" stroke-linejoin="round" />
+
+  <!-- Middle Stepped Bench + Haul Ramp Entry -->
+  <polyline points="35.5,48.5 64,32 92.5,48.5 92.5,79.5 64,96 35.5,79.5 35.5,56" fill="#0d1729" stroke="url(#benchMid)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+  <line x1="25" y1="41.5" x2="35.5" y2="48.5" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.7" />
+  <line x1="103" y1="41.5" x2="92.5" y2="48.5" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.5" />
+  <line x1="64" y1="109" x2="64" y2="96" stroke="#0ea5e9" stroke-width="1.8" stroke-opacity="0.55" />
+
+  <!-- Inner Pit Toe Ring -->
+  <polyline points="46,53.6 64,43.2 82,53.6 82,74.4 64,84.8 46,74.4 46,60" fill="#09111f" stroke="#0ea5e9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.85" />
+
+  <!-- Sculpted Amber Mineral Seam Core (Isometric Hex Block) -->
+  <polygon points="64,47.5 78.3,55.8 78.3,72.2 64,80.5 49.7,72.2 49.7,55.8" fill="url(#amberFace)" />
+  <polygon points="64,47.5 78.3,55.8 64,64 49.7,55.8" fill="#fef08a" fill-opacity="0.78" />
+  <polygon points="64,64 78.3,55.8 78.3,72.2 64,80.5" fill="#92400e" fill-opacity="0.48" />
+  <polygon points="64,47.5 78.3,55.8 78.3,72.2 64,80.5 49.7,72.2 49.7,55.8" stroke="#fef3c7" stroke-opacity="0.5" stroke-width="1" />
+</svg>

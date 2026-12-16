@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/mineopt-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/brand/mineopt-logo-light.svg" />
+    <img alt="MineOpt Pro" src="docs/brand/mineopt-logo-dark.svg" width="420" />
+  </picture>
+</p>
+
 # MineOpt Pro — Open-Cast Coal Mine Planning & Optimization (v2 RC)
 
 A visual-centric, CAD-first mine planning platform uniting **3D Geological Block Modeling**, **OR-Tools Production Scheduling**, **Coupled Material Flow & CHPP Wash Plant Optimization**, and **OR-Tools CP-SAT Shift Rostering** inside a precision dockable engineering workspace.

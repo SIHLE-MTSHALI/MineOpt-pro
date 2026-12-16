@@ -42,6 +42,7 @@ import ProjectSetupModal from './modals/ProjectSetupModal';
 import ImportExportModal from './modals/ImportExportModal';
 import WorkflowGuideDrawer from './WorkflowGuideDrawer';
 import CommandPaletteModal from './CommandPaletteModal';
+import { BrandMark } from '../common/BrandLogo';
 
 const WORKFLOW_STAGES = [
   { id: 'data', label: '1. Data & CAD', icon: Compass },
@@ -254,10 +255,17 @@ export default function WorkspaceRibbon({ onResetLayout }) {
       <div className="flex h-9 items-center justify-between gap-2 px-3">
         <div ref={menuBarRef} className="flex items-center gap-2 min-w-0">
           <div className="flex items-center gap-1.5 shrink-0">
-            <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--surface-2)] border border-[var(--border-hairline)]">
-              <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-            </div>
-            <span className="text-xs font-semibold tracking-tight whitespace-nowrap">MineOpt Pro</span>
+            <BrandMark size={24} />
+            <span className="sr-only">MineOpt Pro</span>
+            <span className="text-xs font-semibold tracking-tight whitespace-nowrap" aria-hidden="true">
+              MineOpt
+            </span>
+            <span
+              aria-hidden="true"
+              className="rounded border border-sky-400/40 bg-sky-500/15 px-1 py-[1px] text-[9px] font-bold uppercase tracking-wider text-sky-400"
+            >
+              Pro
+            </span>
           </div>
 
           <select
