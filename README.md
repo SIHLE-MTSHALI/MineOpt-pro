@@ -25,6 +25,20 @@
 
 ---
 
+## Product Trailer
+
+<div align="center">
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.0.0/mineopt-pro-trailer.mp4">
+    <img src="docs/media/trailer-poster.png" alt="Watch the MineOpt Pro 1080p Narrated Launch Trailer (2:13)" width="880" />
+  </a>
+  <p>
+    <strong>Watch the full 1080p narrated launch trailer (2:13 · audio included):</strong>
+    <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.0.0/mineopt-pro-trailer.mp4"><code>mineopt-pro-trailer.mp4</code> (GitHub Release v2.0.0)</a>
+  </p>
+</div>
+
+---
+
 ## Workspace Showcase
 
 <table>
