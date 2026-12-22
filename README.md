@@ -39,35 +39,32 @@
 
 ---
 
-## Complete Setup & End-to-End Walkthrough (13:40)
+## Complete Beginner Setup & End-to-End Walkthrough (28:43)
 
 <div align="center">
   <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.0.0/mineopt-pro-setup-walkthrough.mp4">
-    <img src="docs/media/walkthrough-poster.png" alt="Watch the Complete MineOpt Pro Setup & End-to-End Colliery Build Walkthrough (13:40)" width="880" />
+    <img src="docs/media/walkthrough-poster.png" alt="Watch the Complete Beginner-Friendly MineOpt Pro Setup & End-to-End Walkthrough (28:43)" width="880" />
   </a>
   <p>
-    <strong>Full 1080p narrated screen recording — from blank database to SAMREC/JORC sign-off (13:40 · 74.8 MB):</strong>
+    <strong>Plain-English 1080p live narrated walkthrough — zero coding background required (28:43 · 199.4 MB):</strong>
     <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.0.0/mineopt-pro-setup-walkthrough.mp4"><code>mineopt-pro-setup-walkthrough.mp4</code> (GitHub Release v2.0.0)</a>
   </p>
 </div>
 
 <details>
-<summary><strong>Chapter Index (12 Embedded Chapters · 13:40)</strong></summary>
+<summary><strong>Chapter Index (9 Embedded Chapters · 28:43)</strong></summary>
 
 | Time | Chapter | Coverage |
 | :--- | :--- | :--- |
-| `00:00` | `00` — Welcome & End-to-End Roadmap | Two-part architecture and 7-stage engineering pipeline overview |
-| `00:53` | `01` — Part 1: Setup, Migrations & Launching the Stack | Cloning, `.env` secrets, Docker Compose (Option A), Python 3.12 + Node (Option B), `alembic upgrade head`, `create-admin`, live `/health` & `/docs` |
-| `02:26` | `02` — Part 2: Signing In & Project Setup Wizard | Empty-DB login, site creation in `EPSG:32735`, materials, quality specs, 14-period calendar & equipment fleets |
-| `03:50` | `03` — Stage 1: Data Ingestion, CAD Drafting & 3D + Section Sync | Esri ASCII DTM (`5,192` tris), 4-table boreholes with collar RL check (`1,000` BH / `0` errors), DXF strings, GeoTIFF drape & `3D + Sec` split |
-| `05:20` | `04` — Stage 2: Geology, 3D Kriging, Correlation & Coal Quality | Seam correlation matrix, E–W fence, multi-seam stratigraphy, 3D kriged block model, grid math & Ash/CV OLS swath QA |
-| `06:26` | `05` — Stage 3A: Max-Flow Ultimate Pit, Pushbacks & Bench Slopes | Exact OR-Tools `SimpleMaxFlow` nested RF shells, 3D materialization, pushbacks, pit slope projection & Geo-to-Mining-Model slicer |
-| `07:35` | `06` — Stage 3B: Cunningham Kuz-Ram Drill & Blast Engineering | `71,111` blast holes, `X50`/`X80` PSD curve, detonation timing contour map, `8 ms` MIC & USBM PPV check |
-| `08:31` | `07` — Stage 4: OR-Tools MILP Life-of-Mine Production Scheduling | Draft version, auto-precedence, MILP Gantt solve, quality tracking, 3D playback, fork & immutable publish |
-| `09:38` | `08` — Stage 5: Material Flow Network, CHPP Wash Plant & 3D Haulage | 7-node/7-arc flowsheet, float-sink washability CSV, Tromp `Ep` simulation, zero-error mass balance & rimpull haulage |
-| `10:41` | `09` — Stage 6: LOM Financial Studio & 1,000-Trial Monte Carlo NPV | Cost/price deck, cashflow & margin waterfall, `±15%` tornado sensitivity, 1,000-trial NPV histogram/S-curve & scenario ranking |
-| `11:48` | `10` — Stage 7: CP-SAT Shift Rostering, Reconciliation & SAMREC / JORC | Roster templates/crews/personnel + CP-SAT solve, Q1 actuals (`F1`/`F2`/`F3`), Dual SAMREC (2016) + JORC (2012) Table 1 & `Ctrl+K` palette |
-| `13:08` | `11` — Recap & Next Steps | End-to-end milestone summary, MIT license & clone command |
+| `00:00` | `Part 01` — Getting & Starting MineOpt Pro | Downloading the ZIP from GitHub, copying `.env.example` to `.env`, Docker Desktop one-command launch, manual Python/Node launch, and checking engine health |
+| `03:01` | `Part 02` — Signing In & Setting Up a New Mine | Signing in, navigating the 7-stage workspace, creating `Mpumalanga North Colliery` (`EPSG:32735`), rock densities, Ash/CV quality specs, 12-month planning calendar & fleets |
+| `07:06` | `Part 03` — Stage 1: Importing Site Data & Navigating 3D | Terrain DTM (`5,192` tris), 4-table boreholes with collar ground check (`1,000` BH, `0` warnings / `0` errors), DXF outlines, aerial photo drape & `3D + Sec` cross-section view |
+| `10:39` | `Part 04` — Stage 2: Building the Geological Model | Seam correlation matrix, E–W fence diagram, multi-seam stratigraphy (`18` surface layers), 3D elevation contours, block model & Ash vs CV quality analytics (`10,450` pairs) |
+| `13:30` | `Part 05` — Stage 3: Pit Design, Mining Blocks & Blasting | Max-Flow Ultimate Pit Optimizer (`RF_40 ★`), nested pushbacks, 5-bench pit shell & spiral haul ramp, `282` mining blocks (`140` coal / `142` waste, `293` rules) & Kuz-Ram drill/blast (`71,111` holes) |
+| `17:03` | `Part 06` — Stage 4: 12-Month Production Scheduling | Draft version, auto-precedence, 12-month schedule (`24.32 Mt` total: `8.87 Mt` coal + `15.46 Mt` waste), quality tracking, 4D playback, fork & publish |
+| `19:27` | `Part 07` — Stage 5: Wash Plant, Blending & Haul Trucks | 7-node/7-arc CHPP flowsheet, float-sink washability CSV, cut-density simulation, balanced mass flow (`0.0000 t` error) & rimpull fleet sizing (`12` CAT 785D trucks peak) |
+| `22:47` | `Part 08` — Stage 6: Mine Budget, Cashflow & Financial Risk | Cost/price deck, LOM cashflow & NPV (`$582.12M` revenue, `72.8%` EBITDA, `$222.49M` NPV), `±15%` tornado chart, 1,000-trial Monte Carlo (`100%` Prob > 0) & scenario comparison |
+| `25:24` | `Part 09` — Stage 7: Crews, Actuals Tracking & Final Reports | Rotating crews & personnel (`100%` coverage, `24` manned / `0` unmanned), Q1 actuals reconciliation (`F1`/`F2`/`F3`), Dual SAMREC (2016) + JORC (2012) Table 1 report & `Ctrl+K` quick-jump |
 
 </details>
 

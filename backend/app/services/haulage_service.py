@@ -282,14 +282,17 @@ class HaulageService:
                 qty = by_pid.get(p.period_id, 0.0)
                 if qty <= 0 and len(periods) > 14:
                     continue
-                req_trucks = math.ceil(qty / max(tonnes_per_truck_shift, 1.0)) if qty > 0 else 0
+                p_dur = float(getattr(p, "duration_hours", None) or shift_hours)
+                shifts_in_period = max(1.0, p_dur / max(1.0, float(shift_hours)))
+                cap_per_truck_period = max(tonnes_per_truck_shift * shifts_in_period, 1.0)
+                req_trucks = math.ceil(qty / cap_per_truck_period) if qty > 0 else 0
                 period_rows.append(
                     {
                         "period_id": p.period_id,
                         "period_name": p.name,
                         "scheduled_tonnes": round(qty, 1),
                         "required_trucks": req_trucks,
-                        "exact_trucks": round(qty / max(tonnes_per_truck_shift, 1.0), 2),
+                        "exact_trucks": round(qty / cap_per_truck_period, 2),
                         "haul_cost": round(qty * route_metrics["haul_cost_per_tonne"], 2),
                     }
                 )

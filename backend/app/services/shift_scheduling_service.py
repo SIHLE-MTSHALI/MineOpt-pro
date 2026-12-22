@@ -328,9 +328,13 @@ class ShiftSchedulingService:
         sorted_dates = sorted(date_to_periods.keys())
         sorted_night_dates = sorted(night_date_to_periods.keys())
 
+        # Shift-level fatigue rules (rest gaps, contiguous bursts, 7-day hours cap)
+        # only apply to shift/day-scale calendars (<= 24h periods), not weekly/monthly roll-up plans.
+        is_shift_level = all(h <= 24.0 + 1e-6 for h in period_hours)
+
         # Rest conflict pairs: t1 < t2 where gap between end(t1) and start(t2) < min_rest_hours
         rest_conflict_pairs: List[Tuple[int, int]] = []
-        if min_rest_hours > 0:
+        if is_shift_level and min_rest_hours > 0:
             for t1 in range(len(periods)):
                 end1 = periods[t1].end_datetime
                 for t2 in range(t1 + 1, len(periods)):
@@ -392,7 +396,7 @@ class ShiftSchedulingService:
                             model.Add(sum(vars_win) <= max_consec_shifts)
 
             # 2b. Also cap raw contiguous periods to prevent multi-shift bursts on same/adjacent days
-            if len(periods) > max_consec_shifts:
+            if is_shift_level and len(periods) > max_consec_shifts:
                 win_len = max_consec_shifts + 1
                 for i in range(len(periods) - win_len + 1):
                     vars_win = [
@@ -419,14 +423,15 @@ class ShiftSchedulingService:
                             model.Add(sum(vars_n) <= max_consec_nights)
 
             # 4. Rolling 7-day hours cap
-            for win in seven_day_windows:
-                terms = [
-                    period_tenths[t_idx] * work[(p_idx, t_idx)]
-                    for t_idx in win
-                    if (p_idx, t_idx) in work
-                ]
-                if terms:
-                    model.Add(sum(terms) <= max_weekly_tenths)
+            if is_shift_level:
+                for win in seven_day_windows:
+                    terms = [
+                        period_tenths[t_idx] * work[(p_idx, t_idx)]
+                        for t_idx in win
+                        if (p_idx, t_idx) in work
+                    ]
+                    if terms:
+                        model.Add(sum(terms) <= max_weekly_tenths)
 
             p_cnt = model.NewIntVar(0, len(periods), f"cnt_p{p_idx}")
             model.Add(p_cnt == sum(work[(p_idx, t_idx)] for t_idx in active_ts))
