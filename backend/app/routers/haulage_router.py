@@ -59,7 +59,7 @@ def evaluate_route(payload: EvaluateRouteRequest, db: Session = Depends(get_db))
             efficiency_factor=payload.efficiency_factor,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/fleet-sizing")
@@ -67,12 +67,15 @@ def fleet_sizing(payload: FleetSizingRequest, db: Session = Depends(get_db)):
     """Size truck fleet requirements across a production schedule version."""
     if not db.query(Site).filter(Site.site_id == payload.site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
-    return HaulageService(db).size_site_truck_fleet(
-        site_id=payload.site_id,
-        schedule_version_id=payload.schedule_version_id,
-        truck_model=payload.truck_model,
-        rolling_resistance_pct=payload.rolling_resistance_pct,
-        shift_hours=payload.shift_hours,
-        availability=payload.availability,
-        utilization=payload.utilization,
-    )
+    try:
+        return HaulageService(db).size_site_truck_fleet(
+            site_id=payload.site_id,
+            schedule_version_id=payload.schedule_version_id,
+            truck_model=payload.truck_model,
+            rolling_resistance_pct=payload.rolling_resistance_pct,
+            shift_hours=payload.shift_hours,
+            availability=payload.availability,
+            utilization=payload.utilization,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

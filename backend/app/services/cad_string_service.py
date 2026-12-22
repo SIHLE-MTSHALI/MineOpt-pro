@@ -487,13 +487,13 @@ class CADStringService:
         self,
         string_id_1: str,
         string_id_2: str,
-        new_name: str = None
+        new_name: str = None,
+        max_gap_m: Optional[float] = None,
+        preserve_originals: bool = False,
     ) -> Optional[CADString]:
         """
-        Merge two strings into one.
-        
-        Connects end of first string to start of second string.
-        Original strings are deleted.
+        Merge two strings into one, choosing best endpoint orientation.
+        Validates max_gap_m when provided and optionally preserves original strings.
         """
         string1 = self.get_string(string_id_1)
         string2 = self.get_string(string_id_2)
@@ -504,25 +504,25 @@ class CADStringService:
         if string1.site_id != string2.site_id:
             raise ValueError("Strings must belong to the same site")
         
-        # Combine vertices (skip duplicate if endpoints match)
-        verts1 = string1.vertices
-        verts2 = string2.vertices
+        verts1 = list(string1.vertices)
+        verts2 = list(string2.vertices)
         
-        # Check if end of string1 matches start of string2
         if verts1 and verts2:
             last = verts1[-1]
-            first = verts2[0]
-            dist = math.sqrt(
-                (last[0] - first[0])**2 +
-                (last[1] - first[1])**2 +
-                (last[2] - first[2])**2
-            )
-            if dist < 0.001:  # Very close, skip duplicate
-                combined = list(verts1) + list(verts2[1:])
+            d_fwd = math.sqrt((last[0] - verts2[0][0])**2 + (last[1] - verts2[0][1])**2 + (last[2] - verts2[0][2])**2)
+            d_rev = math.sqrt((last[0] - verts2[-1][0])**2 + (last[1] - verts2[-1][1])**2 + (last[2] - verts2[-1][2])**2)
+            if d_rev < d_fwd:
+                verts2 = list(reversed(verts2))
+                gap = d_rev
             else:
-                combined = list(verts1) + list(verts2)
+                gap = d_fwd
+            if max_gap_m is not None and gap > float(max_gap_m):
+                raise ValueError(
+                    f"String endpoint gap ({gap:.3f}m) exceeds max_gap_m ({float(max_gap_m):.3f}m)."
+                )
+            combined = verts1 + (verts2[1:] if gap < 0.001 else verts2)
         else:
-            combined = list(verts1) + list(verts2)
+            combined = verts1 + verts2
         
         merged = self.create_string(
             site_id=string1.site_id,
@@ -535,9 +535,9 @@ class CADStringService:
             line_weight=string1.line_weight
         )
         
-        # Delete originals
-        self.delete_string(string_id_1)
-        self.delete_string(string_id_2)
+        if not preserve_originals:
+            self.delete_string(string_id_1)
+            self.delete_string(string_id_2)
         
         self.logger.info(f"Merged strings {string1.name} and {string2.name}")
         return merged
@@ -1098,16 +1098,18 @@ class CADStringService:
         radius_m: float = 15.0,
         segments: int = 4,
     ) -> Optional[CADString]:
-        """Round sharp corners on a CAD string using circular-arc tangent fillets."""
+        """Round sharp corners on a CAD string using true circular-arc tangent fillets."""
+        if radius_m <= 0.0:
+            raise ValueError(f"Fillet radius_m must be positive, got {radius_m}")
         string = self.get_string(string_id)
         if not string:
             return None
         verts = self._get_vertices(string)
         n = len(verts)
-        if n < 3 or radius_m <= 0.0:
+        if n < 3:
             return string
 
-        segs = max(2, min(16, int(segments)))
+        segs = max(2, min(32, int(segments)))
         out: List[Tuple[float, float, float]] = []
         is_closed = bool(string.is_closed)
 
@@ -1135,19 +1137,40 @@ class CADStringService:
                 out.append(p_curr)
                 continue
 
-            tan_dist = radius_m / math.tan(angle / 2.0)
+            half = angle / 2.0
+            tan_dist = radius_m / math.tan(half)
             max_trim = 0.4 * min(l1, l2)
             t_d = min(tan_dist, max_trim)
+            # Effective circular arc radius guaranteeing tangency to both edges
+            r_eff = t_d * math.tan(half)
             a_pt = (p_curr[0] + u1[0] * t_d, p_curr[1] + u1[1] * t_d, p_curr[2] + u1[2] * t_d)
             b_pt = (p_curr[0] + u2[0] * t_d, p_curr[1] + u2[1] * t_d, p_curr[2] + u2[2] * t_d)
 
+            # Bisector unit vector in XY pointing from p_curr toward arc center O
+            bx, by = u1[0] + u2[0], u1[1] + u2[1]
+            bl = math.hypot(bx, by)
+            if bl < 1e-9:
+                out.append(p_curr)
+                continue
+            bx, by = bx / bl, by / bl
+            center_dist = r_eff / math.sin(half)
+            ox = p_curr[0] + bx * center_dist
+            oy = p_curr[1] + by * center_dist
+
+            ang_a = math.atan2(a_pt[1] - oy, a_pt[0] - ox)
+            ang_b = math.atan2(b_pt[1] - oy, b_pt[0] - ox)
+            d_ang = ang_b - ang_a
+            while d_ang > math.pi:
+                d_ang -= 2.0 * math.pi
+            while d_ang < -math.pi:
+                d_ang += 2.0 * math.pi
+
             for s in range(segs + 1):
                 t = s / segs
-                # Quadratic Bezier corner blend tangent to both edges
-                omt = 1.0 - t
-                qx = omt * omt * a_pt[0] + 2 * omt * t * p_curr[0] + t * t * b_pt[0]
-                qy = omt * omt * a_pt[1] + 2 * omt * t * p_curr[1] + t * t * b_pt[1]
-                qz = omt * omt * a_pt[2] + 2 * omt * t * p_curr[2] + t * t * b_pt[2]
+                theta = ang_a + t * d_ang
+                qx = ox + r_eff * math.cos(theta)
+                qy = oy + r_eff * math.sin(theta)
+                qz = a_pt[2] + t * (b_pt[2] - a_pt[2])
                 out.append((round(qx, 3), round(qy, 3), round(qz, 3)))
 
         string.vertex_data = [list(v) for v in out]
@@ -1292,33 +1315,60 @@ class CADStringService:
         if not p2.is_valid:
             p2 = p2.buffer(0)
 
-        op = (operation or "union").lower().strip()
-        if op == "intersection" or op == "intersect":
+        op = (operation or "").lower().strip()
+        if op in {"intersection", "intersect"}:
             res_geom = p1.intersection(p2)
             op_tag = "intersection"
-        elif op == "difference" or op == "subtract":
+        elif op in {"difference", "subtract"}:
             res_geom = p1.difference(p2)
             op_tag = "difference"
-        else:
+        elif op == "union":
             res_geom = p1.union(p2)
             op_tag = "union"
+        else:
+            raise ValueError(
+                f"Unsupported boolean operation '{operation}'. Must be union, intersection, or difference."
+            )
 
         if res_geom.is_empty:
             raise ValueError(f"Boolean {op_tag} produced an empty polygon (polygons may be disjoint or fully contained)")
 
         if hasattr(res_geom, "geoms"):
-            polys = [g for g in res_geom.geoms if g.area > 1e-3]
-            if not polys:
-                raise ValueError(f"Boolean {op_tag} produced no polygon area")
-            res_poly = max(polys, key=lambda g: g.area)
+            polys = [g for g in res_geom.geoms if g.geom_type == "Polygon" and g.area > 1e-3]
+        elif res_geom.geom_type == "Polygon" and res_geom.area > 1e-3:
+            polys = [res_geom]
         else:
-            res_poly = res_geom
-            if res_poly.area <= 1e-3:
-                raise ValueError(f"Boolean {op_tag} produced degenerate geometry")
+            polys = []
+        if not polys:
+            raise ValueError(f"Boolean {op_tag} produced no polygon area")
 
-        mean_z = sum(float(v[2]) for v in (v1 + v2)) / max(1, len(v1) + len(v2))
+        # Sort largest first; preserve full total area, component count & interior holes
+        polys.sort(key=lambda g: g.area, reverse=True)
+        res_poly = polys[0]
+        src_verts = v1 + v2
+
+        def _interp_z(px: float, py: float) -> float:
+            w_sum = 0.0
+            z_sum = 0.0
+            for vx, vy, vz in src_verts:
+                d = math.hypot(px - float(vx), py - float(vy))
+                if d < 1e-6:
+                    return float(vz)
+                w = 1.0 / (d * d)
+                w_sum += w
+                z_sum += w * float(vz)
+            return z_sum / w_sum if w_sum > 0 else 0.0
+
         ext = list(res_poly.exterior.coords)[:-1]
-        verts_3d = [(round(float(x), 3), round(float(y), 3), round(mean_z, 3)) for x, y in ext]
+        verts_3d = [(round(float(x), 3), round(float(y), 3), round(_interp_z(float(x), float(y)), 3)) for x, y in ext]
+        holes_out = [
+            [(round(float(x), 3), round(float(y), 3), round(_interp_z(float(x), float(y)), 3)) for x, y in list(ring.coords)[:-1]]
+            for pg in polys
+            for ring in pg.interiors
+        ]
+        mean_z = sum(v[2] for v in verts_3d) / max(1, len(verts_3d))
+        total_area_ha = round(sum(float(pg.area) for pg in polys) / 10000.0, 3)
+
         name = output_name or f"{s1.name}_{op_tag}_{s2.name}"
         created = self.create_string(
             site_id=site_id,
@@ -1333,6 +1383,10 @@ class CADStringService:
         return {
             "operation": op_tag,
             "area_ha": round(float(res_poly.area) / 10000.0, 3),
+            "total_area_ha": total_area_ha,
+            "component_count": len(polys),
+            "hole_count": len(holes_out),
+            "holes": holes_out,
             "string": created,
         }
 

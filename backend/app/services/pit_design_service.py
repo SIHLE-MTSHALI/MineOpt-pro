@@ -441,23 +441,34 @@ class PitDesignService:
                     continue
             cur_poly = next_poly
 
-        # Optional 3D Helical Haul Ramp string climbing pit wall at exact ramp_gradient_pct
+        # 3D Helical Haul Ramp string climbing pit wall meeting target gradient (real measured length)
         ramp_length_m = 0.0
+        ramp_audit: Optional[Dict[str, Any]] = None
         if ramp_width_m > 0 and len(rings_3d) >= 2:
             total_dz = abs(cur_z - base_z)
             grad = max(2.0, min(20.0, float(ramp_gradient_pct))) / 100.0
             req_horiz = total_dz / grad if grad > 0 else total_dz * 10.0
-            n_ramp_pts = max(24, num_benches * 10)
-            mid_rings = [self._resample_ring([(p[0], p[1]) for p in r], n_ramp_pts) for r in rings_3d]
+            n_ring_pts = max(36, num_benches * 12)
+            mid_rings = [self._resample_ring([(p[0], p[1]) for p in r], n_ring_pts) for r in rings_3d]
+            avg_perim = sum(
+                sum(
+                    math.hypot(mr[(i + 1) % n_ring_pts][0] - mr[i][0], mr[(i + 1) % n_ring_pts][1] - mr[i][1])
+                    for i in range(n_ring_pts)
+                )
+                for mr in mid_rings
+            ) / max(1, len(mid_rings))
+            turns = max(1.0, req_horiz / max(1.0, avg_perim))
+            n_ramp_pts = max(24, int(math.ceil(turns * n_ring_pts)))
             ramp_pts: List[List[float]] = []
             dir_sgn = -1.0 if ramp_clockwise else 1.0
             cum_len = 0.0
+            max_seg_grade = 0.0
             for k in range(n_ramp_pts):
                 frac = k / max(1, n_ramp_pts - 1)
                 r_float = frac * (len(mid_rings) - 1)
                 r0 = min(len(mid_rings) - 2, int(r_float))
                 rt = r_float - r0
-                ang_idx = int((frac * n_ramp_pts * 1.15 * dir_sgn) % n_ramp_pts)
+                ang_idx = int(round(frac * turns * n_ring_pts * dir_sgn)) % n_ring_pts
                 x0, y0 = mid_rings[r0][ang_idx]
                 x1, y1 = mid_rings[r0 + 1][ang_idx]
                 z0 = sum(p[2] for p in rings_3d[r0]) / len(rings_3d[r0])
@@ -470,9 +481,21 @@ class PitDesignService:
                     if tz is not None and z_sign > 0:
                         rz = min(rz, float(tz) + 0.4)
                 if ramp_pts:
-                    cum_len += math.hypot(rx - ramp_pts[-1][0], ry - ramp_pts[-1][1])
+                    seg_h = math.hypot(rx - ramp_pts[-1][0], ry - ramp_pts[-1][1])
+                    seg_dz = abs(rz - ramp_pts[-1][2])
+                    cum_len += seg_h
+                    if seg_h > 0.5:
+                        max_seg_grade = max(max_seg_grade, (seg_dz / seg_h) * 100.0)
                 ramp_pts.append([round(rx, 2), round(ry, 2), round(rz, 2)])
-            ramp_length_m = max(cum_len, req_horiz)
+            ramp_length_m = round(cum_len, 2)
+            ramp_audit = {
+                "measured_horizontal_length_m": ramp_length_m,
+                "required_horizontal_length_m": round(req_horiz, 2),
+                "target_grade_pct": round(grad * 100.0, 2),
+                "max_segment_grade_pct": round(max_seg_grade, 2),
+                "grade_compliant": max_seg_grade <= (grad * 100.0) * 1.15,
+                "turns": round(turns, 2),
+            }
             ramp_str = CADString(
                 site_id=site_id,
                 name=f"{name_prefix}_HaulRamp_{grad*100:.0f}pct",
@@ -528,6 +551,7 @@ class PitDesignService:
             "triangle_count": tin.triangle_count,
             "string_ids": [s.string_id for s in created_strings],
             "overall_slope_angle_deg": round(osa_deg, 1),
+            "ramp_audit": ramp_audit,
             "pit_depth_m": round(pit_depth_m, 1),
             "top_area_ha": round(top_area_m2 / 10000.0, 2),
             "base_area_ha": round(base_area_m2 / 10000.0, 2),

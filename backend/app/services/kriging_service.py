@@ -343,41 +343,32 @@ class KrigingService:
         variogram_params: Optional[VariogramParams] = None,
         max_samples: int = 20,
         min_samples: int = 3,
-        search_radius: Optional[float] = None
+        search_radius: Optional[float] = None,
+        allow_idw_fallback: bool = False,
     ) -> List[BlockEstimate]:
         """
         Perform ordinary kriging estimation.
-        
-        Args:
-            samples: Sample data points
-            target_points: List of (x, y, z) points to estimate
-            variogram_params: Pre-fitted variogram (auto-fit if None)
-            max_samples: Maximum samples to use for each estimate
-            min_samples: Minimum samples required for estimate
-            search_radius: Search radius for nearby samples
-            
-        Returns:
-            List of BlockEstimate for each target point
+        Fails closed (marks points unestimated with NaN) instead of silently falling back
+        to IDW with 0.0 variance unless allow_idw_fallback=True is explicitly requested.
         """
         if len(samples) < min_samples:
             return []
         
-        # Auto-fit variogram if needed
         if variogram_params is None:
             variogram_params = self.auto_fit_variogram(samples)
         
-        # Use PyKrige if available
         if PYKRIGE_AVAILABLE:
             return self._kriging_with_pykrige(
-                samples, target_points, variogram_params, 
-                max_samples, min_samples, search_radius
+                samples, target_points, variogram_params,
+                max_samples, min_samples, search_radius,
+                allow_idw_fallback=allow_idw_fallback,
             )
-        else:
-            # Fallback to simple implementation
+        if allow_idw_fallback:
             return self._kriging_simple(
                 samples, target_points, variogram_params,
                 max_samples, min_samples, search_radius
             )
+        raise RuntimeError("PyKrige is required for ordinary kriging when allow_idw_fallback=False.")
     
     def _kriging_with_pykrige(
         self,
@@ -386,7 +377,8 @@ class KrigingService:
         params: VariogramParams,
         max_samples: int,
         min_samples: int,
-        search_radius: Optional[float]
+        search_radius: Optional[float],
+        allow_idw_fallback: bool = False,
     ) -> List[BlockEstimate]:
         """Use PyKrige 3D (or 2D when coplanar in Z) ordinary kriging estimation."""
         if not samples or not target_points:
@@ -423,7 +415,10 @@ class KrigingService:
                     enable_plotting=False,
                 )
                 est_val, est_var = ok3.execute(
-                    "points", np.array([tx]), np.array([ty]), np.array([tz])
+                    "points",
+                    np.array([tx], dtype=float),
+                    np.array([ty], dtype=float),
+                    np.array([tz], dtype=float),
                 )
                 return float(est_val[0]), max(0.0, float(est_var[0])), "ordinary_kriging_3d"
             ok2 = OrdinaryKriging(
@@ -434,7 +429,11 @@ class KrigingService:
                 verbose=False,
                 enable_plotting=False,
             )
-            est_val, est_var = ok2.execute("points", np.array([tx]), np.array([ty]))
+            est_val, est_var = ok2.execute(
+                "points",
+                np.array([tx], dtype=float),
+                np.array([ty], dtype=float),
+            )
             return float(est_val[0]), max(0.0, float(est_var[0])), "ordinary_kriging_2d"
 
         use_local_search = search_radius is not None or len(samples) > max_samples
@@ -492,10 +491,11 @@ class KrigingService:
             except Exception:
                 pass
 
-        # Local neighborhood kriging or fallback
-        sample_coords = np.array([[s.x, s.y, s.z] for s in samples], dtype=float)
+        # Local neighborhood kriging (anisotropy-scaled Z distance)
+        z_scale = max(0.05, float(getattr(params, "anisotropy_ratio", 1.0) or 1.0))
+        sample_coords = np.array([[s.x, s.y, s.z * z_scale] for s in samples], dtype=float)
         for i, (tx, ty, tz) in enumerate(target_points):
-            dists = np.linalg.norm(sample_coords - np.array([tx, ty, tz]), axis=1)
+            dists = np.linalg.norm(sample_coords - np.array([tx, ty, tz * z_scale]), axis=1)
             order = np.argsort(dists)
             if search_radius is not None:
                 order = [idx for idx in order if dists[idx] <= search_radius]
@@ -518,17 +518,27 @@ class KrigingService:
                 except Exception:
                     pass
 
-            idw_est = self._idw_single_point(
-                samples, tx, ty, tz, power=2.0, max_samples=max_samples, search_radius=search_radius
-            )
-            estimates.append(BlockEstimate(
-                block_id=f"block_{i}",
-                x=tx, y=ty, z=tz,
-                estimated_value=idw_est,
-                estimation_variance=0.0,
-                estimation_method="idw_fallback",
-                num_samples=len(local_samples),
-            ))
+            if allow_idw_fallback:
+                idw_est = self._idw_single_point(
+                    samples, tx, ty, tz, power=2.0, max_samples=max_samples, search_radius=search_radius
+                )
+                estimates.append(BlockEstimate(
+                    block_id=f"block_{i}",
+                    x=tx, y=ty, z=tz,
+                    estimated_value=idw_est,
+                    estimation_variance=float("nan"),
+                    estimation_method="idw_fallback",
+                    num_samples=len(local_samples),
+                ))
+            else:
+                estimates.append(BlockEstimate(
+                    block_id=f"block_{i}",
+                    x=tx, y=ty, z=tz,
+                    estimated_value=float("nan"),
+                    estimation_variance=float("nan"),
+                    estimation_method="unestimated",
+                    num_samples=len(local_samples),
+                ))
 
         return estimates
     
@@ -582,6 +592,7 @@ class KrigingService:
             est_value = self._idw_single_point(
                 samples, tx, ty, tz, power, max_samples, search_radius
             )
+            used_count = 0 if math.isnan(est_value) else min(len(samples), max_samples)
             
             estimates.append(BlockEstimate(
                 block_id=f"block_{i}",
@@ -589,9 +600,9 @@ class KrigingService:
                 y=ty,
                 z=tz,
                 estimated_value=est_value,
-                estimation_variance=0.0,  # IDW doesn't provide variance
-                estimation_method="inverse_distance_weighting",
-                num_samples=min(len(samples), max_samples)
+                estimation_variance=float("nan"),  # IDW does not quantify estimation variance
+                estimation_method="inverse_distance_weighting" if used_count > 0 else "unestimated",
+                num_samples=used_count
             ))
         
         return estimates
@@ -606,7 +617,7 @@ class KrigingService:
     ) -> float:
         """Estimate a single point using IDW."""
         if not samples:
-            return 0.0
+            return float("nan")
         
         # Calculate distances
         distances = []
@@ -616,7 +627,7 @@ class KrigingService:
                 distances.append((d, s.value))
         
         if not distances:
-            return 0.0
+            return float("nan")
         
         # Sort by distance and take nearest
         distances.sort(key=lambda x: x[0])

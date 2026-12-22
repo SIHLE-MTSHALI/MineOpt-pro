@@ -457,6 +457,9 @@ class SurfaceService:
         Returns:
             VolumeResult with cut/fill volumes
         """
+        if grid_spacing <= 0:
+            raise ValueError(f"grid_spacing must be positive, got {grid_spacing}")
+
         # Determine calculation extent
         upper_min, upper_max = upper.get_extent()
         lower_min, lower_max = lower.get_extent()
@@ -469,50 +472,48 @@ class SurfaceService:
         if min_x >= max_x or min_y >= max_y:
             return VolumeResult(volume_m3=0.0)
         
-        # Create calculation grid
-        # Cell-based integration (sample at cell centers) to avoid edge over-counting.
-        nx = int((max_x - min_x) / grid_spacing)
-        ny = int((max_y - min_y) / grid_spacing)
+        # Cell-based integration preserving exact partial edge cells
+        nx = max(1, math.ceil((max_x - min_x) / grid_spacing))
+        ny = max(1, math.ceil((max_y - min_y) / grid_spacing))
         
         total_volume = 0.0
         cut_volume = 0.0
         fill_volume = 0.0
-        valid_cells = 0
-        
-        cell_area = grid_spacing * grid_spacing
+        area_m2 = 0.0
         
         for i in range(nx):
+            x0 = min_x + i * grid_spacing
+            cell_dx = min(grid_spacing, max_x - x0)
+            x = x0 + 0.5 * cell_dx
             for j in range(ny):
-                x = min_x + (i + 0.5) * grid_spacing
-                y = min_y + (j + 0.5) * grid_spacing
+                y0 = min_y + j * grid_spacing
+                cell_dy = min(grid_spacing, max_y - y0)
+                y = y0 + 0.5 * cell_dy
                 
-                # Check if inside boundary
                 if boundary and not self._point_in_polygon(x, y, boundary):
                     continue
                 
-                # Query elevations
                 z_upper = self.query_elevation(upper, x, y)
                 z_lower = self.query_elevation(lower, x, y)
                 
                 if z_upper is not None and z_lower is not None:
+                    cell_area = cell_dx * cell_dy
                     thickness = z_upper - z_lower
                     cell_volume = thickness * cell_area
                     
                     total_volume += abs(cell_volume)
-                    
                     if thickness > 0:
                         cut_volume += cell_volume
                     else:
                         fill_volume += abs(cell_volume)
-                    
-                    valid_cells += 1
+                    area_m2 += cell_area
         
         return VolumeResult(
             volume_m3=total_volume,
             cut_volume=cut_volume,
             fill_volume=fill_volume,
             net_volume=cut_volume - fill_volume,
-            area_m2=valid_cells * cell_area
+            area_m2=area_m2
         )
     
     def calculate_seam_tonnage(
@@ -540,12 +541,21 @@ class SurfaceService:
         Returns:
             SeamTonnage with in-situ, ROM, and product tonnes
         """
+        if density_t_m3 <= 0:
+            raise ValueError(f"density_t_m3 must be positive, got {density_t_m3}")
+        if not (0.0 <= mining_loss_pct < 100.0):
+            raise ValueError(f"mining_loss_pct must be in [0, 100), got {mining_loss_pct}")
+        if not (0.0 < yield_pct <= 100.0):
+            raise ValueError(f"yield_pct must be in (0, 100], got {yield_pct}")
+        if grid_spacing <= 0:
+            raise ValueError(f"grid_spacing must be positive, got {grid_spacing}")
+
         # Calculate volume
         vol_result = self.calculate_volume_between_surfaces(
             roof, floor, grid_spacing, boundary
         )
         
-        # Calculate thicknesses
+        # Calculate positive thicknesses (mask negative/inverted intersections!)
         thicknesses = []
         roof_min, roof_max = roof.get_extent()
         floor_min, floor_max = floor.get_extent()
@@ -555,16 +565,19 @@ class SurfaceService:
         min_y = max(roof_min.y, floor_min.y)
         max_y = min(roof_max.y, floor_max.y)
         
-        for i in range(int((max_x - min_x) / grid_spacing) + 1):
-            for j in range(int((max_y - min_y) / grid_spacing) + 1):
-                x = min_x + i * grid_spacing
-                y = min_y + j * grid_spacing
-                
-                z_roof = self.query_elevation(roof, x, y)
-                z_floor = self.query_elevation(floor, x, y)
-                
-                if z_roof is not None and z_floor is not None:
-                    thicknesses.append(z_roof - z_floor)
+        if min_x < max_x and min_y < max_y:
+            for i in range(int((max_x - min_x) / grid_spacing) + 1):
+                for j in range(int((max_y - min_y) / grid_spacing) + 1):
+                    x = min_x + i * grid_spacing
+                    y = min_y + j * grid_spacing
+                    if boundary and not self._point_in_polygon(x, y, boundary):
+                        continue
+                    z_roof = self.query_elevation(roof, x, y)
+                    z_floor = self.query_elevation(floor, x, y)
+                    if z_roof is not None and z_floor is not None:
+                        thk = z_roof - z_floor
+                        if thk > 0.0:
+                            thicknesses.append(thk)
         
         # Calculate tonnages
         in_situ_tonnes = vol_result.cut_volume * density_t_m3

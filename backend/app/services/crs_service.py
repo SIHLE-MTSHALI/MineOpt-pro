@@ -606,18 +606,6 @@ class CRSService:
             return SUPPORTED_CRS[epsg]
 
         if not PYPROJ_AVAILABLE:
-            if self._is_utm_like_epsg(epsg):
-                zone = self._zone_from_epsg(epsg)
-                return CRSInfo(
-                    epsg=epsg,
-                    name=f"WGS 84 / UTM zone {zone}{'S' if self._is_southern_epsg(epsg) else 'N'}",
-                    category=CRSCategory.PROJECTED,
-                    units="meters",
-                    description=f"Synthetic UTM metadata for EPSG:{epsg}",
-                    region="Global",
-                    is_south_hemisphere=self._is_southern_epsg(epsg),
-                    utm_zone=zone
-                )
             return None
         
         # Try to get info from pyproj for any valid EPSG
@@ -669,11 +657,8 @@ class CRSService:
         Returns:
             Tuple of (is_valid, error_message)
         """
-        if epsg in SUPPORTED_CRS or self._is_utm_like_epsg(epsg):
-            return True, None
-
         if not PYPROJ_AVAILABLE:
-            return False, f"Invalid EPSG code {epsg}"
+            return False, "pyproj is required to validate EPSG codes"
 
         try:
             crs = CRS.from_epsg(epsg)
@@ -708,10 +693,7 @@ class CRSService:
             WKT string or None
         """
         if not PYPROJ_AVAILABLE:
-            info = self.get_crs_info(epsg)
-            if not info:
-                return None
-            return f'GEOGCS["{info.name}",DATUM["WGS 84"],AUTHORITY["EPSG","{epsg}"]]'
+            return None
 
         try:
             crs = CRS.from_epsg(epsg)
@@ -757,61 +739,7 @@ class CRSService:
         if not PYPROJ_AVAILABLE:
             if from_epsg == to_epsg:
                 return (x, y, z)
-
-            def to_geographic(px: float, py: float, epsg: int) -> Tuple[float, float]:
-                if epsg == 4326:
-                    return px, py
-
-                lon0 = None
-                south = False
-                if 2046 <= epsg <= 2055:
-                    lon0 = self._sa_lo_central_meridian(epsg)
-                else:
-                    zone = self._zone_from_epsg(epsg)
-                    if zone is not None:
-                        lon0 = zone * 6 - 183
-                        south = self._is_southern_epsg(epsg)
-
-                if lon0 is None:
-                    return px, py
-
-                northing = py - 10000000.0 if south else py
-                lat = northing / 110574.0
-                cos_lat = max(0.01, math.cos(math.radians(lat)))
-                lon = lon0 + ((px - 500000.0) / (111320.0 * cos_lat))
-                return lon, lat
-
-            def from_geographic(lon: float, lat: float, epsg: int) -> Tuple[float, float]:
-                if epsg == 4326:
-                    return lon, lat
-
-                lon0 = None
-                south = False
-                is_lo = 2046 <= epsg <= 2055
-                if 2046 <= epsg <= 2055:
-                    lon0 = self._sa_lo_central_meridian(epsg)
-                else:
-                    zone = self._zone_from_epsg(epsg)
-                    if zone is not None:
-                        lon0 = zone * 6 - 183
-                        south = self._is_southern_epsg(epsg)
-
-                if lon0 is None:
-                    return lon, lat
-
-                cos_lat = max(0.01, math.cos(math.radians(lat)))
-                easting = (lon - lon0) * 111320.0 * cos_lat + 500000.0
-                northing = lat * 110574.0
-                if south:
-                    northing += 10000000.0
-                if not is_lo:
-                    # Keep synthetic UTM-like results in nominal practical range.
-                    easting = max(100001.0, min(899999.0, easting))
-                return easting, northing
-
-            lon, lat = to_geographic(x, y, from_epsg)
-            tx, ty = from_geographic(lon, lat, to_epsg)
-            return (tx, ty, z)
+            raise CRSError("pyproj is required for authoritative coordinate transforms")
 
         transformer = self._get_transformer(from_epsg, to_epsg)
         tx, ty = transformer.transform(x, y)

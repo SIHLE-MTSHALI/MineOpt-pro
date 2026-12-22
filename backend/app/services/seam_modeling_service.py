@@ -544,12 +544,24 @@ class SeamModelingService:
             cv_g = np.clip(self._interp_grid_with_faults(pts_s, np.array(s_cv), gx, gy, fault_lines), 1.0, 36.0)
 
             # Enforce conformable non-crossing stratigraphy below BOW & overlying seam floor
+            # Clamp THICKNESS to available space — never push floor_g downward through underlying seams!
             upper_cap = bow_grid if prev_floor is None else np.minimum(bow_grid, prev_floor - 0.3)
+            raw_floor_g = roof_g - thk_g
             roof_clamped = np.minimum(roof_g, upper_cap)
-            floor_g = roof_clamped - thk_g
+            floor_g = np.minimum(raw_floor_g, roof_clamped)
+            eff_thk_g = np.maximum(0.0, roof_clamped - floor_g)
+            clamped_cells = int(np.sum(hull_mask & (roof_clamped < roof_g - 1e-6)))
             prev_floor = np.where(hull_mask, np.minimum(upper_cap, floor_g), prev_floor if prev_floor is not None else floor_g)
 
-            valid_s = hull_mask & (thk_g >= float(min_mining_thickness_m))
+            # Extrapolation distance check (borehole distance proxy — requires CP review)
+            tree = cKDTree(pts_s)
+            dists, _ = tree.query(np.column_stack([gx.ravel(), gy.ravel()]))
+            dists = dists.reshape((ny, nx))
+            max_extrap_m = max(float(indicated_radius_m) * 1.5, 1500.0)
+            extrap_mask = hull_mask & (dists > max_extrap_m)
+            extrapolated_cells = int(np.sum(extrap_mask))
+
+            valid_s = hull_mask & (~extrap_mask) & (eff_thk_g >= float(min_mining_thickness_m))
             any_seam_valid |= valid_s
 
             # Overburden / Interburden thickness above this seam
@@ -558,11 +570,11 @@ class SeamModelingService:
             ))
 
             # Stratigraphic roof/floor loss & dilution calculations per valid cell
-            rec_thk_g = np.where(valid_s, np.maximum(0.0, thk_g - loss_m_total), 0.0)
+            rec_thk_g = np.where(valid_s, np.maximum(0.0, eff_thk_g - loss_m_total), 0.0)
             dil_thk_g = np.where(valid_s & (rec_thk_g > 0), float(dil_m_total), 0.0)
 
-            insitu_t_g = np.where(valid_s, thk_g * cell_area * float(coal_density), 0.0)
-            loss_t_g = np.where(valid_s, np.maximum(0.0, thk_g - rec_thk_g) * cell_area * float(coal_density), 0.0)
+            insitu_t_g = np.where(valid_s, eff_thk_g * cell_area * float(coal_density), 0.0)
+            loss_t_g = np.where(valid_s, np.maximum(0.0, eff_thk_g - rec_thk_g) * cell_area * float(coal_density), 0.0)
             rec_t_g = rec_thk_g * cell_area * float(coal_density)
             dil_t_g = dil_thk_g * cell_area * float(dilution_density)
             rom_t_g = rec_t_g + dil_t_g
@@ -578,15 +590,12 @@ class SeamModelingService:
                 cv_g,
             )
 
-            # JORC / SAMREC Drillhole Distance Classification
-            tree = cKDTree(pts_s)
-            dists, _ = tree.query(np.column_stack([gx.ravel(), gy.ravel()]))
-            dists = dists.reshape((ny, nx))
+            # Drillhole distance-proxy classification (requires Competent Person sign-off)
             meas_mask = valid_s & (dists <= float(measured_radius_m))
             ind_mask = valid_s & (dists > float(measured_radius_m)) & (dists <= float(indicated_radius_m))
             inf_mask = valid_s & (dists > float(indicated_radius_m))
 
-            total_coal_m = np.where(valid_s, total_coal_m + thk_g, total_coal_m)
+            total_coal_m = np.where(valid_s, total_coal_m + eff_thk_g, total_coal_m)
             total_rom_t_grid += rom_t_g
             # Total waste depth is from natural topography down to bottom of lowest economic seam minus coal
             if sname == ordered_seams[0]:
@@ -613,7 +622,11 @@ class SeamModelingService:
                 "seam_name": sname,
                 "intercept_holes": len(pts_s),
                 "valid_area_ha": round(float(np.sum(valid_s) * cell_area) / 10000.0, 2),
-                "avg_thickness_m": round(float(np.mean(thk_g[valid_s])) if np.any(valid_s) else 0.0, 2),
+                "avg_thickness_m": round(float(np.mean(eff_thk_g[valid_s])) if np.any(valid_s) else 0.0, 2),
+                "clamped_cells": clamped_cells,
+                "extrapolated_cells": extrapolated_cells,
+                "classification_method": "borehole_distance_proxy",
+                "requires_cp_review": True,
                 "avg_roof_rl": round(float(np.mean(roof_clamped[valid_s])) if np.any(valid_s) else 0.0, 2),
                 "avg_cover_m": round(float(np.mean((topo_grid - roof_clamped)[valid_s])) if np.any(valid_s) else 0.0, 2),
                 "insitu_tonnes": round(ins_tot, 1),
@@ -634,7 +647,7 @@ class SeamModelingService:
             seam_grids_cache[sname] = {
                 "roof_rl": np.where(valid_s, roof_clamped, np.nan),
                 "floor_rl": np.where(valid_s, floor_g, np.nan),
-                "thickness_m": np.where(valid_s, thk_g, np.nan),
+                "thickness_m": np.where(valid_s, eff_thk_g, np.nan),
                 "overburden_m": np.where(valid_s, ob_above_g, np.nan),
                 "ash_pct": np.where(valid_s, rom_ash_g, np.nan),
                 "cv_mj_kg": np.where(valid_s, rom_cv_g, np.nan),

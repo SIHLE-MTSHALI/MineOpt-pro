@@ -93,6 +93,9 @@ class BlockModelResult:
     warnings: List[str] = field(default_factory=list)
 
 
+MAX_BLOCK_MODEL_CELLS = 500_000
+
+
 class BlockModelService:
     """
     Service for block model creation and estimation.
@@ -166,6 +169,14 @@ class BlockModelService:
             if config.count_x is None or config.count_y is None or config.count_z is None:
                 result.errors.append("Grid counts required")
                 return result
+
+            if config.count_x <= 0 or config.count_y <= 0 or config.count_z <= 0:
+                raise ValueError("Block model dimensions (count_x, count_y, count_z) must be positive")
+            total_cells = int(config.count_x) * int(config.count_y) * int(config.count_z)
+            if total_cells > MAX_BLOCK_MODEL_CELLS:
+                raise ValueError(
+                    f"Block model requests {total_cells:,} cells, exceeding MAX_BLOCK_MODEL_CELLS={MAX_BLOCK_MODEL_CELLS:,}."
+                )
             
             # Create block model definition
             model = BlockModelDefinition(
@@ -250,6 +261,12 @@ class BlockModelService:
     def _generate_blocks(self, model: BlockModelDefinition) -> int:
         """Generate block records in bulk chunks (honors rotated grid azimuth if non-zero)."""
         import math
+
+        total_cells = int(model.count_x) * int(model.count_y) * int(model.count_z)
+        if total_cells > MAX_BLOCK_MODEL_CELLS:
+            raise ValueError(
+                f"Block model requests {total_cells:,} cells, exceeding MAX_BLOCK_MODEL_CELLS={MAX_BLOCK_MODEL_CELLS:,}."
+            )
 
         rot_rad = math.radians(model.rotation or 0.0)
         cos_r, sin_r = math.cos(rot_rad), math.sin(rot_rad)
@@ -462,46 +479,87 @@ class BlockModelService:
     def _get_samples_from_boreholes(
         self,
         collar_ids: List[str],
-        quality_field: str
+        quality_field: str,
+        seam_domain: Optional[str] = None,
+        composite_length_m: Optional[float] = None,
     ) -> List[SamplePoint]:
-        """Extract sample points from borehole intervals."""
-        samples = []
-        
-        intervals = self.db.query(BoreholeInterval).filter(
+        """Extract finite sample points from borehole intervals with optional domain filter & length compositing."""
+        import math
+
+        samples: List[SamplePoint] = []
+        query = self.db.query(BoreholeInterval).filter(
             BoreholeInterval.collar_id.in_(collar_ids)
-        ).all()
-        
+        )
+        if seam_domain:
+            query = query.filter(BoreholeInterval.seam == seam_domain)
+        intervals = query.all()
+
+        collar_cache: Dict[str, Optional[BoreholeCollar]] = {}
+        raw_by_hole: Dict[str, List[Tuple[float, float, float, float, float, float]]] = {}
+
         for interval in intervals:
-            if interval.quality_vector and quality_field in interval.quality_vector:
-                value = interval.quality_vector[quality_field]
-                
-                # Use calculated coordinates if available
-                if interval.calc_easting and interval.calc_northing and interval.calc_elevation:
-                    x = interval.calc_easting
-                    y = interval.calc_northing
-                    z = interval.calc_elevation
-                else:
-                    # Fall back to collar with depth adjustment
-                    collar = self.db.query(BoreholeCollar).filter(
+            if not interval.quality_vector or quality_field not in interval.quality_vector:
+                continue
+            raw_v = interval.quality_vector[quality_field]
+            if not isinstance(raw_v, (int, float)) or not math.isfinite(float(raw_v)):
+                continue
+            length = float(interval.to_depth) - float(interval.from_depth)
+            if length <= 0:
+                continue
+
+            if interval.calc_easting is not None and interval.calc_northing is not None and interval.calc_elevation is not None:
+                x, y, z = float(interval.calc_easting), float(interval.calc_northing), float(interval.calc_elevation)
+            else:
+                if interval.collar_id not in collar_cache:
+                    collar_cache[interval.collar_id] = self.db.query(BoreholeCollar).filter(
                         BoreholeCollar.collar_id == interval.collar_id
                     ).first()
-                    
-                    if collar:
-                        x = collar.easting
-                        y = collar.northing
-                        mid_depth = (interval.from_depth + interval.to_depth) / 2
-                        z = collar.elevation - mid_depth
-                    else:
-                        continue
-                
-                samples.append(SamplePoint(
-                    x=x,
-                    y=y,
-                    z=z,
-                    value=value,
-                    hole_id=interval.collar_id
-                ))
-        
+                collar = collar_cache[interval.collar_id]
+                if not collar:
+                    continue
+                x, y = float(collar.easting), float(collar.northing)
+                mid_depth = (float(interval.from_depth) + float(interval.to_depth)) / 2.0
+                z = float(collar.elevation) - mid_depth
+
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                continue
+            raw_by_hole.setdefault(interval.collar_id, []).append(
+                (float(interval.from_depth), length, x, y, z, float(raw_v))
+            )
+
+        for hole_id, recs in raw_by_hole.items():
+            recs.sort(key=lambda r: r[0])
+            if composite_length_m and composite_length_m > 0:
+                comp_len = float(composite_length_m)
+                bucket: List[Tuple[float, float, float, float, float]] = []
+                acc_l = 0.0
+                for _, l_m, x, y, z, v in recs:
+                    bucket.append((l_m, x, y, z, v))
+                    acc_l += l_m
+                    if acc_l >= comp_len:
+                        wsum = sum(b[0] for b in bucket)
+                        samples.append(SamplePoint(
+                            x=sum(b[0] * b[1] for b in bucket) / wsum,
+                            y=sum(b[0] * b[2] for b in bucket) / wsum,
+                            z=sum(b[0] * b[3] for b in bucket) / wsum,
+                            value=sum(b[0] * b[4] for b in bucket) / wsum,
+                            hole_id=hole_id,
+                        ))
+                        bucket.clear()
+                        acc_l = 0.0
+                if bucket:
+                    wsum = sum(b[0] for b in bucket)
+                    samples.append(SamplePoint(
+                        x=sum(b[0] * b[1] for b in bucket) / wsum,
+                        y=sum(b[0] * b[2] for b in bucket) / wsum,
+                        z=sum(b[0] * b[3] for b in bucket) / wsum,
+                        value=sum(b[0] * b[4] for b in bucket) / wsum,
+                        hole_id=hole_id,
+                    ))
+            else:
+                for _, _, x, y, z, v in recs:
+                    samples.append(SamplePoint(x=x, y=y, z=z, value=v, hole_id=hole_id))
+
         return samples
     
     # =========================================================================
@@ -1019,6 +1077,8 @@ class BlockModelService:
 
         by_bench: Dict[int, Dict[str, Any]] = {}
         totals = {"Measured": 0.0, "Indicated": 0.0, "Inferred": 0.0}
+        unestimated_blocks_excluded = 0
+        estimated_block_count = 0
 
         for b in blocks:
             val = None
@@ -1027,10 +1087,15 @@ class BlockModelService:
             elif b.primary_value is not None:
                 val = b.primary_value
 
+            if val is None and not (isinstance(b.quality_vector, dict) and b.quality_vector):
+                unestimated_blocks_excluded += 1
+                continue
+
             if min_cutoff is not None and (val is None or val < min_cutoff):
                 continue
             if max_cutoff is not None and (val is None or val > max_cutoff):
                 continue
+            estimated_block_count += 1
 
             vol = float(b.volume_bcm or (model.block_size_x * model.block_size_y * model.block_size_z))
             dens = float(b.density or density_default)
@@ -1084,6 +1149,14 @@ class BlockModelService:
         return {
             "model_id": model_id,
             "model_name": model.name,
+            "classification_basis": "sample_count_mineral_resource_estimate",
+            "is_regulatory_reserve": False,
+            "regulatory_disclaimer": (
+                "Mineral Resource estimate grouped by sample count only — requires Competent Person "
+                "sign-off and modifying factor economics before reporting as Reserves."
+            ),
+            "estimated_block_count": estimated_block_count,
+            "unestimated_blocks_excluded": unestimated_blocks_excluded,
             "classification_tonnes": {k: round(v, 1) for k, v in totals.items()},
             "total_insitu_tonnes": round(sum(r["insitu_tonnes"] for r in bench_rows), 1),
             "total_recoverable_tonnes": round(sum(r["recoverable_tonnes"] for r in bench_rows), 1),

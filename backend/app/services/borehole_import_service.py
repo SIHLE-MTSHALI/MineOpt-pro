@@ -853,12 +853,12 @@ class BoreholeImportService:
             self.db.commit()
             result.success = True
             
-        except Exception as e:
+        except Exception:
             self.db.rollback()
             result.errors.append(ImportValidationError(
                 hole_id="",
                 field="",
-                message=f"Database error: {str(e)}"
+                message="Database error while persisting borehole import"
             ))
         
         return result
@@ -1055,7 +1055,76 @@ class BoreholeImportService:
         """Comprehensive QA/QC validation including duplicates, overlaps, and optional DTM check."""
         issues = self.validate_records(collars, surveys, intervals)
 
-        # Duplicate hole IDs
+        # Finite / range checks on collars, surveys & intervals (G-15)
+        for c in collars:
+            for fname, val in (
+                ("Easting", c.easting),
+                ("Northing", c.northing),
+                ("Elevation", c.elevation),
+                ("TotalDepth", c.total_depth),
+            ):
+                if val is None or not math.isfinite(float(val)):
+                    issues.append(ImportValidationError(
+                        hole_id=c.hole_id, field=fname,
+                        message=f"Non-finite {fname} value '{val}'",
+                        row_number=c.row_number, severity="error",
+                    ))
+            if c.total_depth is not None and math.isfinite(float(c.total_depth)) and float(c.total_depth) <= 0:
+                issues.append(ImportValidationError(
+                    hole_id=c.hole_id, field="TotalDepth",
+                    message=f"TotalDepth must be positive, got {c.total_depth}",
+                    row_number=c.row_number, severity="error",
+                ))
+
+        for s in surveys:
+            for fname, val in (("Depth", s.depth), ("Azimuth", s.azimuth), ("Dip", s.dip)):
+                if val is None or not math.isfinite(float(val)):
+                    issues.append(ImportValidationError(
+                        hole_id=s.hole_id, field=fname,
+                        message=f"Non-finite survey {fname} value '{val}'",
+                        row_number=s.row_number, severity="error",
+                    ))
+            if math.isfinite(float(s.depth)) and float(s.depth) < 0:
+                issues.append(ImportValidationError(
+                    hole_id=s.hole_id, field="Depth",
+                    message=f"Survey depth cannot be negative ({s.depth})",
+                    row_number=s.row_number, severity="error",
+                ))
+            if math.isfinite(float(s.dip)) and not (-90.0 <= float(s.dip) <= 90.0):
+                issues.append(ImportValidationError(
+                    hole_id=s.hole_id, field="Dip",
+                    message=f"Survey dip must be in [-90, 90], got {s.dip}",
+                    row_number=s.row_number, severity="error",
+                ))
+            if math.isfinite(float(s.azimuth)) and not (0.0 <= float(s.azimuth) <= 360.0):
+                issues.append(ImportValidationError(
+                    hole_id=s.hole_id, field="Azimuth",
+                    message=f"Survey azimuth must be in [0, 360], got {s.azimuth}",
+                    row_number=s.row_number, severity="error",
+                ))
+
+        for iv in intervals:
+            if not (math.isfinite(float(iv.from_depth)) and math.isfinite(float(iv.to_depth))):
+                issues.append(ImportValidationError(
+                    hole_id=iv.hole_id, field="From/To",
+                    message=f"Non-finite interval depth ({iv.from_depth}-{iv.to_depth})",
+                    row_number=iv.row_number, severity="error",
+                ))
+            elif float(iv.from_depth) < 0 or float(iv.to_depth) <= float(iv.from_depth):
+                issues.append(ImportValidationError(
+                    hole_id=iv.hole_id, field="From/To",
+                    message=f"Invalid interval range ({iv.from_depth}-{iv.to_depth})",
+                    row_number=iv.row_number, severity="error",
+                ))
+            for qk, qv in (iv.quality_values or {}).items():
+                if not math.isfinite(float(qv)):
+                    issues.append(ImportValidationError(
+                        hole_id=iv.hole_id, field=qk,
+                        message=f"Non-finite assay value '{qv}' for '{qk}'",
+                        row_number=iv.row_number, severity="error",
+                    ))
+
+        # Duplicate hole IDs (blocking error in strict import validation)
         seen_holes: Dict[str, int] = {}
         for c in collars:
             if c.hole_id in seen_holes:
@@ -1065,7 +1134,7 @@ class BoreholeImportService:
                         field="HoleID",
                         message=f"Duplicate collar HoleID '{c.hole_id}' (first at row {seen_holes[c.hole_id]})",
                         row_number=c.row_number,
-                        severity="warning",
+                        severity="error",
                     )
                 )
             else:
@@ -1249,12 +1318,14 @@ class BoreholeImportService:
                 result.surveys_imported = len(survey_rows)
 
             trace_rows: List[Dict[str, Any]] = []
+            trace_by_hole: Dict[str, List[Tuple[float, float, float, float]]] = {}
             for rec in collars:
                 cid = collar_map.get(rec.hole_id)
                 if not cid:
                     continue
-                hole_surveys = surveys_by_hole.get(rec.hole_id, [])
+                hole_surveys = sorted(surveys_by_hole.get(rec.hole_id, []), key=lambda s: float(s.depth))
                 trace_pts = self.calculate_3d_trace(rec, hole_surveys, include_depth=True)
+                trace_by_hole[rec.hole_id] = trace_pts
                 for seq, (depth, e, n, z) in enumerate(trace_pts):
                     trace_rows.append(
                         {
@@ -1271,6 +1342,20 @@ class BoreholeImportService:
                 self._bulk_insert_chunks(self.db, Borehole3DTrace, trace_rows)
                 result.traces_calculated = len(trace_rows)
 
+            def _interp_trace(hid: str, mid_d: float) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+                pts = trace_by_hole.get(hid) or []
+                if not pts:
+                    return (None, None, None)
+                if mid_d <= pts[0][0]:
+                    return (pts[0][1], pts[0][2], pts[0][3])
+                for i in range(1, len(pts)):
+                    d0, e0, n0, z0 = pts[i - 1]
+                    d1, e1, n1, z1 = pts[i]
+                    if mid_d <= d1:
+                        t = (mid_d - d0) / max(1e-9, d1 - d0)
+                        return (e0 + t * (e1 - e0), n0 + t * (n1 - n0), z0 + t * (z1 - z0))
+                return (pts[-1][1], pts[-1][2], pts[-1][3])
+
             interval_rows: List[Dict[str, Any]] = []
             assay_rows: List[Dict[str, Any]] = []
             for rec in intervals:
@@ -1278,6 +1363,8 @@ class BoreholeImportService:
                 if not cid:
                     continue
                 iid = str(uuid.uuid4())
+                mid_d = 0.5 * (float(rec.from_depth) + float(rec.to_depth))
+                ce, cn, cz = _interp_trace(rec.hole_id, mid_d)
                 interval_rows.append(
                     {
                         "interval_id": iid,
@@ -1287,6 +1374,9 @@ class BoreholeImportService:
                         "seam_name": rec.seam_name,
                         "lithology_code": rec.lithology_code,
                         "quality_vector": rec.quality_values,
+                        "calc_easting": ce,
+                        "calc_northing": cn,
+                        "calc_elevation": cz,
                         "created_at": now,
                     }
                 )
@@ -1312,10 +1402,10 @@ class BoreholeImportService:
 
             self.db.commit()
             result.success = True
-        except Exception as exc:
+        except Exception:
             self.db.rollback()
             result.errors.append(
-                ImportValidationError(hole_id="", field="", message=f"Database error: {exc}")
+                ImportValidationError(hole_id="", field="", message="Database error while persisting borehole import")
             )
         return result
 

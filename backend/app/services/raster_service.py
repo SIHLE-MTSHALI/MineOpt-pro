@@ -954,16 +954,39 @@ class RasterService:
             width = int(src.width)
             height = int(src.height)
             band_count = int(src.count)
+            # Enforce decoded pixel & band limits before reading raster arrays (G-17)
+            MAX_RASTER_PIXELS = 250_000_000
+            MAX_RASTER_BANDS = 16
+            if band_count > MAX_RASTER_BANDS:
+                raise ValueError(f"Raster has {band_count} bands, exceeding MAX_RASTER_BANDS={MAX_RASTER_BANDS}.")
+            if width * height > MAX_RASTER_PIXELS:
+                raise ValueError(
+                    f"Raster dimensions {width}x{height} ({width * height:,} pixels) exceed MAX_RASTER_PIXELS={MAX_RASTER_PIXELS:,}."
+                )
+
             epsg = None
             try:
                 if src.crs:
                     epsg = src.crs.to_epsg()
             except Exception:
                 epsg = None
+
+            # Check site CRS for reprojection/de-rotation (G-12)
+            from ..domain.models_core import Site
+            site_row = db.query(Site).filter(Site.site_id == site_id).first()
+            site_epsg = getattr(site_row, "crs_epsg", None) if site_row else None
+            has_rot_or_shear = abs(float(src.transform.b)) > 1e-9 or abs(float(src.transform.d)) > 1e-9
+            is_unreferenced = src.crs is None and src.transform.is_identity
+
+            needs_warp = bool(
+                src.crs is not None and (has_rot_or_shear or (site_epsg and epsg and epsg != site_epsg))
+            )
+            dst_crs = rasterio.crs.CRS.from_epsg(site_epsg) if (needs_warp and site_epsg) else src.crs
+
             b = src.bounds
             min_x, min_y, max_x, max_y = float(b.left), float(b.bottom), float(b.right), float(b.top)
-            # If non-georeferenced PNG/JPEG without worldfile, fall back to pixel extent centered at 0
-            if src.transform.is_identity and max_x == float(width) and min_y > max_y:
+            if is_unreferenced:
+                self.logger.warning("Uploaded raster '%s' has no CRS or geotransform; using pixel extents.", filename)
                 min_x, min_y, max_x, max_y = 0.0, 0.0, float(width), float(height)
             elif min_y > max_y:
                 min_y, max_y = max_y, min_y
@@ -975,7 +998,70 @@ class RasterService:
             preview_name = f"{raster_id[:8]}_{safe_stem}_preview.png"
             preview_path = site_dir / preview_name
 
-            if PIL is not None:
+            if needs_warp:
+                from rasterio.warp import Resampling as WarpResampling, calculate_default_transform, reproject
+                w_transform, w_w, w_h = calculate_default_transform(
+                    src.crs, dst_crs, width, height, *src.bounds
+                )
+                w_scale = min(1.0, float(max_preview_px) / max(w_w, w_h, 1))
+                out_w = max(1, int(round(w_w * w_scale)))
+                out_h = max(1, int(round(w_h * w_scale)))
+                out_transform = w_transform * w_transform.scale(w_w / out_w, w_h / out_h)
+                # Compute exact warped north-up bounds
+                min_x = float(w_transform.c)
+                max_y = float(w_transform.f)
+                max_x = min_x + float(w_transform.a) * w_w
+                min_y = max_y + float(w_transform.e) * w_h
+                if min_x > max_x:
+                    min_x, max_x = max_x, min_x
+                if min_y > max_y:
+                    min_y, max_y = max_y, min_y
+                if site_epsg:
+                    epsg = site_epsg
+
+                if PIL is not None:
+                    if band_count >= 3:
+                        dst = np.zeros((3, out_h, out_w), dtype=np.float32)
+                        for b_idx in (1, 2, 3):
+                            reproject(
+                                source=rasterio.band(src, b_idx),
+                                destination=dst[b_idx - 1],
+                                src_transform=src.transform,
+                                src_crs=src.crs,
+                                dst_transform=out_transform,
+                                dst_crs=dst_crs,
+                                resampling=WarpResampling.bilinear,
+                            )
+                        arr = np.transpose(dst, (1, 2, 0))
+                        hi = float(np.nanpercentile(arr, 99.0)) if arr.size else 255.0
+                        lo = float(np.nanpercentile(arr, 1.0)) if arr.size else 0.0
+                        span = (hi - lo) or 1.0
+                        arr = np.clip((arr - lo) / span * 255.0, 0, 255).astype(np.uint8)
+                        PIL.Image.fromarray(arr, mode="RGB").save(str(preview_path), format="PNG")
+                    else:
+                        dst = np.full((out_h, out_w), np.nan, dtype=np.float32)
+                        reproject(
+                            source=rasterio.band(src, 1),
+                            destination=dst,
+                            src_transform=src.transform,
+                            src_crs=src.crs,
+                            dst_transform=out_transform,
+                            dst_crs=dst_crs,
+                            resampling=WarpResampling.bilinear,
+                            dst_nodata=np.nan,
+                        )
+                        finite = dst[np.isfinite(dst)]
+                        if finite.size:
+                            lo, hi = float(np.percentile(finite, 2.0)), float(np.percentile(finite, 98.0))
+                            span = (hi - lo) or 1.0
+                            norm = np.clip((np.nan_to_num(dst, nan=lo) - lo) / span * 255.0, 0, 255).astype(np.uint8)
+                        else:
+                            norm = np.zeros((out_h, out_w), dtype=np.uint8)
+                        PIL.Image.fromarray(norm, mode="L").save(str(preview_path), format="PNG")
+                    rel_preview = str(preview_path.relative_to(storage_root)).replace("\\", "/")
+                else:
+                    rel_preview = None
+            elif PIL is not None:
                 if band_count >= 3:
                     arr = src.read([1, 2, 3], out_shape=(3, out_h, out_w), resampling=Resampling.bilinear)
                     arr = np.transpose(arr, (1, 2, 0))

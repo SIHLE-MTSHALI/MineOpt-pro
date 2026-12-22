@@ -359,9 +359,20 @@ class ASCIIGridService:
                 result.errors.append(f"Missing required header: {key}")
                 return
         
+        import math
+
         ncols = int(header['ncols'])
         nrows = int(header['nrows'])
-        cellsize = header['cellsize']
+        cellsize = float(header['cellsize'])
+        if ncols <= 0 or nrows <= 0:
+            result.errors.append(f"Grid dimensions must be positive (got ncols={ncols}, nrows={nrows})")
+            return
+        if not math.isfinite(cellsize) or cellsize <= 0:
+            result.errors.append(f"cellsize must be finite and positive (got {cellsize})")
+            return
+        if ncols * nrows > 10_000_000:
+            result.errors.append(f"Grid exceeds maximum allowed cells (10,000,000): {ncols * nrows:,}")
+            return
         
         # Handle xll/yll corner vs center
         if 'xllcorner' in header:
@@ -396,31 +407,31 @@ class ASCIIGridService:
             for val_str in line.split():
                 try:
                     val = float(val_str)
-                    row_values.append(val)
-                    if val != nodata_value:
-                        min_z = min(min_z, val)
-                        max_z = max(max_z, val)
                 except ValueError:
-                    row_values.append(nodata_value)
+                    result.errors.append(f"Non-numeric elevation token '{val_str}' at row {len(data)}")
+                    return
+                if not math.isfinite(val):
+                    result.errors.append(f"Non-finite elevation value '{val_str}' at row {len(data)}")
+                    return
+                row_values.append(val)
+                if val != nodata_value:
+                    min_z = min(min_z, val)
+                    max_z = max(max_z, val)
             
             data.append(row_values)
             
             if len(data) >= nrows:
                 break
         
-        # Validate dimensions
+        # Validate dimensions (reject mismatched row lengths instead of silently padding/truncating)
         if len(data) != nrows:
             result.errors.append(f"Expected {nrows} rows, got {len(data)}")
             return
         
         for i, row in enumerate(data):
             if len(row) != ncols:
-                result.warnings.append(f"Row {i}: Expected {ncols} columns, got {len(row)}")
-                # Pad or truncate
-                if len(row) < ncols:
-                    row.extend([nodata_value] * (ncols - len(row)))
-                else:
-                    data[i] = row[:ncols]
+                result.errors.append(f"Row {i}: Expected {ncols} columns, got {len(row)}")
+                return
         
         # Build grid
         result.grid = GridData(

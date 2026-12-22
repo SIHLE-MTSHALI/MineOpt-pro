@@ -199,6 +199,85 @@ class SurfaceToolsService:
     # GEOMETRY OPERATIONS
     # =========================================================================
     
+    def _clip_triangles_with_polygon(
+        self,
+        surface: TINSurface,
+        clip_poly: "Polygon",
+        mode: str = "inside",
+    ) -> Tuple[List[Any], List[Any]]:
+        """Clip surface triangles against a 2D polygon, interpolating Z on cut edges."""
+        def _plane_z(p0, p1, p2, x: float, y: float) -> float:
+            x0, y0, z0 = p0
+            x1, y1, z1 = p1
+            x2, y2, z2 = p2
+            det = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            if abs(det) < 1e-12:
+                return (z0 + z1 + z2) / 3.0
+            l1 = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / det
+            l2 = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / det
+            l3 = 1.0 - l1 - l2
+            return l1 * z0 + l2 * z1 + l3 * z2
+
+        def _extract_polys(geom):
+            if geom.is_empty:
+                return []
+            if geom.geom_type == "Polygon":
+                return [geom] if geom.area > 1e-9 else []
+            if hasattr(geom, "geoms"):
+                out = []
+                for g in geom.geoms:
+                    out.extend(_extract_polys(g))
+                return out
+            return []
+
+        vert_map: Dict[Tuple[float, float, float], int] = {}
+        new_vertices: List[Any] = []
+        new_triangles: List[Any] = []
+
+        def _get_idx(x: float, y: float, z: float) -> int:
+            key = (round(x, 6), round(y, 6), round(z, 6))
+            idx = vert_map.get(key)
+            if idx is None:
+                idx = len(new_vertices)
+                vert_map[key] = idx
+                new_vertices.append(self._make_vertex(surface, x, y, z))
+            return idx
+
+        for tri in surface.triangles:
+            ti, tj, tk = self._triangle_indices(tri)
+            p0 = self._vertex_xyz(surface.vertices[ti])
+            p1 = self._vertex_xyz(surface.vertices[tj])
+            p2 = self._vertex_xyz(surface.vertices[tk])
+            t_poly = Polygon([(p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1])])
+            if not t_poly.is_valid or t_poly.area <= 1e-9:
+                continue
+            clipped = t_poly.intersection(clip_poly) if mode == "inside" else t_poly.difference(clip_poly)
+            for pg in _extract_polys(clipped):
+                ring = list(pg.exterior.coords)[:-1]
+                if len(ring) < 3:
+                    continue
+                if len(ring) == 3:
+                    idxs = [_get_idx(px, py, _plane_z(p0, p1, p2, px, py)) for px, py in ring]
+                    if len(set(idxs)) == 3:
+                        new_triangles.append(self._make_triangle(surface, idxs[0], idxs[1], idxs[2]))
+                else:
+                    # Fan-triangulate convex clipped sub-polygon (intersection of triangle & half-spaces/edges)
+                    # Fall back to centroid fan only if needed for concave cut
+                    cx, cy = pg.representative_point().x, pg.representative_point().y
+                    if pg.is_valid and not pg.interiors:
+                        r_idxs = [_get_idx(px, py, _plane_z(p0, p1, p2, px, py)) for px, py in ring]
+                        for m in range(1, len(r_idxs) - 1):
+                            if len({r_idxs[0], r_idxs[m], r_idxs[m + 1]}) == 3:
+                                new_triangles.append(self._make_triangle(surface, r_idxs[0], r_idxs[m], r_idxs[m + 1]))
+                    else:
+                        c_idx = _get_idx(cx, cy, _plane_z(p0, p1, p2, cx, cy))
+                        r_idxs = [_get_idx(px, py, _plane_z(p0, p1, p2, px, py)) for px, py in ring]
+                        for m in range(len(r_idxs)):
+                            a_i, b_i = r_idxs[m], r_idxs[(m + 1) % len(r_idxs)]
+                            if len({c_idx, a_i, b_i}) == 3:
+                                new_triangles.append(self._make_triangle(surface, c_idx, a_i, b_i))
+        return new_vertices, new_triangles
+
     def clip_to_boundary(
         self,
         surface: TINSurface,
@@ -206,66 +285,48 @@ class SurfaceToolsService:
         name: Optional[str] = None
     ) -> TINSurface:
         """
-        Clip a surface to a boundary polygon.
-        
-        Args:
-            surface: Surface to clip
-            boundary: Boundary polygon as [(x, y), ...]
-            name: Name for clipped surface
-            
-        Returns:
-            New clipped TINSurface
+        Clip a surface to a boundary polygon, inserting interpolated Z vertices on cut edges.
+        Raises ValueError if fewer than 3 vertices / no triangle area remains inside the boundary.
         """
-        # Find vertices inside boundary
+        if not boundary or len(boundary) < 3:
+            raise ValueError("Boundary polygon requires at least 3 vertices")
+
+        if SHAPELY_AVAILABLE:
+            clip_poly = Polygon([(float(p[0]), float(p[1])) for p in boundary])
+            if not clip_poly.is_valid:
+                clip_poly = clip_poly.buffer(0)
+            new_vertices, new_triangles = self._clip_triangles_with_polygon(surface, clip_poly, mode="inside")
+            if len(new_vertices) < 3 or not new_triangles:
+                raise ValueError("Boundary clip yielded fewer than 3 vertices or no surface area inside boundary")
+            return self._build_surface(
+                surface,
+                name or f"{surface.name}_clipped",
+                new_vertices,
+                new_triangles,
+            )
+
         inside_indices = []
         for i, v in enumerate(surface.vertices):
             vx, vy, _ = self._vertex_xyz(v)
             if self._point_in_polygon(vx, vy, boundary):
                 inside_indices.append(i)
-        
-        if not inside_indices:
-            raise ValueError("No vertices inside boundary")
-
         if len(inside_indices) < 3:
-            # Legacy/mock compatibility: if clipping yields too few vertices,
-            # return an unchanged copy rather than hard-failing.
-            return self._build_surface(
-                surface,
-                name or f"{surface.name}_clipped",
-                list(surface.vertices),
-                list(surface.triangles),
-            )
-        
-        # Build index mapping
+            raise ValueError("Boundary clip yielded fewer than 3 vertices inside boundary")
         old_to_new = {old: new for new, old in enumerate(inside_indices)}
-        
-        # Collect vertices inside boundary
         new_vertices = [surface.vertices[i] for i in inside_indices]
-        
-        # Filter triangles - keep only those with all vertices inside
-        new_triangles = []
-        for tri in surface.triangles:
-            ti, tj, tk = self._triangle_indices(tri)
-            if ti in old_to_new and tj in old_to_new and tk in old_to_new:
-                new_triangles.append(self._make_triangle(
-                    surface,
-                    old_to_new[ti],
-                    old_to_new[tj],
-                    old_to_new[tk]
-                ))
-        
-        if len(new_triangles) == 0:
-            # Re-triangulate inside vertices
-            if len(new_vertices) >= 3:
-                points = [self._vertex_xyz(v) for v in new_vertices]
-                return self._base_service.create_tin_from_points(
-                    points,
-                    name=name or f"{surface.name}_clipped",
-                    surface_type=surface.surface_type
-                )
-            else:
-                raise ValueError("Not enough vertices for triangulation")
-
+        new_triangles = [
+            self._make_triangle(surface, old_to_new[ti], old_to_new[tj], old_to_new[tk])
+            for tri in surface.triangles
+            for ti, tj, tk in [self._triangle_indices(tri)]
+            if ti in old_to_new and tj in old_to_new and tk in old_to_new
+        ]
+        if not new_triangles:
+            points = [self._vertex_xyz(v) for v in new_vertices]
+            return self._base_service.create_tin_from_points(
+                points,
+                name=name or f"{surface.name}_clipped",
+                surface_type=surface.surface_type
+            )
         return self._build_surface(
             surface,
             name or f"{surface.name}_clipped",
@@ -1119,41 +1180,14 @@ class SurfaceToolsService:
         b_boundary = self._get_surface_boundary(surface_b)
         
         if b_boundary is None:
-            return surface_a
+            raise ValueError("Cannot determine surface B boundary for boolean difference")
         
         b_polygon = Polygon(b_boundary)
-        
-        # Filter vertices from A that are NOT inside B
-        outside_indices = []
-        for i, v in enumerate(surface_a.vertices):
-            pt = Point(v.x, v.y)
-            if not b_polygon.contains(pt):
-                outside_indices.append(i)
-        
-        if not outside_indices:
+        if not b_polygon.is_valid:
+            b_polygon = b_polygon.buffer(0)
+        new_vertices, new_triangles = self._clip_triangles_with_polygon(surface_a, b_polygon, mode="outside")
+        if len(new_vertices) < 3 or not new_triangles:
             raise ValueError("Surface A completely covered by B")
-        
-        # Build vertex mapping
-        old_to_new = {old: new for new, old in enumerate(outside_indices)}
-        new_vertices = [surface_a.vertices[i] for i in outside_indices]
-        
-        # Filter triangles
-        new_triangles = []
-        for tri in surface_a.triangles:
-            if all(idx in old_to_new for idx in [tri.i, tri.j, tri.k]):
-                new_triangles.append(Triangle(
-                    i=old_to_new[tri.i],
-                    j=old_to_new[tri.j],
-                    k=old_to_new[tri.k]
-                ))
-        
-        if not new_triangles and len(new_vertices) >= 3:
-            points = [(v.x, v.y, v.z) for v in new_vertices]
-            return self._base_service.create_tin_from_points(
-                points,
-                name=name or f"{surface_a.name}_diff",
-                surface_type=surface_a.surface_type
-            )
         
         return TINSurface(
             name=name or f"{surface_a.name}_diff",

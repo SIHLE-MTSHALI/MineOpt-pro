@@ -119,7 +119,16 @@ class HaulageService:
         if len(vertices_3d) < 2:
             raise ValueError("Haul route requires at least 2 3D vertices")
 
-        spec = TRUCK_LIBRARY.get(truck_model.upper(), TRUCK_LIBRARY["CAT_785D"])
+        model_key = (truck_model or "").strip().upper()
+        if model_key not in TRUCK_LIBRARY:
+            raise ValueError(
+                f"Unknown truck model '{truck_model}'. Available models: {sorted(TRUCK_LIBRARY.keys())}"
+            )
+        if not (0.1 <= float(efficiency_factor) <= 1.0):
+            raise ValueError(f"efficiency_factor must be in [0.1, 1.0], got {efficiency_factor}")
+        if float(rolling_resistance_pct) < 0.0:
+            raise ValueError(f"rolling_resistance_pct cannot be negative, got {rolling_resistance_pct}")
+        spec = TRUCK_LIBRARY[model_key]
         curve = spec["rimpull_curve"]
         max_kph = spec["max_speed_kph"]
         ret_kph = spec["retarder_max_kph"]
@@ -142,7 +151,11 @@ class HaulageService:
             if dist < 0.01:
                 continue
 
-            grade_pct = (dz / max(horiz, 0.1)) * 100.0
+            if horiz < 0.01 and abs(dz) > 0.01:
+                raise ValueError(f"Haul segment {idx + 1} is vertical (horizontal distance {horiz:.3f}m, dz {dz:.2f}m).")
+            grade_pct = (dz / horiz) * 100.0 if horiz >= 0.01 else 0.0
+            if abs(grade_pct) > 35.0:
+                raise ValueError(f"Haul segment {idx + 1} grade ({grade_pct:.1f}%) exceeds physical limit (±35%).")
             loaded_res = grade_pct + rolling_resistance_pct
             empty_res = (-grade_pct) + rolling_resistance_pct
 
@@ -176,7 +189,7 @@ class HaulageService:
 
         fixed_min = float(fixed_load_min) + float(fixed_spot_turn_dump_min)
         raw_cycle = fixed_min + loaded_min + empty_min
-        eff_cycle = raw_cycle / max(0.3, min(1.0, float(efficiency_factor)))
+        eff_cycle = raw_cycle / float(efficiency_factor)
         cycles_per_hr = 60.0 / max(eff_cycle, 0.5)
         payload = float(spec["payload_tonnes"])
         prod_tph = cycles_per_hr * payload
@@ -184,7 +197,7 @@ class HaulageService:
         fuel_l_per_tonne = float(spec["fuel_l_per_hr"]) / max(prod_tph, 1.0)
 
         return {
-            "truck_model": truck_model.upper(),
+            "truck_model": model_key,
             "truck_name": spec["name"],
             "payload_tonnes": payload,
             "one_way_distance_m": round(total_3d_m, 1),

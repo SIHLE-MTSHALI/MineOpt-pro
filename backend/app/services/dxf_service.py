@@ -81,6 +81,7 @@ class DXFParseResult:
     face_count: int = 0
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    skipped_entity_counts: Dict[str, int] = field(default_factory=dict)
     extent_min: Optional[DXFPoint] = None
     extent_max: Optional[DXFPoint] = None
 
@@ -171,8 +172,13 @@ class DXFService:
         result = DXFParseResult(success=False, filename=filename)
         
         try:
-            # ezdxf expects a text stream with normalized LF line endings.
-            text = file_bytes.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
+            # Decode UTF-8 with cp1252 fallback for legacy CAD files (instead of silently dropping bytes)
+            try:
+                raw_text = file_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                raw_text = file_bytes.decode("cp1252", errors="replace")
+                result.warnings.append("DXF decoded using cp1252 fallback encoding (non-UTF-8 bytes detected).")
+            text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
             stream = io.StringIO(text)
             doc = ezdxf.read(stream)
             result.version = doc.dxfversion
@@ -195,25 +201,39 @@ class DXFService:
         return result
     
     def _parse_modelspace(self, msp: "Modelspace", result: DXFParseResult):
-        """Parse all entities in modelspace."""
-        
-        for entity in msp:
+        """Parse all entities in modelspace, expanding INSERT block references up to depth 5."""
+        self._parse_entity_iterable(msp, result, depth=0)
+        if result.skipped_entity_counts:
+            summary = ", ".join(f"{k}: {v}" for k, v in sorted(result.skipped_entity_counts.items()))
+            result.warnings.append(f"Skipped unsupported DXF entities ({summary}).")
+
+    def _parse_entity_iterable(self, entities, result: DXFParseResult, depth: int = 0):
+        for entity in entities:
+            dxf_type = entity.dxftype()
+            if dxf_type == "INSERT":
+                if depth >= 5:
+                    result.skipped_entity_counts["INSERT_DEPTH_LIMIT"] = result.skipped_entity_counts.get("INSERT_DEPTH_LIMIT", 0) + 1
+                    continue
+                try:
+                    self._parse_entity_iterable(entity.virtual_entities(), result, depth=depth + 1)
+                except Exception as e:
+                    result.warnings.append(f"Failed to expand INSERT block: {str(e)}")
+                continue
             try:
                 parsed = self._parse_entity(entity)
                 if parsed:
                     result.entities.append(parsed)
                     result.entity_count += 1
-                    
-                    # Update type counts
                     if parsed.entity_type == DXFEntityType.POINT:
                         result.point_count += 1
                     elif parsed.entity_type in [DXFEntityType.POLYLINE, DXFEntityType.LWPOLYLINE]:
                         result.polyline_count += 1
                     elif parsed.entity_type == DXFEntityType.FACE3D:
                         result.face_count += 1
-                        
+                else:
+                    result.skipped_entity_counts[dxf_type] = result.skipped_entity_counts.get(dxf_type, 0) + 1
             except Exception as e:
-                result.warnings.append(f"Failed to parse entity {entity.dxftype()}: {str(e)}")
+                result.warnings.append(f"Failed to parse entity {dxf_type}: {str(e)}")
     
     def _parse_entity(self, entity: "DXFEntity") -> Optional[ParsedEntity]:
         """Parse a single DXF entity."""
@@ -269,19 +289,50 @@ class DXFService:
         )
     
     def _parse_lwpolyline(self, entity) -> ParsedEntity:
-        """Parse a LWPOLYLINE (lightweight polyline) entity."""
-        points = []
-        elevation = getattr(entity.dxf, 'elevation', 0.0)
-        
-        for x, y, start_width, end_width, bulge in entity.get_points(format='xyseb'):
-            points.append(DXFPoint(x=x, y=y, z=elevation))
-        
+        """Parse a LWPOLYLINE entity, tessellating non-zero bulge arcs into smooth points."""
+        import math
+
+        raw_pts = list(entity.get_points(format='xyseb'))
+        elevation = float(getattr(entity.dxf, 'elevation', 0.0) or 0.0)
+        is_closed = bool(entity.closed)
+        points: List[DXFPoint] = []
+        n = len(raw_pts)
+        for i in range(n):
+            x1, y1, _, _, bulge = raw_pts[i]
+            points.append(DXFPoint(x=float(x1), y=float(y1), z=elevation))
+            if bulge and abs(float(bulge)) > 1e-6 and (is_closed or i < n - 1):
+                x2, y2, _, _, _ = raw_pts[(i + 1) % n]
+                b = float(bulge)
+                chord = math.hypot(x2 - x1, y2 - y1)
+                if chord > 1e-9:
+                    theta = 4.0 * math.atan(b)
+                    half_sin = math.sin(abs(theta) / 2.0)
+                    if half_sin > 1e-9:
+                        r = chord / (2.0 * half_sin)
+                        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+                        ux, uy = (x2 - x1) / chord, (y2 - y1) / chord
+                        # Perpendicular distance from chord midpoint to arc center
+                        d_center = r * math.cos(abs(theta) / 2.0)
+                        sign = 1.0 if b > 0 else -1.0
+                        if abs(theta) > math.pi:
+                            sign = -sign
+                        cx = mx - uy * d_center * sign
+                        cy = my + ux * d_center * sign
+                        ang1 = math.atan2(y1 - cy, x1 - cx)
+                        steps = max(4, min(24, int(math.ceil(abs(theta) / (math.pi / 8.0)))))
+                        for s in range(1, steps):
+                            ang = ang1 + theta * (s / steps)
+                            points.append(DXFPoint(
+                                x=cx + r * math.cos(ang),
+                                y=cy + r * math.sin(ang),
+                                z=elevation,
+                            ))
         return ParsedEntity(
             entity_type=DXFEntityType.LWPOLYLINE,
             layer=entity.dxf.layer,
             color=getattr(entity.dxf, 'color', None),
             points=points,
-            is_closed=entity.closed,
+            is_closed=is_closed,
             handle=entity.dxf.handle
         )
     
@@ -389,6 +440,15 @@ class DXFService:
         
         all_points = []
         for entity in result.entities:
+            if entity.entity_type in (DXFEntityType.CIRCLE, DXFEntityType.ARC) and entity.points:
+                c = entity.points[0]
+                r = float((entity.attributes or {}).get("radius", 0.0) or 0.0)
+                if r > 0:
+                    all_points.extend([
+                        DXFPoint(x=c.x - r, y=c.y - r, z=c.z),
+                        DXFPoint(x=c.x + r, y=c.y + r, z=c.z),
+                    ])
+                    continue
             all_points.extend(entity.points)
         
         if not all_points:

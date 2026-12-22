@@ -4,6 +4,24 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.4.0 — 2026-12-23 — Stage P1C: Geology, Pit Optimizer, Spatial/CAD, Haulage & Ingestion Correctness
+
+- **Git Tag:** `v2.4.0`
+- **Previous Revision:** `b0cbda2c` (`v2.3.0`)
+- **Audit IDs Addressed:** `G-01`, `G-02`, `G-03`, `G-04`, `G-05`, `G-06`, `G-07`, `G-08`, `G-09`, `G-10`, `G-11`, `G-12`, `G-13`, `G-14`, `G-15`, `G-16`, `G-17`, `G-18`
+- **Key Changes:**
+  - `pit_optimizer_service.py`: volume-conserving super-cell aggregation, exact axial + diagonal slope-cone precedence (`dk=1..4`), independent `validate_pit_slope`, cent-exact (`$0.01`) `solve_block_closure`, strict input validation, and honest aggregated vs exact labeling.
+  - `block_model_service.py`, `kriging_service.py`, `seam_modeling_service.py`: `MAX_BLOCK_MODEL_CELLS = 500_000` cap, domain/composited borehole sampling, fixed PyKrige `float64` target-array `UFuncTypeError`, default `allow_idw_fallback=False` with `NaN`/`unestimated`, anisotropic Z search, `is_regulatory_reserve: False` disclaimer, space-clamping seam thickness (never pushing floor downward), and extrapolation cap/flag.
+  - `surface_tools_service.py`, `surface_service.py`, `cad_string_service.py`, `pit_design_service.py`: plane-interpolated triangle clipping & difference, partial-edge surface volume integration, positive-thickness masking & parameter validation, true circular tangent arc fillets, gap-validated/non-destructive string merge, strict polygon booleans preserving holes/components/IDW Z, and helical ramp horizontal-run compliance with `ramp_audit`.
+  - `haulage_service.py`, `haulage_router.py`, `crs_service.py`, `raster_service.py`, `dxf_service.py`, `borehole_import_service.py`, `ascii_grid_service.py`: strict truck/grade validation (`422`), fail-closed `pyproj` checks, raster pixel/band caps & `rasterio.warp` reprojection/de-rotation, DXF `INSERT` expansion + bulge tessellation + `CIRCLE`/`ARC` extents + `skipped_entity_counts`, strict finite/range/duplicate borehole checks + sorted trace midpoint interpolation + scrubbed DB errors, and strict ASCII grid header/token/dimension validation.
+  - Added `backend/tests/test_p1c_geology_pit_cad_haulage.py` (6 deterministic oracle/invariant tests).
+- **Verification:**
+  - Backend `pytest -q`: **371 passed, 0 failed, 2 warnings** (26.33s), including `6/6` in `tests/test_p1c_geology_pit_cad_haulage.py` and `19/19` in `tests/test_kriging_service.py`.
+  - Hygiene: `PII_LINES=0`, `BRAND_LINES=0`.
+- **Next Milestone:** `v2.5.0` — Stage P2: Database Integrity, Migrations, CI/Test Isolation, Dependency Pinning & OpenAPI-Generated Docs (`D-01`, `D-03`–`D-06`, `D-08`–`D-12`).
+
+---
+
 ## v2.3.0 — 2026-12-23 — Stage P1B: Core Solvers, Budget, Stockpiles & Quality Correctness
 
 - **Git Tag:** `v2.3.0`

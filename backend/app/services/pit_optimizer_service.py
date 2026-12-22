@@ -102,54 +102,87 @@ class PitOptimizerService:
                     ys_raw = ys_raw[y_slice]
                     topo_raw = topo_raw[y_slice, x_slice]
 
-        # Coarsen grid so total 3D block count solves in < 0.25s cleanly
-        step_x = max(1, int(math.ceil(len(xs_raw) / max_nx)))
-        step_y = max(1, int(math.ceil(len(ys_raw) / max_ny)))
-        xs = xs_raw[::step_x]
-        ys = ys_raw[::step_y]
-        topo = topo_raw[::step_y, ::step_x]
-        ny, nx = topo.shape
-        dx = float(abs(xs[1] - xs[0])) if nx > 1 else 150.0
-        dy = float(abs(ys[1] - ys[0])) if ny > 1 else 150.0
-        cell_area = dx * dy
+        # Volume- and mass-conserving super-cell aggregation (never drops fine coal cells by stride subsampling!)
+        raw_ny, raw_nx = topo_raw.shape
+        step_x = max(1, int(math.ceil(raw_nx / max_nx)))
+        step_y = max(1, int(math.ceil(raw_ny / max_ny)))
+        nx = int(math.ceil(raw_nx / step_x))
+        ny = int(math.ceil(raw_ny / step_y))
+
+        fine_dx = float(abs(xs_raw[1] - xs_raw[0])) if raw_nx > 1 else 150.0
+        fine_dy = float(abs(ys_raw[1] - ys_raw[0])) if raw_ny > 1 else 150.0
+        fine_cell_area = fine_dx * fine_dy
+
+        xs = np.array([
+            float(np.mean(xs_raw[ix * step_x:min(raw_nx, (ix + 1) * step_x)]))
+            for ix in range(nx)
+        ], dtype=float)
+        ys = np.array([
+            float(np.mean(ys_raw[iy * step_y:min(raw_ny, (iy + 1) * step_y)]))
+            for iy in range(ny)
+        ], dtype=float)
+        dx = float(abs(xs[1] - xs[0])) if nx > 1 else fine_dx * step_x
+        dy = float(abs(ys[1] - ys[0])) if ny > 1 else fine_dy * step_y
+
+        topo = np.full((ny, nx), np.nan, dtype=float)
+        for iy in range(ny):
+            y0, y1 = iy * step_y, min(raw_ny, (iy + 1) * step_y)
+            for ix in range(nx):
+                x0, x1 = ix * step_x, min(raw_nx, (ix + 1) * step_x)
+                sub_t = topo_raw[y0:y1, x0:x1]
+                fin = sub_t[np.isfinite(sub_t)]
+                if fin.size > 0:
+                    topo[iy, ix] = float(np.mean(fin))
 
         def _sk(name: str) -> str:
             return "".join(c if c.isalnum() else "_" for c in name)
 
         seams_arrays: List[Dict[str, Any]] = []
-        min_floor = float(np.nanmin(topo)) - float(bench_height_m) * 2.0
-        max_topo = float(np.nanmax(topo))
+        min_floor = float(np.nanmin(topo_raw)) - float(bench_height_m) * 2.0
+        max_topo = float(np.nanmax(topo_raw))
 
         for sn in seam_order:
             sk = _sk(sn)
             rk, fk = f"{sk}__roof_rl", f"{sk}__floor_rl"
             if rk not in data or fk not in data:
                 continue
-            r_arr = data[rk][y_slice, x_slice][::step_y, ::step_x]
-            f_arr = data[fk][y_slice, x_slice][::step_y, ::step_x]
-            ash_arr = data[f"{sk}__ash_pct"][y_slice, x_slice][::step_y, ::step_x] if f"{sk}__ash_pct" in data else np.full_like(r_arr, 14.0)
-            cv_arr = data[f"{sk}__cv_mj_kg"][y_slice, x_slice][::step_y, ::step_x] if f"{sk}__cv_mj_kg" in data else np.full_like(r_arr, 21.2)
-            valid_f = f_arr[np.isfinite(f_arr)]
+            r_raw = data[rk][y_slice, x_slice]
+            f_raw = data[fk][y_slice, x_slice]
+            ash_raw = data[f"{sk}__ash_pct"][y_slice, x_slice] if f"{sk}__ash_pct" in data else np.full_like(r_raw, 14.0)
+            cv_raw = data[f"{sk}__cv_mj_kg"][y_slice, x_slice] if f"{sk}__cv_mj_kg" in data else np.full_like(r_raw, 21.2)
+            valid_f = f_raw[np.isfinite(f_raw)]
             if valid_f.size > 0:
                 min_floor = min(min_floor, float(np.percentile(valid_f, 5)))
             seams_arrays.append({
                 "name": sn,
-                "roof": r_arr,
-                "floor": f_arr,
-                "ash": ash_arr,
-                "cv": cv_arr,
+                "roof_raw": r_raw,
+                "floor_raw": f_raw,
+                "ash_raw": ash_raw,
+                "cv_raw": cv_raw,
             })
 
-        bh = max(5.0, float(bench_height_m))
+        bh = max(0.5, float(bench_height_m))
         z_top = math.ceil(max_topo / bh) * bh
         z_bot = math.floor(min_floor / bh) * bh
-        nz = max(3, min(10, int(math.ceil((z_top - z_bot) / bh))))
+        raw_nz = max(1, int(math.ceil((z_top - z_bot) / bh)))
+        nz = max(3, min(10, raw_nz))
         eff_bh = (z_top - z_bot) / nz
-        # Top-down k=0 is highest RL bench, k=nz-1 is deepest RL bench
         bench_tops = [z_top - k * eff_bh for k in range(nz)]
         bench_bots = [z_top - (k + 1) * eff_bh for k in range(nz)]
 
-        # Material attributes per (k, iy, ix)
+        is_aggregated = (step_x > 1) or (step_y > 1) or (raw_nz > nz)
+        aggregation_info = {
+            "step_x": step_x,
+            "step_y": step_y,
+            "fine_nx": int(raw_nx),
+            "fine_ny": int(raw_ny),
+            "solved_nx": int(nx),
+            "solved_ny": int(ny),
+            "raw_nz": int(raw_nz),
+            "solved_nz": int(nz),
+        }
+
+        # Aggregate fine sub-cells into (k, iy, ix) conserving exact coal tonnes, waste BCM & weighted grades
         coal_dens = float(summary.get("modifying_factors", {}).get("coal_density", 1.38))
         coal_t = np.zeros((nz, ny, nx), dtype=float)
         waste_bcm = np.zeros((nz, ny, nx), dtype=float)
@@ -158,43 +191,46 @@ class PitOptimizerService:
         active = np.zeros((nz, ny, nx), dtype=bool)
 
         for iy in range(ny):
+            y0, y1 = iy * step_y, min(raw_ny, (iy + 1) * step_y)
             for ix in range(nx):
-                surf_z = float(topo[iy, ix]) if np.isfinite(topo[iy, ix]) else None
-                if surf_z is None:
-                    continue
-                # Deepest seam floor in this column limits pit evaluation depth to modeled geology
-                col_min_floor = surf_z - eff_bh * 2.0
-                for s in seams_arrays:
-                    fv = s["floor"][iy, ix]
-                    if np.isfinite(fv):
-                        col_min_floor = min(col_min_floor, float(fv))
-
-                for k in range(nz):
-                    bt = min(surf_z, bench_tops[k])
-                    bb = max(col_min_floor, bench_bots[k])
-                    if bt <= bb + 0.05:
-                        continue
-                    active[k, iy, ix] = True
-                    rock_h = bt - bb
-                    c_h = 0.0
-                    for s in seams_arrays:
-                        rv = s["roof"][iy, ix]
-                        fv = s["floor"][iy, ix]
-                        if not (np.isfinite(rv) and np.isfinite(fv)):
+                x0, x1 = ix * step_x, min(raw_nx, (ix + 1) * step_x)
+                for fy in range(y0, y1):
+                    for fx in range(x0, x1):
+                        surf_z = float(topo_raw[fy, fx]) if np.isfinite(topo_raw[fy, fx]) else None
+                        if surf_z is None:
                             continue
-                        ov_top = min(bt, float(rv))
-                        ov_bot = max(bb, float(fv))
-                        if ov_top > ov_bot + 0.05:
-                            seg_h = ov_top - ov_bot
-                            seg_t = seg_h * cell_area * coal_dens * 0.94  # 6% mining loss allowance
-                            c_h += seg_h
-                            coal_t[k, iy, ix] += seg_t
-                            a_v = float(s["ash"][iy, ix]) if np.isfinite(s["ash"][iy, ix]) else 14.0
-                            c_v = float(s["cv"][iy, ix]) if np.isfinite(s["cv"][iy, ix]) else 21.2
-                            ash_acc[k, iy, ix] += seg_t * a_v
-                            cv_acc[k, iy, ix] += seg_t * c_v
-                    w_h = max(0.0, rock_h - c_h)
-                    waste_bcm[k, iy, ix] = w_h * cell_area
+                        col_min_floor = surf_z - eff_bh * 2.0
+                        for s in seams_arrays:
+                            fv = s["floor_raw"][fy, fx]
+                            if np.isfinite(fv):
+                                col_min_floor = min(col_min_floor, float(fv))
+
+                        for k in range(nz):
+                            bt = min(surf_z, bench_tops[k])
+                            bb = max(col_min_floor, bench_bots[k])
+                            if bt <= bb + 0.05:
+                                continue
+                            active[k, iy, ix] = True
+                            rock_h = bt - bb
+                            c_h = 0.0
+                            for s in seams_arrays:
+                                rv = s["roof_raw"][fy, fx]
+                                fv = s["floor_raw"][fy, fx]
+                                if not (np.isfinite(rv) and np.isfinite(fv)):
+                                    continue
+                                ov_top = min(bt, float(rv))
+                                ov_bot = max(bb, float(fv))
+                                if ov_top > ov_bot + 0.05:
+                                    seg_h = ov_top - ov_bot
+                                    seg_t = seg_h * fine_cell_area * coal_dens * 0.94  # 6% mining loss allowance
+                                    c_h += seg_h
+                                    coal_t[k, iy, ix] += seg_t
+                                    a_v = float(s["ash_raw"][fy, fx]) if np.isfinite(s["ash_raw"][fy, fx]) else 14.0
+                                    c_v = float(s["cv_raw"][fy, fx]) if np.isfinite(s["cv_raw"][fy, fx]) else 21.2
+                                    ash_acc[k, iy, ix] += seg_t * a_v
+                                    cv_acc[k, iy, ix] += seg_t * c_v
+                            w_h = max(0.0, rock_h - c_h)
+                            waste_bcm[k, iy, ix] += w_h * fine_cell_area
 
         return {
             "xs": xs,
@@ -213,7 +249,186 @@ class PitOptimizerService:
             "ash_acc": ash_acc,
             "cv_acc": cv_acc,
             "topo": topo,
+            "is_aggregated": is_aggregated,
+            "aggregation_info": aggregation_info,
         }
+
+    @staticmethod
+    def build_slope_precedence_arcs(
+        active: np.ndarray,
+        node_of: np.ndarray,
+        dx: float,
+        dy: float,
+        dz: float,
+        overall_slope_angle_deg: float,
+        max_dk: int = 4,
+    ) -> Tuple[List[int], List[int]]:
+        """Exact 3D slope-cone precedence arcs across axial and diagonal azimuths (no fudge factors)."""
+        nz, ny, nx = active.shape
+        slope_rad = math.radians(float(overall_slope_angle_deg))
+        tan_slope = math.tan(slope_rad)
+        arc_tails: List[int] = []
+        arc_heads: List[int] = []
+        seen_edges: set = set()
+
+        for k in range(1, nz):
+            for iy in range(ny):
+                for ix in range(nx):
+                    if not active[k, iy, ix]:
+                        continue
+                    v = int(node_of[k, iy, ix])
+                    if v < 2:
+                        continue
+                    # Always enforce immediate vertical overburden parent directly above
+                    u_vert = int(node_of[k - 1, iy, ix])
+                    if u_vert >= 2 and (v, u_vert) not in seen_edges:
+                        seen_edges.add((v, u_vert))
+                        arc_tails.append(v)
+                        arc_heads.append(u_vert)
+                    # Exact cone check over dk = 1..min(max_dk, k) benches upward
+                    for dk in range(1, min(max_dk, k) + 1):
+                        req_r = (dk * dz) / tan_slope
+                        mx = int(math.floor((req_r + 1e-6) / max(1e-9, dx)))
+                        my = int(math.floor((req_r + 1e-6) / max(1e-9, dy)))
+                        for diy in range(-my, my + 1):
+                            ny_i = iy + diy
+                            if not (0 <= ny_i < ny):
+                                continue
+                            for dix in range(-mx, mx + 1):
+                                if dix == 0 and diy == 0 and dk == 1:
+                                    continue
+                                nx_i = ix + dix
+                                if not (0 <= nx_i < nx):
+                                    continue
+                                dist_h = math.hypot(dix * dx, diy * dy)
+                                if dist_h <= req_r + 1e-6:
+                                    u = int(node_of[k - dk, ny_i, nx_i])
+                                    if u >= 2 and (v, u) not in seen_edges:
+                                        seen_edges.add((v, u))
+                                        arc_tails.append(v)
+                                        arc_heads.append(u)
+        return arc_tails, arc_heads
+
+    @staticmethod
+    def validate_pit_slope(
+        mask: np.ndarray,
+        dx: float,
+        dy: float,
+        dz: float,
+        overall_slope_angle_deg: float,
+        max_dk: int = 4,
+        active: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        """Independently verify that every mined block respects the 3D slope cone."""
+        nz, ny, nx = mask.shape
+        tan_slope = math.tan(math.radians(float(overall_slope_angle_deg)))
+        violations: List[Dict[str, Any]] = []
+        max_obs_slope = 0.0
+        mined_coords = np.argwhere(mask)
+        for k, iy, ix in mined_coords:
+            k, iy, ix = int(k), int(iy), int(ix)
+            if k == 0:
+                continue
+            for dk in range(1, min(max_dk, k) + 1):
+                req_r = (dk * dz) / tan_slope
+                mx = int(math.floor((req_r + 1e-6) / max(1e-9, dx)))
+                my = int(math.floor((req_r + 1e-6) / max(1e-9, dy)))
+                for diy in range(-my, my + 1):
+                    ny_i = iy + diy
+                    if not (0 <= ny_i < ny):
+                        continue
+                    for dix in range(-mx, mx + 1):
+                        nx_i = ix + dix
+                        if not (0 <= nx_i < nx):
+                            continue
+                        dist_h = math.hypot(dix * dx, diy * dy)
+                        if dist_h <= req_r + 1e-6:
+                            if active is not None and not active[k - dk, ny_i, nx_i]:
+                                continue
+                            if not mask[k - dk, ny_i, nx_i]:
+                                obs = 90.0 if dist_h < 1e-9 else math.degrees(math.atan2(dk * dz, dist_h))
+                                max_obs_slope = max(max_obs_slope, obs)
+                                if len(violations) < 25:
+                                    violations.append({
+                                        "mined": [k, iy, ix],
+                                        "missing_support": [k - dk, ny_i, nx_i],
+                                        "required_radius_m": round(req_r, 2),
+                                        "distance_m": round(dist_h, 2),
+                                    })
+        return {
+            "valid": len(violations) == 0,
+            "violation_count": len(violations),
+            "max_observed_violation_slope_deg": round(max_obs_slope, 2),
+            "violations": violations,
+        }
+
+    @staticmethod
+    def solve_block_closure(
+        block_values: np.ndarray,
+        active: np.ndarray,
+        dx: float,
+        dy: float,
+        dz: float,
+        overall_slope_angle_deg: float,
+        max_dk: int = 4,
+    ) -> Tuple[np.ndarray, float, Dict[str, Any]]:
+        """Solve exact 3D maximum-closure using cent-exact integer scaling and verify slope cone."""
+        nz, ny, nx = active.shape
+        node_of = np.full((nz, ny, nx), -1, dtype=int)
+        coords: List[Tuple[int, int, int]] = []
+        nid = 2
+        for k in range(nz):
+            for iy in range(ny):
+                for ix in range(nx):
+                    if active[k, iy, ix]:
+                        node_of[k, iy, ix] = nid
+                        coords.append((k, iy, ix))
+                        nid += 1
+        if not coords:
+            empty_mask = np.zeros_like(active, dtype=bool)
+            return empty_mask, 0.0, {"valid": True, "violation_count": 0, "max_observed_violation_slope_deg": 0.0, "violations": []}
+
+        arc_tails, arc_heads = PitOptimizerService.build_slope_precedence_arcs(
+            active, node_of, dx, dy, dz, overall_slope_angle_deg, max_dk=max_dk
+        )
+
+        vals = np.array([float(block_values[k, iy, ix]) for k, iy, ix in coords], dtype=float)
+        total_abs = float(np.sum(np.abs(vals)))
+        # Cent-exact scaling ($0.01 increments); scale down only if total exceeds safe int53 bound
+        scale = 100.0
+        max_safe = float(2 ** 52)
+        if total_abs * scale > max_safe and total_abs > 0:
+            scale = max_safe / total_abs
+        int_vals = np.rint(np.abs(vals) * scale).astype(np.int64)
+        inf_cap = int(max(10 ** 12, int(np.sum(int_vals)) + 1))
+
+        mf = max_flow.SimpleMaxFlow()
+        for t, h in zip(arc_tails, arc_heads):
+            mf.add_arc_with_capacity(t, h, inf_cap)
+        for idx_b, (val, iv) in enumerate(zip(vals, int_vals)):
+            if iv == 0:
+                continue
+            node_id = idx_b + 2
+            if val > 0:
+                mf.add_arc_with_capacity(0, node_id, int(iv))
+            else:
+                mf.add_arc_with_capacity(node_id, 1, int(iv))
+
+        status = mf.solve(0, 1)
+        if status != mf.OPTIMAL:
+            raise ValueError(f"Pit optimizer max-flow failed with status {status}")
+
+        source_cut = set(mf.get_source_side_min_cut())
+        mask = np.zeros((nz, ny, nx), dtype=bool)
+        for idx_b, (k, iy, ix) in enumerate(coords):
+            if (idx_b + 2) in source_cut:
+                mask[k, iy, ix] = True
+
+        exact_obj = float(np.sum(block_values[mask]))
+        slope_report = PitOptimizerService.validate_pit_slope(
+            mask, dx, dy, dz, overall_slope_angle_deg, max_dk=max_dk, active=active
+        )
+        return mask, exact_obj, slope_report
 
     def run_pit_optimization(
         self,
@@ -230,7 +445,16 @@ class PitOptimizerService:
         annual_capacity_mtpa: float = 8.0,
         revenue_factors: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
-        """Run exact Max-Flow/Min-Cut Ultimate Pit optimization across Revenue Factors."""
+        """Run 3D Max-Flow/Min-Cut Ultimate Pit optimization across Revenue Factors."""
+        if not (0.0 < float(chpp_yield_pct) <= 100.0):
+            raise ValueError(f"chpp_yield_pct must be in (0, 100], got {chpp_yield_pct}")
+        if not (0.0 <= float(royalty_pct) <= 50.0):
+            raise ValueError(f"royalty_pct must be in [0, 50], got {royalty_pct}")
+        if not (15.0 <= float(overall_slope_angle_deg) <= 80.0):
+            raise ValueError(f"overall_slope_angle_deg must be in [15, 80], got {overall_slope_angle_deg}")
+        if float(bench_height_m) <= 0.0:
+            raise ValueError(f"bench_height_m must be positive, got {bench_height_m}")
+
         grid = self._build_3d_block_grid(site_id, bench_height_m=bench_height_m)
         xs, ys = grid["xs"], grid["ys"]
         dx, dy = grid["dx"], grid["dy"]
@@ -242,12 +466,13 @@ class PitOptimizerService:
         ash_acc = grid["ash_acc"]
         cv_acc = grid["cv_acc"]
         topo = grid["topo"]
+        is_aggregated = bool(grid.get("is_aggregated", False))
+        aggregation_info = grid.get("aggregation_info", {})
 
         rfs = sorted(set(round(float(r), 2) for r in (revenue_factors or DEFAULT_REVENUE_FACTORS) if 0.15 <= r <= 2.5))
         if not rfs:
             rfs = DEFAULT_REVENUE_FACTORS
 
-        # Map active (k, iy, ix) to dense node IDs 2..N+1 (0=SOURCE, 1=SINK)
         node_of = np.full((nz, ny, nx), -1, dtype=int)
         coords: List[Tuple[int, int, int]] = []
         nid = 2
@@ -262,88 +487,33 @@ class PitOptimizerService:
         if not coords:
             raise ValueError("No active 3D mining blocks generated for pit optimization")
 
-        # Build upward slope precedence arcs (from lower block v -> upper supporting blocks u)
-        # Slope angle phi: horizontal cone radius per vertical bench step dz = dz / tan(phi)
-        slope_rad = math.radians(max(20.0, min(75.0, float(overall_slope_angle_deg))))
-        tan_slope = math.tan(slope_rad)
-        arc_tails: List[int] = []
-        arc_heads: List[int] = []
-
-        # Upward check offsets for 1 bench above (transitivity covers deeper benches cleanly!)
-        # For robustness against coarse cell aspect ratios, check dk=1 and dk=2 cone neighbors
-        max_dx_steps = max(1, int(math.ceil((bh / tan_slope) / max(10.0, dx))))
-        max_dy_steps = max(1, int(math.ceil((bh / tan_slope) / max(10.0, dy))))
-
-        for (k, iy, ix) in coords:
-            if k == 0:
-                continue
-            v = int(node_of[k, iy, ix])
-            # Immediate block directly above + adjacent cone blocks in k-1
-            for diy in range(-max_dy_steps, max_dy_steps + 1):
-                ny_i = iy + diy
-                if not (0 <= ny_i < ny):
-                    continue
-                for dix in range(-max_dx_steps, max_dx_steps + 1):
-                    nx_i = ix + dix
-                    if not (0 <= nx_i < nx):
-                        continue
-                    dist_h = math.hypot(dix * dx, diy * dy)
-                    req_r = bh / tan_slope
-                    if (dix == 0 and diy == 0) or dist_h <= max(req_r * 1.15, max(dx, dy) * 1.05):
-                        u = int(node_of[k - 1, ny_i, nx_i])
-                        if u >= 2:
-                            arc_tails.append(v)
-                            arc_heads.append(u)
-
-        y_frac = max(0.15, min(1.0, float(chpp_yield_pct) / 100.0))
-        roy_frac = max(0.0, min(0.45, float(royalty_pct) / 100.0))
+        y_frac = float(chpp_yield_pct) / 100.0
+        roy_frac = float(royalty_pct) / 100.0
         eff_price = float(coal_price_per_t) * (1.0 - roy_frac)
         c_cost = float(coal_mining_cost_per_t)
         w_cost = float(waste_mining_cost_per_bcm)
         p_cost = float(chpp_cost_per_t)
 
-        # Scaling: convert USD block values to 64-bit safe integers ($100 increments)
-        VAL_DIV = 100.0
-        INF_CAP = 10 ** 12
-
         shells: List[Dict[str, Any]] = []
         shell_masks: List[np.ndarray] = []
+        all_slopes_valid = True
 
         for rf in rfs:
-            mf = max_flow.SimpleMaxFlow()
-            # 1. Slope precedence edges
-            for t, h in zip(arc_tails, arc_heads):
-                mf.add_arc_with_capacity(t, h, INF_CAP)
-
-            block_vals = np.zeros(len(coords), dtype=float)
-            for idx_b, (k, iy, ix) in enumerate(coords):
+            block_vals_3d = np.zeros((nz, ny, nx), dtype=float)
+            for (k, iy, ix) in coords:
                 ct = float(coal_t[k, iy, ix])
                 wb = float(waste_bcm[k, iy, ix])
-                # Quality CV bonus/penalty relative to 21.2 MJ/kg benchmark
                 cv_avg = (float(cv_acc[k, iy, ix]) / ct) if ct > 1.0 else 21.2
                 q_mult = max(0.75, min(1.25, cv_avg / 21.2))
                 rev = ct * y_frac * eff_price * rf * q_mult
                 cost = ct * (c_cost + p_cost) + wb * w_cost
-                val = rev - cost
-                block_vals[idx_b] = val
-                node_id = idx_b + 2
-                iv = int(round(abs(val) / VAL_DIV))
-                if iv == 0:
-                    continue
-                if val > 0:
-                    mf.add_arc_with_capacity(0, node_id, iv)
-                else:
-                    mf.add_arc_with_capacity(node_id, 1, iv)
+                block_vals_3d[k, iy, ix] = rev - cost
 
-            status = mf.solve(0, 1)
-            if status != mf.OPTIMAL:
-                raise ValueError(f"Pit optimizer failed to solve for RF={rf}")
-
-            source_cut = set(mf.get_source_side_min_cut())
-            mask = np.zeros((nz, ny, nx), dtype=bool)
-            for idx_b, (k, iy, ix) in enumerate(coords):
-                if (idx_b + 2) in source_cut:
-                    mask[k, iy, ix] = True
+            mask, _, slope_val = self.solve_block_closure(
+                block_vals_3d, active, dx, dy, bh, overall_slope_angle_deg
+            )
+            if not slope_val["valid"]:
+                all_slopes_valid = False
             shell_masks.append(mask)
 
             tot_c = float(np.sum(coal_t[mask]))
@@ -406,6 +576,7 @@ class PitOptimizerService:
                 "avg_ash_pct": round(ash_sum / max(1.0, tot_c), 2) if tot_c > 0 else 0.0,
                 "avg_cv_mj_kg": round(cv_sum / max(1.0, tot_c), 2) if tot_c > 0 else 0.0,
                 "undiscounted_cashflow": round(base_margin, 2),
+                "slope_validation": slope_val,
                 "crest_vertices": crest_verts,
             })
 
@@ -456,9 +627,19 @@ class PitOptimizerService:
             sh["mine_life_years"] = round(t_yr, 1)
 
         opt_shell = max(shells, key=lambda s: s["specified_case_npv"])
+        algo_label = (
+            "Aggregated 3D Maximum-Closure (Volume-Conserving Super-Cells)"
+            if is_aggregated
+            else "Exact 3D Maximum-Closure (Max-Flow / Min-Cut)"
+        )
         return {
             "site_id": site_id,
-            "algorithm": "Exact 3D Maximum-Closure (Max-Flow / Min-Cut)",
+            "algorithm": algo_label,
+            "is_aggregated": is_aggregated,
+            "aggregation_info": aggregation_info,
+            "slope_validation": {"all_shells_valid": all_slopes_valid},
+            "npv_weighting": {"best_case_weight": 0.65, "worst_case_weight": 0.35},
+            "capacity_assumption_mtpa": round(cap_t_yr / 1_000_000.0, 2),
             "grid_dimensions": {"nx": nx, "ny": ny, "nz": nz, "total_blocks": len(coords), "bench_height_m": round(bh, 1)},
             "parameters": {
                 "coal_price_per_t": coal_price_per_t,
