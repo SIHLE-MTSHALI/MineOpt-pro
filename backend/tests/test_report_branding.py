@@ -56,7 +56,18 @@ def test_all_four_report_engines_emit_flat_terraced_m_branding(isolated_db):
     comp_html = comp_svc.render_html(comp_rep)
     _assert_branded(comp_html)
 
-    # 2. LOM Financial Budget Report
+    # 2. LOM Financial Budget Report (seeded with real ActivityArea volumes — no synthetic fallback)
+    from app.domain.models_resource import ActivityArea
+    db.add(ActivityArea(
+        area_id="brand-area-1",
+        site_id=site_id,
+        name="Brand Test Strip",
+        slice_states=[
+            {"slice_index": 0, "is_coal": False, "tonnes": 4_600_000.0, "volume_bcm": 2_000_000.0},
+            {"slice_index": 1, "is_coal": True, "tonnes": 600_000.0},
+        ],
+    ))
+    db.commit()
     bud_svc = BudgetService(db)
     sc = bud_svc.list_scenarios(site_id)[0]
     bud_html = bud_svc.export_html(sc.scenario_id)

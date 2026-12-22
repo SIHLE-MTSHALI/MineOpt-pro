@@ -72,6 +72,9 @@ class MonteCarloRequest(BaseModel):
     yield_vol_pct: float = Field(4.0, ge=0.5, le=25.0)
     capex_vol_pct: float = Field(15.0, ge=1.0, le=60.0)
     seed: int = 42
+    price_opex_corr: float = Field(0.25, ge=-0.95, le=0.95)
+    price_yield_corr: float = Field(0.0, ge=-0.95, le=0.95)
+    opex_capex_corr: float = Field(0.20, ge=-0.95, le=0.95)
 
 
 def _ser_scenario(sc) -> Dict[str, Any]:
@@ -141,7 +144,9 @@ def evaluate_budget_scenario(scenario_id: str, db: Session = Depends(get_db)):
     try:
         return BudgetService(db).evaluate_scenario(scenario_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status = 422 if msg.startswith("INSUFFICIENT_PLAN_DATA") else 404
+        raise HTTPException(status_code=status, detail=msg) from exc
 
 
 @router.post("/scenarios/{scenario_id}/monte-carlo")
@@ -155,7 +160,9 @@ def run_monte_carlo(
     try:
         return BudgetService(db).run_monte_carlo(scenario_id, **req.model_dump())
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status = 422 if msg.startswith("INSUFFICIENT_PLAN_DATA") else 404
+        raise HTTPException(status_code=status, detail=msg) from exc
 
 
 @router.post("/site/{site_id}/compare")
@@ -182,26 +189,6 @@ def export_budget_scenario(
             headers={"Content-Disposition": f'attachment; filename="mine_budget_{scenario_id[:8]}.csv"'},
         )
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post("/scenarios/{scenario_id}/monte-carlo")
-def run_monte_carlo(
-    scenario_id: str,
-    payload: Optional[MonteCarloRequest] = None,
-    db: Session = Depends(get_db),
-):
-    """Run vectorized Monte Carlo NPV simulation with P10/P50/P90 & cumulative probability S-curve."""
-    req = payload or MonteCarloRequest()
-    try:
-        return BudgetService(db).run_monte_carlo(scenario_id, **req.model_dump())
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post("/site/{site_id}/compare")
-def compare_site_scenarios(site_id: str, db: Session = Depends(get_db)):
-    """Evaluate and rank all budget scenarios for a site side-by-side."""
-    if not db.query(Site).filter(Site.site_id == site_id).first():
-        raise HTTPException(status_code=404, detail="Site not found")
-    return BudgetService(db).compare_scenarios(site_id)
+        msg = str(exc)
+        status = 422 if msg.startswith("INSUFFICIENT_PLAN_DATA") else 404
+        raise HTTPException(status_code=status, detail=msg) from exc

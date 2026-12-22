@@ -139,8 +139,10 @@ def _washability_at_cutpoint(
         total_yield = max(0.01, min(0.99, total_yield))
         prod_ash = weighted_ash / total_yield
         prod_cv = weighted_cv / total_yield
+        is_synthetic_fallback = False
     else:
-        # Calibrated empirical coal washability curve when no lab float-sink table is linked
+        # Unmeasured empirical fallback curve when no lab float-sink table is linked
+        is_synthetic_fallback = True
         rd_norm = max(1.25, min(2.0, float(cutpoint_rd)))
         stream_penalty = {"dmc": 0.0, "spirals": 0.035, "flotation": 0.06}.get(
             stream_type.lower(), 0.02
@@ -154,12 +156,16 @@ def _washability_at_cutpoint(
         prod_cv = min(33.5, feed_cv + ash_delta * 0.36)
 
     reject_yield = max(1e-6, 1.0 - total_yield)
-    reject_ash = max(prod_ash, min(92.0, (feed_ash - total_yield * prod_ash) / reject_yield))
+    # Exact analyte conservation across feed = product + reject (no destructive clamps)
+    reject_ash = (feed_ash - total_yield * prod_ash) / reject_yield
+    reject_cv = (feed_cv - total_yield * prod_cv) / reject_yield
     return {
         "yield_fraction": total_yield,
         "product_ash": prod_ash,
         "product_cv": prod_cv,
         "reject_ash": reject_ash,
+        "reject_cv": reject_cv,
+        "is_synthetic_fallback": is_synthetic_fallback,
     }
 
 
@@ -207,6 +213,9 @@ def simulate_chpp_circuit(
     weighted_ash_num = 0.0
     weighted_cv_num = 0.0
     weighted_moist_num = 0.0
+    total_rej_ash_mass = 0.0
+    total_rej_energy = 0.0
+    any_synthetic_fallback = False
 
     for st in parsed:
         norm_frac = st.feed_fraction / total_frac
@@ -218,6 +227,8 @@ def simulate_chpp_circuit(
             p_ash = float(st.bypass_ash_pct if st.bypass_ash_pct is not None else feed_ash)
             p_cv = float(st.bypass_cv_mj_kg if st.bypass_cv_mj_kg is not None else feed_cv)
             r_ash = 0.0
+            r_cv = 0.0
+            st_synthetic = False
         else:
             cut_rd = float(st.cutpoint_rd if st.cutpoint_rd is not None else 1.50)
             res = _washability_at_cutpoint(
@@ -232,6 +243,10 @@ def simulate_chpp_circuit(
             p_ash = res["product_ash"]
             p_cv = res["product_cv"]
             r_ash = res["reject_ash"]
+            r_cv = res["reject_cv"]
+            st_synthetic = bool(res.get("is_synthetic_fallback"))
+            if st_synthetic:
+                any_synthetic_fallback = True
 
         prod_dry = st_feed_dry * y_frac
         rej_dry = max(0.0, st_feed_dry - prod_dry)
@@ -244,6 +259,8 @@ def simulate_chpp_circuit(
         weighted_ash_num += prod_dry * p_ash
         weighted_cv_num += prod_dry * p_cv
         weighted_moist_num += prod_ar * st.product_moisture_pct
+        total_rej_ash_mass += rej_dry * r_ash
+        total_rej_energy += rej_dry * r_cv
 
         stage_results.append(
             {
@@ -262,6 +279,8 @@ def simulate_chpp_circuit(
                 "product_cv_mj_kg": round(p_cv, 2),
                 "product_moisture_pct": round(st.product_moisture_pct, 2),
                 "reject_ash_pct": round(r_ash, 2),
+                "reject_cv_mj_kg": round(r_cv, 2),
+                "is_synthetic_fallback": st_synthetic,
             }
         )
 
@@ -271,8 +290,14 @@ def simulate_chpp_circuit(
     dry_yield_pct = (total_prod_dry / max(1e-6, feed_dry_tonnes)) * 100.0
     ar_yield_pct = (total_prod_ar / max(1e-6, feed_tonnes)) * 100.0
     mass_balance_error = abs((total_prod_dry + total_rej_dry) - feed_dry_tonnes)
+    feed_ash_mass = feed_dry_tonnes * feed_ash / 100.0
+    out_ash_mass = (weighted_ash_num + total_rej_ash_mass) / 100.0
+    ash_mass_residual = abs(out_ash_mass - feed_ash_mass)
+    feed_energy_gj = feed_dry_tonnes * feed_cv
+    out_energy_gj = weighted_cv_num + total_rej_energy
+    energy_residual_gj = abs(out_energy_gj - feed_energy_gj)
 
-    return {
+    payload = {
         "feed_tonnes_ar": round(feed_tonnes, 2),
         "feed_tonnes_dry": round(feed_dry_tonnes, 2),
         "feed_ash_pct": round(feed_ash, 2),
@@ -287,5 +312,17 @@ def simulate_chpp_circuit(
         "blended_product_cv_mj_kg": round(blended_cv, 2),
         "blended_product_moisture_pct": round(blended_moist, 2),
         "dry_mass_balance_error_tonnes": round(mass_balance_error, 6),
+        "is_synthetic_fallback": any_synthetic_fallback,
+        "analyte_mass_balance": {
+            "dry_mass_residual_t": round(mass_balance_error, 6),
+            "ash_mass_residual_t": round(ash_mass_residual, 6),
+            "energy_residual_gj": round(energy_residual_gj, 6),
+        },
         "stages": stage_results,
     }
+    if any_synthetic_fallback:
+        payload["model_warning"] = (
+            "Empirical fallback formula used (no lab float-sink washability table provided); "
+            "not valid for compliance decisions."
+        )
+    return payload

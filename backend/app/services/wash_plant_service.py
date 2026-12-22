@@ -10,7 +10,7 @@ Coal Handling and Preparation Plant (CHPP) integration providing:
 
 from typing import Dict, List, Tuple, Optional
 from sqlalchemy.orm import Session
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import math
 import uuid
@@ -30,6 +30,8 @@ class WashResult:
     reject_quality: Dict[str, float]
     selection_mode: str
     rationale: str
+    feasible: bool = True
+    violations: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -208,6 +210,8 @@ class WashPlantService:
         ln3 = math.log(3.0)
         float_mass = 0.0
         sink_mass = 0.0
+        total_band_mass = 0.0
+        feed_num: Dict[str, float] = {f: 0.0 for f in all_fields}
         prod_num: Dict[str, float] = {f: 0.0 for f in all_fields}
         rej_num: Dict[str, float] = {f: 0.0 for f in all_fields}
 
@@ -216,23 +220,34 @@ class WashPlantService:
             p_float = 1.0 / (1.0 + math.exp(exponent))
             w_float = weight * p_float
             w_sink = weight * (1.0 - p_float)
+            total_band_mass += weight
             float_mass += w_float
             sink_mass += w_sink
             for f, val in bq.items():
-                prod_num[f] = prod_num.get(f, 0.0) + w_float * float(val)
-                rej_num[f] = rej_num.get(f, 0.0) + w_sink * float(val)
+                fval = float(val)
+                feed_num[f] = feed_num.get(f, 0.0) + weight * fval
+                prod_num[f] = prod_num.get(f, 0.0) + w_float * fval
+                rej_num[f] = rej_num.get(f, 0.0) + w_sink * fval
 
         prod_q = {
             f: round(v / float_mass, 4)
             for f, v in prod_num.items()
             if float_mass > 1e-12
         }
-        rej_q = {
-            f: round(v / sink_mass, 4)
-            for f, v in rej_num.items()
-            if sink_mass > 1e-12
-        }
         adj_yield = max(0.0, min(1.0, float_mass * float(yield_adjustment or 1.0)))
+        adj_reject = 1.0 - adj_yield
+        if abs(float(yield_adjustment or 1.0) - 1.0) > 1e-9 and total_band_mass > 1e-12 and adj_reject > 1e-9:
+            # Enforce exact analyte mass balance: y * prod_q + (1 - y) * rej_q == feed_q
+            rej_q = {
+                f: round(((feed_num[f] / total_band_mass) - adj_yield * prod_q[f]) / adj_reject, 4)
+                for f in prod_q
+            }
+        else:
+            rej_q = {
+                f: round(v / sink_mass, 4)
+                for f, v in rej_num.items()
+                if sink_mass > 1e-12
+            }
         return round(adj_yield, 6), prod_q, rej_q
     
     def interpolate_wash_table(
@@ -297,13 +312,18 @@ class WashPlantService:
         For Max: Find highest yield where quality <= target
         For Min: Find highest yield where quality >= target
         """
+        if target_type not in {"Max", "Min", "Target"}:
+            raise ValueError(f"Invalid target_type '{target_type}'. Must be one of 'Max', 'Min', 'Target'.")
+
         table = self.get_wash_table(table_id)
         if not table:
             return WashResult(
                 cutpoint_rd=0, yield_fraction=0, product_tonnes=0,
                 reject_tonnes=feed_tonnes, product_quality={},
                 reject_quality={}, selection_mode="TargetQuality",
-                rationale="Wash table not found"
+                rationale="Wash table not found",
+                feasible=False,
+                violations=["Wash table not found"],
             )
         
         best_rd = rd_min
@@ -313,6 +333,7 @@ class WashPlantService:
         fallback_rd = rd_min
         fallback_yield = 0.0
         fallback_quality = {}
+        fallback_val = None
         best_deviation = float('inf')
 
         rd = rd_min
@@ -325,9 +346,11 @@ class WashPlantService:
 
             quality_val = prod_quality[target_field]
             deviation = abs(quality_val - target_value)
-            if deviation < best_deviation:
+            is_closer = deviation < best_deviation
+            if is_closer:
                 best_deviation = deviation
                 fallback_rd, fallback_yield, fallback_quality = rd, yield_frac, prod_quality
+                fallback_val = quality_val
 
             if target_type == "Max":
                 if quality_val <= target_value and yield_frac > best_yield:
@@ -337,27 +360,38 @@ class WashPlantService:
                 if quality_val >= target_value and yield_frac > best_yield:
                     found_feasible = True
                     best_rd, best_yield, best_quality = rd, yield_frac, prod_quality
-            else:
-                if deviation < best_deviation or (not found_feasible):
+            else:  # "Target" — compare BEFORE updating best_deviation
+                if is_closer or not found_feasible:
                     found_feasible = True
                     best_rd, best_yield, best_quality = rd, yield_frac, prod_quality
 
             rd += rd_step
 
+        violations: List[str] = []
         if not found_feasible:
             best_rd, best_yield, best_quality = fallback_rd, fallback_yield, fallback_quality
+            closest_str = f"{fallback_val:.2f}" if fallback_val is not None else "N/A"
+            violations.append(
+                f"No RD cutpoint achieves {target_field} {target_type} {target_value} "
+                f"(closest {closest_str} at RD {best_rd:.2f})"
+            )
+            rationale = f"INFEASIBLE: RD {best_rd:.2f} closest to {target_field} {target_type} {target_value}"
+        else:
+            rationale = f"RD {best_rd:.2f} for {target_field} {target_type} {target_value}"
 
         _, _, reject_quality = table.get_yield_at_rd(best_rd)
         
         return WashResult(
-            cutpoint_rd=best_rd,
+            cutpoint_rd=round(best_rd, 4),
             yield_fraction=best_yield,
             product_tonnes=feed_tonnes * best_yield,
             reject_tonnes=feed_tonnes * (1 - best_yield),
             product_quality=best_quality,
             reject_quality=reject_quality,
             selection_mode="TargetQuality",
-            rationale=f"RD {best_rd:.2f} for {target_field} {target_type} {target_value}"
+            rationale=rationale,
+            feasible=found_feasible,
+            violations=violations,
         )
     
     # -------------------------------------------------------------------------
@@ -818,32 +852,83 @@ class WashPlantService:
                 quality_penalties
             )
             
-            # Check if cumulative quality constraints would be violated
-            if constraint_ash_max or constraint_cv_min:
-                new_cumulative = cumulative_product + result.product_tonnes
-                new_quality = self._blend_qualities(
-                    cumulative_quality, cumulative_product,
-                    result.product_quality, result.product_tonnes
-                )
-                
-                # Adjust if constraints violated
-                needs_adjustment = False
-                if constraint_ash_max and new_quality.get('Ash_ADB', 0) > constraint_ash_max:
-                    needs_adjustment = True
-                if constraint_cv_min and new_quality.get('CV_ARB', 0) < constraint_cv_min:
-                    needs_adjustment = True
-                
-                if needs_adjustment:
-                    # Re-optimize with quality target mode
-                    if constraint_ash_max:
-                        result = self.select_cutpoint_target_quality(
-                            config.wash_table_id, 'Ash_ADB', 
-                            constraint_ash_max * 0.95, 'Max', feed_tonnes
+            # Check if cumulative quality constraints would be violated (enforces Ash AND CV jointly)
+            period_feasible = True
+            period_violations: List[str] = []
+            if constraint_ash_max is not None or constraint_cv_min is not None:
+                def _check_joint(cand_prod_t: float, cand_q: Dict[str, float]) -> List[str]:
+                    blended = self._blend_qualities(
+                        cumulative_quality, cumulative_product, cand_q, cand_prod_t
+                    )
+                    viols = []
+                    if constraint_ash_max is not None:
+                        ash_val = blended.get('Ash_ADB')
+                        if ash_val is None or ash_val > constraint_ash_max:
+                            viols.append(f"Cumulative Ash_ADB {ash_val} > max {constraint_ash_max}")
+                    if constraint_cv_min is not None:
+                        cv_val = blended.get('CV_ARB')
+                        if cv_val is None or cv_val < constraint_cv_min:
+                            viols.append(f"Cumulative CV_ARB {cv_val} < min {constraint_cv_min}")
+                    return viols
+
+                cur_viols = _check_joint(result.product_tonnes, result.product_quality)
+                if cur_viols:
+                    table = self.get_wash_table(config.wash_table_id)
+                    cand_rds = sorted({float(r.rd_cutpoint) for r in (table.rows if table and table.rows else [])})
+                    best_feasible = None
+                    best_fallback = (float('inf'), result, cur_viols)
+                    for rd_cand in cand_rds:
+                        y_c, pq_c, rq_c = table.get_yield_at_rd(rd_cand)
+                        pt_c = feed_tonnes * y_c
+                        v_c = _check_joint(pt_c, pq_c)
+                        if not v_c:
+                            if best_feasible is None or y_c > best_feasible[0]:
+                                best_feasible = (y_c, rd_cand, pq_c, rq_c)
+                        else:
+                            blended_c = self._blend_qualities(cumulative_quality, cumulative_product, pq_c, pt_c)
+                            score = 0.0
+                            if constraint_ash_max is not None:
+                                score += max(0.0, float(blended_c.get('Ash_ADB', constraint_ash_max + 999)) - constraint_ash_max)
+                            if constraint_cv_min is not None:
+                                score += max(0.0, constraint_cv_min - float(blended_c.get('CV_ARB', 0.0)))
+                            if score < best_fallback[0]:
+                                cand_res = WashResult(
+                                    cutpoint_rd=rd_cand,
+                                    yield_fraction=y_c,
+                                    product_tonnes=pt_c,
+                                    reject_tonnes=feed_tonnes - pt_c,
+                                    product_quality=pq_c,
+                                    reject_quality=rq_c,
+                                    selection_mode="TargetQuality",
+                                    rationale=f"INFEASIBLE: RD {rd_cand:.2f} minimizes joint constraint violation",
+                                    feasible=False,
+                                    violations=v_c,
+                                )
+                                best_fallback = (score, cand_res, v_c)
+
+                    if best_feasible is not None:
+                        y_b, rd_b, pq_b, rq_b = best_feasible
+                        result = WashResult(
+                            cutpoint_rd=rd_b,
+                            yield_fraction=y_b,
+                            product_tonnes=feed_tonnes * y_b,
+                            reject_tonnes=feed_tonnes * (1.0 - y_b),
+                            product_quality=pq_b,
+                            reject_quality=rq_b,
+                            selection_mode="TargetQuality",
+                            rationale=f"RD {rd_b:.2f} satisfies joint cumulative Ash/CV constraints",
+                            feasible=True,
+                            violations=[],
                         )
+                    else:
+                        result = best_fallback[1]
+                        period_feasible = False
+                        period_violations = best_fallback[2]
             
+            prev_cum = cumulative_product
             cumulative_product += result.product_tonnes
             cumulative_quality = self._blend_qualities(
-                cumulative_quality, cumulative_product - result.product_tonnes,
+                cumulative_quality, prev_cum,
                 result.product_quality, result.product_tonnes
             )
             
@@ -854,6 +939,8 @@ class WashPlantService:
                 'expected_product_tonnes': result.product_tonnes,
                 'expected_product_quality': result.product_quality,
                 'rationale': result.rationale,
+                'feasible': period_feasible,
+                'violations': period_violations,
                 'cumulative_product': cumulative_product,
                 'cumulative_quality': cumulative_quality
             })

@@ -29,6 +29,7 @@ class OptimizationRequest(BaseModel):
     horizon_start_period_id: Optional[str] = None
     horizon_end_period_id: Optional[str] = None
     objective_profile_id: Optional[str] = None
+    time_limit_seconds: Optional[float] = None
 
 
 class OptimizationResponse(BaseModel):
@@ -94,11 +95,25 @@ def run_fast_pass(request: OptimizationRequest, db: Session = Depends(get_db)):
         schedule_version_id=request.schedule_version_id,
         horizon_start_period_id=request.horizon_start_period_id,
         horizon_end_period_id=request.horizon_end_period_id,
-        objective_profile_id=request.objective_profile_id
+        objective_profile_id=request.objective_profile_id,
+        time_limit_seconds=request.time_limit_seconds,
     )
     
     engine = ScheduleEngine(db)
+    run_request = engine.create_run_request(config, "FastPass")
     result = engine.run_fast_pass(config)
+    engine.update_run_status(
+        run_request.request_id,
+        "Complete" if result.success else "Failed",
+        100.0,
+        stage="Done",
+        summary_stats={
+            "tasks_created": result.tasks_created,
+            "flows_created": result.flows_created,
+            "total_tonnes": result.total_tonnes,
+            "diagnostics": result.diagnostics,
+        },
+    )
     
     return OptimizationResponse(
         success=result.success,
@@ -162,7 +177,8 @@ def run_full_pass(
         schedule_version_id=request.schedule_version_id,
         horizon_start_period_id=request.horizon_start_period_id,
         horizon_end_period_id=request.horizon_end_period_id,
-        objective_profile_id=request.objective_profile_id
+        objective_profile_id=request.objective_profile_id,
+        time_limit_seconds=request.time_limit_seconds,
     )
     
     engine = ScheduleEngine(db)

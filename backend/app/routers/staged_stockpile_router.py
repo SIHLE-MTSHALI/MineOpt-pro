@@ -189,11 +189,14 @@ def reclaim_material(
     Material is taken from the pile in "Depleting" state, or the first "Full" pile.
     """
     service = StagedStockpileService(db)
-    tonnes, quality, message = service.reclaim_material(
-        node_id=node_id,
-        quantity_tonnes=request.quantity_tonnes,
-        period_id=request.period_id
-    )
+    try:
+        tonnes, quality, message = service.reclaim_material(
+            node_id=node_id,
+            quantity_tonnes=request.quantity_tonnes,
+            period_id=request.period_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     
     if tonnes == 0:
         raise HTTPException(status_code=400, detail=message)

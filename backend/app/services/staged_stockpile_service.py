@@ -210,23 +210,35 @@ class StagedStockpileService:
                 .filter(BuildSpec.spec_id == building_pile.current_build_spec_id)\
                 .first()
         
-        # Check capacity
-        max_capacity = config.default_pile_capacity_tonnes
-        if build_spec and build_spec.max_capacity_tonnes:
-            max_capacity = build_spec.max_capacity_tonnes
-        
-        if max_capacity:
-            available = max_capacity - building_pile.current_tonnes
-            if quantity_tonnes > available:
-                quantity_tonnes = available
-        
         if quantity_tonnes <= 0:
             return MaterialAcceptResult(
                 accepted=False,
                 pile_index=building_pile.pile_index,
                 tonnes_accepted=0,
-                reason="Pile at capacity"
+                reason="Quantity must be positive"
             )
+
+        # Check capacity (reject overflow rather than silently truncating)
+        max_capacity = config.default_pile_capacity_tonnes
+        if build_spec and build_spec.max_capacity_tonnes:
+            max_capacity = build_spec.max_capacity_tonnes
+        
+        if max_capacity is not None:
+            available = max_capacity - building_pile.current_tonnes
+            if available <= 1e-6:
+                return MaterialAcceptResult(
+                    accepted=False,
+                    pile_index=building_pile.pile_index,
+                    tonnes_accepted=0,
+                    reason="Pile at capacity"
+                )
+            if quantity_tonnes > available + 1e-6:
+                return MaterialAcceptResult(
+                    accepted=False,
+                    pile_index=building_pile.pile_index,
+                    tonnes_accepted=0,
+                    reason=f"Exceeds available pile capacity ({available:.2f}t)"
+                )
         
         # Blend quality
         new_quality = quality_service.calculate_incremental_blend(
@@ -255,11 +267,26 @@ class StagedStockpileService:
         )
         self.db.add(transaction)
         
-        # Check if target reached → transition to Full
+        # Check if target reached & BuildSpec quality constraints satisfied → transition to Full & Complete spec
         if build_spec and building_pile.current_tonnes >= build_spec.target_tonnes:
-            self._transition_pile(building_pile, "Full", "Target tonnage reached")
-            # Try to assign next build spec to an empty pile
-            self._assign_next_build_spec(config)
+            quality_ok = True
+            if build_spec.quality_targets:
+                chk = quality_service.evaluate_constraints(new_quality, build_spec.quality_targets)
+                quality_ok = chk.is_compliant
+            if build_spec.switching_rule == "quality_met" and not quality_ok:
+                reason = "Target tonnage reached; awaiting BuildSpec quality compliance"
+            else:
+                reason = (
+                    "Target tonnage reached and BuildSpec quality met"
+                    if quality_ok
+                    else "Target tonnage reached (off-spec quality warning)"
+                )
+                self._transition_pile(building_pile, "Full", reason)
+                build_spec.status = "Complete"
+                # Try to assign next build spec to an empty pile
+                self._assign_next_build_spec(config)
+        else:
+            reason = "Material accepted"
         
         self.db.commit()
         
@@ -267,7 +294,7 @@ class StagedStockpileService:
             accepted=True,
             pile_index=building_pile.pile_index,
             tonnes_accepted=quantity_tonnes,
-            reason="Material accepted"
+            reason=reason
         )
     
     # -------------------------------------------------------------------------
@@ -312,12 +339,15 @@ class StagedStockpileService:
             else:
                 return 0, {}, "No pile available for reclaim"
         
-        # Reclaim material
+        # Validate reclaim quantity (reject non-positive or over-reclaim)
+        if quantity_tonnes <= 0:
+            raise ValueError("Reclaim quantity must be positive.")
         available = depleting_pile.current_tonnes
+        if quantity_tonnes > available + 1e-6:
+            raise ValueError(
+                f"Over-reclaim rejected: requested {quantity_tonnes:.2f}t exceeds available {available:.2f}t."
+            )
         reclaim = min(quantity_tonnes, available)
-        
-        if reclaim <= 0:
-            return 0, {}, "No material in pile"
         
         reclaim_quality = depleting_pile.current_quality_vector or {}
         

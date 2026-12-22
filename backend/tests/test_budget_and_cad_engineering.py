@@ -42,7 +42,7 @@ def eng_client(tmp_path, monkeypatch):
         from tests.conftest import grant_role_in_db
         grant_role_in_db(TestingSessionLocal, "deep_eng", "admin")
         tok = client.post("/auth/token", data={"username": "deep_eng", "password": "StrongPassword!999"}).json()["access_token"]
-        yield client, {"Authorization": f"Bearer {tok}"}
+        yield client, {"Authorization": f"Bearer {tok}"}, TestingSessionLocal
     app.dependency_overrides.clear()
     engine.dispose()
 
@@ -101,7 +101,7 @@ def _seed_site_with_seams_and_surface(client, headers):
 
 
 def test_cad_geometry_grid_math_design_and_budget_pipeline(eng_client):
-    client, headers = eng_client
+    client, headers, TestingSessionLocal = eng_client
     sid = _seed_site_with_seams_and_surface(client, headers)
 
     # 1. CAD String creation, fillet, drape onto surface & full metrics + ramp audit
@@ -249,7 +249,20 @@ def test_cad_geometry_grid_math_design_and_budget_pipeline(eng_client):
     assert 0.2 <= bdata["powder_factor_kg_bcm"] <= 2.5
     assert bdata["unit_cost_per_bcm"] > 0
 
-    # 4. Mine Budgeting, Cashflow, NPV/IRR, Tornado Sensitivity & Exports
+    # 4. Mine Budgeting, Cashflow, NPV/IRR, Tornado Sensitivity & Exports (seeded with real ActivityArea volumes)
+    from app.domain.models_resource import ActivityArea
+    with TestingSessionLocal() as db:
+        db.add(ActivityArea(
+            area_id="area-budget-eng-1",
+            site_id=sid,
+            name="Pit A Benchmark Strip",
+            slice_states=[
+                {"slice_index": 0, "is_coal": False, "tonnes": 6_900_000.0, "volume_bcm": 3_000_000.0},
+                {"slice_index": 1, "is_coal": True, "tonnes": 950_000.0},
+            ],
+        ))
+        db.commit()
+
     scens = client.get(f"/budget/site/{sid}/scenarios", headers=headers)
     assert scens.status_code == 200 and len(scens.json()) == 1
     sc_id = scens.json()[0]["scenario_id"]

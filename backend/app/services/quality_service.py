@@ -10,9 +10,20 @@ Comprehensive quality management service providing:
 """
 
 from typing import Dict, List, Optional, Tuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ..domain import models_resource
 import math
+
+VALID_BASES = {"ARB", "ADB", "DB", "DAF"}
+MOISTURE_FIELDS = {
+    "tm",
+    "im",
+    "moisture",
+    "total_moisture",
+    "inherent_moisture",
+    "moisture_arb",
+    "moisture_adb",
+}
 
 
 # =============================================================================
@@ -65,6 +76,11 @@ class ConstraintCheckResult:
     penalties: Dict[str, float]
     total_penalty: float
     hard_constraint_violated: bool
+    status: str = "pass"  # "pass" | "fail" | "unknown"
+    missing_fields: List[str] = field(default_factory=list)
+    checks_total: int = 0
+    checks_passed: int = 0
+    checks_unknown: int = 0
 
     def __getitem__(self, key):
         # Legacy compatibility for dict-style checks in tests
@@ -76,6 +92,11 @@ class ConstraintCheckResult:
             "penalties": self.penalties,
             "total_penalty": self.total_penalty,
             "hard_constraint_violated": self.hard_constraint_violated,
+            "status": self.status,
+            "missing_fields": self.missing_fields,
+            "checks_total": self.checks_total,
+            "checks_passed": self.checks_passed,
+            "checks_unknown": self.checks_unknown,
         }
         if key in mapping:
             return mapping[key]
@@ -96,6 +117,11 @@ class ConstraintCheckResult:
             "penalties",
             "total_penalty",
             "hard_constraint_violated",
+            "status",
+            "missing_fields",
+            "checks_total",
+            "checks_passed",
+            "checks_unknown",
         }
 
 
@@ -196,154 +222,140 @@ class QualityService:
     
     @staticmethod
     def convert_basis(
-        value: float, 
-        start_basis: str, 
-        target_basis: str, 
-        moisture_arb: float = 0.0, 
-        moisture_adb: float = 0.0,
-        moisture_inherent: float = 0.0,
-        ash_adb: float = 0.0,
-        ash_db: float = 0.0,
+        value: float,
+        start_basis: str,
+        target_basis: str,
+        moisture_arb: Optional[float] = None,
+        moisture_adb: Optional[float] = None,
+        moisture_inherent: Optional[float] = None,
+        ash_adb: Optional[float] = None,
+        ash_db: Optional[float] = None,
     ) -> float:
         """
-        Converts a value between quality bases.
-        
-        Supported conversions:
-        - ARB (As Received Basis) <-> ADB (Air Dried Basis)
-        - ADB <-> DB (Dry Basis)  
-        - DB <-> DAF (Dry Ash Free)
-        
-        Formulae (ISO standards):
-        - ADB = ARB × (100 - IM) / (100 - TM)
-        - DB = ADB × 100 / (100 - IM)
-        - DAF = DB × 100 / (100 - Ash_DB)
-        
-        Args:
-            value: The quality value to convert
-            start_basis: Source basis (ARB, ADB, DB, DAF)
-            target_basis: Target basis
-            moisture_arb: Total Moisture for ARB (%)
-            moisture_adb: Inherent Moisture for ADB (%)
-            moisture_inherent: Alternative name for inherent moisture
-            ash_adb: Ash on Air Dried Basis (%)
-            ash_db: Ash on Dry Basis (%)
+        Converts an analyte value between coal quality bases (ARB, ADB, DB, DAF).
+
+        Fails closed with ValueError on unknown bases, missing required moisture/ash
+        inputs, or non-physical values (< 0 or >= 100%).
         """
-        if start_basis == target_basis:
-            return value
-        
-        # Use moisture_inherent if moisture_adb not specified
-        if moisture_adb == 0 and moisture_inherent > 0:
+        sb = (start_basis or "").strip().upper()
+        tb = (target_basis or "").strip().upper()
+        if sb not in VALID_BASES:
+            raise ValueError(f"Unsupported source basis '{start_basis}'. Must be one of {sorted(VALID_BASES)}.")
+        if tb not in VALID_BASES:
+            raise ValueError(f"Unsupported target basis '{target_basis}'. Must be one of {sorted(VALID_BASES)}.")
+        if not math.isfinite(float(value)):
+            raise ValueError("Value to convert must be finite.")
+
+        if sb == tb:
+            return float(value)
+
+        # Resolve moisture_adb alias
+        if moisture_adb is None and moisture_inherent is not None:
             moisture_adb = moisture_inherent
-            
-        # Validate inputs
-        if moisture_arb >= 100 or moisture_adb >= 100:
-            return 0.0
+
+        for name, val in (
+            ("moisture_arb", moisture_arb),
+            ("moisture_adb", moisture_adb),
+            ("ash_adb", ash_adb),
+            ("ash_db", ash_db),
+        ):
+            if val is not None:
+                fval = float(val)
+                if not math.isfinite(fval) or fval < 0.0 or fval >= 100.0:
+                    raise ValueError(f"{name} must be finite and in [0, 100), got {val}.")
+
+        pair = {sb, tb}
+        if "ARB" in pair:
+            if moisture_arb is None or moisture_adb is None:
+                raise ValueError(
+                    f"Basis conversion {sb}->{tb} requires explicit moisture_arb and moisture_adb (or moisture_inherent)."
+                )
+        if ("ADB" in pair and "DB" in pair) or ("ADB" in pair and "DAF" in pair) or ("DB" in pair and "DAF" in pair):
+            if sb in {"ADB", "ARB"} or tb in {"ADB", "ARB"}:
+                if moisture_adb is None:
+                    raise ValueError(
+                        f"Basis conversion {sb}->{tb} requires explicit moisture_adb (or moisture_inherent)."
+                    )
 
         resolved_ash_db = ash_db
-        if resolved_ash_db == 0 and ash_adb > 0 and (100 - moisture_adb) > 0:
-            resolved_ash_db = ash_adb * 100.0 / (100.0 - moisture_adb)
-        if resolved_ash_db >= 100:
-            return 0.0
-            
-        factor = 1.0
-        
-        # ARB to ADB
-        if start_basis == "ARB" and target_basis == "ADB":
-            if (100 - moisture_arb) == 0:
-                return 0.0
-            factor = (100 - moisture_adb) / (100 - moisture_arb)
-            
-        # ADB to ARB
-        elif start_basis == "ADB" and target_basis == "ARB":
-            if (100 - moisture_adb) == 0:
-                return 0.0
-            factor = (100 - moisture_arb) / (100 - moisture_adb)
-            
-        # ADB to DB
-        elif start_basis == "ADB" and target_basis == "DB":
-            if (100 - moisture_adb) == 0:
-                return 0.0
-            factor = 100 / (100 - moisture_adb)
-            
-        # DB to ADB
-        elif start_basis == "DB" and target_basis == "ADB":
-            factor = (100 - moisture_adb) / 100
+        if "DAF" in pair:
+            if resolved_ash_db is None:
+                if ash_adb is None or moisture_adb is None:
+                    raise ValueError(
+                        f"Basis conversion {sb}->{tb} requires explicit ash_db (or both ash_adb and moisture_adb)."
+                    )
+                resolved_ash_db = float(ash_adb) * 100.0 / (100.0 - float(moisture_adb))
+            if not math.isfinite(float(resolved_ash_db)) or float(resolved_ash_db) < 0.0 or float(resolved_ash_db) >= 100.0:
+                raise ValueError(f"Derived ash_db must be in [0, 100), got {resolved_ash_db}.")
 
-        # DB to DAF
-        elif start_basis == "DB" and target_basis == "DAF":
-            if (100 - resolved_ash_db) == 0:
-                return 0.0
-            factor = 100.0 / (100.0 - resolved_ash_db)
+        # Direct steps via ADB <-> DB <-> DAF
+        def _to_db(v: float, basis: str) -> float:
+            if basis == "DB":
+                return v
+            if basis == "ADB":
+                return v * 100.0 / (100.0 - float(moisture_adb))
+            if basis == "ARB":
+                adb_v = v * (100.0 - float(moisture_adb)) / (100.0 - float(moisture_arb))
+                return adb_v * 100.0 / (100.0 - float(moisture_adb))
+            if basis == "DAF":
+                return v * (100.0 - float(resolved_ash_db)) / 100.0
+            raise ValueError(f"Unsupported basis '{basis}'")
 
-        # DAF to DB
-        elif start_basis == "DAF" and target_basis == "DB":
-            factor = (100.0 - resolved_ash_db) / 100.0
-            
-        # ARB to DB (via ADB)
-        elif start_basis == "ARB" and target_basis == "DB":
-            adb_value = QualityService.convert_basis(
-                value, "ARB", "ADB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
-            )
-            return QualityService.convert_basis(
-                adb_value, "ADB", "DB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
-            )
-            
-        # DB to ARB (via ADB)
-        elif start_basis == "DB" and target_basis == "ARB":
-            adb_value = QualityService.convert_basis(
-                value, "DB", "ADB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
-            )
-            return QualityService.convert_basis(
-                adb_value, "ADB", "ARB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
-            )
+        def _from_db(db_v: float, basis: str) -> float:
+            if basis == "DB":
+                return db_v
+            if basis == "ADB":
+                return db_v * (100.0 - float(moisture_adb)) / 100.0
+            if basis == "ARB":
+                adb_v = db_v * (100.0 - float(moisture_adb)) / 100.0
+                return adb_v * (100.0 - float(moisture_arb)) / (100.0 - float(moisture_adb))
+            if basis == "DAF":
+                return db_v * 100.0 / (100.0 - float(resolved_ash_db))
+            raise ValueError(f"Unsupported basis '{basis}'")
 
-        # Any (ARB/ADB) -> DAF (via DB)
-        elif target_basis == "DAF":
-            db_value = QualityService.convert_basis(
-                value, start_basis, "DB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
-            )
-            return QualityService.convert_basis(
-                db_value, "DB", "DAF", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
-            )
+        db_val = _to_db(float(value), sb)
+        return round(_from_db(db_val, tb), 4)
 
-        # DAF -> Any (ADB/ARB) (via DB)
-        elif start_basis == "DAF":
-            db_value = QualityService.convert_basis(
-                value, "DAF", "DB", moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
-            )
-            return QualityService.convert_basis(
-                db_value, "DB", target_basis, moisture_arb, moisture_adb, 0.0, ash_adb, ash_db
-            )
-            
-        return round(value * factor, 4)
-    
     @staticmethod
     def convert_quality_vector_basis(
         quality_vector: Dict[str, float],
         fields: List[models_resource.QualityField],
         target_basis: str,
-        moisture_arb: float = 0.0,
-        moisture_adb: float = 0.0
+        moisture_arb: Optional[float] = None,
+        moisture_adb: Optional[float] = None,
+        ash_adb: Optional[float] = None,
+        ash_db: Optional[float] = None,
     ) -> Dict[str, float]:
         """
-        Convert all fields in a quality vector to target basis.
-        Only converts fields that have a defined basis.
+        Convert non-moisture analyte fields in a quality vector to target_basis.
+        Never applies solid-ratio conversion to moisture fields.
         """
+        tb = (target_basis or "").strip().upper()
+        if tb not in VALID_BASES:
+            raise ValueError(f"Unsupported target basis '{target_basis}'. Must be one of {sorted(VALID_BASES)}.")
+
         result = {}
         for field in fields:
             field_name = field.name
-            if field_name in quality_vector:
-                source_basis = getattr(field, 'unit_basis', None)
-                if source_basis and source_basis != target_basis:
-                    result[field_name] = QualityService.convert_basis(
-                        quality_vector[field_name],
-                        source_basis,
-                        target_basis,
-                        moisture_arb,
-                        moisture_adb
-                    )
-                else:
-                    result[field_name] = quality_vector[field_name]
+            if field_name not in quality_vector:
+                continue
+            if field_name.lower() in MOISTURE_FIELDS:
+                # Moisture is a basis parameter itself; never scale it by solid ratio.
+                result[field_name] = quality_vector[field_name]
+                continue
+            source_basis = getattr(field, 'unit_basis', None) or getattr(field, 'basis', None)
+            if source_basis and source_basis.strip().upper() != tb:
+                result[field_name] = QualityService.convert_basis(
+                    quality_vector[field_name],
+                    source_basis,
+                    tb,
+                    moisture_arb=moisture_arb,
+                    moisture_adb=moisture_adb,
+                    ash_adb=ash_adb,
+                    ash_db=ash_db,
+                )
+            else:
+                result[field_name] = quality_vector[field_name]
         return result
     
     # -------------------------------------------------------------------------
@@ -507,25 +519,26 @@ class QualityService:
     ) -> Dict[str, float]:
         """
         Calculate resulting quality when adding material to existing inventory.
-        Useful for stockpile updates.
+        Uses complete-case weighting per analyte (never substitutes 0.0 for missing values).
         """
         if existing_tonnes <= 0:
-            return additional_quality.copy()
+            return existing_quality.copy() if additional_tonnes <= 0 else additional_quality.copy()
         if additional_tonnes <= 0:
             return existing_quality.copy()
-            
-        total = existing_tonnes + additional_tonnes
+
         result = {}
-        
         all_fields = set(existing_quality.keys()) | set(additional_quality.keys())
         for field in all_fields:
-            existing_val = existing_quality.get(field, 0.0)
-            additional_val = additional_quality.get(field, 0.0)
-            result[field] = round(
-                (existing_val * existing_tonnes + additional_val * additional_tonnes) / total,
-                4
-            )
-        
+            weighted_sum = 0.0
+            weight_total = 0.0
+            if field in existing_quality and existing_quality[field] is not None:
+                weighted_sum += float(existing_quality[field]) * existing_tonnes
+                weight_total += existing_tonnes
+            if field in additional_quality and additional_quality[field] is not None:
+                weighted_sum += float(additional_quality[field]) * additional_tonnes
+                weight_total += additional_tonnes
+            if weight_total > 0:
+                result[field] = round(weighted_sum / weight_total, 4)
         return result
     
     # -------------------------------------------------------------------------
@@ -554,21 +567,33 @@ class QualityService:
         }
         """
         violations = []
+        missing_fields = []
         penalties = {}
         total_penalty = 0.0
         hard_violated = False
         checks_passed = 0
+        checks_unknown = 0
+        checks_failed = 0
         total_checks = 0
         
         for constraint in constraints:
             field_name = constraint.get('field') or constraint.get('quality_field_id')
-            if not field_name or field_name not in quality_vector:
+            if not field_name:
                 continue
-                
+
             total_checks += 1
+            is_hard = constraint.get('hard_constraint', False)
+
+            if field_name not in quality_vector or quality_vector[field_name] is None:
+                checks_unknown += 1
+                missing_fields.append(field_name)
+                violations.append(f"{field_name}: missing measurement (unknown)")
+                if is_hard:
+                    hard_violated = True
+                continue
+
             actual = quality_vector[field_name]
             constraint_type = constraint.get('type') or constraint.get('objective_type', 'Range')
-            is_hard = constraint.get('hard_constraint', False)
             penalty_weight = constraint.get('penalty_weight', 1.0)
             penalty_type = constraint.get('penalty_type', 'Linear')
             
@@ -577,7 +602,7 @@ class QualityService:
             
             # Check constraint based on type
             if constraint_type == 'Min':
-                min_val = constraint.get('value') or constraint.get('min_value', 0)
+                min_val = constraint.get('value') if constraint.get('value') is not None else constraint.get('min_value', 0)
                 if actual < min_val - tolerance:
                     deviation = min_val - actual
                     violation = f"{field_name}: {actual:.2f} < min {min_val:.2f}"
@@ -585,7 +610,7 @@ class QualityService:
                     checks_passed += 1
                     
             elif constraint_type == 'Max':
-                max_val = constraint.get('value') or constraint.get('max_value', 0)
+                max_val = constraint.get('value') if constraint.get('value') is not None else constraint.get('max_value', 0)
                 if actual > max_val + tolerance:
                     deviation = actual - max_val
                     violation = f"{field_name}: {actual:.2f} > max {max_val:.2f}"
@@ -593,7 +618,7 @@ class QualityService:
                     checks_passed += 1
                     
             elif constraint_type == 'Target':
-                target = constraint.get('value') or constraint.get('target_value', 0)
+                target = constraint.get('value') if constraint.get('value') is not None else constraint.get('target_value', 0)
                 deviation = abs(actual - target)
                 if deviation > tolerance:
                     violation = f"{field_name}: {actual:.2f} != target {target:.2f}"
@@ -614,6 +639,7 @@ class QualityService:
             
             # Calculate penalty if violated
             if deviation > 0:
+                checks_failed += 1
                 penalty = QualityService._calculate_penalty(
                     deviation, penalty_weight, penalty_type, constraint
                 )
@@ -626,14 +652,26 @@ class QualityService:
                         hard_violated = True
         
         compliance_percent = (checks_passed / total_checks * 100) if total_checks > 0 else 100.0
+        is_compliant = (len(violations) == 0 and not hard_violated and checks_unknown == 0)
+        if checks_failed > 0 or hard_violated:
+            status = "fail"
+        elif checks_unknown > 0:
+            status = "unknown"
+        else:
+            status = "pass"
         
         return ConstraintCheckResult(
-            is_compliant=len(violations) == 0 and not hard_violated,
+            is_compliant=is_compliant,
             compliance_percent=round(compliance_percent, 1),
             violations=violations,
             penalties=penalties,
             total_penalty=total_penalty,
-            hard_constraint_violated=hard_violated
+            hard_constraint_violated=hard_violated,
+            status=status,
+            missing_fields=missing_fields,
+            checks_total=total_checks,
+            checks_passed=checks_passed,
+            checks_unknown=checks_unknown,
         )
     
     @staticmethod

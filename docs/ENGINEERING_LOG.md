@@ -4,6 +4,27 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.3.0 — 2026-12-23 — Stage P1B: Core Solvers, Budget, Stockpiles & Quality Correctness
+
+- **Git Tag:** `v2.3.0`
+- **Previous Revision:** `9aba22c8` (`v2.2.0`)
+- **Audit IDs Addressed:** `O-01`, `O-02`, `O-03`, `O-04`, `O-05`, `O-06`, `O-07`, `O-08`, `O-09`, `O-11`, `O-12`, `O-13`, `O-14`, `O-15`, plus `budget_router.py` duplicate routes (`D-12` partial)
+- **Key Changes:**
+  - `production_optimizer.py`, `schedule_engine.py`, `optimization_router.py`: mass-conservation reporting (`opening_tonnes`, `scheduled_tonnes`, `unmined_closing_tonnes`, `mass_conservation_verified`), explicit/BudgetScenario valuation consistency (fixed `0.0 or 0.015` discount-rate bug), `func.lower(Task.status) != "pinned"` deletion guard, strict pin validation (`INVALID_PIN`), and forwarded `time_limit_seconds`/`objective_profile_id` with `ScheduleRunRequest` history for `/run-fast`.
+  - `material_flow_optimizer.py`: exact canonical `_lookup_q` (no substring matching), fail-closed missing hard-constraint fields (`VALIDATION_ERROR`), destination/due-date-scoped `CustomerOrder` fulfillment & shortfall slack, `SyntheticFallback` CHPP disclosure, actual blended `feed_quality_vector`, and `SegregatedStreamLP` balance quality vectors.
+  - `budget_service.py`, `budget_router.py`: removed fabricated 1.2 Mt coal / 4.8 Mt waste / 1,800 h baselines (HTTP `422` `INSUFFICIENT_PLAN_DATA`), preserved intermediate zero-volume calendar periods, added Cholesky-correlated 4-factor Monte Carlo with `seed`/`convergence_se_npv`/`provenance`/`model_disclaimer`, and removed duplicate `/monte-carlo` and `/compare` routes.
+  - `quality_service.py`, `quality_simulator.py`, `quality_router.py`: three-state `evaluate_constraints` (`pass`/`fail`/`unknown`), complete-case `calculate_incremental_blend`, strict ISO `convert_basis` with explicit moisture/ash & moisture non-scaling (HTTP `422`), canonical wash field families, deterministic `std_dev=0.0`, and missing-spec compliance failure.
+  - `wash_plant_service.py`, `chpp_circuit_service.py`: fixed `"Target"` comparison order bug, added `feasible`/`violations` flags, enforced joint Ash+CV cumulative checks, exact analyte conservation on adjusted Tromp curves & CHPP circuits, and `is_synthetic_fallback` warnings.
+  - `stockpile_service.py`, `staged_stockpile_service.py`, `stockpile_router.py`, `staged_stockpile_router.py`: over-reclaim & negative-balance rejection (`422`), preserved `Depleted` parcels, chronological `Period.start_datetime` ordering, historical additions quality blending, staged-pile overflow rejection, and `BuildSpec.status = "Complete"`.
+  - Updated `test_budget_and_cad_engineering.py`, `test_commercial_engines.py`, and `test_report_branding.py` to seed real `ActivityArea` slice volumes instead of relying on fabricated budget baselines; added `tests/test_p1b_solvers_budget_quality.py` (6 deterministic oracle/invariant tests).
+- **Verification:**
+  - Backend `pytest -q`: **365 passed, 0 failed, 2 warnings** (26.15s), including `6/6` in `tests/test_p1b_solvers_budget_quality.py`.
+  - FastAPI OpenAPI: zero duplicate Operation ID warnings on `/budget/*`.
+  - Hygiene: `PII_LINES=0`, `BRAND_LINES=0`.
+- **Next Milestone:** `v2.4.0` — Stage P1C: Geology, Pit Optimizer, Spatial/CAD, Haulage, CRS/Raster/DXF/Borehole/ASCII Correctness (`G-01`–`G-18`).
+
+---
+
 ## v2.2.0 — 2026-12-22 — Stage P1A: Frontend Correctness, Site-Switch Isolation & Accessibility
 
 - **Git Tag:** `v2.2.0`

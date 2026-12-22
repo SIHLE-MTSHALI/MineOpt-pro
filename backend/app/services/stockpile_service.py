@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import uuid
 
+from ..domain.models_calendar import Period
 from ..domain.models_flow import FlowNode, StockpileConfig
 from ..domain.models_parcel import Parcel
 from ..domain.models_resource import MaterialType
@@ -78,6 +79,9 @@ class StockpileService:
     
     def get_stockpile_state(self, node_id: str) -> Optional[StockpileState]:
         """Get the current state of a stockpile."""
+        if quantity_tonnes <= 0:
+            return False, "Quantity must be positive", {}
+
         node = self.db.query(FlowNode)\
             .filter(FlowNode.node_id == node_id)\
             .first()
@@ -105,7 +109,7 @@ class StockpileService:
         # Count parcels if parcel-tracked
         parcel_count = 0
         if config.inventory_method == "ParcelTracked":
-            parcel_ids = config.parcel_ids or []
+            parcel_ids = list(config.parcel_ids or [])
             parcel_count = len(parcel_ids)
         
         return StockpileState(
@@ -147,6 +151,9 @@ class StockpileService:
         Returns:
             Tuple of (success, message, updated_state)
         """
+        if quantity_tonnes <= 0:
+            return False, "Quantity must be positive", {}
+
         node = self.db.query(FlowNode)\
             .filter(FlowNode.node_id == node_id)\
             .first()
@@ -257,6 +264,9 @@ class StockpileService:
         Returns:
             ReclaimResult with reclaimed quality and updated state
         """
+        if quantity_tonnes <= 0:
+            return False, "Quantity must be positive", {}
+
         node = self.db.query(FlowNode)\
             .filter(FlowNode.node_id == node_id)\
             .first()
@@ -285,19 +295,16 @@ class StockpileService:
         current = config.current_inventory_tonnes or 0.0
         current_quality = config.current_grade_vector or {}
         
-        # Check availability
-        if quantity_tonnes > current:
-            quantity_tonnes = current  # Reclaim all available
-        
         if quantity_tonnes <= 0:
-            return ReclaimResult(
-                reclaimed_tonnes=0,
-                reclaimed_quality={},
-                remaining_tonnes=current,
-                remaining_quality=current_quality,
-                parcels_used=[],
-                warnings=["No inventory available"]
+            raise ValueError("Reclaim quantity must be positive.")
+
+        # Reject over-reclaim instead of silently clamping away inventory errors
+        if quantity_tonnes > current + 1e-6:
+            raise ValueError(
+                f"Over-reclaim rejected: requested {quantity_tonnes:.2f}t exceeds available {current:.2f}t."
             )
+        if quantity_tonnes > current:
+            quantity_tonnes = current
         
         # Choose reclaim method
         if config.inventory_method == "ParcelTracked":
@@ -345,7 +352,7 @@ class StockpileService:
         method: str
     ) -> ReclaimResult:
         """Reclaim from parcel-tracked stockpile."""
-        parcel_ids = config.parcel_ids or []
+        parcel_ids = list(config.parcel_ids or [])
         
         if not parcel_ids:
             return ReclaimResult(
@@ -388,10 +395,12 @@ class StockpileService:
                     reclaimed_sources.append(parcel.parcel_id)
                     parcel.quantity_tonnes -= take
                     
-                    # Remove empty parcels
-                    if parcel.quantity_tonnes <= 0:
-                        parcel_ids.remove(parcel.parcel_id)
-                        self.db.delete(parcel)
+                    # Preserve depleted parcel history instead of hard-deleting
+                    if parcel.quantity_tonnes <= 1e-9:
+                        parcel.quantity_tonnes = 0.0
+                        parcel.status = "Depleted"
+                        if parcel.parcel_id in parcel_ids:
+                            parcel_ids.remove(parcel.parcel_id)
         else:
             # FIFO or LIFO - take from sorted order
             for parcel in parcels:
@@ -410,11 +419,12 @@ class StockpileService:
                 remaining_to_reclaim -= take
                 parcel.quantity_tonnes -= take
                 
-                # Remove empty parcels
-                if parcel.quantity_tonnes <= 0:
+                # Preserve depleted parcel history instead of hard-deleting
+                if parcel.quantity_tonnes <= 1e-9:
+                    parcel.quantity_tonnes = 0.0
+                    parcel.status = "Depleted"
                     if parcel.parcel_id in parcel_ids:
                         parcel_ids.remove(parcel.parcel_id)
-                    self.db.delete(parcel)
         
         # Calculate blended quality of reclaimed material
         if reclaimed_parcels:
@@ -425,8 +435,9 @@ class StockpileService:
             reclaimed_quality = {}
             reclaimed_tonnes = 0
         
-        # Update config
-        config.parcel_ids = parcel_ids
+        # Update config (copy-on-write JSON flag)
+        config.parcel_ids = list(parcel_ids)
+        flag_modified(config, "parcel_ids")
         config.current_inventory_tonnes = sum(
             p.quantity_tonnes for p in parcels if p.parcel_id in parcel_ids
         )
@@ -466,8 +477,15 @@ class StockpileService:
         reclaim_tonnes: float,
         closing_quality: Dict[str, float]
     ) -> InventoryBalance:
-        """Create an inventory balance record for a period."""
+        """Create an inventory balance record for a period (rejects negative closing inventory)."""
         closing_tonnes = opening_tonnes + additions_tonnes - reclaim_tonnes
+        if closing_tonnes < -1e-6:
+            raise ValueError(
+                f"Closing inventory cannot be negative (opening={opening_tonnes:.2f}, "
+                f"additions={additions_tonnes:.2f}, reclaim={reclaim_tonnes:.2f}, closing={closing_tonnes:.2f})."
+            )
+        if closing_tonnes < 0:
+            closing_tonnes = 0.0
         
         balance = InventoryBalance(
             balance_id=str(uuid.uuid4()),
@@ -477,7 +495,7 @@ class StockpileService:
             opening_tonnes=opening_tonnes,
             additions_tonnes=additions_tonnes,
             reclaim_tonnes=reclaim_tonnes,
-            closing_tonnes=max(0, closing_tonnes),
+            closing_tonnes=closing_tonnes,
             closing_quality_vector=closing_quality
         )
         self.db.add(balance)
@@ -488,12 +506,15 @@ class StockpileService:
         schedule_version_id: str,
         node_id: str
     ) -> List[BalanceRecord]:
-        """Get inventory balance history for a stockpile."""
-        balances = self.db.query(InventoryBalance)\
-            .filter(InventoryBalance.schedule_version_id == schedule_version_id)\
-            .filter(InventoryBalance.node_id == node_id)\
-            .order_by(InventoryBalance.period_id)\
+        """Get inventory balance history ordered chronologically by Period.start_datetime."""
+        rows = (
+            self.db.query(InventoryBalance, Period)
+            .outerjoin(Period, InventoryBalance.period_id == Period.period_id)
+            .filter(InventoryBalance.schedule_version_id == schedule_version_id)
+            .filter(InventoryBalance.node_id == node_id)
+            .order_by(Period.start_datetime.asc(), InventoryBalance.period_id.asc())
             .all()
+        )
         
         return [
             BalanceRecord(
@@ -504,7 +525,7 @@ class StockpileService:
                 closing_tonnes=b.closing_tonnes,
                 closing_quality=b.closing_quality_vector or {}
             )
-            for b in balances
+            for b, _ in rows
         ]
     
     def calculate_period_balance(
@@ -513,18 +534,34 @@ class StockpileService:
         period_id: str,
         node_id: str
     ) -> BalanceRecord:
-        """Calculate balance for a specific period based on movements."""
+        """Calculate balance for a specific period using chronological prior state and additions quality."""
         from ..domain.models_schedule_results import FlowResult
         
-        # Get previous period closing as opening
-        prev_balance = self.db.query(InventoryBalance)\
-            .filter(InventoryBalance.schedule_version_id == schedule_version_id)\
-            .filter(InventoryBalance.node_id == node_id)\
-            .filter(InventoryBalance.period_id < period_id)\
-            .order_by(InventoryBalance.period_id.desc())\
-            .first()
+        target_period = self.db.query(Period).filter(Period.period_id == period_id).first()
+        prev_balance = None
+        if target_period is not None and target_period.start_datetime is not None:
+            prev_row = (
+                self.db.query(InventoryBalance, Period)
+                .join(Period, InventoryBalance.period_id == Period.period_id)
+                .filter(InventoryBalance.schedule_version_id == schedule_version_id)
+                .filter(InventoryBalance.node_id == node_id)
+                .filter(Period.start_datetime < target_period.start_datetime)
+                .order_by(Period.start_datetime.desc())
+                .first()
+            )
+            prev_balance = prev_row[0] if prev_row else None
+        else:
+            prev_balance = (
+                self.db.query(InventoryBalance)
+                .filter(InventoryBalance.schedule_version_id == schedule_version_id)
+                .filter(InventoryBalance.node_id == node_id)
+                .filter(InventoryBalance.period_id < period_id)
+                .order_by(InventoryBalance.period_id.desc())
+                .first()
+            )
         
         opening = prev_balance.closing_tonnes if prev_balance else 0.0
+        opening_q = (prev_balance.closing_quality_vector or {}) if prev_balance else {}
         
         # Sum additions (flows TO this node)
         additions = self.db.query(FlowResult)\
@@ -543,17 +580,25 @@ class StockpileService:
         reclaim_tonnes = sum(f.tonnes for f in reclaims)
         
         closing = opening + additions_tonnes - reclaim_tonnes
-        
-        # Get current quality from stockpile
-        state = self.get_stockpile_state(node_id)
-        closing_quality = state.current_quality if state else {}
+
+        # Historical closing quality from prior balance blended with period additions (not live state)
+        blend_sources = []
+        if opening > 0 and opening_q:
+            blend_sources.append({"quantity_tonnes": opening, "quality_vector": opening_q})
+        for fr in additions:
+            if fr.tonnes > 0 and fr.quality_vector:
+                blend_sources.append({"quantity_tonnes": fr.tonnes, "quality_vector": fr.quality_vector})
+        if blend_sources:
+            closing_quality = quality_service.calculate_blend_quality(blend_sources).quality_vector
+        else:
+            closing_quality = dict(opening_q)
         
         return BalanceRecord(
             period_id=period_id,
             opening_tonnes=opening,
             additions_tonnes=additions_tonnes,
             reclaim_tonnes=reclaim_tonnes,
-            closing_tonnes=max(0, closing),
+            closing_tonnes=closing,
             closing_quality=closing_quality
         )
     

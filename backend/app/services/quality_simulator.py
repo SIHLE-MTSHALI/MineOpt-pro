@@ -34,26 +34,32 @@ class QualityDistribution:
     distribution_type: str = "normal"  # normal, triangular, uniform
     
     def sample(self, n_samples: int = 1000, rng: np.random.Generator = None) -> np.ndarray:
-        """Generate random samples from this distribution."""
+        """Generate random samples from this distribution (preserving zero variance exactly)."""
         if rng is None:
             rng = np.random.default_rng()
-        
+
         if self.distribution_type == "normal":
-            return rng.normal(self.mean, max(self.std_dev, 0.001), n_samples)
-        
+            if self.std_dev <= 0.0:
+                return np.full(n_samples, float(self.mean))
+            return rng.normal(self.mean, float(self.std_dev), n_samples)
+
         elif self.distribution_type == "triangular":
             left = self.min_val if self.min_val is not None else self.mean - 3 * self.std_dev
             right = self.max_val if self.max_val is not None else self.mean + 3 * self.std_dev
+            if right <= left:
+                return np.full(n_samples, float(self.mean))
             return rng.triangular(left, self.mean, right, n_samples)
-        
+
         elif self.distribution_type == "uniform":
             low = self.min_val if self.min_val is not None else self.mean - self.std_dev
             high = self.max_val if self.max_val is not None else self.mean + self.std_dev
+            if high <= low:
+                return np.full(n_samples, float(self.mean))
             return rng.uniform(low, high, n_samples)
-        
+
         else:
             # Default to constant
-            return np.full(n_samples, self.mean)
+            return np.full(n_samples, float(self.mean))
 
 
 @dataclass
@@ -74,11 +80,21 @@ class ParcelQualityModel:
         uncertainty_factors: Dict of field_name -> relative std dev (e.g., 0.05 for 5%)
         """
         uncertainty_factors = uncertainty_factors or {
-            'CV': 0.03,    # 3% CV uncertainty
-            'Ash': 0.08,   # 8% Ash uncertainty
-            'Moisture': 0.10,  # 10% Moisture uncertainty
+            'CV': 0.03,
+            'CV_ARB': 0.03,
+            'CV_ADB': 0.03,
+            'Ash': 0.08,
+            'Ash_ADB': 0.08,
+            'Ash_DB': 0.08,
+            'Ash_ARB': 0.08,
+            'Moisture': 0.10,
+            'TM': 0.10,
+            'IM': 0.08,
             'Sulphur': 0.05,
-            'Volatile': 0.05
+            'Sulphur_ADB': 0.05,
+            'Volatile': 0.05,
+            'VM_ADB': 0.05,
+            'FC_ADB': 0.04,
         }
         
         quality = parcel.quality_vector or {}
@@ -117,17 +133,23 @@ class QualitySpec:
 class SimulationResult:
     """Results from a Monte Carlo simulation run."""
     n_simulations: int
-    quality_stats: Dict[str, Dict[str, float]]  # field -> {mean, std, p5, p50, p95}
+    quality_stats: Dict[str, Dict[str, float]]  # field -> {mean, std, p5, p50, p95, ...}
     spec_compliance: Dict[str, float]  # field -> probability of meeting spec
     overall_compliance: float  # Probability all specs met
     confidence_intervals: Dict[str, Tuple[float, float]]  # field -> (lower, upper)
     sensitivity: Dict[str, float]  # parcel_id -> contribution to variance
     simulation_time_ms: float
+    random_seed: Optional[int] = None
+    quantiles: Tuple[float, ...] = (5.0, 50.0, 95.0)
+    unrecognized_wash_fields: List[str] = field(default_factory=list)
     
     def to_dict(self) -> Dict:
         """Convert to serializable dictionary."""
         return {
             "n_simulations": self.n_simulations,
+            "random_seed": self.random_seed,
+            "quantiles": list(self.quantiles),
+            "unrecognized_wash_fields": self.unrecognized_wash_fields,
             "quality_stats": self.quality_stats,
             "spec_compliance": self.spec_compliance,
             "overall_compliance": self.overall_compliance,
@@ -160,11 +182,28 @@ class QualitySimulator:
         self,
         n_simulations: int = 1000,
         random_seed: Optional[int] = None,
-        confidence_level: float = 0.90
+        confidence_level: float = 0.90,
+        quantiles: Tuple[float, ...] = (5.0, 50.0, 95.0),
     ):
         self.n_simulations = n_simulations
+        self.random_seed = random_seed
         self.rng = np.random.default_rng(random_seed)
         self.confidence_level = confidence_level
+        self.quantiles = tuple(float(q) for q in quantiles)
+
+    @staticmethod
+    def _field_stats(samples: np.ndarray, quantiles: Tuple[float, ...], include_minmax: bool = False) -> Dict[str, float]:
+        stats = {
+            'mean': float(np.mean(samples)),
+            'std': float(np.std(samples)),
+        }
+        for q in quantiles:
+            key = f"p{int(q)}" if float(q).is_integer() else f"p{q}"
+            stats[key] = float(np.percentile(samples, q))
+        if include_minmax:
+            stats['min'] = float(np.min(samples))
+            stats['max'] = float(np.max(samples))
+        return stats
     
     def simulate_blend(
         self,
@@ -228,28 +267,23 @@ class QualitySimulator:
         alpha = (1 - self.confidence_level) / 2
         
         for field, samples in blended_quality.items():
-            quality_stats[field] = {
-                'mean': float(np.mean(samples)),
-                'std': float(np.std(samples)),
-                'p5': float(np.percentile(samples, 5)),
-                'p50': float(np.percentile(samples, 50)),
-                'p95': float(np.percentile(samples, 95)),
-                'min': float(np.min(samples)),
-                'max': float(np.max(samples))
-            }
+            quality_stats[field] = self._field_stats(samples, self.quantiles, include_minmax=True)
             
             confidence_intervals[field] = (
                 float(np.percentile(samples, alpha * 100)),
                 float(np.percentile(samples, (1 - alpha) * 100))
             )
         
-        # Check spec compliance
+        # Check spec compliance (missing fields fail compliance — never silently skipped)
         spec_compliance = {}
         compliance_mask = np.ones(self.n_simulations, dtype=bool)
         
         if specs:
             for spec in specs:
                 if spec.field_name not in blended_quality:
+                    spec_compliance[spec.field_name] = 0.0
+                    if spec.is_hard_constraint:
+                        compliance_mask[:] = False
                     continue
                     
                 samples = blended_quality[spec.field_name]
@@ -280,7 +314,9 @@ class QualitySimulator:
             overall_compliance=overall_compliance,
             confidence_intervals=confidence_intervals,
             sensitivity=sensitivity,
-            simulation_time_ms=duration_ms
+            simulation_time_ms=duration_ms,
+            random_seed=self.random_seed,
+            quantiles=self.quantiles,
         )
     
     def simulate_with_wash_plant(
@@ -289,29 +325,41 @@ class QualitySimulator:
         yield_mean: float = 0.85,
         yield_std: float = 0.02,
         ash_rejection_improvement: float = 0.3,
-        specs: Optional[List[QualitySpec]] = None
+        specs: Optional[List[QualitySpec]] = None,
+        strict_fields: bool = False,
     ) -> SimulationResult:
         """
-        Simulate quality including wash plant processing.
-        
-        The wash plant:
-        - Reduces tonnage by (1 - yield)
-        - Improves ash content by ash_rejection_improvement
-        - Slightly increases CV (energy concentration)
+        Simulate quality including wash plant processing across canonical field names
+        (Ash/Ash_ADB/Ash_DB/Ash_ARB, CV/CV_ARB/CV_ADB, Moisture/TM/IM).
         """
         start_time = datetime.utcnow()
         
         if not parcels:
             return self._empty_result()
         
-        # Sample wash plant yield
-        yield_samples = self.rng.normal(yield_mean, yield_std, self.n_simulations)
-        yield_samples = np.clip(yield_samples, 0.5, 0.99)
+        # Sample wash plant yield (preserve zero variance when yield_std <= 0)
+        if yield_std <= 0.0:
+            yield_samples = np.full(self.n_simulations, float(np.clip(yield_mean, 0.01, 1.0)))
+        else:
+            yield_samples = self.rng.normal(yield_mean, yield_std, self.n_simulations)
+            yield_samples = np.clip(yield_samples, 0.01, 1.0)
         
         # Get all quality fields
         all_fields = set()
         for parcel in parcels:
             all_fields.update(parcel.quality_distributions.keys())
+
+        ASH_FIELDS = {'ash', 'ash_adb', 'ash_db', 'ash_arb'}
+        CV_FIELDS = {'cv', 'cv_arb', 'cv_adb', 'cv_db'}
+        MOIST_FIELDS = {'moisture', 'tm', 'im', 'total_moisture', 'inherent_moisture'}
+        PASSTHROUGH_FIELDS = {'sulphur', 'sulphur_adb', 'sulphur_db', 'volatile', 'vm_adb', 'fc_adb', 'hgi'}
+
+        unrecognized_wash_fields = sorted(
+            f for f in all_fields
+            if f.lower() not in (ASH_FIELDS | CV_FIELDS | MOIST_FIELDS | PASSTHROUGH_FIELDS)
+        )
+        if strict_fields and unrecognized_wash_fields:
+            raise ValueError(f"Unrecognized wash simulation quality fields: {unrecognized_wash_fields}")
         
         # Sample and process quality
         total_input_qty = sum(p.quantity_tonnes for p in parcels)
@@ -320,74 +368,57 @@ class QualitySimulator:
         blended_quality = {}
         
         for field in all_fields:
+            field_qty = sum(p.quantity_tonnes for p in parcels if field in p.quality_distributions)
             weighted_sum = np.zeros(self.n_simulations)
             
-            for parcel in parcels:
-                weight = parcel.quantity_tonnes / total_input_qty if total_input_qty > 0 else 0
-                
-                if field in parcel.quality_distributions:
-                    samples = parcel.quality_distributions[field].sample(
-                        self.n_simulations, self.rng
-                    )
-                else:
-                    samples = np.zeros(self.n_simulations)
-                
-                weighted_sum += weight * samples
+            if field_qty > 0:
+                for parcel in parcels:
+                    if field in parcel.quality_distributions:
+                        weight = parcel.quantity_tonnes / field_qty
+                        samples = parcel.quality_distributions[field].sample(
+                            self.n_simulations, self.rng
+                        )
+                        weighted_sum += weight * samples
             
-            # Apply wash plant effects
-            if field == 'Ash':
-                # Reduce ash based on rejection
-                weighted_sum = weighted_sum * (1 - ash_rejection_improvement * (1 - yield_samples))
-            elif field == 'CV':
-                # Slight CV increase due to concentration
-                weighted_sum = weighted_sum * (1 + 0.02 * (1 - yield_samples))
-            elif field == 'Moisture':
-                # Surface moisture added by washing
-                weighted_sum = weighted_sum + 2.0 * self.rng.uniform(0.8, 1.2, self.n_simulations)
+            # Apply wash plant effects across canonical field families
+            fl = field.lower()
+            if fl in ASH_FIELDS:
+                weighted_sum = weighted_sum * (1.0 - ash_rejection_improvement * (1.0 - yield_samples))
+            elif fl in CV_FIELDS:
+                weighted_sum = weighted_sum * (1.0 + 0.02 * (1.0 - yield_samples))
+            elif fl in MOIST_FIELDS:
+                if yield_std <= 0.0:
+                    weighted_sum = weighted_sum + 2.0
+                else:
+                    weighted_sum = weighted_sum + 2.0 * self.rng.uniform(0.8, 1.2, self.n_simulations)
             
             blended_quality[field] = weighted_sum
         
-        # Calculate statistics (same as simulate_blend)
+        # Calculate statistics
         quality_stats = {}
         confidence_intervals = {}
         alpha = (1 - self.confidence_level) / 2
         
         for field, samples in blended_quality.items():
-            quality_stats[field] = {
-                'mean': float(np.mean(samples)),
-                'std': float(np.std(samples)),
-                'p5': float(np.percentile(samples, 5)),
-                'p50': float(np.percentile(samples, 50)),
-                'p95': float(np.percentile(samples, 95))
-            }
+            quality_stats[field] = self._field_stats(samples, self.quantiles)
             confidence_intervals[field] = (
                 float(np.percentile(samples, alpha * 100)),
                 float(np.percentile(samples, (1 - alpha) * 100))
             )
         
-        # Add yield stats
-        quality_stats['yield'] = {
-            'mean': float(np.mean(yield_samples)),
-            'std': float(np.std(yield_samples)),
-            'p5': float(np.percentile(yield_samples, 5)),
-            'p50': float(np.percentile(yield_samples, 50)),
-            'p95': float(np.percentile(yield_samples, 95))
-        }
-        quality_stats['output_tonnes'] = {
-            'mean': float(np.mean(total_output_qty)),
-            'std': float(np.std(total_output_qty)),
-            'p5': float(np.percentile(total_output_qty, 5)),
-            'p50': float(np.percentile(total_output_qty, 50)),
-            'p95': float(np.percentile(total_output_qty, 95))
-        }
+        quality_stats['yield'] = self._field_stats(yield_samples, self.quantiles)
+        quality_stats['output_tonnes'] = self._field_stats(total_output_qty, self.quantiles)
         
-        # Spec compliance
+        # Spec compliance (missing fields fail compliance — never silently skipped)
         spec_compliance = {}
         compliance_mask = np.ones(self.n_simulations, dtype=bool)
         
         if specs:
             for spec in specs:
                 if spec.field_name not in blended_quality:
+                    spec_compliance[spec.field_name] = 0.0
+                    if spec.is_hard_constraint:
+                        compliance_mask[:] = False
                     continue
                 samples = blended_quality[spec.field_name]
                 field_compliant = np.ones(self.n_simulations, dtype=bool)
@@ -413,7 +444,10 @@ class QualitySimulator:
             overall_compliance=overall_compliance,
             confidence_intervals=confidence_intervals,
             sensitivity=sensitivity,
-            simulation_time_ms=(end_time - start_time).total_seconds() * 1000
+            simulation_time_ms=(end_time - start_time).total_seconds() * 1000,
+            random_seed=self.random_seed,
+            quantiles=self.quantiles,
+            unrecognized_wash_fields=unrecognized_wash_fields,
         )
     
     def _calculate_sensitivity(
@@ -431,7 +465,7 @@ class QualitySimulator:
         sensitivity = {}
         
         # Focus on key quality fields
-        key_fields = ['CV', 'Ash']
+        key_fields = ['CV', 'CV_ARB', 'CV_ADB', 'Ash', 'Ash_ADB', 'Ash_DB', 'Ash_ARB']
         
         for parcel in parcels:
             weight = parcel.quantity_tonnes / total_quantity if total_quantity > 0 else 0

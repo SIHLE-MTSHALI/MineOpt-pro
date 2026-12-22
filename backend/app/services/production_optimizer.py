@@ -18,9 +18,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from ortools.linear_solver import pywraplp
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from ..domain.models_budget import MineBudgetScenario
 from ..domain.models_calendar import Calendar, Period
 from ..domain.models_planning_horizon import HorizonTarget, PlanningHorizon
 from ..domain.models_precedence import PrecedenceRule
@@ -31,7 +32,7 @@ from ..domain.models_resource import (
     Resource,
     ResourcePeriodParameters,
 )
-from ..domain.models_schedule_results import DecisionExplanation
+from ..domain.models_schedule_results import DecisionExplanation, ObjectiveProfile
 from ..domain.models_scheduling import ScheduleVersion, Task
 
 
@@ -58,6 +59,10 @@ class ProductionScheduleConfig:
     objective_profile_id: Optional[str] = None
     mode: str = "fast"  # "fast" | "full"
     time_limit_seconds: Optional[float] = None
+    coal_value_per_tonne: Optional[float] = None
+    waste_value_per_tonne: Optional[float] = None
+    discount_rate_per_period: float = 0.015
+    enforce_full_extraction: bool = False
 
 
 @dataclass
@@ -75,6 +80,12 @@ class ProductionScheduleResult:
     total_cost: float = 0.0
     total_benefit: float = 0.0
     total_penalty: float = 0.0
+    opening_tonnes: float = 0.0
+    scheduled_tonnes: float = 0.0
+    unmined_closing_tonnes: float = 0.0
+    solver_objective_value: float = 0.0
+    mass_conservation_verified: bool = True
+    valuation_source: str = "default_fallback"
     explanation_count: int = 0
     diagnostics: List[str] = field(default_factory=list)
 
@@ -341,7 +352,64 @@ class ProductionOptimizer:
                 )
                 area_slice_indices[area.area_id].append(global_idx)
 
-        # 3b. Account for Pinned tasks (lock capacity & deduct slice tonnage)
+        # Resolve valuation deck (explicit config -> latest BudgetScenario -> labeled fallback)
+        valuation_source = "default_fallback"
+        coal_val = 50.0
+        waste_val = 15.0
+        discount_rate = (
+            float(config.discount_rate_per_period)
+            if config.discount_rate_per_period is not None
+            else 0.015
+        )
+        if config.coal_value_per_tonne is not None or config.waste_value_per_tonne is not None:
+            coal_val = float(config.coal_value_per_tonne if config.coal_value_per_tonne is not None else 50.0)
+            waste_val = float(config.waste_value_per_tonne if config.waste_value_per_tonne is not None else 15.0)
+            valuation_source = "explicit_config"
+        else:
+            budget_sc = (
+                db.query(MineBudgetScenario)
+                .filter(MineBudgetScenario.site_id == config.site_id)
+                .order_by(MineBudgetScenario.updated_at.desc(), MineBudgetScenario.created_at.desc())
+                .first()
+            )
+            if budget_sc is not None:
+                exp_frac = max(0.0, min(1.0, float(budget_sc.export_split_pct or 0.0) / 100.0))
+                blended_p = (
+                    exp_frac * float(budget_sc.export_price_per_t or 0.0)
+                    + (1.0 - exp_frac) * float(budget_sc.domestic_price_per_t or 0.0)
+                )
+                eff_y = max(0.01, min(1.0, float(budget_sc.chpp_yield_pct or 100.0) / 100.0))
+                coal_val = max(
+                    1.0,
+                    blended_p * eff_y - float(budget_sc.chpp_processing_cost_per_t or 0.0),
+                )
+                waste_val = max(0.0, float(budget_sc.waste_mining_cost_per_bcm or 0.0) * 0.5)
+                ppy = max(1.0, float(budget_sc.periods_per_year or 4.0))
+                discount_rate = max(0.0, (1.0 + float(budget_sc.discount_rate_pct or 0.0) / 100.0) ** (1.0 / ppy) - 1.0)
+                valuation_source = f"budget_scenario:{budget_sc.scenario_id}"
+
+        priority_weight = 0.5
+        shortfall_penalty_rate = 80.0
+        excess_penalty_rate = 20.0
+        if config.objective_profile_id:
+            obj_profile = (
+                db.query(ObjectiveProfile)
+                .filter(ObjectiveProfile.profile_id == config.objective_profile_id)
+                .first()
+            )
+            if obj_profile is not None:
+                w = obj_profile.weights or {}
+                ps = obj_profile.penalty_scales or {}
+                if isinstance(w.get("maximize_value"), (int, float)):
+                    priority_weight = max(0.0, float(w["maximize_value"]) / 100.0)
+                if isinstance(ps.get("demand_shortfall"), (int, float)):
+                    shortfall_penalty_rate = max(1.0, float(ps["demand_shortfall"]))
+                if isinstance(ps.get("capacity_excess"), (int, float)):
+                    excess_penalty_rate = max(1.0, float(ps["capacity_excess"]))
+
+        opening_tonnes = round(sum(s.tonnes for s in slices), 4)
+
+        # 3b. Account for Pinned tasks (validate, lock capacity & deduct slice tonnage)
         all_version_tasks: List[Task] = (
             db.query(Task)
             .filter(Task.schedule_version_id == config.schedule_version_id)
@@ -367,32 +435,69 @@ class ProductionOptimizer:
             qty = max(0.0, float(pt.planned_quantity or 0.0))
             if qty <= 1e-6:
                 continue
+            if not pt.period_id or pt.period_id not in period_idx_by_id:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="INVALID_PIN",
+                    schedule_version_id=config.schedule_version_id,
+                    opening_tonnes=opening_tonnes,
+                    unmined_closing_tonnes=opening_tonnes,
+                    valuation_source=valuation_source,
+                    diagnostics=[
+                        f"Pinned task '{pt.task_id}' references period '{pt.period_id}' outside the scheduling horizon."
+                    ],
+                )
+            if not pt.activity_area_id or pt.activity_area_id not in area_slice_indices:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="INVALID_PIN",
+                    schedule_version_id=config.schedule_version_id,
+                    opening_tonnes=opening_tonnes,
+                    unmined_closing_tonnes=opening_tonnes,
+                    valuation_source=valuation_source,
+                    diagnostics=[
+                        f"Pinned task '{pt.task_id}' references unresolvable activity area '{pt.activity_area_id}'."
+                    ],
+                )
+
             r_idx = res_idx_by_id.get(pt.resource_id) if pt.resource_id else None
-            t_idx = period_idx_by_id.get(pt.period_id) if pt.period_id else None
-            if r_idx is not None and t_idx is not None and (r_idx, t_idx) in cap:
+            t_idx = period_idx_by_id[pt.period_id]
+            if r_idx is not None and (r_idx, t_idx) in cap:
                 cap[(r_idx, t_idx)] = max(0.0, cap[(r_idx, t_idx)] - qty)
 
             tags = pt.kpi_tags if isinstance(pt.kpi_tags, dict) else {}
             inferred_is_coal = tags.get("is_coal")
             rem = qty
-            if pt.activity_area_id and pt.activity_area_id in area_slice_indices:
-                cand_indices = list(area_slice_indices[pt.activity_area_id])
-                pref_sl = tags.get("slice_index")
-                if pref_sl is not None:
-                    cand_indices.sort(
-                        key=lambda s_i: 0 if slices[s_i].slice_index == pref_sl else 1
-                    )
-                for s_i in cand_indices:
-                    if rem <= 1e-6:
-                        break
-                    avail_sl = slices[s_i].tonnes
-                    if avail_sl <= 1e-6:
-                        continue
-                    if inferred_is_coal is None:
-                        inferred_is_coal = slices[s_i].is_coal
-                    take = min(avail_sl, rem)
-                    slices[s_i].tonnes = max(0.0, avail_sl - take)
-                    rem -= take
+            cand_indices = list(area_slice_indices[pt.activity_area_id])
+            pref_sl = tags.get("slice_index")
+            if pref_sl is not None:
+                cand_indices.sort(
+                    key=lambda s_i: 0 if slices[s_i].slice_index == pref_sl else 1
+                )
+            for s_i in cand_indices:
+                if rem <= 1e-6:
+                    break
+                avail_sl = slices[s_i].tonnes
+                if avail_sl <= 1e-6:
+                    continue
+                if inferred_is_coal is None:
+                    inferred_is_coal = slices[s_i].is_coal
+                take = min(avail_sl, rem)
+                slices[s_i].tonnes = max(0.0, avail_sl - take)
+                rem -= take
+
+            if rem > 1e-4:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="INVALID_PIN",
+                    schedule_version_id=config.schedule_version_id,
+                    opening_tonnes=opening_tonnes,
+                    unmined_closing_tonnes=opening_tonnes,
+                    valuation_source=valuation_source,
+                    diagnostics=[
+                        f"Pinned task '{pt.task_id}' ({qty:.2f}t) exceeds available tonnage in area '{pt.activity_area_id}' by {rem:.2f}t."
+                    ],
+                )
 
             is_coal_pt = bool(inferred_is_coal)
             pinned_total_tonnes += qty
@@ -401,13 +506,12 @@ class ProductionOptimizer:
             else:
                 pinned_waste_tonnes += qty
             unit_c = res_cost_by_id.get(pt.resource_id or "", 0.0)
-            unit_v = 50.0 if is_coal_pt else 15.0
+            unit_v = coal_val if is_coal_pt else waste_val
             pinned_cost += qty * unit_c
             pinned_benefit += qty * unit_v
-            if t_idx is not None:
-                pinned_by_period_total[t_idx] += qty
-                if is_coal_pt:
-                    pinned_by_period_coal[t_idx] += qty
+            pinned_by_period_total[t_idx] += qty
+            if is_coal_pt:
+                pinned_by_period_coal[t_idx] += qty
 
         if pinned_tasks:
             remaining_slices: List[_SliceItem] = []
@@ -544,7 +648,7 @@ class ProductionOptimizer:
                             0.0, ub, f"x_s{s_item.idx}_r{r_idx}_t{t_idx}"
                         )
 
-        # Constraint A: Exact slice mass conservation
+        # Constraint A: Slice mass conservation
         for s_item in slices:
             vars_s = [
                 x[(s_item.idx, r_idx, t_idx)]
@@ -553,7 +657,10 @@ class ProductionOptimizer:
                 if (s_item.idx, r_idx, t_idx) in x
             ]
             if vars_s:
-                solver.Add(sum(vars_s) <= s_item.tonnes)
+                if config.enforce_full_extraction:
+                    solver.Add(sum(vars_s) == s_item.tonnes)
+                else:
+                    solver.Add(sum(vars_s) <= s_item.tonnes)
 
         # Constraint B: Resource-period capacity limits (using shift-manned effective hours)
         res_period_vars: Dict[Tuple[int, int], List[Any]] = defaultdict(list)
@@ -678,15 +785,15 @@ class ProductionOptimizer:
         res_cost_by_idx = [float(r.cost_per_tonne or 0.0) for r in mining_resources]
         for (s_idx, r_idx, t_idx), var in x.items():
             s_item = slices[s_idx]
-            base_val = 50.0 if s_item.is_coal else 15.0
-            priority_bonus = min(max(s_item.priority, 0), 20) * 0.5
-            discount = max(0.5, 1.0 - 0.015 * t_idx)
+            base_val = coal_val if s_item.is_coal else waste_val
+            priority_bonus = min(max(s_item.priority, 0), 20) * priority_weight
+            discount = 1.0 / ((1.0 + max(0.0, discount_rate)) ** t_idx)
             net_coeff = (base_val + priority_bonus) * discount - res_cost_by_idx[r_idx]
             obj.SetCoefficient(var, net_coeff)
         for sf in shortfall_vars.values():
-            obj.SetCoefficient(sf, -80.0)
+            obj.SetCoefficient(sf, -shortfall_penalty_rate)
         for ex in excess_vars.values():
-            obj.SetCoefficient(ex, -20.0)
+            obj.SetCoefficient(ex, -excess_penalty_rate)
         obj.SetMaximization()
 
         status_code = solver.Solve()
@@ -706,13 +813,18 @@ class ProductionOptimizer:
                 success=False,
                 solver_status=f"{solver_name}:{status_name}",
                 schedule_version_id=config.schedule_version_id,
+                opening_tonnes=opening_tonnes,
+                unmined_closing_tonnes=opening_tonnes,
+                valuation_source=valuation_source,
                 diagnostics=[f"OR-Tools {solver_name} returned {status_name}"],
             )
+
+        solver_objective_value = round(float(obj.Value()), 2)
 
         # 6. Clear existing unpinned tasks & explanations and persist optimized plan
         db.query(Task).filter(
             Task.schedule_version_id == config.schedule_version_id,
-            or_(Task.status.is_(None), Task.status != "Pinned"),
+            or_(Task.status.is_(None), func.lower(Task.status) != "pinned"),
         ).delete(synchronize_session=False)
         db.query(DecisionExplanation).filter(
             DecisionExplanation.schedule_version_id == config.schedule_version_id
@@ -750,7 +862,7 @@ class ProductionOptimizer:
                 else 1.0
             )
             unit_cost = float(res.cost_per_tonne or 0.0)
-            unit_val = 50.0 if s_item.is_coal else 15.0
+            unit_val = coal_val if s_item.is_coal else waste_val
 
             total_tonnes += qty_round
             if s_item.is_coal:
@@ -806,7 +918,7 @@ class ProductionOptimizer:
         for t_idx, sf_var in shortfall_vars.items():
             sf_val = float(sf_var.solution_value())
             if sf_val > 1e-2:
-                pen = round(sf_val * 80.0, 2)
+                pen = round(sf_val * shortfall_penalty_rate, 2)
                 total_penalty += pen
                 target_shortfalls.append(
                     {
@@ -815,6 +927,9 @@ class ProductionOptimizer:
                         "penalty": pen,
                     }
                 )
+
+        unmined_closing_tonnes = round(max(0.0, opening_tonnes - total_tonnes), 4)
+        mass_conservation_verified = abs(opening_tonnes - (total_tonnes + unmined_closing_tonnes)) <= 1e-2
 
         stripping_ratio = (
             round(waste_tonnes / coal_tonnes, 3) if coal_tonnes > 0 else None
@@ -836,13 +951,21 @@ class ProductionOptimizer:
                 total_penalty=round(total_penalty, 2),
                 sensitivity_notes=(
                     f"Precedence links enforced: {len(vertical_pairs)} vertical, "
-                    f"{len(valid_prec_rules)} explicit rules."
+                    f"{len(valid_prec_rules)} explicit rules. Valuation source: {valuation_source}."
                 ),
             )
         )
         explanations_added += 1
 
         diagnostics_list = [summary_msg]
+        if valuation_source == "default_fallback":
+            diagnostics_list.append(
+                f"Default fallback valuation applied (coal ${coal_val:.2f}/t, waste ${waste_val:.2f}/t); configure a BudgetScenario for site-specific economics."
+            )
+        if unmined_closing_tonnes > 1e-2:
+            diagnostics_list.append(
+                f"Unmined closing inventory: {unmined_closing_tonnes:,.1f} t of {opening_tonnes:,.1f} t opening tonnes remain unscheduled."
+            )
         if binding_constraints:
             diagnostics_list.append(
                 f"{len(binding_constraints)} binding capacity constraint(s) reached >=98% utilization."
@@ -861,7 +984,14 @@ class ProductionOptimizer:
             "status": status_name,
             "tasks_created": tasks_created,
             "pinned_tasks_preserved": pinned_count,
+            "opening_tonnes": round(opening_tonnes, 2),
             "total_tonnes": round(total_tonnes, 2),
+            "unmined_closing_tonnes": round(unmined_closing_tonnes, 2),
+            "mass_conservation_verified": mass_conservation_verified,
+            "valuation_source": valuation_source,
+            "coal_value_per_tonne": round(coal_val, 2),
+            "waste_value_per_tonne": round(waste_val, 2),
+            "solver_objective_value": solver_objective_value,
             "coal_tonnes": round(coal_tonnes, 2),
             "waste_tonnes": round(waste_tonnes, 2),
             "stripping_ratio": stripping_ratio,
@@ -884,6 +1014,12 @@ class ProductionOptimizer:
             total_cost=round(total_cost, 2),
             total_benefit=round(total_benefit, 2),
             total_penalty=round(total_penalty, 2),
+            opening_tonnes=round(opening_tonnes, 2),
+            scheduled_tonnes=round(total_tonnes, 2),
+            unmined_closing_tonnes=round(unmined_closing_tonnes, 2),
+            solver_objective_value=solver_objective_value,
+            mass_conservation_verified=mass_conservation_verified,
+            valuation_source=valuation_source,
             explanation_count=explanations_added,
             diagnostics=diagnostics_list,
         )

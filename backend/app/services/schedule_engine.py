@@ -30,6 +30,7 @@ class ScheduleRunConfig:
     horizon_start_period_id: Optional[str] = None
     horizon_end_period_id: Optional[str] = None
     objective_profile_id: Optional[str] = None
+    time_limit_seconds: Optional[float] = None
     max_iterations: int = 5
     target_gap_percent: float = 0.01
     use_lp_solver: bool = True
@@ -165,6 +166,7 @@ class ScheduleEngine:
             horizon_end_period_id=config.horizon_end_period_id,
             objective_profile_id=config.objective_profile_id,
             mode=mode,
+            time_limit_seconds=config.time_limit_seconds,
         )
         res = production_optimizer.optimize(self.db, opt_cfg)
         elapsed_ms = round((datetime.utcnow() - t0).total_seconds() * 1000.0, 2)

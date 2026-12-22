@@ -69,10 +69,12 @@ class ConstraintCheckRequest(BaseModel):
 class BasisConversionRequest(BaseModel):
     """Request body for basis conversion."""
     value: float
-    start_basis: str  # ARB, ADB, DB
+    start_basis: str  # ARB, ADB, DB, DAF
     target_basis: str
-    moisture_arb: float = 0.0
-    moisture_adb: float = 0.0
+    moisture_arb: Optional[float] = None
+    moisture_adb: Optional[float] = None
+    ash_adb: Optional[float] = None
+    ash_db: Optional[float] = None
 
 
 # =============================================================================
@@ -294,25 +296,33 @@ def check_constraints(request: ConstraintCheckRequest):
         "violations": result.violations,
         "penalties": result.penalties,
         "total_penalty": result.total_penalty,
-        "hard_constraint_violated": result.hard_constraint_violated
+        "hard_constraint_violated": result.hard_constraint_violated,
+        "status": result.status,
+        "missing_fields": result.missing_fields,
+        "checks_total": result.checks_total,
+        "checks_passed": result.checks_passed,
+        "checks_unknown": result.checks_unknown,
     }
 
 
 @router.post("/convert-basis")
 def convert_basis(request: BasisConversionRequest):
     """
-    Convert a quality value between bases.
-    
-    Supported: ARB <-> ADB <-> DB
-    Requires moisture values for conversion.
+    Convert a quality value between bases (ARB <-> ADB <-> DB <-> DAF).
+    Requires explicit moisture/ash inputs; fails closed with HTTP 422 on invalid inputs.
     """
-    result = quality_service.convert_basis(
-        request.value,
-        request.start_basis,
-        request.target_basis,
-        request.moisture_arb,
-        request.moisture_adb
-    )
+    try:
+        result = quality_service.convert_basis(
+            request.value,
+            request.start_basis,
+            request.target_basis,
+            moisture_arb=request.moisture_arb,
+            moisture_adb=request.moisture_adb,
+            ash_adb=request.ash_adb,
+            ash_db=request.ash_db,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
         "original_value": request.value,
         "original_basis": request.start_basis,
@@ -403,6 +413,7 @@ class SimulationRequest(BaseModel):
     wash_plant_yield: float = 0.85
     wash_plant_yield_std: float = 0.02
     random_seed: Optional[int] = None
+    quantiles: Optional[List[float]] = None
 
 
 @router.post("/simulate")
@@ -426,7 +437,11 @@ def run_quality_simulation(request: SimulationRequest):
     for source in request.sources:
         distributions = {}
         uncertainty = source.uncertainty_factors or {
-            'CV': 0.03, 'Ash': 0.08, 'Moisture': 0.10, 'Sulphur': 0.05
+            'CV': 0.03, 'CV_ARB': 0.03, 'CV_ADB': 0.03,
+            'Ash': 0.08, 'Ash_ADB': 0.08, 'Ash_DB': 0.08, 'Ash_ARB': 0.08,
+            'Moisture': 0.10, 'TM': 0.10, 'IM': 0.08,
+            'Sulphur': 0.05, 'Sulphur_ADB': 0.05,
+            'Volatile': 0.05, 'VM_ADB': 0.05, 'FC_ADB': 0.04,
         }
         
         for field, value in source.quality_vector.items():
@@ -462,7 +477,8 @@ def run_quality_simulation(request: SimulationRequest):
     # Create simulator and run
     simulator = QualitySimulator(
         n_simulations=request.n_simulations,
-        random_seed=request.random_seed
+        random_seed=request.random_seed,
+        quantiles=tuple(request.quantiles) if request.quantiles else (5.0, 50.0, 95.0),
     )
     
     if request.include_wash_plant:

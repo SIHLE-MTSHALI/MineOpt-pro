@@ -255,9 +255,11 @@ class MaterialFlowOptimizer:
             yield_frac: float
             prod_q: Dict[str, float]
             rej_q: Dict[str, float]
+            is_synthetic: bool = False
 
         wp_options: Dict[str, List[_CutOption]] = {}
         wp_configs: Dict[str, WashPlantConfig] = {}
+        solver_diagnostics: List[str] = []
         for wp in plant_nodes:
             wpc = wp.wash_plant_config or (
                 db.query(WashPlantConfig).filter(WashPlantConfig.node_id == wp.node_id).first()
@@ -281,14 +283,18 @@ class MaterialFlowOptimizer:
                     yf, pq, rq = WashPlantService.evaluate_tromp_cutpoint(
                         table, rd_cutpoint=rd, ep=cfg.tromp_ep, yield_adjustment=y_adj
                     )
-                    opts.append(_CutOption(rd=rd, yield_frac=yf, prod_q=pq, rej_q=rq))
+                    opts.append(_CutOption(rd=rd, yield_frac=yf, prod_q=pq, rej_q=rq, is_synthetic=False))
             else:
+                solver_diagnostics.append(
+                    f"WashPlant '{wp.name}' has no linked washability table; SyntheticFallback placeholder curves applied."
+                )
                 opts.append(
                     _CutOption(
                         rd=float(wpc.default_rd_cutpoint or 1.50) if wpc and wpc.default_rd_cutpoint else 1.50,
                         yield_frac=max(0.0, min(1.0, 0.80 * y_adj)),
                         prod_q={"Ash": 10.0, "Ash_ADB": 10.0, "CV": 27.0, "CV_ARB": 27.0},
                         rej_q={"Ash": 55.0, "Ash_ADB": 55.0, "CV": 6.0, "CV_ARB": 6.0},
+                        is_synthetic=True,
                     )
                 )
             wp_options[wp.node_id] = opts
@@ -539,14 +545,46 @@ class MaterialFlowOptimizer:
                         continue
                     pw = max(1.0, float(obj_rule.penalty_weight or 50.0))
 
-                    def _lookup_q(qdict: Dict[str, float]) -> Optional[float]:
-                        if fname in qdict:
-                            return qdict[fname]
-                        low = fname.lower()
+                    # Strict exact canonical key lookup (case-insensitive only — no substring matching)
+                    def _lookup_q(qdict: Dict[str, float], target_name: str = fname) -> Optional[float]:
+                        if target_name in qdict:
+                            return qdict[target_name]
+                        low = target_name.lower()
                         for kk, vv in qdict.items():
-                            if kk.lower() == low or low.startswith(kk.lower()) or kk.lower().startswith(low):
+                            if kk.lower() == low:
                                 return vv
                         return None
+
+                    missing_stream_count = sum(1 for _, qd in in_components if _lookup_q(qd) is None)
+                    if missing_stream_count == len(in_components):
+                        msg = (
+                            f"Sink '{sink.name}' period '{periods[t].name}' rule requires canonical quality "
+                            f"field '{fname}', which is missing from all incoming streams."
+                        )
+                        if obj_rule.hard_constraint:
+                            return {
+                                "success": False,
+                                "solver_status": "VALIDATION_ERROR",
+                                "schedule_version_id": cfg.schedule_version_id,
+                                "network_id": network.network_id,
+                                "diagnostics": [msg],
+                            }
+                        solver_diagnostics.append(f"WARNING: {msg}")
+                        continue
+                    if missing_stream_count > 0:
+                        msg = (
+                            f"Sink '{sink.name}' period '{periods[t].name}' field '{fname}' missing on "
+                            f"{missing_stream_count}/{len(in_components)} incoming stream components."
+                        )
+                        if obj_rule.hard_constraint:
+                            return {
+                                "success": False,
+                                "solver_status": "VALIDATION_ERROR",
+                                "schedule_version_id": cfg.schedule_version_id,
+                                "network_id": network.network_id,
+                                "diagnostics": [msg],
+                            }
+                        solver_diagnostics.append(f"WARNING: {msg}")
 
                     if obj_rule.max_value is not None:
                         qmax = float(obj_rule.max_value)
@@ -580,19 +618,73 @@ class MaterialFlowOptimizer:
                                 solver.Add(sum(terms) <= sl_min)
                                 quality_slacks.append((pw, sl_min, f"{sink.name} {fname} >= {qmin} @ {periods[t].name}"))
 
-        # CustomerOrder demand constraints (upper bound & revenue bonus)
+        # CustomerOrder demand fulfillment constraints (destination/product/due-date scoped with shortfall slack)
+        order_tracking: List[Tuple[CustomerOrder, Any, Any, float]] = []
         for order in active_orders:
-            # Cap or reward delivery to destination nodes up to target tonnage
-            order_vars = [
-                f[(s_i, a.arc_id, t)]
-                for a in arcs
-                if _norm_type(node_by_id[a.to_node_id].node_type) in SINK_TYPES
-                for t in range(num_periods)
-                for s_i in range(len(streams))
-                if (s_i, a.arc_id, t) in f
-            ]
-            if order_vars and order.target_tonnes:
-                solver.Add(sum(order_vars) <= float(order.target_tonnes) * 2.0)
+            status_low = (order.status or "open").strip().lower()
+            if status_low in {"cancelled", "fulfilled"}:
+                continue
+            target_t = float(getattr(order, "order_tonnes", None) or 0.0)
+            if target_t <= 0.0:
+                continue
+
+            # Match destination sinks by product_name / product_id / customer_name (or all sinks if no specific match)
+            match_tokens = {
+                tok.strip().lower()
+                for tok in [order.product_name, order.product_id, order.customer_name]
+                if tok and str(tok).strip()
+            }
+            matched_sink_ids = {
+                s.node_id
+                for s in sink_nodes
+                if any(tok in (s.name or "").lower() for tok in match_tokens)
+            }
+            if not matched_sink_ids:
+                matched_sink_ids = {s.node_id for s in sink_nodes}
+                solver_diagnostics.append(
+                    f"Order '{order.order_id}' ({order.customer_name} / {order.product_name}) did not match a specific sink name; scoped to all sink nodes."
+                )
+
+            # Match periods with start_datetime <= due_date (or all periods if due_date is None)
+            due_dt = getattr(order, "due_date", None)
+            if due_dt is not None:
+                eligible_t = [
+                    idx
+                    for idx, p in enumerate(periods)
+                    if (p.start_datetime is not None and p.start_datetime <= due_dt)
+                    or (p.end_datetime is not None and p.end_datetime <= due_dt)
+                ]
+                if not eligible_t:
+                    eligible_t = [num_periods - 1]
+            else:
+                eligible_t = list(range(num_periods))
+
+            deliv_terms: List[Any] = []
+            for a in arcs:
+                if a.to_node_id not in matched_sink_ids:
+                    continue
+                from_ntype = _norm_type(node_by_id[a.from_node_id].node_type)
+                for t_idx in eligible_t:
+                    if from_ntype in PLANT_TYPES:
+                        wp_id = a.from_node_id
+                        for k in range(len(wp_options[wp_id])):
+                            key = (wp_id, k, a.arc_id, t_idx)
+                            if key in wp_prod_arc:
+                                deliv_terms.append(wp_prod_arc[key])
+                    else:
+                        for s_i in range(len(streams)):
+                            key = (s_i, a.arc_id, t_idx)
+                            if key in f:
+                                deliv_terms.append(f[key])
+
+            if deliv_terms:
+                deliv_var = solver.NumVar(0.0, BIG_M, f"ord_del_{order.order_id[:6]}")
+                short_var = solver.NumVar(0.0, target_t, f"ord_sh_{order.order_id[:6]}")
+                solver.Add(deliv_var == sum(deliv_terms))
+                solver.Add(deliv_var + short_var >= target_t)
+                pen_total = float(getattr(order, "penalty_if_missed", None) or 0.0)
+                pen_per_t = (pen_total / target_t) if pen_total > 0 else 25.0
+                order_tracking.append((order, deliv_var, short_var, pen_per_t))
 
         # Objective: Maximize delivered product benefit - arc cost - penalties
         obj = solver.Objective()
@@ -625,8 +717,16 @@ class MaterialFlowOptimizer:
         for pw, sl_var, _ in quality_slacks:
             obj.SetCoefficient(sl_var, -pw)
 
+        for _, _, short_var, pen_per_t in order_tracking:
+            obj.SetCoefficient(short_var, -pen_per_t)
+
         obj.SetMaximization()
         status_code = solver.Solve()
+        solver_objective_value = (
+            round(float(obj.Value()), 2)
+            if status_code in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE)
+            else 0.0
+        )
         status_map = {
             pywraplp.Solver.OPTIMAL: "OPTIMAL",
             pywraplp.Solver.FEASIBLE: "FEASIBLE",
@@ -738,9 +838,32 @@ class MaterialFlowOptimizer:
                         chosen_opt = opt
                         feed_t += val
                 if feed_t > 1e-4 and chosen_opt is not None:
+                    # Compute actual blended feed quality vector from incoming flows to this WashPlant
+                    feed_q_num: Dict[str, float] = defaultdict(float)
+                    feed_q_w: Dict[str, float] = defaultdict(float)
+                    for a_in in arcs_to.get(wp.node_id, []):
+                        for s_i, st in enumerate(streams):
+                            key = (s_i, a_in.arc_id, t)
+                            if key in f:
+                                v_in = float(f[key].solution_value())
+                                if v_in > 1e-4:
+                                    for qk, qv in st.quality.items():
+                                        feed_q_num[qk] += v_in * qv
+                                        feed_q_w[qk] += v_in
+                    feed_q_vec = {
+                        k: round(feed_q_num[k] / feed_q_w[k], 4)
+                        for k in feed_q_num
+                        if feed_q_w[k] > 1e-6
+                    }
                     prod_t = feed_t * chosen_opt.yield_frac
                     rej_t = feed_t - prod_t
                     total_reject_tonnes += rej_t
+                    sel_mode = "SyntheticFallback" if chosen_opt.is_synthetic else "OptimizerSelected"
+                    sel_rationale = (
+                        f"UNMEASURED FALLBACK: no lab washability table linked (placeholder RD {chosen_opt.rd:.2f}, yield {chosen_opt.yield_frac:.2%})"
+                        if chosen_opt.is_synthetic
+                        else f"Tromp Ep={cfg.tromp_ep} MILP cutpoint RD {chosen_opt.rd:.2f}"
+                    )
                     op = WashPlantOperatingPoint(
                         operating_point_id=str(uuid.uuid4()),
                         schedule_version_id=cfg.schedule_version_id,
@@ -749,14 +872,14 @@ class MaterialFlowOptimizer:
                         selected_rd_cutpoint=chosen_opt.rd,
                         wash_table_id=wpc.wash_table_id if wpc else None,
                         feed_tonnes=round(feed_t, 4),
-                        feed_quality_vector={},
+                        feed_quality_vector=feed_q_vec,
                         product_tonnes=round(prod_t, 4),
                         product_quality_vector=chosen_opt.prod_q,
                         reject_tonnes=round(rej_t, 4),
                         reject_quality_vector=chosen_opt.rej_q,
                         yield_fraction=round(chosen_opt.yield_frac, 4),
-                        cutpoint_selection_mode="OptimizerSelected",
-                        selection_rationale=f"Tromp Ep={cfg.tromp_ep} MILP cutpoint RD {chosen_opt.rd:.2f}",
+                        cutpoint_selection_mode=sel_mode,
+                        selection_rationale=sel_rationale,
                     )
                     db.add(op)
                     wp_ops_out.append(
@@ -792,6 +915,8 @@ class MaterialFlowOptimizer:
                 add_t = 0.0
                 rec_t = 0.0
                 close_t = 0.0
+                add_q_num: Dict[str, float] = defaultdict(float)
+                rec_q_num: Dict[str, float] = defaultdict(float)
                 close_q_num: Dict[str, float] = defaultdict(float)
 
                 for s_i, st in enumerate(streams):
@@ -800,17 +925,35 @@ class MaterialFlowOptimizer:
                     for a in arcs_to.get(sp.node_id, []):
                         key = (s_i, a.arc_id, t)
                         if key in f:
-                            add_t += float(f[key].solution_value())
+                            a_val = float(f[key].solution_value())
+                            if a_val > 1e-4:
+                                add_t += a_val
+                                for qk, qv in st.quality.items():
+                                    add_q_num[qk] += a_val * qv
                     for a in arcs_from.get(sp.node_id, []):
                         key = (s_i, a.arc_id, t)
                         if key in f:
-                            rec_t += float(f[key].solution_value())
+                            r_val = float(f[key].solution_value())
+                            if r_val > 1e-4:
+                                rec_t += r_val
+                                for qk, qv in st.quality.items():
+                                    rec_q_num[qk] += r_val * qv
                     c_val = float(inv[(s_i, sp.node_id, t)].solution_value())
                     if c_val > 1e-4:
                         close_t += c_val
                         for qk, qv in st.quality.items():
                             close_q_num[qk] += c_val * qv
 
+                add_q = (
+                    {k: round(v / add_t, 4) for k, v in add_q_num.items()}
+                    if add_t > 1e-4
+                    else {}
+                )
+                rec_q = (
+                    {k: round(v / rec_t, 4) for k, v in rec_q_num.items()}
+                    if rec_t > 1e-4
+                    else {}
+                )
                 close_q = (
                     {k: round(v / close_t, 4) for k, v in close_q_num.items()}
                     if close_t > 1e-4
@@ -843,8 +986,12 @@ class MaterialFlowOptimizer:
                         "additions_tonnes": ib.additions_tonnes,
                         "reclaim_tonnes": ib.reclaim_tonnes,
                         "closing_tonnes": ib.closing_tonnes,
+                        "opening_quality_vector": prev_q,
+                        "additions_quality_vector": add_q,
+                        "reclaim_quality_vector": rec_q,
                         "closing_quality_vector": close_q,
                         "utilization_percent": util,
+                        "stockpile_mixing_mode": "SegregatedStreamLP",
                     }
                 )
                 prev_close = close_t
@@ -868,6 +1015,29 @@ class MaterialFlowOptimizer:
             for _, sv, label in quality_slacks
             if sv.solution_value() > 1e-2
         ]
+        order_fulfillment: List[Dict[str, Any]] = []
+        order_penalty_total = 0.0
+        for order, d_var, s_var, pen_per_t in order_tracking:
+            tgt = float(order.order_tonnes or 0.0)
+            deliv_v = round(float(d_var.solution_value()), 2)
+            short_v = round(float(s_var.solution_value()), 2)
+            pen_v = round(short_v * pen_per_t, 2)
+            order_penalty_total += pen_v
+            order_fulfillment.append(
+                {
+                    "order_id": order.order_id,
+                    "customer_name": order.customer_name,
+                    "product_name": order.product_name,
+                    "target_tonnes": round(tgt, 2),
+                    "delivered_tonnes": deliv_v,
+                    "shortfall_tonnes": short_v,
+                    "fulfillment_pct": round(100.0 * deliv_v / tgt, 1) if tgt > 0 else 100.0,
+                    "penalty": pen_v,
+                }
+            )
+
+        quality_penalty_total = sum(pw * sv.solution_value() for pw, sv, _ in quality_slacks)
+        total_penalty = round(quality_penalty_total + order_penalty_total, 2)
 
         summary_msg = (
             f"Material Flow MILP ({status_name}, mode={cfg.mode}): "
@@ -882,7 +1052,7 @@ class MaterialFlowOptimizer:
                 decision_type="Blend",
                 summary_text=summary_msg,
                 binding_constraints=slack_violations,
-                total_penalty=round(sum(pw * sv.solution_value() for pw, sv, _ in quality_slacks), 2),
+                total_penalty=total_penalty,
             )
         )
         db.commit()
@@ -891,6 +1061,9 @@ class MaterialFlowOptimizer:
             "success": True,
             "solver_status": status_name,
             "mode": cfg.mode,
+            "stockpile_mixing_mode": "SegregatedStreamLP",
+            "solver_objective_value": solver_objective_value,
+            "total_penalty": total_penalty,
             "schedule_version_id": cfg.schedule_version_id,
             "network_id": network.network_id,
             "total_mined_coal_tonnes": round(total_mined_coal, 2),
@@ -902,6 +1075,8 @@ class MaterialFlowOptimizer:
             "total_unrouted_tonnes": round(total_unrouted_tonnes, 2),
             "mass_balance_error_tonnes": mass_err,
             "quality_violations": slack_violations,
+            "order_fulfillment": order_fulfillment,
+            "diagnostics": solver_diagnostics,
             "flows": flows_out,
             "wash_plant_operating_points": wp_ops_out,
             "inventory_balances": balances_out,

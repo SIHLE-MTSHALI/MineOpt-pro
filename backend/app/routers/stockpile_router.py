@@ -198,12 +198,15 @@ def reclaim_material(node_id: str, payload: ReclaimPayload, db: Session = Depend
     
     service = StockpileService(db)
     
-    result = service.reclaim_material(
-        node_id=node_id,
-        quantity_tonnes=payload.quantity,
-        reclaim_method=payload.reclaim_method,
-        period_id=payload.period_id
-    )
+    try:
+        result = service.reclaim_material(
+            node_id=node_id,
+            quantity_tonnes=payload.quantity,
+            reclaim_method=payload.reclaim_method,
+            period_id=payload.period_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     
     return ReclaimResponse(
         reclaimed_tonnes=result.reclaimed_tonnes,

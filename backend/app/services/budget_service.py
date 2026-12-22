@@ -154,8 +154,8 @@ class BudgetService:
         self,
         site_id: str,
         schedule_version_id: Optional[str],
-    ) -> Tuple[str, Optional[ScheduleVersion], List[Dict[str, Any]]]:
-        """Collect period-by-period coal tonnes, waste BCM, and shift hours from active schedule or areas."""
+    ) -> Tuple[str, Optional[ScheduleVersion], List[Dict[str, Any]], Dict[str, Any]]:
+        """Collect period-by-period coal tonnes, waste BCM, and shift hours without fabricating volumes."""
         ver = None
         if schedule_version_id:
             ver = (
@@ -166,7 +166,11 @@ class BudgetService:
                 )
                 .first()
             )
-        if ver is None:
+            if ver is None:
+                raise ValueError(
+                    f"INSUFFICIENT_PLAN_DATA: Schedule version '{schedule_version_id}' not found for site '{site_id}'."
+                )
+        else:
             ver = (
                 self.db.query(ScheduleVersion)
                 .filter(ScheduleVersion.site_id == site_id)
@@ -188,8 +192,9 @@ class BudgetService:
 
         mat_map = {m.material_type_id: m for m in self.db.query(MaterialType).filter(MaterialType.site_id == site_id).all()}
 
-        # Group shift assignments by period
+        # Group shift assignments by period (no fabricated defaults when absent)
         shift_hours_by_period: Dict[str, float] = {}
+        assigns: List[ShiftAssignment] = []
         if period_map:
             assigns = (
                 self.db.query(ShiftAssignment)
@@ -197,9 +202,10 @@ class BudgetService:
                 .all()
             )
             for a in assigns:
-                hrs = float(getattr(a, "planned_productive_hours", None) or 12.0)
-                if a.period_id:
-                    shift_hours_by_period[a.period_id] = shift_hours_by_period.get(a.period_id, 0.0) + hrs
+                hrs = getattr(a, "planned_productive_hours", None)
+                if hrs is not None and a.period_id:
+                    shift_hours_by_period[a.period_id] = shift_hours_by_period.get(a.period_id, 0.0) + float(hrs)
+        shift_hours_source = "shift_assignments" if shift_hours_by_period else "none"
 
         # Actual production records grouped by period
         actuals = (
@@ -225,7 +231,7 @@ class BudgetService:
                     "coal_tonnes": 0.0,
                     "waste_bcm": 0.0,
                     "waste_tonnes": 0.0,
-                    "shift_hours": shift_hours_by_period.get(p.period_id, float(p.duration_hours or 12.0) * 4.0),
+                    "shift_hours": shift_hours_by_period.get(p.period_id, 0.0),
                     "actual_tonnes": actual_by_period.get(p.period_id, 0.0),
                 }
             for t in tasks:
@@ -246,11 +252,29 @@ class BudgetService:
                     buckets[pid]["waste_tonnes"] += qty
                     buckets[pid]["waste_bcm"] += qty / max(0.5, dens)
 
-            ordered = [buckets[p.period_id] for p in periods if (buckets[p.period_id]["coal_tonnes"] + buckets[p.period_id]["waste_bcm"]) > 0]
-            if ordered:
-                return ("schedule_tasks", ver, ordered)
+            active_indices = [
+                i for i, p in enumerate(periods)
+                if (buckets[p.period_id]["coal_tonnes"] + buckets[p.period_id]["waste_bcm"]) > 0
+            ]
+            if active_indices:
+                # Preserve all calendar periods from first active period through last active period
+                # (including zero-volume periods so discounting aligns with real time & CAPEX period_index)
+                first_idx, last_idx = active_indices[0], active_indices[-1]
+                ordered = [buckets[periods[i].period_id] for i in range(first_idx, last_idx + 1)]
+                zero_count = sum(
+                    1 for b in ordered if (b["coal_tonnes"] + b["waste_bcm"]) <= 0
+                )
+                provenance = {
+                    "volume_source": "schedule_tasks",
+                    "schedule_version_id": ver.version_id,
+                    "schedule_version_name": ver.name,
+                    "shift_hours_source": shift_hours_source,
+                    "period_count": len(ordered),
+                    "zero_volume_periods_preserved": zero_count,
+                }
+                return ("schedule_tasks", ver, ordered, provenance)
 
-        # Fallback: build 8 quarter buckets from ActivityAreas if no scheduled tasks exist
+        # Fallback ONLY to real geological ActivityArea slice volumes (never fabricate synthetic tonnes!)
         areas = self.db.query(ActivityArea).filter(ActivityArea.site_id == site_id).all()
         tot_coal = 0.0
         tot_waste_bcm = 0.0
@@ -263,8 +287,10 @@ class BudgetService:
                     tot_waste_bcm += float(st.get("volume_bcm") or (ton / 2.30))
 
         if tot_coal <= 0 and tot_waste_bcm <= 0:
-            tot_coal = 1_200_000.0
-            tot_waste_bcm = 4_800_000.0
+            raise ValueError(
+                "INSUFFICIENT_PLAN_DATA: No scheduled tasks or activity area volumes exist for this site. "
+                "Create a production schedule or geological activity areas before evaluating a budget."
+            )
 
         n_q = max(4, min(12, len(periods) if len(periods) >= 4 else 8))
         out = []
@@ -276,10 +302,18 @@ class BudgetService:
                 "coal_tonnes": round(tot_coal / n_q, 1),
                 "waste_bcm": round(tot_waste_bcm / n_q, 1),
                 "waste_tonnes": round((tot_waste_bcm / n_q) * 2.30, 1),
-                "shift_hours": 1800.0,
+                "shift_hours": shift_hours_by_period.get(p.period_id, 0.0) if p else 0.0,
                 "actual_tonnes": actual_by_period.get(p.period_id, 0.0) if p else 0.0,
             })
-        return ("mining_areas_fallback" if areas else "baseline_estimate", ver, out)
+        provenance = {
+            "volume_source": "activity_areas",
+            "schedule_version_id": ver.version_id if ver else None,
+            "schedule_version_name": ver.name if ver else None,
+            "shift_hours_source": shift_hours_source,
+            "period_count": len(out),
+            "zero_volume_periods_preserved": 0,
+        }
+        return ("activity_areas", ver, out, provenance)
 
     def _run_cashflow_pass(
         self,
@@ -450,7 +484,7 @@ class BudgetService:
             raise ValueError("Budget scenario not found")
 
         site = self.db.query(Site).filter(Site.site_id == sc.site_id).first()
-        data_source, ver, buckets = self._gather_period_volumes(sc.site_id, sc.schedule_version_id)
+        data_source, ver, buckets, provenance = self._gather_period_volumes(sc.site_id, sc.schedule_version_id)
         base = self._run_cashflow_pass(buckets, sc, include_details=True)
 
         # 4-Driver Tornado Sensitivity (-15%, -10%, +10%, +15%)
@@ -515,7 +549,8 @@ class BudgetService:
             "currency": sc.currency,
             "status": sc.status,
             "data_source": data_source,
-            "schedule_version_name": ver.name if ver else "Unscheduled Reserve Fallback",
+            "provenance": provenance,
+            "schedule_version_name": ver.name if ver else "Activity Area Volume Basis",
             "discount_rate_pct": sc.discount_rate_pct,
             "kpis": base["kpis"],
             "cost_breakdown": base["cost_breakdown"],
@@ -543,29 +578,61 @@ class BudgetService:
         yield_vol_pct: float = 4.0,
         capex_vol_pct: float = 15.0,
         seed: int = 42,
+        price_opex_corr: float = 0.25,
+        price_yield_corr: float = 0.0,
+        opex_capex_corr: float = 0.20,
     ) -> Dict[str, Any]:
-        """Vectorized 1,000-trial probabilistic NPV risk simulation with P10/P50/P90 & S-curve."""
+        """Vectorized correlated Monte Carlo NPV scenario simulation with P10/P50/P90 & convergence SE."""
         import numpy as np
 
         sc = self.get_scenario(scenario_id)
         if not sc:
             raise ValueError("Budget scenario not found")
-        _, _, buckets = self._gather_period_volumes(sc.site_id, sc.schedule_version_id)
+        _, _, buckets, provenance = self._gather_period_volumes(sc.site_id, sc.schedule_version_id)
         base = self._run_cashflow_pass(buckets, sc, include_details=True)
 
         n_sim = max(200, min(5000, int(iterations)))
         rng = np.random.default_rng(int(seed))
 
-        # Triangular uncertainty distributions around 1.0 multiplier
         p_vol = max(0.01, float(price_vol_pct) / 100.0)
         o_vol = max(0.01, float(opex_vol_pct) / 100.0)
         y_vol = max(0.005, float(yield_vol_pct) / 100.0)
         c_vol = max(0.01, float(capex_vol_pct) / 100.0)
 
-        p_mults = rng.triangular(1.0 - p_vol, 1.0, 1.0 + p_vol, size=n_sim)
-        o_mults = rng.triangular(1.0 - o_vol * 0.8, 1.0, 1.0 + o_vol * 1.2, size=n_sim)
-        y_mults = np.clip(rng.normal(1.0, y_vol * 0.5, size=n_sim), 0.70, 1.12)
-        c_mults = rng.triangular(1.0 - c_vol * 0.6, 1.0, 1.0 + c_vol * 1.3, size=n_sim)
+        rho_po = max(-0.95, min(0.95, float(price_opex_corr)))
+        rho_py = max(-0.95, min(0.95, float(price_yield_corr)))
+        rho_oc = max(-0.95, min(0.95, float(opex_capex_corr)))
+
+        # 4x4 factor correlation matrix: [price, opex, yield, capex]
+        corr_mat = np.array(
+            [
+                [1.0, rho_po, rho_py, 0.0],
+                [rho_po, 1.0, 0.0, rho_oc],
+                [rho_py, 0.0, 1.0, 0.0],
+                [0.0, rho_oc, 0.0, 1.0],
+            ],
+            dtype=float,
+        )
+        eigvals = np.linalg.eigvalsh(corr_mat)
+        if eigvals.min() <= 1e-8:
+            # Project to nearest positive-definite matrix cleanly
+            vals, vecs = np.linalg.eigh(corr_mat)
+            vals = np.maximum(vals, 1e-4)
+            corr_mat = (vecs * vals) @ vecs.T
+            d_inv = 1.0 / np.sqrt(np.diag(corr_mat))
+            corr_mat = corr_mat * np.outer(d_inv, d_inv)
+        chol = np.linalg.cholesky(corr_mat)
+        z = rng.standard_normal((n_sim, 4)) @ chol.T
+
+        # Normal factor multipliers centered at 1.0 with disclosed sigma
+        p_mults = np.maximum(0.05, 1.0 + p_vol * z[:, 0])
+        o_mults = np.maximum(0.05, 1.0 + o_vol * z[:, 1])
+        base_yield_frac = max(0.01, min(1.0, float(sc.chpp_yield_pct) / 100.0))
+        y_raw_frac = base_yield_frac * (1.0 + y_vol * z[:, 2])
+        y_clipped_frac = np.clip(y_raw_frac, 0.01, 1.0)
+        yield_bounds_clipped_count = int(np.sum(np.abs(y_clipped_frac - y_raw_frac) > 1e-12))
+        y_mults = y_clipped_frac / base_yield_frac
+        c_mults = np.maximum(0.05, 1.0 + c_vol * z[:, 3])
 
         # Precompute exact discounted revenue / OPEX / CAPEX / Tax components per period
         r_annual = max(0.0, float(sc.discount_rate_pct) / 100.0)
@@ -579,7 +646,6 @@ class BudgetService:
             idx = int(p["period_index"])
             df = (1.0 + r_per) ** idx
             rev_vec = float(p["revenue"]) * p_mults * y_mults
-            # Separate royalty (scales with rev) vs variable/fixed mining OPEX
             roy_vec = rev_vec * roy_rate
             base_roy = float(p["revenue"]) * roy_rate
             non_roy_opex = max(0.0, float(p["opex"]) - base_roy)
@@ -593,6 +659,8 @@ class BudgetService:
         p10, p50, p90 = [float(x) for x in np.percentile(npv_draws, [10, 50, 90])]
         var5 = float(np.percentile(npv_draws, 5))
         prob_pos = float(np.mean(npv_draws > 0.0) * 100.0)
+        std_npv = float(np.std(npv_draws))
+        conv_se = std_npv / float(np.sqrt(n_sim))
 
         counts, edges = np.histogram(npv_draws, bins=18)
         cum = np.cumsum(counts) / max(1, n_sim) * 100.0
@@ -609,15 +677,33 @@ class BudgetService:
         return {
             "scenario_id": scenario_id,
             "scenario_name": sc.name,
+            "seed": int(seed),
             "iterations": n_sim,
+            "provenance": provenance,
             "base_npv": base["kpis"]["npv"],
             "mean_npv": round(float(np.mean(npv_draws)), 2),
-            "std_npv": round(float(np.std(npv_draws)), 2),
+            "std_npv": round(std_npv, 2),
+            "convergence_se_npv": round(conv_se, 2),
             "p10_npv": round(p10, 2),
             "p50_npv": round(p50, 2),
             "p90_npv": round(p90, 2),
             "var_5_pct": round(var5, 2),
             "prob_positive_npv_pct": round(prob_pos, 1),
+            "yield_bounds_clipped_count": yield_bounds_clipped_count,
+            "correlations": {
+                "price_opex_corr": rho_po,
+                "price_yield_corr": rho_py,
+                "opex_capex_corr": rho_oc,
+            },
+            "assumptions": {
+                "distribution": "correlated_multivariate_normal_factors",
+                "price_sigma_pct": price_vol_pct,
+                "opex_sigma_pct": opex_vol_pct,
+                "yield_sigma_pct": yield_vol_pct,
+                "capex_sigma_pct": capex_vol_pct,
+                "physical_yield_bounds": [0.01, 1.0],
+            },
+            "model_disclaimer": "Scenario sensitivity simulation — not a calibrated statistical risk measure.",
             "histogram": histogram,
         }
 
@@ -654,6 +740,8 @@ class BudgetService:
         w = csv.writer(buf)
         w.writerow(["MineOpt Pro Mine Budget & LOM Cashflow Model"])
         w.writerow(["Site", sanitize_csv_cell(rep["site_name"]), "Scenario", sanitize_csv_cell(rep["scenario_name"]), "Currency", sanitize_csv_cell(rep["currency"])])
+        prov = rep.get("provenance") or {}
+        w.writerow(["Volume Source", sanitize_csv_cell(prov.get("volume_source", rep.get("data_source", "unknown"))), "Shift Hours Source", sanitize_csv_cell(prov.get("shift_hours_source", "none")), "Zero-Volume Periods Preserved", prov.get("zero_volume_periods_preserved", 0)])
         k = rep["kpis"]
         w.writerow(["LOM Revenue", k["lom_revenue"], "LOM OPEX", k["lom_opex"], "LOM CAPEX", k["lom_capex"]])
         w.writerow(["LOM EBITDA", k["lom_ebitda"], "NPV", k["npv"], "IRR (%)", k["irr_pct"] if k["irr_pct"] is not None else "N/A", "AISC ($/t)", k["aisc_per_saleable_t"]])

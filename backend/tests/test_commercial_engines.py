@@ -43,7 +43,7 @@ def comm_client(tmp_path, monkeypatch):
         from tests.conftest import grant_role_in_db
         grant_role_in_db(TestingSessionLocal, "comm_eng", "admin")
         tok = client.post("/auth/token", data={"username": "comm_eng", "password": "StrongPassword!999"}).json()["access_token"]
-        yield client, {"Authorization": f"Bearer {tok}"}
+        yield client, {"Authorization": f"Bearer {tok}"}, TestingSessionLocal
     app.dependency_overrides.clear()
     engine.dispose()
 
@@ -100,7 +100,7 @@ def _seed_deposit(client, headers):
 
 
 def test_commercial_pit_opt_kuzram_boolean_mc_and_analytics(comm_client):
-    client, headers = comm_client
+    client, headers, TestingSessionLocal = comm_client
     sid = _seed_deposit(client, headers)
 
     # 1. Exact 3D Max-Flow / Min-Cut Pit Optimizer across 9 Revenue Factors
@@ -189,7 +189,20 @@ def test_commercial_pit_opt_kuzram_boolean_mc_and_analytics(comm_client):
     )
     assert u_res.status_code == 200 and u_res.json()["area_ha"] == pytest.approx(6.0, rel=0.05)
 
-    # 4. Budget Waterfall, Monte Carlo 1,000-Trial Risk & Multi-Scenario Comparison
+    # 4. Budget Waterfall, Monte Carlo 1,000-Trial Risk & Multi-Scenario Comparison (real ActivityArea volumes)
+    from app.domain.models_resource import ActivityArea
+    with TestingSessionLocal() as db:
+        db.add(ActivityArea(
+            area_id="area-comm-budget-1",
+            site_id=sid,
+            name="Commercial Benchmark Strip",
+            slice_states=[
+                {"slice_index": 0, "is_coal": False, "tonnes": 9_200_000.0, "volume_bcm": 4_000_000.0},
+                {"slice_index": 1, "is_coal": True, "tonnes": 1_100_000.0},
+            ],
+        ))
+        db.commit()
+
     sc_list = client.get(f"/budget/site/{sid}/scenarios", headers=headers).json()
     sc1 = sc_list[0]["scenario_id"]
     ev = client.post(f"/budget/scenarios/{sc1}/evaluate", headers=headers).json()
