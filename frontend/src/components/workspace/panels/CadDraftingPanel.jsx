@@ -244,7 +244,7 @@ export default function CadDraftingPanel() {
           {currentSiteId && (
             <button
               type="button"
-              onClick={() => window.open(cadStringAPI.exportSiteUrl(currentSiteId, 'dxf'), '_blank')}
+              onClick={() => cadStringAPI.downloadSiteExport(currentSiteId, 'dxf').catch(() => {})}
               className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 hover:bg-[var(--surface-3)]"
             >
               <Download className="h-3 w-3" /> Export DXF

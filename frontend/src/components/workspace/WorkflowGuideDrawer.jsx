@@ -158,7 +158,11 @@ export default function WorkflowGuideDrawer({ isOpen, onClose, onOpenImport }) {
   return (
     <div
       role="dialog"
+      aria-modal="true"
       aria-label="Mine-to-Market Workflow Guide"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose?.();
+      }}
       className="fixed inset-x-0 top-[72px] z-40 mx-auto max-w-6xl px-3"
     >
       <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)]/98 backdrop-blur-lg shadow-2xl p-3">

@@ -79,7 +79,6 @@ export default function WorkspaceRibbon({ onResetLayout }) {
   const toggleContours = useWorkspaceStore((s) => s.toggleContours);
   const clippingBox = useWorkspaceStore((s) => s.clippingBox);
   const setClippingBox = useWorkspaceStore((s) => s.setClippingBox);
-  const popUndoAction = useWorkspaceStore((s) => s.popUndoAction);
   const theme = useWorkspaceStore((s) => s.theme);
   const toggleTheme = useWorkspaceStore((s) => s.toggleTheme);
   const workflowGuideOpen = useWorkspaceStore((s) => s.workflowGuideOpen);
@@ -300,7 +299,9 @@ export default function WorkspaceRibbon({ onResetLayout }) {
                     label: 'Export CAD Strings (.DXF)',
                     icon: Download,
                     onClick: () => {
-                      if (currentSiteId) window.open(cadStringAPI.exportSiteUrl(currentSiteId, 'dxf'), '_blank');
+                      if (currentSiteId) {
+                        cadStringAPI.downloadSiteExport(currentSiteId, 'dxf').catch(() => {});
+                      }
                     },
                   },
                   { label: 'Open SAMREC / JORC Compliance Report', icon: FileSpreadsheet, onClick: () => openPanelSubTab('admin', 'compliance') },
@@ -315,7 +316,6 @@ export default function WorkspaceRibbon({ onResetLayout }) {
                   { label: 'Open CAD String Geometry Manager', icon: SlidersHorizontal, onClick: () => openPanelSubTab('cad', 'strings') },
                   { label: 'Measure 3D Distance & Slope', icon: Ruler, onClick: () => setCadTool('measure') },
                   { label: 'Cut 2D Cross-Section', icon: Scissors, onClick: () => setCadTool('section') },
-                  { label: 'Undo CAD Sketch Step', icon: RotateCcw, onClick: () => popUndoAction() },
                 ],
               },
               {

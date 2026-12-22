@@ -122,6 +122,7 @@ export default function CommandPaletteModal({ onOpenImport, onOpenSetup, onReset
   return (
     <div
       role="dialog"
+      aria-modal="true"
       aria-label="Engineering Command Palette"
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-20 px-4 backdrop-blur-xs"
       onClick={() => setOpen(false)}
@@ -140,8 +141,14 @@ export default function CommandPaletteModal({ onOpenImport, onOpenSetup, onReset
               setQuery(e.target.value);
               setSelectedIdx(0);
             }}
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="command-palette-listbox"
             onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setOpen(false);
+              } else if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setSelectedIdx((i) => Math.min(filtered.length - 1, i + 1));
               } else if (e.key === 'ArrowUp') {
@@ -153,14 +160,14 @@ export default function CommandPaletteModal({ onOpenImport, onOpenSetup, onReset
               }
             }}
             placeholder="Search tools: Pit Optimizer, Kuz-Ram, Monte Carlo, Grid Math, SAMREC…"
-            className="flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            className="flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] rounded"
           />
           <span className="inline-flex items-center gap-0.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
             <Command className="h-2.5 w-2.5" />K
           </span>
         </div>
 
-        <div className="max-h-80 overflow-auto p-1.5 space-y-0.5">
+        <div id="command-palette-listbox" role="listbox" className="max-h-80 overflow-auto p-1.5 space-y-0.5">
           {filtered.length === 0 ? (
             <div className="py-6 text-center text-xs text-[var(--text-muted)]">
               No matching engineering commands found.
@@ -173,6 +180,8 @@ export default function CommandPaletteModal({ onOpenImport, onOpenSetup, onReset
                 <button
                   key={item.id}
                   type="button"
+                  role="option"
+                  aria-selected={isSel}
                   onMouseEnter={() => setSelectedIdx(idx)}
                   onClick={() => execute(item)}
                   className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${

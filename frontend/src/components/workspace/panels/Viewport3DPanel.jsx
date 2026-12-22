@@ -1522,13 +1522,16 @@ export default function Viewport3DPanel() {
     ];
   }, [clippingBox, sceneBounds, worldOrigin, verticalExaggeration]);
 
+  const maxPeriodIndex = Math.max(0, (activeSceneData?.periods?.length || 1) - 1);
+
   useEffect(() => {
     if (!isPlaying) return undefined;
+    const periodCount = Math.max(1, activeSceneData?.periods?.length || 1);
     const timer = setInterval(() => {
-      setActivePeriodIndex((activePeriodIndex + 1) % 14);
+      setActivePeriodIndex((activePeriodIndex + 1) % periodCount);
     }, 1000);
     return () => clearInterval(timer);
-  }, [isPlaying, activePeriodIndex, setActivePeriodIndex]);
+  }, [isPlaying, activePeriodIndex, activeSceneData?.periods?.length, setActivePeriodIndex]);
 
   const handleCommitDraft = useCallback(async () => {
     if (!currentSiteId || draftStringPoints.length < 2) return;
@@ -1648,13 +1651,20 @@ export default function Viewport3DPanel() {
       return;
     }
     try {
+      const benchCount = Math.max(1, Number(numBenches) || 1);
+      const perBenchHeight = Math.max(
+        0.5,
+        Math.min(50, Math.abs(Number(topRL) - Number(bottomRL)) / benchCount)
+      );
       const res = await pitDesignAPI.projectPit({
         site_id: currentSiteId,
         base_vertices: verts,
-        num_benches: Number(numBenches),
-        bench_height_m: Math.max(1, Number(topRL) - Number(bottomRL)),
+        num_benches: benchCount,
+        bench_height_m: perBenchHeight,
         batter_angle_deg: Number(batterDeg),
         berm_width_m: Number(bermWidth),
+        projection_direction: 'up_from_toe',
+        clip_to_topography: true,
       });
       bumpSceneRevision();
       showToast(`Projected ${res.benches_projected}-bench pit shell (${res.triangle_count} tris)`, 'success');
@@ -2221,20 +2231,20 @@ export default function Viewport3DPanel() {
         <button type="button" onClick={() => setIsPlaying(!isPlaying)} aria-label={isPlaying ? 'Pause schedule playback' : 'Play schedule playback'} className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-primary)] text-white hover:bg-[var(--accent-hover)]">
           {isPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
         </button>
-        <button type="button" onClick={() => setActivePeriodIndex(activePeriodIndex + 1)} aria-label="Next period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+        <button type="button" onClick={() => setActivePeriodIndex(Math.min(maxPeriodIndex, activePeriodIndex + 1))} aria-label="Next period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
           <SkipForward className="h-3.5 w-3.5" />
         </button>
         <input
           type="range"
           aria-label="Schedule period scrubber"
           min={0}
-          max={13}
-          value={activePeriodIndex}
-          onChange={(e) => setActivePeriodIndex(Number(e.target.value))}
+          max={Math.max(1, maxPeriodIndex)}
+          value={Math.min(activePeriodIndex, maxPeriodIndex)}
+          onChange={(e) => setActivePeriodIndex(Math.min(maxPeriodIndex, Number(e.target.value)))}
           className="w-28 accent-[var(--accent-primary)]"
         />
         <span className="tabular-nums text-[11px] font-medium text-[var(--text-secondary)]">
-          P{activePeriodIndex + 1}
+          P{Math.min(activePeriodIndex, maxPeriodIndex) + 1}/{maxPeriodIndex + 1}
         </span>
       </div>
     </div>

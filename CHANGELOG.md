@@ -4,6 +4,22 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.2.0] — 2026-12-22 (Stage P1A: Frontend Correctness, Site-Switch Isolation & Accessibility)
+
+### Fixed
+- **3D Pit Bench Height Calculation (`F-01`)**: `Viewport3DPanel.handleProjectPit` now computes per-bench height (`|topRL - bottomRL| / numBenches`, clamped `0.5–50 m`) instead of sending total RL span as `bench_height_m`, and explicitly sends `projection_direction: 'up_from_toe'` and `clip_to_topography: true`.
+- **Cross-Site State Isolation & Budget Error Handling (`F-02`, `F-05`)**: Added `workspaceStore.resetSiteScopedState()`, invoked automatically on site switch inside `SiteContext`; `BudgetingPanel` clears stale draft/KPI/Monte Carlo state on site switch, cancels stale async loads, and surfaces load/evaluate errors visibly.
+- **Honest Three-State Quality Blending (`F-03`)**: Removed fabricated `13.4` Ash and `23.5` CV defaults in `ScheduleGanttPanel`; periods with coal tasks lacking measured Ash/CV now report `compliance_status: 'unknown'` with an explicit `NO DATA` badge instead of falsely showing `IN SPEC`.
+- **Authenticated CAD DXF Export (`F-04`)**: Added `cadStringAPI.downloadSiteExport` using authenticated Axios `responseType: 'blob'` downloads in `WorkspaceRibbon` and `CadDraftingPanel` instead of bare `window.open()` calls that dropped Bearer tokens.
+- **Transient Outage Session Preservation (`F-07`)**: `AuthContext.refreshUser` now clears stored tokens only on HTTP `401`/`403` and preserves tokens with a visible `authError` on network/5xx errors.
+- **Dynamic Timeline Bounds & API Helper Alignment (`F-08`, `F-10`)**: Replaced hardcoded `% 14` / `max 13` playback scrubber limits in `Viewport3DPanel` with dynamic calendar period bounds (`P{n}/{total}`); aligned `precedenceAPI`, `stockpileAPI`, `stagedStockpileAPI`, `washTableAPI`, and `demandAPI` helper paths against live OpenAPI routes; removed non-functional `Undo CAD Sketch Step` ribbon entry.
+
+### Improved
+- **Modal Accessibility & Focus Indicators (`F-09`)**: Added `aria-modal="true"`, Escape handling, `combobox`/`listbox`/`option` roles, `aria-selected`, and visible `focus-visible:ring-2` styles to `CommandPaletteModal`, `WorkflowGuideDrawer`, and `LoginPage`.
+
+### Added
+- **P1A Frontend Hardening Tests**: Added `frontend/src/__tests__/P1AFrontendHardening.test.jsx` covering `resetSiteScopedState`, `AuthContext` 503 vs 401 handling, and `CommandPaletteModal` ARIA/Escape behavior.
+
 ## [2.1.0] — 2026-12-22 (Stage P0: Security Containment, Non-Destructive Safety & Honest Reporting)
 
 ### Added

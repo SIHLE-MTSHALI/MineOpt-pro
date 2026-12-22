@@ -451,6 +451,19 @@ export const cadStringAPI = {
     ).data,
   exportSiteUrl: (siteId, format = 'dxf') =>
     `${API_BASE_URL}/strings/site/${siteId}/export?format=${encodeURIComponent(format)}`,
+  downloadSiteExport: async (siteId, format = 'dxf') => {
+    const resp = await api.get(`/strings/site/${siteId}/export`, {
+      params: { format },
+      responseType: 'blob',
+    });
+    const url = URL.createObjectURL(resp.data);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `cad_strings_${siteId.slice(0, 8)}.${format}`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return true;
+  },
 };
 
 export const pitDesignAPI = {
@@ -616,10 +629,10 @@ export const planningHorizonAPI = {
 };
 
 export const precedenceAPI = {
-  listBySite: async (siteId) => (await api.get(`/precedence/site/${siteId}`)).data,
+  listBySite: async (siteId) => (await api.get(`/precedence/rules/site/${siteId}`)).data,
   create: async (payload) => (await api.post('/precedence/rules', payload)).data,
   autoGenerate: async (payload) => (await api.post('/precedence/auto-generate', payload)).data,
-  validate: async (siteId) => (await api.get(`/precedence/validate/${siteId}`)).data,
+  validate: async (siteId) => (await api.get(`/precedence/validate/site/${siteId}`)).data,
 };
 
 // =============================================================================
@@ -666,19 +679,19 @@ export const flowAPI = {
 export const stockpileAPI = {
   list: async (siteId = null) =>
     (await api.get('/stockpiles', { params: siteId ? { site_id: siteId } : {} })).data,
-  getBalances: async (scheduleVersionId, periodId = null) =>
+  getBalances: async (nodeId, scheduleVersionId, periodId = null) =>
     (
       await api.get(
         periodId
-          ? `/stockpiles/balance/${scheduleVersionId}/${periodId}`
-          : `/stockpiles/balance/${scheduleVersionId}`
+          ? `/stockpiles/${nodeId}/balance/${scheduleVersionId}/${periodId}`
+          : `/stockpiles/${nodeId}/balance/${scheduleVersionId}`
       )
     ).data,
 };
 
 export const stagedStockpileAPI = {
-  listBySite: async (siteId) =>
-    (await api.get(`/staged-stockpiles/site/${siteId}`)).data,
+  getByNode: async (nodeId) => (await api.get(`/staged-stockpiles/${nodeId}`)).data,
+  listPiles: async (nodeId) => (await api.get(`/staged-stockpiles/${nodeId}/piles`)).data,
 };
 
 export const qualityAPI = {
@@ -700,13 +713,11 @@ export const washTableAPI = {
         headers: { 'Content-Type': 'multipart/form-data' },
       })
     ).data,
-  getWashTables: async (siteId) =>
-    (await api.get(`/wash-tables/site/${siteId}`)).data,
 };
 
 export const demandAPI = {
-  listSchedules: async (siteId) => (await api.get(`/demand/schedules/${siteId}`)).data,
-  listOrders: async (siteId) => (await api.get(`/demand/orders/${siteId}`)).data,
+  listSchedules: async (siteId) => (await api.get(`/demand/schedule/site/${siteId}`)).data,
+  listOrders: async (siteId) => (await api.get(`/demand/orders/site/${siteId}`)).data,
 };
 
 // =============================================================================

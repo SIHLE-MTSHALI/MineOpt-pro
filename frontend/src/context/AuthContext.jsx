@@ -7,6 +7,7 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [token, setToken] = useState(() => localStorage.getItem('token'));
   const [loading, setLoading] = useState(() => Boolean(localStorage.getItem('token')));
+  const [authError, setAuthError] = useState(null);
 
   const clearSession = useCallback(() => {
     localStorage.removeItem('token');
@@ -27,9 +28,21 @@ export function AuthProvider({ children }) {
       const me = await authAPI.getCurrentUser();
       setUser(me);
       setToken(stored);
+      setAuthError(null);
       return me;
-    } catch {
-      clearSession();
+    } catch (err) {
+      const status = err?.response?.status;
+      if (status === 401 || status === 403) {
+        setAuthError(null);
+        clearSession();
+      } else {
+        // Preserve tokens during transient network or 5xx backend outages
+        setAuthError(
+          err?.response?.data?.detail ||
+            err?.message ||
+            'Unable to reach authentication server. Please retry.'
+        );
+      }
       return null;
     } finally {
       setLoading(false);
@@ -86,6 +99,7 @@ export function AuthProvider({ children }) {
         user,
         token,
         loading,
+        authError,
         isAuthenticated: Boolean(user && token),
         login,
         register,

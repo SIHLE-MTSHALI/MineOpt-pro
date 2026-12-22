@@ -4,6 +4,26 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.2.0 — 2026-12-22 — Stage P1A: Frontend Correctness, Site-Switch Isolation & Accessibility
+
+- **Git Tag:** `v2.2.0`
+- **Previous Revision:** `c383d588` (`v2.1.0`)
+- **Audit IDs Addressed:** `F-01`, `F-02`, `F-03`, `F-04`, `F-05`, `F-07`, `F-08` (timeline bounds), `F-09` (dialogs/focus), `F-10` (API paths & dead undo)
+- **Key Changes:**
+  - `Viewport3DPanel.jsx`: fixed per-bench height calculation on 3D pit projection and replaced hardcoded `% 14` / `max 13` timeline scrubber with dynamic `activeSceneData.periods.length`.
+  - `workspaceStore.js` & `SiteContext.jsx`: added `resetSiteScopedState()` and invoked it on site switches to prevent stale cross-site schedule/selection bleed.
+  - `BudgetingPanel.jsx`: clears stale scenario/KPI/Monte Carlo state on site switch, ignores cancelled responses, surfaces evaluate errors.
+  - `ScheduleGanttPanel.jsx`: removed fabricated `13.4` Ash / `23.5` CV defaults; displays explicit `NO DATA` (`unknown`) instead of `IN SPEC` when assay values are missing.
+  - `api.js`, `WorkspaceRibbon.jsx`, `CadDraftingPanel.jsx`: switched CAD DXF exports to authenticated `Blob` download, removed dead `Undo CAD Sketch Step` ribbon item, and fixed `precedenceAPI`, `stockpileAPI`, `stagedStockpileAPI`, `washTableAPI`, and `demandAPI` paths against live OpenAPI routes.
+  - `AuthContext.jsx`: preserves tokens on network/5xx outage (`authError`) and clears only on `401`/`403`.
+  - `CommandPaletteModal.jsx`, `WorkflowGuideDrawer.jsx`, `LoginPage.jsx`: added `aria-modal`, Escape closing, `combobox`/`listbox`/`option` roles, and visible `focus-visible` rings.
+- **Verification:**
+  - Frontend: `eslint .` clean; Jest `14/14` suites (`32/32` tests) passed; `vite build` clean; `npm audit --omit=dev` -> `0 vulnerabilities`.
+  - Backend: `pytest tests/test_p0_security_and_safety.py -q` -> `8 passed`.
+- **Next Milestone:** `v2.3.0` — Stage P1B: Core Solvers, Budget & Quality Correctness (`O-01`–`O-09`, `O-11`–`O-15`).
+
+---
+
 ## v2.1.0 — 2026-12-22 — Stage P0: Security Containment, Non-Destructive Safety & Honest Reporting
 
 - **Git Tag:** `v2.1.0`

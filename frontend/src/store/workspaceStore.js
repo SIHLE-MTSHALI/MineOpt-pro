@@ -301,6 +301,34 @@ export const useWorkspaceStore = create((set) => ({
   },
   setSectionPlane: (patch) =>
     set((state) => ({ sectionPlane: { ...state.sectionPlane, ...patch } })),
+  resetSiteScopedState: () =>
+    set({
+      activeScheduleVersionId: null,
+      activePeriodIndex: 0,
+      isPlaying: false,
+      selectedEntity: null,
+      selectedStringId: null,
+      selectedSurfaceId: null,
+      selectedAreaId: null,
+      highlightedAreaIds: [],
+      draftStringPoints: [],
+      undoStack: [],
+      redoStack: [],
+      hiddenSurfaceIds: {},
+      surfaceOpacities: {},
+      activeSceneData: {
+        surfaces: [],
+        cadStrings: [],
+        annotations: [],
+        blockModels: [],
+        rasters: [],
+        boreholePack: null,
+        activityAreas: [],
+        tasks: [],
+        periods: [],
+        stockpiles: [],
+      },
+    }),
   toggleLayer: (layerId) =>
     set((state) => {
       const cur = state.layers[layerId];

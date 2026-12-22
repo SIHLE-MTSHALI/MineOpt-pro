@@ -48,11 +48,19 @@ export default function BudgetingPanel() {
     }
   }, [activeSubTabIntent]);
 
-  const loadScenarios = async () => {
-    if (!currentSiteId || !budgetAPI?.listScenarios) return;
+  const loadScenarios = async (isCancelled = () => false) => {
+    if (!currentSiteId || !budgetAPI?.listScenarios) {
+      setScenarios([]);
+      setSelectedId('');
+      setDraft(null);
+      setEvalRes(null);
+      setMcRes(null);
+      return;
+    }
     setBusy(true);
     try {
       const list = await budgetAPI.listScenarios(currentSiteId);
+      if (isCancelled()) return;
       const arr = Array.isArray(list) ? list : [];
       setScenarios(arr);
       if (arr.length > 0) {
@@ -61,31 +69,53 @@ export default function BudgetingPanel() {
         setDraft({ ...target });
         setMcRes(null);
         const ev = await budgetAPI.evaluate(target.scenario_id);
+        if (isCancelled()) return;
         setEvalRes(ev);
+      } else {
+        setSelectedId('');
+        setDraft(null);
+        setEvalRes(null);
+        setMcRes(null);
       }
     } catch (err) {
+      if (isCancelled()) return;
+      setScenarios([]);
+      setSelectedId('');
+      setDraft(null);
+      setEvalRes(null);
+      setMcRes(null);
       showToast(err?.response?.data?.detail || 'Failed to load budget scenarios', 'error');
     } finally {
-      setBusy(false);
+      if (!isCancelled()) setBusy(false);
     }
   };
 
   useEffect(() => {
-    loadScenarios();
+    let cancelled = false;
+    setSelectedId('');
+    setDraft(null);
+    setEvalRes(null);
+    setMcRes(null);
+    loadScenarios(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentSiteId]);
 
   const handleSelectScenario = async (id) => {
     setSelectedId(id);
     setMcRes(null);
+    setEvalRes(null);
     const sc = scenarios.find((s) => s.scenario_id === id);
     if (sc) setDraft({ ...sc });
     setBusy(true);
     try {
       const ev = await budgetAPI.evaluate(id);
       setEvalRes(ev);
-    } catch {
-      // ignore
+    } catch (err) {
+      setEvalRes(null);
+      showToast(err?.response?.data?.detail || 'Failed to evaluate budget scenario', 'error');
     } finally {
       setBusy(false);
     }

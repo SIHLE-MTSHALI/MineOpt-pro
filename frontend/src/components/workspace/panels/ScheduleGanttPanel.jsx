@@ -287,26 +287,43 @@ export default function ScheduleGanttPanel() {
           slices[0] ||
           {};
         const qv = slice.quality_vector || area?.quality_vector || t.kpi_tags || {};
-        const ash = Number(qv.Ash_ADB ?? qv.ash_pct ?? qv.Ash ?? 13.4);
-        const cv = Number(qv.CV_ARB ?? qv.cv_mj_kg ?? qv.CV ?? 23.5);
+        const rawAsh = qv.Ash_ADB ?? qv.ash_pct ?? qv.Ash;
+        const rawCv = qv.CV_ARB ?? qv.cv_mj_kg ?? qv.CV;
+        const ash = rawAsh != null && Number.isFinite(Number(rawAsh)) ? Number(rawAsh) : null;
+        const cv = rawCv != null && Number.isFinite(Number(rawCv)) ? Number(rawCv) : null;
         perMap[pid].coal_t += qty;
-        perMap[pid].ash_weighted += qty * ash;
-        perMap[pid].cv_weighted += qty * cv;
+        if (ash != null) {
+          perMap[pid].ash_tonnes = (perMap[pid].ash_tonnes || 0) + qty;
+          perMap[pid].ash_weighted += qty * ash;
+        }
+        if (cv != null) {
+          perMap[pid].cv_tonnes = (perMap[pid].cv_tonnes || 0) + qty;
+          perMap[pid].cv_weighted += qty * cv;
+        }
       } else {
         perMap[pid].waste_t += qty;
       }
     }
     return Object.values(perMap).map((row) => {
-      const ash = row.coal_t > 0 ? row.ash_weighted / row.coal_t : null;
-      const cv = row.coal_t > 0 ? row.cv_weighted / row.coal_t : null;
+      const ash = row.ash_tonnes > 0 ? row.ash_weighted / row.ash_tonnes : null;
+      const cv = row.cv_tonnes > 0 ? row.cv_weighted / row.cv_tonnes : null;
       const sr = row.coal_t > 0 ? row.waste_t / row.coal_t : null;
-      const compliant = (ash == null || ash <= 14.5) && (cv == null || cv >= 21.0);
+      const hasMissing = row.coal_t > 0 && (ash == null || cv == null);
+      const complianceStatus =
+        row.coal_t === 0
+          ? 'no_coal'
+          : hasMissing
+            ? 'unknown'
+            : ash <= 14.5 && cv >= 21.0
+              ? 'compliant'
+              : 'breach';
       return {
         ...row,
         ash_pct: ash != null ? Number(ash.toFixed(2)) : null,
         cv_mj_kg: cv != null ? Number(cv.toFixed(2)) : null,
         strip_ratio: sr != null ? Number(sr.toFixed(2)) : null,
-        compliant,
+        compliance_status: complianceStatus,
+        compliant: complianceStatus === 'compliant',
       };
     });
   }, [areas, ganttColumns, visibleTasks]);
@@ -1052,6 +1069,8 @@ export default function ScheduleGanttPanel() {
                       <td className="py-1.5 px-2 text-right">
                         {r.coal_t === 0 ? (
                           <span className="text-[var(--text-muted)]">Waste Only</span>
+                        ) : r.compliance_status === 'unknown' ? (
+                          <span className="text-amber-400 font-medium">NO DATA</span>
                         ) : r.compliant ? (
                           <span className="text-emerald-400 font-medium">IN SPEC</span>
                         ) : (

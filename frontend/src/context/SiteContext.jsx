@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { configAPI } from '../services/api';
 import { useAuth } from './AuthContext';
+import { useWorkspaceStore } from '../store/workspaceStore';
 
 const SiteContext = createContext(null);
 
@@ -29,10 +30,15 @@ export function SiteProvider({ children }) {
         const storedId = localStorage.getItem('mineopt_site_id');
         const exists = normalized.some((s) => s.site_id === storedId);
         const nextId = exists ? storedId : normalized[0].site_id;
+        const prevId = localStorage.getItem('mineopt_site_id');
         setCurrentSiteId(nextId);
         localStorage.setItem('mineopt_site_id', nextId);
+        if (prevId && prevId !== nextId) {
+          useWorkspaceStore.getState().resetSiteScopedState?.();
+        }
       } else {
         setCurrentSiteId(null);
+        useWorkspaceStore.getState().resetSiteScopedState?.();
       }
     } catch (err) {
       setError(err?.response?.data?.detail || err?.message || 'Failed to load mine sites');
@@ -47,7 +53,12 @@ export function SiteProvider({ children }) {
   }, [loadSites]);
 
   const selectSite = useCallback((siteId) => {
-    setCurrentSiteId(siteId);
+    setCurrentSiteId((prev) => {
+      if (prev !== siteId) {
+        useWorkspaceStore.getState().resetSiteScopedState?.();
+      }
+      return siteId;
+    });
     if (siteId) {
       localStorage.setItem('mineopt_site_id', siteId);
     } else {
