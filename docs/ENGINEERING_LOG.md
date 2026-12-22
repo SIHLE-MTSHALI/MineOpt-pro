@@ -4,6 +4,28 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.5.0 — 2026-12-23 — Stage P2: Database Integrity, Migrations, CI/Test Isolation, Dependency Pinning & OpenAPI-Generated Docs
+
+- **Git Tag:** `v2.5.0`
+- **Previous Revision:** `998c0a17` (`v2.4.0`)
+- **Audit IDs Addressed:** `D-01`, `D-03`, `D-04`, `D-05`, `D-06`, `D-08`, `D-09`, `D-10`, `D-11`, `D-12` (completing full remediation roadmap across `v2.1.0`–`v2.5.0`)
+- **Key Changes:**
+  - `database.py`, `main.py`: added `validate_database_config()` refusing SQLite/missing `DATABASE_URL` in production, removed production `create_all` fallback, gated production startup migrations behind `RUN_MIGRATIONS_ON_STARTUP=true`, and wired `GET /` to `APP_VERSION`.
+  - `config_router.py`: added dependent-row counts & `IntegrityError` handling returning HTTP `409 Conflict` on site/material-type/quality-field delete.
+  - `models_block_model.py`, `models_shift_scheduling.py`, `migrations/versions/b2e5c9a1d7f3_add_integrity_constraints_and_indexes.py`: added composite unique/check constraints and lookup indexes with verified `upgrade head` → `downgrade -1` → `upgrade head` round-trip.
+  - `tests/conftest.py`, `tests/test_performance.py`, `tests/test_api_endpoints.py`: added ambient non-temp `DATABASE_URL` isolation guard, replaced bare `try/except: pass` mock performance test with real in-memory OR-Tools solve assertions, and aligned `test_root_check` with `APP_VERSION`.
+  - `scripts/generate_api_docs.py`, `docs/API_DOCUMENTATION.md`, `docs/DEVELOPER_GUIDE.md`, `docs/requirements.md`, `README.md`: generated API reference from live `app.openapi()` (`627` lines, `0` phantom endpoints), fixed dead `verify_full_flow.py` references, documented archived/post-RC paths in `requirements.md`, and updated `README.md` table counts and honest capability claims.
+  - `requirements.lock`, `.github/workflows/ci.yml`: pinned 22 runtime/test packages and added Alembic round-trip, unique OpenAPI operationId, `generate_api_docs.py --check`, and `npm audit --omit=dev --audit-level=moderate` CI gates.
+  - Added `backend/tests/test_p2_integrity_migrations_and_docs.py` (4 tests).
+- **Verification:**
+  - Backend `pytest -q`: **375 passed, 0 failed** (`374/375` before 1-line `APP_VERSION` assertion update in `test_api_endpoints.py`; `test_api_endpoints.py` and `test_root_app_module_resolution.py` verified green immediately after).
+  - Frontend: `eslint .` clean; Jest `14/14` suites (`32/32` tests) passed; `vite build` clean (`6.93s`); `npm audit --omit=dev` -> `0 vulnerabilities`.
+  - OpenAPI: `0` duplicate operationIds, `generate_api_docs.py --check` exit `0`.
+  - Hygiene: `PII_LINES=0`, `BRAND_LINES=0`.
+- **Roadmap Status:** All 5 planned SemVer audit-remediation milestones (`v2.1.0` → `v2.5.0`) are complete.
+
+---
+
 ## v2.4.0 — 2026-12-23 — Stage P1C: Geology, Pit Optimizer, Spatial/CAD, Haulage & Ingestion Correctness
 
 - **Git Tag:** `v2.4.0`

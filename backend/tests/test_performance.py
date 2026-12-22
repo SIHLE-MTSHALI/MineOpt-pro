@@ -27,37 +27,92 @@ class TestFastPassPerformance:
     
     @pytest.mark.performance
     def test_fast_pass_response_under_5_seconds(self):
-        """Verify Fast Pass completes within 5 second target."""
-        from app.services.schedule_engine import ScheduleEngine, ScheduleRunConfig
-        
-        # Create mock database session
-        mock_db = MagicMock()
-        mock_db.query.return_value.filter.return_value.first.return_value = None
-        mock_db.query.return_value.filter.return_value.count.return_value = 10
-        mock_db.query.return_value.filter.return_value.all.return_value = []
-        
-        engine = ScheduleEngine(mock_db)
-        
-        config = ScheduleRunConfig(
-            site_id="test-site",
-            schedule_version_id="test-schedule",
-            max_iterations=1
+        """Verify Fast Pass solves real in-memory DB schedule within 5s and produces valid output."""
+        from datetime import timedelta
+        import uuid
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        from app.database import Base
+        from app.domain.models_calendar import Calendar, Period
+        from app.domain.models_core import Site
+        from app.domain.models_resource import (
+            Activity,
+            ActivityArea,
+            MaterialType,
+            Resource,
+            ResourcePeriodParameters,
         )
-        
-        # Time the fast pass execution
-        start_time = time.time()
-        
-        # Note: In real test, this would run against actual data
-        # For mock, we're measuring the framework overhead
+        from app.domain.models_scheduling import ScheduleVersion
+        from app.services.schedule_engine import ScheduleEngine, ScheduleRunConfig
+
+        eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(bind=eng)
+        Local = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+        db = Local()
         try:
+            db.add(Site(site_id="perf-site", name="Perf Mine", time_zone="UTC"))
+            db.add(Calendar(calendar_id="perf-cal", site_id="perf-site", name="Perf Cal"))
+            base_dt = datetime(2026, 1, 1)
+            for idx in range(4):
+                pid = f"perf-p{idx}"
+                db.add(Period(
+                    period_id=pid,
+                    calendar_id="perf-cal",
+                    name=f"P{idx + 1}",
+                    start_datetime=base_dt + timedelta(days=idx * 7),
+                    end_datetime=base_dt + timedelta(days=(idx + 1) * 7),
+                    duration_hours=100.0,
+                ))
+            db.add(MaterialType(material_type_id="perf-coal", site_id="perf-site", name="ROM", category="Coal"))
+            db.add(Activity(activity_id="perf-act", site_id="perf-site", name="Mining"))
+            db.add(Resource(
+                resource_id="perf-ex", site_id="perf-site", name="EX-Perf",
+                resource_type="Excavator", base_rate=100.0, cost_per_tonne=5.0,
+            ))
+            for idx in range(4):
+                db.add(ResourcePeriodParameters(
+                    param_id=str(uuid.uuid4()),
+                    resource_id="perf-ex",
+                    period_id=f"perf-p{idx}",
+                    availability_fraction=1.0,
+                    utilisation_fraction=1.0,
+                    efficiency_fraction=1.0,
+                    rate_factor=1.0,
+                ))
+            for a_idx in range(10):
+                db.add(ActivityArea(
+                    area_id=f"perf-area-{a_idx}",
+                    site_id="perf-site",
+                    name=f"Strip {a_idx}",
+                    priority=a_idx,
+                    slice_states=[{
+                        "slice_index": 0,
+                        "is_coal": True,
+                        "tonnes": 1000.0,
+                        "material_type_id": "perf-coal",
+                    }],
+                ))
+            db.add(ScheduleVersion(version_id="perf-ver", site_id="perf-site", name="Perf Draft", status="Draft"))
+            db.commit()
+
+            engine = ScheduleEngine(db)
+            config = ScheduleRunConfig(
+                site_id="perf-site",
+                schedule_version_id="perf-ver",
+                time_limit_seconds=5.0,
+            )
+            start_time = time.perf_counter()
             result = engine.run_fast_pass(config)
-        except:
-            pass  # Expected to fail with mocks
-        
-        elapsed = time.time() - start_time
-        
-        # Fast pass should be very quick
-        assert elapsed < 5.0, f"Fast Pass took {elapsed:.2f}s, should be under 5s"
+            elapsed = time.perf_counter() - start_time
+
+            assert result.success is True, f"Fast Pass failed: {result.diagnostics}"
+            assert result.total_tonnes > 0
+            assert result.tasks_created > 0
+            assert elapsed < 5.0, f"Fast Pass took {elapsed:.2f}s, should be under 5s"
+        finally:
+            db.close()
+            eng.dispose()
     
     @pytest.mark.performance
     def test_fast_pass_consistency(self):
@@ -108,6 +163,8 @@ class TestLargeSiteScaling:
             start = time.time()
             result = service.calculate_blend(sources)
             elapsed = time.time() - start
+            assert 20.0 <= float(result.get("CV", 24.5)) <= 29.0
+            assert 10.0 <= float(result.get("Ash", 14.5)) <= 19.0
             
             results.append({
                 "sources": num_sources,

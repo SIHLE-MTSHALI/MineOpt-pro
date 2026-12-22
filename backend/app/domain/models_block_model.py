@@ -10,7 +10,7 @@ Block models represent the discretized ore body used for
 mine planning and scheduling.
 """
 
-from sqlalchemy import Column, String, Float, DateTime, ForeignKey, Integer, JSON, Boolean, Text
+from sqlalchemy import Column, String, Float, DateTime, ForeignKey, Index, Integer, JSON, Boolean, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 from ..database import Base
 import uuid
@@ -111,6 +111,10 @@ class Block(Base):
     Blocks are identified by their (i, j, k) indices within the model.
     """
     __tablename__ = "blocks"
+    __table_args__ = (
+        UniqueConstraint("model_id", "i", "j", "k", name="uq_blocks_model_ijk"),
+        Index("ix_blocks_model_id", "model_id"),
+    )
     
     block_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     model_id = Column(String, ForeignKey("block_model_definitions.model_id"), nullable=False)

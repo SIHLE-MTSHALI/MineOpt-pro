@@ -23,9 +23,11 @@ jobs:
           sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev shared-mime-info
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-      - name: Verify Alembic migration parity
+      - name: Verify Alembic migration round-trip and ORM parity
         run: |
           rm -f /tmp/ci_alembic_check.db
+          DATABASE_URL=sqlite:////tmp/ci_alembic_check.db alembic upgrade head
+          DATABASE_URL=sqlite:////tmp/ci_alembic_check.db alembic downgrade -1
           DATABASE_URL=sqlite:////tmp/ci_alembic_check.db alembic upgrade head
           DATABASE_URL=sqlite:////tmp/ci_alembic_check.db python -c "
           import sqlite3
@@ -37,6 +39,23 @@ jobs:
           assert db_tables == model_tables, f'Missing: {model_tables - db_tables}, Extra: {db_tables - model_tables}'
           print(f'Alembic parity OK: {len(model_tables)} tables')
           "
+      - name: Verify unique OpenAPI operationIds and API docs freshness
+        run: |
+          python -c "
+          from app.main import app
+          schema = app.openapi()
+          seen = set()
+          dups = []
+          for p, methods in schema['paths'].items():
+              for m, spec in methods.items():
+                  oid = spec.get('operationId')
+                  if oid in seen:
+                      dups.append((m, p, oid))
+                  seen.add(oid)
+          assert not dups, f'Duplicate OpenAPI operationIds: {dups}'
+          print(f'Unique OpenAPI operations OK: {len(seen)}')
+          "
+          python scripts/generate_api_docs.py --check
       - name: Run backend test suite
         run: pytest
       - name: Run root module resolution test
@@ -63,3 +82,5 @@ jobs:
         run: npm run build
       - name: Run tests
         run: npm test -- --watchAll=false
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=moderate

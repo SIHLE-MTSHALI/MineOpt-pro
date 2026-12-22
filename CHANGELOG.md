@@ -4,6 +4,21 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.5.0] — 2026-12-23 (Stage P2: Database Integrity, Migrations, CI/Test Isolation, Dependency Pinning & OpenAPI-Generated Docs)
+
+### Added
+- **Alembic Integrity & Index Migration (`D-08`)**: Added `b2e5c9a1d7f3_add_integrity_constraints_and_indexes.py` adding `uq_blocks_model_ijk`, `ix_blocks_model_id`, `uq_pers_qual_pair`, `uq_equip_site_unit_code`, `ck_leave_window_target_type`, `ix_shift_assign_site_period_unit`, and `ck_shift_assign_hours_nonneg` (verified full `upgrade head` → `downgrade -1` → `upgrade head` round-trip and ORM parity).
+- **OpenAPI-Generated API Reference (`D-11`)**: Added `backend/scripts/generate_api_docs.py` (with `--check` drift gate) and regenerated `docs/API_DOCUMENTATION.md` directly from live `app.openapi()` (`0` phantom endpoints, `0` duplicate operationIds).
+- **Pinned Backend Lockfile (`D-06`)**: Added `backend/requirements.lock` pinning exact runtime/test package versions for reproducible Python 3.12 builds.
+- **P2 Verification Suite**: Added `backend/tests/test_p2_integrity_migrations_and_docs.py` covering `D-03`, `D-08`, `D-10`, `D-11`, and `D-12`.
+
+### Fixed
+- **Production DB Guard & Explicit Migrations (`D-01`, `D-10`)**: Added `validate_database_config()` refusing missing or SQLite `DATABASE_URL` when `ENVIRONMENT=production`; removed implicit `create_all` fallback in production and gated production startup migrations behind `RUN_MIGRATIONS_ON_STARTUP=true`.
+- **Single-Source Root Version**: Wired `GET /` `root_check()` in `main.py` and `test_api_endpoints.py` to `APP_VERSION` (replacing hardcoded `"2.0.0-rc.1"`).
+- **Config Deletion Conflict Handling (`D-03`)**: Updated `DELETE /config/sites/{id}`, `/material-types/{id}`, and `/quality-fields/{id}` to check dependent records and catch `IntegrityError`, returning HTTP `409 Conflict` with counts instead of unhandled `500`.
+- **Test DB Isolation & Real Performance Verification (`D-04`, `D-09`)**: Added session-scoped autouse guard in `backend/tests/conftest.py` refusing non-SQLite or non-temporary ambient `DATABASE_URL`; replaced bare `try/except: pass` mock test in `test_performance.py` with a real in-memory OR-Tools `run_fast_pass` execution asserting `success`, `total_tonnes > 0`, `tasks_created > 0`, and `< 5s` latency, plus blend value bounds checks.
+- **Honest Documentation & CI Gates (`D-05`, `D-11`, `D-12`)**: Updated `README.md` table counts (`72` ORM / `73` physical) and claims (`3D Max-Flow`, `Technical Drafting Memos`); replaced dead `verify_full_flow.py` references in `docs/DEVELOPER_GUIDE.md`; added scope note to `docs/requirements.md` distinguishing active vs archived/post-RC paths; added Alembic round-trip, OpenAPI unique-operationId, `generate_api_docs.py --check`, and frontend `npm audit --omit=dev --audit-level=moderate` gates to `.github/workflows/ci.yml`.
+
 ## [2.4.0] — 2026-12-23 (Stage P1C: Geology, Pit Optimizer, Spatial/CAD, Haulage & Ingestion Correctness)
 
 ### Fixed

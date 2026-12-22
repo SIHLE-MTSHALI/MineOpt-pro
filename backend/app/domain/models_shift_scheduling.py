@@ -12,14 +12,17 @@ import uuid
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 
@@ -130,6 +133,9 @@ class PersonnelQualification(Base):
     """Certification held by a Personnel member with optional expiry tracking."""
 
     __tablename__ = "personnel_qualifications"
+    __table_args__ = (
+        UniqueConstraint("personnel_id", "qualification_id", name="uq_pers_qual_pair"),
+    )
 
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     personnel_id = Column(String, ForeignKey("personnel.personnel_id"), nullable=False)
@@ -148,6 +154,9 @@ class EquipmentUnit(Base):
     """Physical machine/unit linked to a Resource fleet for crew rostering."""
 
     __tablename__ = "equipment_units"
+    __table_args__ = (
+        UniqueConstraint("site_id", "unit_code", name="uq_equip_site_unit_code"),
+    )
 
     unit_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     site_id = Column(String, ForeignKey("sites.site_id"), nullable=False)
@@ -172,6 +181,9 @@ class LeaveAndMaintenanceWindow(Base):
     """Planned leave (personnel) or maintenance outage (equipment) interval."""
 
     __tablename__ = "leave_maintenance_windows"
+    __table_args__ = (
+        CheckConstraint("target_type IN ('personnel', 'equipment')", name="ck_leave_window_target_type"),
+    )
 
     window_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     site_id = Column(String, ForeignKey("sites.site_id"), nullable=False)
@@ -189,6 +201,10 @@ class ShiftAssignment(Base):
     """Solved or manual operator-to-equipment shift assignment per Period."""
 
     __tablename__ = "shift_assignments"
+    __table_args__ = (
+        Index("ix_shift_assign_site_period_unit", "site_id", "period_id", "equipment_unit_id"),
+        CheckConstraint("planned_productive_hours >= 0", name="ck_shift_assign_hours_nonneg"),
+    )
 
     assignment_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     site_id = Column(String, ForeignKey("sites.site_id"), nullable=False)

@@ -70,7 +70,8 @@ class TestHealthCheck:
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "healthy"
-        assert data["version"] == "2.0.0-rc.1"
+        from app.version import APP_VERSION
+        assert data["version"] == APP_VERSION
 
     def test_liveness_check(self, client):
         response = client.get("/health")

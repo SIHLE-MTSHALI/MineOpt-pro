@@ -52,10 +52,16 @@ from .services.security import enforce_site_scope, get_current_user, require_rol
 
 
 def _run_database_setup() -> None:
-    """Apply Alembic migrations on startup (fail-fast in production)."""
+    """Validate DB config and apply migrations (never create_all or implicit migrate in production)."""
+    from .database import validate_database_config
+
+    env = os.environ.get("ENVIRONMENT", "development").lower()
+    validate_database_config(env=env)
+    if env == "production":
+        if os.environ.get("RUN_MIGRATIONS_ON_STARTUP", "false").lower() != "true":
+            return
     backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     alembic_ini = os.path.join(backend_dir, "alembic.ini")
-    env = os.environ.get("ENVIRONMENT", "development").lower()
 
     if os.path.exists(alembic_ini):
         try:
@@ -71,7 +77,7 @@ def _run_database_setup() -> None:
             if env == "production":
                 raise
             Base.metadata.create_all(bind=engine)
-    else:
+    elif env != "production":
         Base.metadata.create_all(bind=engine)
 
 
@@ -180,6 +186,6 @@ def root_check():
     return {
         "status": "healthy",
         "message": "MineOpt Pro Server Running",
-        "version": "2.0.0-rc.1",
+        "version": APP_VERSION,
         "tables_registered": len(Base.metadata.tables),
     }

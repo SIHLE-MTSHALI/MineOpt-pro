@@ -8,7 +8,9 @@
 
 # MineOpt Pro — Product & Engineering Requirements
 
-This specification maps the implemented capabilities across the 7-stage open-cast mine planning pipeline: Geology & Spatial Modeling, CAD & Split Cross-Sections, Max-Flow Pit Optimization & Kuz-Ram Blasting, OR-Tools MILP Production Scheduling & Quality Blending, Coupled CHPP Wash Plant & Rimpull Haulage, LOM Budgeting & Monte Carlo NPV Risk, OR-Tools CP-SAT Shift Rostering, Reconciliation, and Branded SAMREC/JORC Technical Reporting.
+> **Scope Note (`v2.5.0`):** Active implemented endpoints are generated directly from live OpenAPI in [`API_DOCUMENTATION.md`](API_DOCUMENTATION.md). Several module paths listed below (e.g., `fleet_router.py`, `operations_router.py`, `monitoring_router.py`, `drill_blast_router.py`, `cp_solver_router.py`, `integration_router.py`, and pre-rebuild `frontend/src/components/<domain>/` folders) refer to **archived or planned post-RC modules** rather than active v2.5.0 runtime files. Active UI panels live under `frontend/src/components/workspace/panels/`.
+
+This specification maps the capabilities across the 7-stage open-cast mine planning pipeline: Geology & Spatial Modeling, CAD & Split Cross-Sections, 3D Max-Flow Pit Optimization & Kuz-Ram Blasting, OR-Tools MILP Production Scheduling & Quality Blending, Coupled CHPP Wash Plant & Rimpull Haulage, LOM Budgeting & Correlated Monte Carlo NPV Risk, OR-Tools CP-SAT Shift Rostering, Reconciliation, and Branded SAMREC/JORC Technical Drafting Memos.
 
 ## Product Goal
 

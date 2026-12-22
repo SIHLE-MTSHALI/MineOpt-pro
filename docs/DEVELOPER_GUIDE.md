@@ -129,7 +129,7 @@ Docker URLs:
 |-- docs/
 |-- tests/                       # Root-level compatibility tests
 |-- src/                         # Legacy Dash/SimPy simulator
-`-- verify_full_flow.py
+`-- tests/test_e2e_workflows.py
 ```
 
 ## Backend Architecture
@@ -252,10 +252,10 @@ npm run build
 Manual smoke check:
 
 ```bash
-python verify_full_flow.py
+pytest backend/tests/test_e2e_workflows.py -v
 ```
 
-Start the backend before running `verify_full_flow.py`.
+Run the end-to-end workflow test suite directly against an isolated temporary SQLite database.
 
 ## Database Notes
 

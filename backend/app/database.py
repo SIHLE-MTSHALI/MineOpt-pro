@@ -1,8 +1,27 @@
 """Database engine, session factory, and ORM base configuration."""
 
 import os
+from typing import Optional
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker
+
+
+def validate_database_config(
+    env: Optional[str] = None,
+    db_url: Optional[str] = None,
+) -> None:
+    """Refuse SQLite or missing DATABASE_URL when running in production."""
+    resolved_env = (env if env is not None else os.environ.get("ENVIRONMENT", "development")).strip().lower()
+    resolved_url = db_url if db_url is not None else os.environ.get("DATABASE_URL")
+    if resolved_env == "production":
+        if not resolved_url or not str(resolved_url).strip():
+            raise RuntimeError(
+                "Production deployment requires a PostgreSQL DATABASE_URL; SQLite is not permitted in production."
+            )
+        if str(resolved_url).strip().lower().startswith("sqlite"):
+            raise RuntimeError(
+                "Production deployment requires a PostgreSQL DATABASE_URL; SQLite is not permitted in production."
+            )
 
 # Get database URL from environment or use SQLite for local development/tests
 DATABASE_URL = os.environ.get("DATABASE_URL")
