@@ -119,6 +119,9 @@ export default function MaterialFlowPanel() {
   const [showAddForm, setShowAddForm] = useState(false);
   const [newNodeName, setNewNodeName] = useState('');
   const [newNodeType, setNewNodeType] = useState('Stockpile');
+  const [showNewNetworkForm, setShowNewNetworkForm] = useState(false);
+  const [newNetworkName, setNewNetworkName] = useState('Main Colliery CHPP Circuit');
+  const [creatingNetwork, setCreatingNetwork] = useState(false);
   const [showArcForm, setShowArcForm] = useState(false);
   const [arcFromId, setArcFromId] = useState('');
   const [arcToId, setArcToId] = useState('');
@@ -508,6 +511,48 @@ export default function MaterialFlowPanel() {
     }
   };
 
+  const handleCreateNetwork = async (e, seedStandard = false) => {
+    if (e?.preventDefault) e.preventDefault();
+    if (!currentSiteId || !flowAPI?.createNetwork || !newNetworkName.trim()) return;
+    setCreatingNetwork(true);
+    try {
+      const created = await flowAPI.createNetwork(
+        currentSiteId,
+        newNetworkName.trim(),
+        'Interactive Material Flow & CHPP Circuit'
+      );
+      const netId = created.network_id;
+      if (seedStandard && netId && flowAPI.addNode && flowAPI.createArc) {
+        const src = await flowAPI.addNode(netId, { name: 'Pit ROM Source', node_type: 'Source', position_x: 60, position_y: 110, capacity_tonnes: 2000000 });
+        const cr = await flowAPI.addNode(netId, { name: 'Primary Crusher', node_type: 'Crusher', position_x: 280, position_y: 110, capacity_tonnes: 1800000 });
+        const spE = await flowAPI.addNode(netId, { name: 'East ROM Stockpile', node_type: 'Stockpile', position_x: 500, position_y: 45, capacity_tonnes: 450000 });
+        const spW = await flowAPI.addNode(netId, { name: 'West ROM Stockpile', node_type: 'Stockpile', position_x: 500, position_y: 185, capacity_tonnes: 450000 });
+        const wash = await flowAPI.addNode(netId, { name: 'Main CHPP Wash Plant', node_type: 'WashPlant', position_x: 730, position_y: 110, capacity_tonnes: 1500000, feed_capacity_tph: 950 });
+        const exp = await flowAPI.addNode(netId, { name: 'Export Rail Siding', node_type: 'ProductSink', position_x: 960, position_y: 65, capacity_tonnes: 1200000 });
+        const dmp = await flowAPI.addNode(netId, { name: 'Coarse Reject Dump', node_type: 'Dump', position_x: 960, position_y: 215, capacity_tonnes: 900000 });
+        await flowAPI.createArc(netId, { from_node_id: src.node_id, to_node_id: cr.node_id, capacity_tonnes_per_period: 1800000, cost_per_tonne: 0.8 });
+        await flowAPI.createArc(netId, { from_node_id: cr.node_id, to_node_id: spE.node_id, capacity_tonnes_per_period: 1200000, cost_per_tonne: 0.5 });
+        await flowAPI.createArc(netId, { from_node_id: cr.node_id, to_node_id: spW.node_id, capacity_tonnes_per_period: 1200000, cost_per_tonne: 0.5 });
+        await flowAPI.createArc(netId, { from_node_id: spE.node_id, to_node_id: wash.node_id, capacity_tonnes_per_period: 1200000, cost_per_tonne: 1.2 });
+        await flowAPI.createArc(netId, { from_node_id: spW.node_id, to_node_id: wash.node_id, capacity_tonnes_per_period: 1200000, cost_per_tonne: 1.2 });
+        await flowAPI.createArc(netId, { from_node_id: wash.node_id, to_node_id: exp.node_id, capacity_tonnes_per_period: 1200000, cost_per_tonne: 1.5, benefit_per_tonne: 85.0 });
+        await flowAPI.createArc(netId, { from_node_id: wash.node_id, to_node_id: dmp.node_id, capacity_tonnes_per_period: 900000, cost_per_tonne: 2.1 });
+      }
+      const list = await flowAPI.listNetworks(currentSiteId);
+      const arr = Array.isArray(list) ? list : [];
+      setNetworks(arr);
+      setActiveNetworkId(netId);
+      const full = await flowAPI.getNetworkFull(netId);
+      setNetworkFull(full);
+      setShowNewNetworkForm(false);
+      showToast(seedStandard ? 'Created network with standard Pit → CHPP → Siding circuit' : `Created network "${created.name}"`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to create flow network', 'error');
+    } finally {
+      setCreatingNetwork(false);
+    }
+  };
+
   const handleCreateArcSubmit = async (e) => {
     e.preventDefault();
     if (!effectiveNetworkId || !flowAPI?.createArc || !arcFromId || !arcToId || arcFromId === arcToId) {
@@ -736,6 +781,14 @@ export default function MaterialFlowPanel() {
             )}
           </select>
 
+          <button
+            type="button"
+            onClick={() => setShowNewNetworkForm((v) => !v)}
+            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)]"
+          >
+            <Plus className="h-3 w-3" /> New Network
+          </button>
+
           <div className="ml-1 flex items-center gap-0.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-0)] p-0.5">
             {SUB_TABS.map((t) => (
               <button
@@ -837,6 +890,36 @@ export default function MaterialFlowPanel() {
       <div className="flex-1 min-h-0 flex flex-col">
         {activeSubTab === 'canvas' && (
           <>
+            {showNewNetworkForm && currentSiteId && (
+              <form
+                onSubmit={(e) => handleCreateNetwork(e, false)}
+                className="flex flex-wrap items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--surface-0)]/40 px-3 py-1.5 text-[11px]"
+              >
+                <input
+                  type="text"
+                  value={newNetworkName}
+                  onChange={(e) => setNewNetworkName(e.target.value)}
+                  placeholder="Network name…"
+                  className="h-6 w-56 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-2"
+                />
+                <button
+                  type="submit"
+                  disabled={creatingNetwork}
+                  className="inline-flex h-6 items-center gap-1 rounded bg-[var(--surface-2)] border border-[var(--border-strong)] px-2.5 font-medium hover:bg-[var(--surface-3)] disabled:opacity-40"
+                >
+                  Create Empty Network
+                </button>
+                <button
+                  type="button"
+                  disabled={creatingNetwork}
+                  onClick={(e) => handleCreateNetwork(e, true)}
+                  className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white disabled:opacity-40"
+                >
+                  {creatingNetwork ? 'Building…' : 'Create Standard Pit → CHPP Circuit'}
+                </button>
+              </form>
+            )}
+
             {showAddForm && effectiveNetworkId && (
               <form
                 onSubmit={handleAddNode}
@@ -904,8 +987,23 @@ export default function MaterialFlowPanel() {
             <div className="flex-1 min-h-[160px] flex">
               <div className="flex-1 min-w-0">
                 {rfGraph.nodes.length === 0 ? (
-                  <div className="flex h-full items-center justify-center text-[var(--text-muted)]">
-                    No flow network nodes configured for this site yet.
+                  <div className="flex h-full flex-col items-center justify-center gap-2.5 text-[var(--text-muted)]">
+                    <div>
+                      {!effectiveNetworkId
+                        ? 'No material flow network created for this site yet.'
+                        : 'No flow network nodes configured for this network yet.'}
+                    </div>
+                    {!effectiveNetworkId && currentSiteId && (
+                      <button
+                        type="button"
+                        disabled={creatingNetwork}
+                        onClick={(e) => handleCreateNetwork(e, true)}
+                        className="inline-flex items-center gap-1.5 rounded bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {creatingNetwork ? 'Creating Circuit…' : 'Create Standard Pit → CHPP → Siding Flowsheet'}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <ReactFlow

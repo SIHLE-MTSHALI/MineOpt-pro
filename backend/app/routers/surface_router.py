@@ -789,7 +789,11 @@ def import_surface_file(
 
     elif ext in {".asc", ".grd"}:
         ascii_svc = get_ascii_grid_service()
-        parsed_grid = ascii_svc.parse_bytes(raw) if hasattr(ascii_svc, "parse_bytes") else ascii_svc.parse_string(raw.decode("utf-8", errors="ignore"))
+        parsed_res = ascii_svc.parse_asc_bytes(raw, filename)
+        if not parsed_res.success or parsed_res.grid is None:
+            detail = "; ".join(parsed_res.errors) if parsed_res.errors else "Failed to parse ASCII grid"
+            raise HTTPException(status_code=400, detail=detail)
+        parsed_grid = parsed_res.grid
         tin = svc.create_tin_from_grid(
             grid_data=np.array(parsed_grid.data, dtype=float),
             x_origin=parsed_grid.xllcorner,

@@ -294,13 +294,14 @@ def get_blocks_for_visualization(
     k_level: Optional[int] = Query(None, description="Filter to specific Z level"),
     min_value: Optional[float] = Query(None),
     max_value: Optional[float] = Query(None),
+    max_blocks: int = Query(8000, ge=100, le=50000, description="Maximum blocks returned (strided when exceeded)"),
     db: Session = Depends(get_db)
 ):
     """
     Get block data formatted for 3D visualization.
     """
     service = get_block_model_service(db)
-    blocks = service.get_blocks_for_visualization(model_id, quality_field, k_level)
+    blocks = service.get_blocks_for_visualization(model_id, quality_field, k_level, max_blocks=max_blocks)
     
     # Apply value filter
     if min_value is not None:

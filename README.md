@@ -39,6 +39,40 @@
 
 ---
 
+## Complete Setup & End-to-End Walkthrough (13:40)
+
+<div align="center">
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.0.0/mineopt-pro-setup-walkthrough.mp4">
+    <img src="docs/media/walkthrough-poster.png" alt="Watch the Complete MineOpt Pro Setup & End-to-End Colliery Build Walkthrough (13:40)" width="880" />
+  </a>
+  <p>
+    <strong>Full 1080p narrated screen recording — from blank database to SAMREC/JORC sign-off (13:40 · 74.8 MB):</strong>
+    <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.0.0/mineopt-pro-setup-walkthrough.mp4"><code>mineopt-pro-setup-walkthrough.mp4</code> (GitHub Release v2.0.0)</a>
+  </p>
+</div>
+
+<details>
+<summary><strong>Chapter Index (12 Embedded Chapters · 13:40)</strong></summary>
+
+| Time | Chapter | Coverage |
+| :--- | :--- | :--- |
+| `00:00` | `00` — Welcome & End-to-End Roadmap | Two-part architecture and 7-stage engineering pipeline overview |
+| `00:53` | `01` — Part 1: Setup, Migrations & Launching the Stack | Cloning, `.env` secrets, Docker Compose (Option A), Python 3.12 + Node (Option B), `alembic upgrade head`, `create-admin`, live `/health` & `/docs` |
+| `02:26` | `02` — Part 2: Signing In & Project Setup Wizard | Empty-DB login, site creation in `EPSG:32735`, materials, quality specs, 14-period calendar & equipment fleets |
+| `03:50` | `03` — Stage 1: Data Ingestion, CAD Drafting & 3D + Section Sync | Esri ASCII DTM (`5,192` tris), 4-table boreholes with collar RL check (`1,000` BH / `0` errors), DXF strings, GeoTIFF drape & `3D + Sec` split |
+| `05:20` | `04` — Stage 2: Geology, 3D Kriging, Correlation & Coal Quality | Seam correlation matrix, E–W fence, multi-seam stratigraphy, 3D kriged block model, grid math & Ash/CV OLS swath QA |
+| `06:26` | `05` — Stage 3A: Max-Flow Ultimate Pit, Pushbacks & Bench Slopes | Exact OR-Tools `SimpleMaxFlow` nested RF shells, 3D materialization, pushbacks, pit slope projection & Geo-to-Mining-Model slicer |
+| `07:35` | `06` — Stage 3B: Cunningham Kuz-Ram Drill & Blast Engineering | `71,111` blast holes, `X50`/`X80` PSD curve, detonation timing contour map, `8 ms` MIC & USBM PPV check |
+| `08:31` | `07` — Stage 4: OR-Tools MILP Life-of-Mine Production Scheduling | Draft version, auto-precedence, MILP Gantt solve, quality tracking, 3D playback, fork & immutable publish |
+| `09:38` | `08` — Stage 5: Material Flow Network, CHPP Wash Plant & 3D Haulage | 7-node/7-arc flowsheet, float-sink washability CSV, Tromp `Ep` simulation, zero-error mass balance & rimpull haulage |
+| `10:41` | `09` — Stage 6: LOM Financial Studio & 1,000-Trial Monte Carlo NPV | Cost/price deck, cashflow & margin waterfall, `±15%` tornado sensitivity, 1,000-trial NPV histogram/S-curve & scenario ranking |
+| `11:48` | `10` — Stage 7: CP-SAT Shift Rostering, Reconciliation & SAMREC / JORC | Roster templates/crews/personnel + CP-SAT solve, Q1 actuals (`F1`/`F2`/`F3`), Dual SAMREC (2016) + JORC (2012) Table 1 & `Ctrl+K` palette |
+| `13:08` | `11` — Recap & Next Steps | End-to-end milestone summary, MIT license & clone command |
+
+</details>
+
+---
+
 ## Workspace Showcase
 
 <table>

@@ -171,8 +171,8 @@ class DXFService:
         result = DXFParseResult(success=False, filename=filename)
         
         try:
-            # ezdxf expects a text stream for DXF content.
-            text = file_bytes.decode("utf-8", errors="ignore")
+            # ezdxf expects a text stream with normalized LF line endings.
+            text = file_bytes.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
             stream = io.StringIO(text)
             doc = ezdxf.read(stream)
             result.version = doc.dxfversion

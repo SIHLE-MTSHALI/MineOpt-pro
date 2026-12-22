@@ -550,46 +550,66 @@ class BlockModelService:
         self,
         model_id: str,
         quality_field: Optional[str] = None,
-        k_level: Optional[int] = None
+        k_level: Optional[int] = None,
+        max_blocks: int = 8000,
     ) -> List[Dict[str, Any]]:
         """
         Get blocks formatted for 3D visualization.
-        
-        Args:
-            model_id: Block model ID
-            quality_field: Which field to use for coloring
-            k_level: Optional specific Z level
-            
-        Returns:
-            List of block dicts with coordinates and values
+
+        Applies a deterministic 3D integer grid stride when the model exceeds
+        `max_blocks` so very large block models stay responsive in WebGL.
         """
-        query = self.db.query(Block).filter(Block.model_id == model_id)
-        
+        import math
+
+        base_q = self.db.query(
+            Block.block_id,
+            Block.i,
+            Block.j,
+            Block.k,
+            Block.centroid_x,
+            Block.centroid_y,
+            Block.centroid_z,
+            Block.primary_value,
+            Block.quality_vector,
+            Block.estimation_variance,
+            Block.material_type_id,
+            Block.is_mineable,
+        ).filter(Block.model_id == model_id)
+
         if k_level is not None:
-            query = query.filter(Block.k == k_level)
-        
-        blocks = query.all()
-        
+            base_q = base_q.filter(Block.k == k_level)
+
+        total = base_q.count()
+        if max_blocks and max_blocks > 0 and isinstance(total, int) and total > max_blocks:
+            stride = max(2, int(math.ceil(math.sqrt(total / float(max_blocks)))))
+            base_q = base_q.filter((Block.i % stride) == 0, (Block.j % stride) == 0)
+            if base_q.count() > max_blocks:
+                z_stride = max(2, int(math.ceil(base_q.count() / float(max_blocks))))
+                base_q = base_q.filter((Block.k % z_stride) == 0)
+            rows = base_q.limit(max_blocks).all()
+        else:
+            rows = base_q.all()
+
         result = []
-        for b in blocks:
-            value = b.primary_value
-            if quality_field and b.quality_vector:
-                value = b.quality_vector.get(quality_field, b.primary_value)
-            
+        for r in rows:
+            value = r.primary_value
+            if quality_field and r.quality_vector:
+                value = r.quality_vector.get(quality_field, r.primary_value)
+
             result.append({
-                "block_id": b.block_id,
-                "i": b.i,
-                "j": b.j,
-                "k": b.k,
-                "x": b.centroid_x,
-                "y": b.centroid_y,
-                "z": b.centroid_z,
+                "block_id": r.block_id,
+                "i": r.i,
+                "j": r.j,
+                "k": r.k,
+                "x": r.centroid_x,
+                "y": r.centroid_y,
+                "z": r.centroid_z,
                 "value": value,
-                "variance": b.estimation_variance,
-                "material_type_id": b.material_type_id,
-                "is_mineable": b.is_mineable
+                "variance": r.estimation_variance,
+                "material_type_id": r.material_type_id,
+                "is_mineable": r.is_mineable,
             })
-        
+
         return result
     
     # =========================================================================
