@@ -205,13 +205,10 @@ export default function AdminPanel() {
       const data = await requestComplianceReport(fmt);
       const content = fmt === 'json' ? JSON.stringify(data, null, 2) : data;
       if (openForPrint && fmt === 'html') {
-        const win = window.open('', '_blank');
-        if (win) {
-          win.document.write(content);
-          win.document.close();
-          setTimeout(() => win.print(), 250);
-          return;
-        }
+        const blobUrl = URL.createObjectURL(new Blob([content], { type: 'text/html;charset=utf-8' }));
+        window.open(blobUrl, '_blank', 'noopener,noreferrer');
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        return;
       }
       const mime =
         fmt === 'html'

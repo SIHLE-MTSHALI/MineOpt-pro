@@ -54,6 +54,8 @@ def blank_client(tmp_path, monkeypatch):
             "/auth/register",
             json={"username": "chief_geo", "password": "StrongPassword!999"},
         )
+        from tests.conftest import grant_role_in_db
+        grant_role_in_db(TestingSessionLocal, "chief_geo", "admin")
         tok = client.post(
             "/auth/token",
             data={"username": "chief_geo", "password": "StrongPassword!999"},

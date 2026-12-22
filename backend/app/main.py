@@ -48,7 +48,7 @@ from .routers import (
     surface_tools_router,
     wash_table_router,
 )
-from .services.security import get_current_user
+from .services.security import enforce_site_scope, get_current_user, require_role
 
 
 def _run_database_setup() -> None:
@@ -82,10 +82,12 @@ async def lifespan(_app: FastAPI):
     yield
 
 
+from .version import APP_VERSION
+
 app = FastAPI(
     title="MineOpt Pro Enterprise API",
     description="Open-cast coal mine planning, scheduling, blending, and shift optimization API",
-    version="2.0.0-rc.1",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -111,6 +113,17 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+    )
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+    )
+    if os.environ.get("ENVIRONMENT", "development").lower() == "production":
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
     return response
 
 
@@ -118,8 +131,8 @@ async def add_security_headers(request: Request, call_next):
 app.include_router(auth_router.router)
 app.include_router(health_router.router)
 
-# Protected business routers (all require verified JWT + active session)
-_AUTH_DEPS = [Depends(get_current_user)]
+# Protected business routers (verified JWT + active session + site-scope enforcement)
+_AUTH_DEPS = [Depends(get_current_user), Depends(enforce_site_scope)]
 
 for _router in (
     config_router.router,
@@ -154,9 +167,11 @@ for _router in (
     reconciliation_router.router,
     reporting_router.router,
     csv_export_router.router,
-    admin_router.router,
 ):
     app.include_router(_router, dependencies=_AUTH_DEPS)
+
+# Admin router strictly requires 'admin' role
+app.include_router(admin_router.router, dependencies=[Depends(require_role("admin"))])
 
 
 @app.get("/")

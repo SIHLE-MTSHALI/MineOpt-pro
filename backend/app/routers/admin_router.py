@@ -18,7 +18,7 @@ from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_surface import Surface
 from ..services.auth_service import AuthService
 from ..services.raster_service import get_raster_service
-from ..services.security import UserContext, get_current_user
+from ..services.security import UserContext, require_role
 
 router = APIRouter(prefix="/admin", tags=["Admin & Governance"])
 
@@ -51,8 +51,16 @@ def _get_or_create_role(db: Session, name: str) -> Role:
     return role
 
 
+class SiteAccessGrantRequest(BaseModel):
+    site_id: str
+    access_level: str = Field("viewer", pattern="^(viewer|planner|geologist|admin)$")
+
+
 @router.get("/users")
-def list_users(db: Session = Depends(get_db)):
+def list_users(
+    db: Session = Depends(get_db),
+    _admin: UserContext = Depends(require_role("admin")),
+):
     users = db.query(User).order_by(User.created_at.desc()).all()
     return [
         {
@@ -71,7 +79,7 @@ def list_users(db: Session = Depends(get_db)):
 @router.post("/users")
 def create_admin_user(
     req: AdminUserCreate,
-    current_user: UserContext = Depends(get_current_user),
+    current_user: UserContext = Depends(require_role("admin")),
     db: Session = Depends(get_db),
 ):
     if db.query(User).filter(User.username == req.username).first():
@@ -112,7 +120,7 @@ def create_admin_user(
 def update_user_role(
     user_id: str,
     req: RoleUpdateRequest,
-    current_user: UserContext = Depends(get_current_user),
+    current_user: UserContext = Depends(require_role("admin")),
     db: Session = Depends(get_db),
 ):
     target = db.query(User).filter(User.user_id == user_id).first()
@@ -136,11 +144,51 @@ def update_user_role(
     return {"user_id": target.user_id, "username": target.username, "roles": [req.role]}
 
 
+@router.post("/users/{user_id}/sites")
+def grant_user_site_access(
+    user_id: str,
+    req: SiteAccessGrantRequest,
+    current_user: UserContext = Depends(require_role("admin")),
+    db: Session = Depends(get_db),
+):
+    from ..domain.models_core import UserSiteAccess
+
+    target = db.query(User).filter(User.user_id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not db.query(Site).filter(Site.site_id == req.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    existing = (
+        db.query(UserSiteAccess)
+        .filter(UserSiteAccess.user_id == user_id, UserSiteAccess.site_id == req.site_id)
+        .first()
+    )
+    if existing:
+        existing.access_level = req.access_level
+    else:
+        db.add(UserSiteAccess(user_id=user_id, site_id=req.site_id, access_level=req.access_level))
+    db.add(
+        AuditLog(
+            log_id=str(uuid.uuid4()),
+            action="USER_SITE_ACCESS_UPDATED",
+            resource_type="UserSiteAccess",
+            resource_id=f"{user_id}:{req.site_id}",
+            site_id=req.site_id,
+            username=current_user.username,
+            user_id=current_user.user_id,
+            details=json.dumps({"target_username": target.username, "access_level": req.access_level}),
+        )
+    )
+    db.commit()
+    return {"user_id": user_id, "site_id": req.site_id, "access_level": req.access_level}
+
+
 @router.get("/audit-logs")
 def get_audit_logs(
     action: Optional[str] = Query(default=None),
     limit: int = Query(50, ge=1, le=500),
     db: Session = Depends(get_db),
+    _admin: UserContext = Depends(require_role("admin")),
 ):
     q = db.query(AuditLog).order_by(AuditLog.timestamp.desc())
     if action:
@@ -162,7 +210,10 @@ def get_audit_logs(
 
 
 @router.get("/system-health")
-def get_system_health(db: Session = Depends(get_db)):
+def get_system_health(
+    db: Session = Depends(get_db),
+    _admin: UserContext = Depends(require_role("admin")),
+):
     raster_caps = get_raster_service().detect_raster_capabilities()
     return {
         "database_dialect": engine.dialect.name,

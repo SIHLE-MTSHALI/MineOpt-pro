@@ -126,11 +126,7 @@ class BatchExportRequest(BaseModel):
 # Helpers
 # =============================================================================
 
-def _sanitize_csv_cell(val: Any) -> Any:
-    """Neutralize spreadsheet formula injection in string CSV cells."""
-    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
-        return f"'{val}"
-    return val
+from ..services.csv_safety import sanitize_csv_cell as _sanitize_csv_cell
 
 
 def _rows_to_csv_stream(columns: List[str], rows: List[List[Any]]) -> io.BytesIO:

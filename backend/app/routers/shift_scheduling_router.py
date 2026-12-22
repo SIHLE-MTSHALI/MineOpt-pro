@@ -586,7 +586,7 @@ def solve_shift_roster(req: SolveRosterRequest, db: Session = Depends(get_db)):
     if not cal:
         raise HTTPException(status_code=404, detail="Calendar not found for site")
 
-    return shift_scheduling_service.solve_roster(
+    result = shift_scheduling_service.solve_roster(
         db=db,
         site_id=req.site_id,
         calendar_id=req.calendar_id,
@@ -596,6 +596,9 @@ def solve_shift_roster(req: SolveRosterRequest, db: Session = Depends(get_db)):
         roll_up_capacity=req.roll_up_capacity,
         time_limit_seconds=req.time_limit_seconds,
     )
+    if not result.get("solved", True):
+        raise HTTPException(status_code=409, detail=result)
+    return result
 
 
 @router.get("/roster/{site_id}")

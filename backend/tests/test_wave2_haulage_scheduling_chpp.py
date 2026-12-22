@@ -49,6 +49,8 @@ def wave2_env(tmp_path):
             "/auth/register",
             json={"username": "lead_planner", "password": "StrongPassword!999"},
         )
+        from tests.conftest import grant_role_in_db
+        grant_role_in_db(TestingSessionLocal, "lead_planner", "admin")
         tok = client.post(
             "/auth/token",
             data={"username": "lead_planner", "password": "StrongPassword!999"},

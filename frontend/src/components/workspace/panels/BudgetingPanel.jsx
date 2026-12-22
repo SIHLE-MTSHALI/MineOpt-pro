@@ -141,13 +141,10 @@ export default function BudgetingPanel() {
     try {
       const content = await budgetAPI.exportReport(selectedId, fmt);
       if (print && fmt === 'html') {
-        const w = window.open('', '_blank');
-        if (w) {
-          w.document.write(content);
-          w.document.close();
-          setTimeout(() => w.print(), 250);
-          return;
-        }
+        const blobUrl = URL.createObjectURL(new Blob([content], { type: 'text/html;charset=utf-8' }));
+        window.open(blobUrl, '_blank', 'noopener,noreferrer');
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        return;
       }
       const blob = new Blob([content], { type: fmt === 'html' ? 'text/html' : 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);

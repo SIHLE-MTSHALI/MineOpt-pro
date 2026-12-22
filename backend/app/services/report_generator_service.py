@@ -755,30 +755,32 @@ class ReportGeneratorService:
         }, indent=2, default=str)
     
     def export_to_csv(self, report: GeneratedReport) -> str:
-        """Export report tables to CSV format."""
+        """Export report tables to CSV format with spreadsheet formula sanitization."""
+        from .csv_safety import sanitize_csv_cell
+
         output = io.StringIO()
         writer = csv.writer(output)
         
         # Write metadata
-        writer.writerow(['Report:', report.metadata.title])
-        writer.writerow(['Generated:', report.metadata.generated_at])
+        writer.writerow(['Report:', sanitize_csv_cell(report.metadata.title)])
+        writer.writerow(['Generated:', sanitize_csv_cell(report.metadata.generated_at)])
         writer.writerow([])
         
         # Write each table section
         for section in report.sections:
             if section.content_type == 'table' and section.data:
-                writer.writerow([f'=== {section.title} ==='])
+                writer.writerow([sanitize_csv_cell(f'=== {section.title} ===')])
                 if section.data:
                     headers = list(section.data[0].keys())
-                    writer.writerow(headers)
+                    writer.writerow([sanitize_csv_cell(h) for h in headers])
                     for row in section.data:
-                        writer.writerow([row.get(h, '') for h in headers])
+                        writer.writerow([sanitize_csv_cell(row.get(h, '')) for h in headers])
                 writer.writerow([])
         
         # Write summary
         writer.writerow(['=== Summary ==='])
         for k, v in report.summary.items():
-            writer.writerow([k, v])
+            writer.writerow([sanitize_csv_cell(k), sanitize_csv_cell(v)])
         
         return output.getvalue()
 

@@ -1,6 +1,6 @@
 """Verify unified Swiss flat-vector MineOpt Pro branding across all HTML & PDF report generators."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine
@@ -95,8 +95,19 @@ def test_all_four_report_engines_emit_flat_terraced_m_branding(isolated_db):
         finally:
             s.close()
 
+    from app.services.security import UserContext
+
     app.dependency_overrides[get_db] = _override_db
-    app.dependency_overrides[get_current_user] = lambda: object()
+    app.dependency_overrides[get_current_user] = lambda: UserContext(
+        user_id="test-admin",
+        username="test_admin",
+        email="admin@example.com",
+        roles=["admin"],
+        site_access=["*"],
+        session_id="test-session",
+        token_exp=datetime.now(timezone.utc),
+        is_admin=True,
+    )
     try:
         client = TestClient(app)
         resp = client.get(f"/reporting/site/{site_id}/executive-pack?format=html")

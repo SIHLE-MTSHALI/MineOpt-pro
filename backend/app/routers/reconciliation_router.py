@@ -50,7 +50,18 @@ async def import_actuals_csv(
     db: Session = Depends(get_db),
 ):
     """Import operational actuals (weighbridge, plant_feed, lab_assay, survey) from CSV."""
-    raw = await file.read()
+    max_bytes = 25 * 1024 * 1024
+    chunks = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="CSV upload exceeds 25 MB limit")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
     try:
         return ReconciliationService(db).import_actuals_csv(site_id=site_id, csv_bytes=raw)
     except ValueError as exc:

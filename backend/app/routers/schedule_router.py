@@ -475,6 +475,21 @@ def publish_version(version_id: str, db: Session = Depends(get_db)):
     )
     if not version:
         raise HTTPException(status_code=404, detail="Schedule version not found")
+    if (version.status or "").lower() in {"published", "archived"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Schedule version is already '{version.status}' and cannot be re-published.",
+        )
+    task_count = (
+        db.query(models_scheduling.Task)
+        .filter(models_scheduling.Task.schedule_version_id == version_id)
+        .count()
+    )
+    if task_count == 0:
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot publish an empty schedule version with zero tasks.",
+        )
 
     version.status = "Published"
     version.published_at = datetime.utcnow()

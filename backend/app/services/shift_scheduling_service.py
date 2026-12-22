@@ -463,6 +463,28 @@ class ShiftSchedulingService:
         status_name = solver.StatusName(status_code)
 
         solved_ok = status_code in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+        if not solved_ok:
+            # Never wipe existing ShiftAssignment rows or zero ResourcePeriodParameters on failure!
+            return {
+                "solved": False,
+                "persisted": False,
+                "status": status_name,
+                "site_id": site_id,
+                "calendar_id": calendar_id,
+                "fatigue_rule_set_id": resolved_rule_set_id,
+                "error": (
+                    f"Shift roster solver did not find a feasible solution (status={status_name}); "
+                    "existing roster and equipment capacities were preserved unchanged."
+                ),
+                "assignments_created": 0,
+                "manned_unit_shifts": 0,
+                "unmanned_unit_shifts": 0,
+                "maintenance_unit_shifts": 0,
+                "coverage_pct": 0.0,
+                "capacity_updates": 0,
+                "assignments": [],
+                "capacity_rollup": [],
+            }
 
         # Build output records
         period_ids = [p.period_id for p in periods]

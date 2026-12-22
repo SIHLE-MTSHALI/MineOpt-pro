@@ -805,7 +805,14 @@ def import_surface_file(
         )
 
     elif ext == ".xml":
-        root = ET.fromstring(raw.decode("utf-8", errors="ignore"))
+        xml_text = raw.decode("utf-8", errors="ignore")
+        upper_xml = xml_text.upper()
+        if "<!DOCTYPE" in upper_xml or "<!ENTITY" in upper_xml:
+            raise HTTPException(
+                status_code=400,
+                detail="LandXML files containing DOCTYPE or ENTITY declarations are not permitted.",
+            )
+        root = ET.fromstring(xml_text)
         pts_list: List[Tuple[float, float, float]] = []
         id_to_idx: Dict[str, int] = {}
         tris_list: List[Tuple[int, int, int]] = []

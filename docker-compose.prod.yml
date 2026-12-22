@@ -1,8 +1,19 @@
 services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}
+    ports: []
+
+  redis:
+    ports: []
+
   backend:
     environment:
       ENVIRONMENT: production
+      ALLOW_PUBLIC_REGISTRATION: "false"
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set in production}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-mineopt}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}@postgres:5432/${POSTGRES_DB:-mineopt_pro}
+    ports: []
     command: >
       sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4"
     deploy:

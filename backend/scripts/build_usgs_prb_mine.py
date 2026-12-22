@@ -414,7 +414,11 @@ def populate_usgs_mine(
     db.add_all([admin_role, planner_role, geo_role])
     db.flush()
 
-    demo_pw = os.environ.get("MINEOPT_DEMO_PASSWORD", "ChangeMe!Demo2026")
+    import secrets as _secrets
+    demo_pw = os.environ.get("MINEOPT_DEMO_PASSWORD")
+    if not demo_pw:
+        demo_pw = _secrets.token_urlsafe(16)
+        print(f"[INFO] MINEOPT_DEMO_PASSWORD not set; generated one-time demo password: {demo_pw}")
     pw_hash = AuthService.get_password_hash(demo_pw)
     u_admin = User(username="admin", display_name="Mine Technical Manager", password_hash=pw_hash, is_active=True)
     u_admin.roles = [admin_role]

@@ -117,7 +117,7 @@ def test_bcrypt_jwt_and_forged_token_rejection(isolated_client):
         json={"username": "geologist1", "password": "VeryStrongPassword!99"},
     )
     assert reg.status_code == 201
-    assert reg.json()["roles"] == ["planner"]
+    assert reg.json()["roles"] == ["viewer"]
 
     # Password stored as bcrypt hash, not plaintext
     db = SessionLocal()
@@ -186,6 +186,8 @@ def test_raster_path_traversal_and_vsi_blocked(isolated_client, tmp_path, monkey
     monkeypatch.setenv("RASTER_STORAGE_DIR", str(tmp_path / "rasters"))
 
     client.post("/auth/register", json={"username": "surveyor", "password": "SurveyorPassword123!"})
+    from tests.conftest import grant_role_in_db
+    grant_role_in_db(isolated_client[1], "surveyor", "planner")
     tok = client.post("/auth/token", data={"username": "surveyor", "password": "SurveyorPassword123!"})
     headers = {"Authorization": f"Bearer {tok.json()['access_token']}"}
 

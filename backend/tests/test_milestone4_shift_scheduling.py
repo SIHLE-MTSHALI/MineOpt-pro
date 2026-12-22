@@ -422,6 +422,8 @@ def test_shift_scheduling_router_end_to_end(api_client):
         json={"username": "scheduler1", "password": "StrongPassword!123"},
     )
     assert reg.status_code == 201
+    from tests.conftest import grant_role_in_db
+    grant_role_in_db(SessionLocal, "scheduler1", "admin")
     tok = client.post(
         "/auth/token",
         data={"username": "scheduler1", "password": "StrongPassword!123"},

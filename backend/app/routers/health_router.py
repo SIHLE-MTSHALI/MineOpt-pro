@@ -12,9 +12,11 @@ from sqlalchemy import text
 from ..database import SessionLocal
 from ..services.security import UserContext, require_role
 
+from ..version import APP_VERSION as _REPO_VERSION
+
 router = APIRouter(prefix="/health", tags=["Health"])
 
-APP_VERSION = os.getenv("APP_VERSION", "2.0.0-rc.1")
+APP_VERSION = os.getenv("APP_VERSION", _REPO_VERSION)
 
 
 @router.get("")

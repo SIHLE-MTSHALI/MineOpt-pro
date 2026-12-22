@@ -647,19 +647,21 @@ class BudgetService:
         return {"site_id": site_id, "count": len(compared), "scenarios": compared}
 
     def export_csv(self, scenario_id: str) -> str:
+        from .csv_safety import sanitize_csv_cell
+
         rep = self.evaluate_scenario(scenario_id)
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["MineOpt Pro Mine Budget & LOM Cashflow Model"])
-        w.writerow(["Site", rep["site_name"], "Scenario", rep["scenario_name"], "Currency", rep["currency"]])
+        w.writerow(["Site", sanitize_csv_cell(rep["site_name"]), "Scenario", sanitize_csv_cell(rep["scenario_name"]), "Currency", sanitize_csv_cell(rep["currency"])])
         k = rep["kpis"]
         w.writerow(["LOM Revenue", k["lom_revenue"], "LOM OPEX", k["lom_opex"], "LOM CAPEX", k["lom_capex"]])
-        w.writerow(["LOM EBITDA", k["lom_ebitda"], "NPV", k["npv"], "IRR (%)", k["irr_pct"] or "N/A", "AISC ($/t)", k["aisc_per_saleable_t"]])
+        w.writerow(["LOM EBITDA", k["lom_ebitda"], "NPV", k["npv"], "IRR (%)", k["irr_pct"] if k["irr_pct"] is not None else "N/A", "AISC ($/t)", k["aisc_per_saleable_t"]])
         w.writerow([])
         w.writerow(["Period", "ROM Coal (t)", "Saleable (t)", "Waste (BCM)", "Strip Ratio", "Revenue", "OPEX", "CAPEX", "EBITDA", "Tax", "Free Cash Flow", "Cumulative FCF", "Unit Cost ($/t)"])
         for p in rep["periods"]:
             w.writerow([
-                p["period_name"], p["rom_coal_tonnes"], p["saleable_tonnes"], p["waste_bcm"],
+                sanitize_csv_cell(p["period_name"]), p["rom_coal_tonnes"], p["saleable_tonnes"], p["waste_bcm"],
                 p["strip_ratio_bcm_t"], p["revenue"], p["opex"], p["capex"], p["ebitda"],
                 p["tax"], p["free_cashflow"], p["cumulative_cashflow"], p["unit_cost_per_saleable_t"],
             ])

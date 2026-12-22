@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_core, models_calendar, models_resource, models_flow, models_scheduling
 from ..services import seed_service
-from ..services.security import UserContext, get_current_user, require_role
+from ..services.security import UserContext, filter_query_by_site, get_current_user, require_role
 
 router = APIRouter(prefix="/config", tags=["Configuration"])
 
@@ -29,8 +29,11 @@ def seed_data(
     }
 
 @router.get("/sites")
-def get_sites(db: Session = Depends(get_db)):
-    return db.query(models_core.Site).all()
+def get_sites(
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    return filter_query_by_site(db.query(models_core.Site), models_core.Site.site_id, current_user).all()
 
 
 class SiteCreateRequest(BaseModel):
@@ -117,17 +120,25 @@ def delete_site(site_id: str, db: Session = Depends(get_db)):
     return {"deleted": True, "site_id": site_id}
 
 @router.get("/resources")
-def get_resources(site_id: str = None, db: Session = Depends(get_db)):
-    query = db.query(models_resource.Resource)
+def get_resources(
+    site_id: str = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    query = filter_query_by_site(db.query(models_resource.Resource), models_resource.Resource.site_id, current_user)
     if site_id:
         query = query.filter(models_resource.Resource.site_id == site_id)
     return query.all()
 
 
 @router.get("/material-types")
-def get_material_types(site_id: str = None, db: Session = Depends(get_db)):
+def get_material_types(
+    site_id: str = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Get material types, optionally filtered by site."""
-    query = db.query(models_resource.MaterialType)
+    query = filter_query_by_site(db.query(models_resource.MaterialType), models_resource.MaterialType.site_id, current_user)
     if site_id:
         query = query.filter(models_resource.MaterialType.site_id == site_id)
     return query.all()
@@ -227,9 +238,13 @@ class QualityFieldUpdateRequest(BaseModel):
 
 
 @router.get("/quality-fields")
-def get_quality_fields(site_id: str = None, db: Session = Depends(get_db)):
+def get_quality_fields(
+    site_id: str = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Get quality fields, optionally filtered by site."""
-    query = db.query(models_resource.QualityField)
+    query = filter_query_by_site(db.query(models_resource.QualityField), models_resource.QualityField.site_id, current_user)
     if site_id:
         query = query.filter(models_resource.QualityField.site_id == site_id)
     return query.all()
@@ -291,16 +306,28 @@ def delete_quality_field(quality_field_id: str, db: Session = Depends(get_db)):
     return {"deleted": True, "quality_field_id": quality_field_id}
 
 @router.get("/activity-areas")
-def get_activity_areas(site_id: str = None, db: Session = Depends(get_db)):
-    query = db.query(models_resource.ActivityArea)
+def get_activity_areas(
+    site_id: str = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    query = filter_query_by_site(db.query(models_resource.ActivityArea), models_resource.ActivityArea.site_id, current_user)
     if site_id:
         query = query.filter(models_resource.ActivityArea.site_id == site_id)
     return query.all()
 
 @router.get("/network-nodes")
-def get_network_nodes(site_id: str = None, db: Session = Depends(get_db)):
+def get_network_nodes(
+    site_id: str = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     # Join Network to filter by Site
-    query = db.query(models_flow.FlowNode).join(models_flow.FlowNetwork)
+    query = filter_query_by_site(
+        db.query(models_flow.FlowNode).join(models_flow.FlowNetwork),
+        models_flow.FlowNetwork.site_id,
+        current_user,
+    )
     if site_id:
         query = query.filter(models_flow.FlowNetwork.site_id == site_id)
     

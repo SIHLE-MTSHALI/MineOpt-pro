@@ -360,10 +360,12 @@ def parse_dxf(
             warnings=result.warnings,
             crs=_build_crs_metadata(source_crs, target_crs, transformed, crs_errors)
         )
-    except ImportError as e:
-        raise HTTPException(500, f"DXF parsing unavailable: {str(e)}")
-    except Exception as e:
-        raise HTTPException(500, f"Failed to parse DXF: {str(e)}")
+    except ImportError:
+        logger.exception("DXF parsing library unavailable")
+        raise HTTPException(500, "DXF parsing is temporarily unavailable")
+    except Exception:
+        logger.exception("Failed to parse DXF upload")
+        raise HTTPException(400, "Failed to parse DXF file; verify the file format and contents")
 
 
 @router.post("/parse/surpac", response_model=SurpacParseResponse)
@@ -444,8 +446,9 @@ def parse_surpac(
             warnings=result.warnings,
             crs=_build_crs_metadata(source_crs, target_crs, transformed, crs_errors)
         )
-    except Exception as e:
-        raise HTTPException(500, f"Failed to parse Surpac file: {str(e)}")
+    except Exception:
+        logger.exception("Failed to parse Surpac upload")
+        raise HTTPException(400, "Failed to parse Surpac .str file; verify the file format and contents")
 
 
 @router.post("/parse/tabular", response_model=TabularParseResponse)

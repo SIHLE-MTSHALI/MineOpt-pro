@@ -28,14 +28,14 @@ from .seam_modeling_service import SeamModelingService
 
 
 STANDARD_TITLES = {
-    "SAMREC_2016": "SAMREC Code (2016) & SANS 10320:2020 Coal Resource and Reserve Technical Report",
-    "JORC_2012": "JORC Code (2012 Edition) Table 1 Coal Resource and Ore Reserve Report",
-    "DUAL_JORC_SAMREC": "SAMREC (2016) / SANS 10320 & JORC (2012) Compliant Coal Technical Report",
+    "SAMREC_2016": "SAMREC (2016) / SANS 10320 Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)",
+    "JORC_2012": "JORC (2012) Table 1 Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)",
+    "DUAL_JORC_SAMREC": "SAMREC (2016) & JORC (2012) Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)",
 }
 
 
 class ComplianceReportService:
-    """Generates SAMREC / JORC compliant Resource/Reserve statements & Table 1 disclosures."""
+    """Generates draft Resource/Reserve technical memos & Table 1 checklists without fabricated defaults."""
 
     def __init__(self, db: Session):
         self.db = db
@@ -54,10 +54,15 @@ class ComplianceReportService:
         if not site:
             raise ValueError(f"Site '{site_id}' not found")
 
-        std_key = standard if standard in STANDARD_TITLES else "DUAL_JORC_SAMREC"
+        if standard not in STANDARD_TITLES:
+            raise ValueError(
+                f"Unsupported reporting standard '{standard}'. Expected one of: {sorted(STANDARD_TITLES)}"
+            )
+        std_key = standard
         cp_in = cp_metadata or {}
         mod_in = modifying_overrides or {}
         sec_ov = section_overrides or {}
+        missing_inputs: List[str] = []
 
         # 1. Geological & QA/QC inventory
         collars = (
@@ -190,11 +195,14 @@ class ComplianceReportService:
         prod_sum = sum(float(o.product_tonnes or 0.0) for o in wp_ops)
         rej_sum = sum(float(o.reject_tonnes or 0.0) for o in wp_ops)
         chpp_yield_frac = (prod_sum / feed_sum) if feed_sum > 0 else None
+        yield_source = "schedule_chpp_operating_points" if chpp_yield_frac is not None else None
         if chpp_yield_frac is None and wash_tables and wash_tables[0].rows:
             mid_row = wash_tables[0].rows[len(wash_tables[0].rows) // 2]
-            chpp_yield_frac = float(mid_row.cumulative_yield_fraction or 0.85)
+            if mid_row.cumulative_yield_fraction is not None:
+                chpp_yield_frac = float(mid_row.cumulative_yield_fraction)
+                yield_source = "wash_table_midpoint_unverified"
         if chpp_yield_frac is None:
-            chpp_yield_frac = 0.86
+            missing_inputs.append("Missing measured CHPP washability or operating plant yield")
 
         rd_cutpoints = sorted(
             {round(float(o.selected_rd_cutpoint), 2) for o in wp_ops if o.selected_rd_cutpoint}
@@ -214,20 +222,23 @@ class ComplianceReportService:
             inf = float(sr.get("inferred_tonnes", 0.0)) * attr_frac
             ob_bcm = float(sr.get("overburden_bcm", 0.0)) * attr_frac
 
-            # GTIS includes geological discount uplift so TTIS aligns cleanly after geological loss
-            gtis = insitu / max(0.5, 1.0 - geo_loss_frac) if geo_loss_frac > 0 else insitu
+            # Forward loss pathway: never back-solve GTIS upward from in-situ tonnage
+            gtis = insitu
             ttis = gtis * (1.0 - geo_loss_frac)
-            mtis = insitu  # after min thickness & BOW exclusion
-            # Convert Measured -> Proved, Indicated -> Probable; Inferred excluded from Reserves!
+            mtis = ttis
+            # Only report resource-derived candidate tonnes when confidence classes are present;
+            # never fabricate an 85% probable split from unclassified tonnage.
             conf_tot = meas + ind + inf
             if conf_tot > 0:
                 proved = rom * (meas / conf_tot)
                 probable = rom * (ind / conf_tot)
             else:
                 proved = 0.0
-                probable = rom * 0.85
+                probable = 0.0
+                if rom > 0 and "Missing geological confidence classification" not in missing_inputs:
+                    missing_inputs.append("Missing geological confidence classification")
             economic_rom = proved + probable
-            saleable = economic_rom * chpp_yield_frac
+            saleable = (economic_rom * chpp_yield_frac) if chpp_yield_frac is not None else None
             ash_v = float(sr.get("rom_ash_pct", 0.0))
             cv_v = float(sr.get("rom_cv_mj_kg", 0.0))
 
@@ -237,7 +248,8 @@ class ComplianceReportService:
             tot_rom += economic_rom
             tot_proved += proved
             tot_probable += probable
-            tot_saleable += saleable
+            if saleable is not None:
+                tot_saleable += saleable
             tot_meas += meas
             tot_ind += ind
             tot_inf += inf
@@ -259,7 +271,7 @@ class ComplianceReportService:
                 "proved_rom_tonnes": round(proved, 1),
                 "probable_rom_tonnes": round(probable, 1),
                 "total_rom_tonnes": round(economic_rom, 1),
-                "saleable_tonnes": round(saleable, 1),
+                "saleable_tonnes": round(saleable, 1) if saleable is not None else None,
                 "overburden_bcm": round(ob_bcm, 1),
                 "strip_ratio_bcm_t": round(ob_bcm / max(1.0, economic_rom), 2) if economic_rom > 0 else 0.0,
                 "rom_ash_pct": round(ash_v, 2),
@@ -399,7 +411,8 @@ class ComplianceReportService:
                         "status": "Data Populated" if (wp_ops or wash_tables) else "Requires CP Narrative",
                         "commentary": (
                             f"Beneficiation modeled using {len(wash_tables)} float-sink washability table(s) across {len(wp_ops)} CHPP operating periods "
-                            f"(cutpoint RD {', '.join(str(x) for x in rd_cutpoints) or 'Empirical'}); effective yield {round(chpp_yield_frac * 100, 1)}% "
+                            f"(cutpoint RD {', '.join(str(x) for x in rd_cutpoints) or 'Not Set'}); "
+                            f"effective yield {f'{round(chpp_yield_frac * 100, 1)}%' if chpp_yield_frac is not None else 'Not Available'} "
                             f"(scheduled plant product {round(prod_sum, 1):,.1f} t, reject {round(rej_sum, 1):,.1f} t). "
                             f"Actuals reconciliation: F1={recon.get('f1_model_to_mine') or 'N/A'}, F2={recon.get('f2_mine_to_plant') or 'N/A'}, "
                             f"F3={recon.get('f3_model_to_plant') or 'N/A'}, Spatial Compliance={recon.get('spatial_compliance_pct') or 'N/A'}%."
@@ -409,52 +422,39 @@ class ComplianceReportService:
             },
         ]
 
+        cp_name_val = (cp_in.get("cp_name") or "").strip() or None
+        cp_reg_val = (cp_in.get("cp_registration_number") or "").strip() or None
+        if not cp_name_val or not cp_reg_val:
+            missing_inputs.append("Competent Person name and registration number required")
+
         cp_block = {
-            "cp_name": cp_in.get("cp_name") or "Lead Competent Person (Draft — Signature Pending)",
-            "cp_registration_body": cp_in.get("cp_registration_body") or "SACNASP / SAIMM / AusIMM",
-            "cp_registration_number": cp_in.get("cp_registration_number") or "TBD-REVIEW",
-            "cp_qualifications": cp_in.get("cp_qualifications") or "Pr.Sci.Nat / BSc (Hons) Geology / Mining Eng",
-            "company_name": cp_in.get("company_name") or site.name,
-            "effective_date": cp_in.get("effective_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            "cp_name": cp_name_val,
+            "cp_registration_body": (cp_in.get("cp_registration_body") or "").strip() or None,
+            "cp_registration_number": cp_reg_val,
+            "cp_qualifications": (cp_in.get("cp_qualifications") or "").strip() or None,
+            "company_name": (cp_in.get("company_name") or "").strip() or site.name,
+            "effective_date": (cp_in.get("effective_date") or "").strip() or None,
             "attribution_pct": attr_pct,
             "consent_statement": (
-                "Generated from MineOpt Pro auditable spatial & optimization models. "
-                "Requires independent review and formal Competent Person sign-off before JSE/ASX public release."
+                "DRAFT TECHNICAL MEMO — NOT FOR STATUTORY, INVESTOR, OR REGULATORY USE. "
+                "Requires independent Competent Person review, verified modifying factors, and signed consent."
             ),
         }
 
-        core_payload = {
-            "site_id": site_id,
-            "standard": std_key,
-            "totals": {
-                "gtis_tonnes": round(tot_gtis, 1),
-                "ttis_tonnes": round(tot_ttis, 1),
-                "mtis_tonnes": round(tot_mtis, 1),
-                "measured_tonnes": round(tot_meas, 1),
-                "indicated_tonnes": round(tot_ind, 1),
-                "inferred_tonnes": round(tot_inf, 1),
-                "proved_rom_tonnes": round(tot_proved, 1),
-                "probable_rom_tonnes": round(tot_probable, 1),
-                "total_rom_reserves_tonnes": round(tot_rom, 1),
-                "saleable_product_tonnes": round(tot_saleable, 1),
-                "total_overburden_bcm": round(tot_ob_bcm, 1),
-                "overall_strip_ratio_bcm_t": round(tot_ob_bcm / max(1.0, tot_rom), 2) if tot_rom > 0 else 0.0,
-                "weighted_rom_ash_pct": avg_ash,
-                "weighted_rom_cv_mj_kg": avg_cv,
-                "chpp_yield_pct": round(chpp_yield_frac * 100.0, 2),
-                "geological_loss_pct": geo_loss_pct,
-            },
-            "seams": seam_rows,
-        }
-        digest = hashlib.sha256(
-            json.dumps(core_payload, sort_keys=True).encode("utf-8")
-        ).hexdigest()
+        saleable_total_out = round(tot_saleable, 1) if chpp_yield_frac is not None else None
+        yield_pct_out = round(chpp_yield_frac * 100.0, 2) if chpp_yield_frac is not None else None
+        strip_ratio_out = round(tot_ob_bcm / tot_rom, 2) if tot_rom > 0 else None
 
-        return {
+        readiness_status = "INCOMPLETE_DRAFT" if missing_inputs else "DRAFT_COMPLETE"
+
+        report_payload: Dict[str, Any] = {
             "report_title": STANDARD_TITLES[std_key],
             "standard": std_key,
+            "readiness_status": readiness_status,
+            "is_statutory_compliant": False,
+            "missing_inputs": missing_inputs,
+            "yield_source": yield_source,
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "sha256_digest": digest,
             "site": {
                 "site_id": site.site_id,
                 "name": site.name,
@@ -472,7 +472,7 @@ class ComplianceReportService:
                 "roof_dilution_m": roof_d,
                 "floor_dilution_m": floor_d,
                 "coal_density_t_m3": coal_rd,
-                "chpp_yield_pct": round(chpp_yield_frac * 100.0, 2),
+                "chpp_yield_pct": yield_pct_out,
                 "measured_radius_m": meas_r,
                 "indicated_radius_m": ind_r,
                 "moisture_basis": mod_in.get("moisture_basis", "ADB / ARB Reporting Basis"),
@@ -489,41 +489,91 @@ class ComplianceReportService:
                 "chpp_product_tonnes": round(prod_sum, 1),
             },
             "reconciliation": recon,
-            "totals": core_payload["totals"],
+            "totals": {
+                "gtis_tonnes": round(tot_gtis, 1),
+                "ttis_tonnes": round(tot_ttis, 1),
+                "mtis_tonnes": round(tot_mtis, 1),
+                "measured_tonnes": round(tot_meas, 1),
+                "indicated_tonnes": round(tot_ind, 1),
+                "inferred_tonnes": round(tot_inf, 1),
+                "proved_rom_tonnes": round(tot_proved, 1),
+                "probable_rom_tonnes": round(tot_probable, 1),
+                "total_rom_reserves_tonnes": round(tot_rom, 1),
+                "saleable_product_tonnes": saleable_total_out,
+                "total_overburden_bcm": round(tot_ob_bcm, 1),
+                "overall_strip_ratio_bcm_t": strip_ratio_out,
+                "weighted_rom_ash_pct": avg_ash,
+                "weighted_rom_cv_mj_kg": avg_cv,
+                "chpp_yield_pct": yield_pct_out,
+                "geological_loss_pct": geo_loss_pct,
+            },
             "seams": seam_rows,
             "table_1": table1_sections,
         }
+        full_digest = hashlib.sha256(
+            json.dumps(report_payload, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        report_payload["payload_integrity_sha256"] = full_digest
+        report_payload["sha256_digest"] = full_digest
+        return report_payload
 
     @staticmethod
     def render_csv(report: Dict[str, Any]) -> str:
-        """Render the compliance report as structured CSV sections for Excel audit."""
+        """Render the draft technical memo as formula-sanitized CSV sections."""
+        import csv as _csv
+        import io as _io
+        from .csv_safety import sanitize_csv_cell
+
         t = report["totals"]
         cp = report["competent_person"]
-        lines = [
-            "Section,Category/Seam,GTIS (t),TTIS (t),MTIS (t),Measured (t),Indicated (t),Inferred (t),Proved ROM (t),Probable ROM (t),Total ROM Reserves (t),Saleable Product (t),Ash % ADB,CV MJ/kg,SR BCM/t"
-        ]
+        buf = _io.StringIO()
+        w = _csv.writer(buf)
+        w.writerow([
+            "Section", "Category/Seam", "GTIS (t)", "TTIS (t)", "MTIS (t)",
+            "Measured (t)", "Indicated (t)", "Inferred (t)", "Proved ROM (t)",
+            "Probable ROM (t)", "Total ROM Reserves (t)", "Saleable Product (t)",
+            "Ash % ADB", "CV MJ/kg", "SR BCM/t",
+        ])
         for s in report.get("seams", []):
-            lines.append(
-                f"Seam Statement,{s['seam_name']},{s['gtis_tonnes']},{s['ttis_tonnes']},{s['mtis_tonnes']},"
-                f"{s['measured_tonnes']},{s['indicated_tonnes']},{s['inferred_tonnes']},"
-                f"{s['proved_rom_tonnes']},{s['probable_rom_tonnes']},{s['total_rom_tonnes']},"
-                f"{s['saleable_tonnes']},{s['rom_ash_pct']},{s['rom_cv_mj_kg']},{s['strip_ratio_bcm_t']}"
+            w.writerow([
+                sanitize_csv_cell(v) for v in (
+                    "Seam Statement", s["seam_name"], s["gtis_tonnes"], s["ttis_tonnes"], s["mtis_tonnes"],
+                    s["measured_tonnes"], s["indicated_tonnes"], s["inferred_tonnes"],
+                    s["proved_rom_tonnes"], s["probable_rom_tonnes"], s["total_rom_tonnes"],
+                    s["saleable_tonnes"] if s["saleable_tonnes"] is not None else "MISSING",
+                    s["rom_ash_pct"], s["rom_cv_mj_kg"], s["strip_ratio_bcm_t"],
+                )
+            ])
+        w.writerow([
+            sanitize_csv_cell(v) for v in (
+                "TOTAL", report["site"]["name"], t["gtis_tonnes"], t["ttis_tonnes"], t["mtis_tonnes"],
+                t["measured_tonnes"], t["indicated_tonnes"], t["inferred_tonnes"],
+                t["proved_rom_tonnes"], t["probable_rom_tonnes"], t["total_rom_reserves_tonnes"],
+                t["saleable_product_tonnes"] if t["saleable_product_tonnes"] is not None else "MISSING",
+                t["weighted_rom_ash_pct"], t["weighted_rom_cv_mj_kg"],
+                t["overall_strip_ratio_bcm_t"] if t["overall_strip_ratio_bcm_t"] is not None else "UNDEFINED",
             )
-        lines.append(
-            f"TOTAL,{report['site']['name']},{t['gtis_tonnes']},{t['ttis_tonnes']},{t['mtis_tonnes']},"
-            f"{t['measured_tonnes']},{t['indicated_tonnes']},{t['inferred_tonnes']},"
-            f"{t['proved_rom_tonnes']},{t['probable_rom_tonnes']},{t['total_rom_reserves_tonnes']},"
-            f"{t['saleable_product_tonnes']},{t['weighted_rom_ash_pct']},{t['weighted_rom_cv_mj_kg']},{t['overall_strip_ratio_bcm_t']}"
-        )
-        lines.append("")
-        lines.append("Table 1 Section,Code Ref,Criterion,Status,Commentary")
+        ])
+        w.writerow([])
+        w.writerow(["Table 1 Section", "Code Ref", "Criterion", "Status", "Commentary"])
         for sec in report.get("table_1", []):
             for c in sec.get("criteria", []):
-                cmt = str(c["commentary"]).replace('"', '""')
-                lines.append(f'"{sec["title"]}","{c["code_ref"]}","{c["criterion"]}","{c["status"]}","{cmt}"')
-        lines.append("")
-        lines.append(f"Audit,Competent Person,{cp['cp_name']} ({cp['cp_registration_body']} {cp['cp_registration_number']}),Effective {cp['effective_date']},SHA256={report['sha256_digest']}")
-        return "\n".join(lines)
+                w.writerow([
+                    sanitize_csv_cell(sec["title"]),
+                    sanitize_csv_cell(c["code_ref"]),
+                    sanitize_csv_cell(c["criterion"]),
+                    sanitize_csv_cell(c["status"]),
+                    sanitize_csv_cell(c["commentary"]),
+                ])
+        w.writerow([])
+        w.writerow([
+            "Audit",
+            sanitize_csv_cell(f"Status: {report.get('readiness_status', 'INCOMPLETE_DRAFT')}"),
+            sanitize_csv_cell(f"{cp['cp_name'] or 'MISSING'} ({cp['cp_registration_body'] or 'MISSING'} {cp['cp_registration_number'] or 'MISSING'})"),
+            sanitize_csv_cell(f"Effective {cp['effective_date'] or 'MISSING'}"),
+            sanitize_csv_cell(f"SHA256={report['sha256_digest']}"),
+        ])
+        return buf.getvalue()
 
     @staticmethod
     def render_html(report: Dict[str, Any]) -> str:
@@ -546,7 +596,7 @@ class ComplianceReportService:
             f"<td class='num'>{s['inferred_tonnes']/1e6:.2f}</td>"
             f"<td class='num'>{s['proved_rom_tonnes']/1e6:.2f}</td>"
             f"<td class='num'>{s['probable_rom_tonnes']/1e6:.2f}</td>"
-            f"<td class='num'><strong>{s['saleable_tonnes']/1e6:.2f}</strong></td>"
+            f"<td class='num'><strong>{('%.2f' % (s['saleable_tonnes']/1e6)) if s['saleable_tonnes'] is not None else 'N/A'}</strong></td>"
             f"<td class='num'>{s['rom_ash_pct']:.2f}</td>"
             f"<td class='num'>{s['rom_cv_mj_kg']:.2f}</td></tr>"
             for s in report.get("seams", [])
@@ -585,22 +635,23 @@ class ComplianceReportService:
       category="Technical Disclosure & Reserves",
       meta_lines=[
           f"<strong>Operation / Property:</strong> {esc(report['site']['name'])} &middot; <strong>CRS:</strong> EPSG:{esc(str(report['site']['crs_epsg'] or ''))} ({esc(str(report['site']['crs_name'] or ''))})",
-          f"<strong>Effective Date:</strong> {esc(cp['effective_date'])} &middot; <strong>Attributable Share:</strong> {cp['attribution_pct']:.1f}% &middot; <strong>Schedule Baseline:</strong> {esc(str(sch['version_name'] or 'N/A'))}",
-          f"<span style='font-size:10px;color:#475569;'>Audit SHA-256: <code>{esc(report['sha256_digest'])}</code></span>",
+          f"<strong>Effective Date:</strong> {esc(str(cp['effective_date'] or 'Not Set'))} &middot; <strong>Attributable Share:</strong> {cp['attribution_pct']:.1f}% &middot; <strong>Schedule Baseline:</strong> {esc(str(sch['version_name'] or 'N/A'))}",
+          f"<span style='font-size:10px;color:#475569;'>Payload SHA-256: <code>{esc(report['sha256_digest'])}</code> &middot; Status: <strong>{esc(report.get('readiness_status', 'INCOMPLETE_DRAFT'))}</strong></span>",
       ],
-      doc_ref=f"Effective {cp['effective_date']}",
+      doc_ref=f"DRAFT · {esc(str(cp['effective_date'] or 'PENDING'))}",
   )}
 
   <div class="warn">
-    <strong>Competent Person Governance Notice:</strong> {esc(cp['consent_statement'])} Mineral Resources are reported inclusive of Mineral Reserves. Inferred Mineral Resources are strictly excluded from Coal Reserve totals under SAMREC (2016) &amp; JORC (2012) rules.
+    <strong>DRAFT — NOT FOR STATUTORY USE:</strong> {esc(cp['consent_statement'])} Mineral Resources are reported inclusive of Mineral Reserves. Inferred Mineral Resources are strictly excluded from Coal Reserve totals.
+    {(' <br><strong>Missing Inputs:</strong> ' + esc('; '.join(report.get('missing_inputs', [])))) if report.get('missing_inputs') else ''}
   </div>
 
   <div class="kpis">
     <div class="kpi"><small>GTIS (Gross In-Situ)</small><strong>{t['gtis_tonnes']/1e6:,.2f} Mt</strong></div>
-    <div class="kpi"><small>MTIS (Mineable In-Situ)</small><strong>{t['mtis_tonnes']/1e6:,.2f} Mt</strong></div>
-    <div class="kpi"><small>ROM Coal Reserves</small><strong>{t['total_rom_reserves_tonnes']/1e6:,.2f} Mt</strong></div>
-    <div class="kpi"><small>Saleable Product</small><strong>{t['saleable_product_tonnes']/1e6:,.2f} Mt</strong></div>
-    <div class="kpi"><small>Strip Ratio / CHPP Yield</small><strong>{t['overall_strip_ratio_bcm_t']:.2f} / {t['chpp_yield_pct']:.1f}%</strong></div>
+    <div class="kpi"><small>MTIS (After Geo Loss)</small><strong>{t['mtis_tonnes']/1e6:,.2f} Mt</strong></div>
+    <div class="kpi"><small>Candidate ROM (M+I)</small><strong>{t['total_rom_reserves_tonnes']/1e6:,.2f} Mt</strong></div>
+    <div class="kpi"><small>Saleable Product</small><strong>{f"{t['saleable_product_tonnes']/1e6:,.2f} Mt" if t['saleable_product_tonnes'] is not None else 'Missing Yield'}</strong></div>
+    <div class="kpi"><small>Strip Ratio / CHPP Yield</small><strong>{f"{t['overall_strip_ratio_bcm_t']:.2f}" if t['overall_strip_ratio_bcm_t'] is not None else 'N/A'} / {f"{t['chpp_yield_pct']:.1f}%" if t['chpp_yield_pct'] is not None else 'N/A'}</strong></div>
   </div>
 
   <h2>1. SANS 10320 / JORC Coal Resource &amp; Reserve Statement by Seam (Mt)</h2>
@@ -619,7 +670,7 @@ class ComplianceReportService:
         <td>TOTAL / WEIGHTED AVG</td><td class="num">—</td>
         <td class="num">{t['gtis_tonnes']/1e6:.2f}</td><td class="num">{t['ttis_tonnes']/1e6:.2f}</td>
         <td class="num">{t['measured_tonnes']/1e6:.2f}</td><td class="num">{t['indicated_tonnes']/1e6:.2f}</td><td class="num">{t['inferred_tonnes']/1e6:.2f}</td>
-        <td class="num">{t['proved_rom_tonnes']/1e6:.2f}</td><td class="num">{t['probable_rom_tonnes']/1e6:.2f}</td><td class="num">{t['saleable_product_tonnes']/1e6:.2f}</td>
+        <td class="num">{t['proved_rom_tonnes']/1e6:.2f}</td><td class="num">{t['probable_rom_tonnes']/1e6:.2f}</td><td class="num">{f"{t['saleable_product_tonnes']/1e6:.2f}" if t['saleable_product_tonnes'] is not None else 'N/A'}</td>
         <td class="num">{t['weighted_rom_ash_pct']:.2f}</td><td class="num">{t['weighted_rom_cv_mj_kg']:.2f}</td>
       </tr>
     </tbody>
@@ -629,7 +680,7 @@ class ComplianceReportService:
   <table>
     <tbody>
       <tr><th>Geological Loss Discount</th><td>{mod['geological_loss_pct']:.1f}%</td><th>Mining Loss (Roof + Floor)</th><td>{mod['roof_loss_m'] + mod['floor_loss_m']:.2f} m</td></tr>
-      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m'] + mod['floor_dilution_m']:.2f} m</td><th>Effective CHPP Yield</th><td>{mod['chpp_yield_pct']:.2f}% ({mod['moisture_basis']})</td></tr>
+      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m'] + mod['floor_dilution_m']:.2f} m</td><th>Effective CHPP Yield</th><td>{f"{mod['chpp_yield_pct']:.2f}%" if mod['chpp_yield_pct'] is not None else 'Not Available'} ({esc(str(mod['moisture_basis']))})</td></tr>
       <tr><th>Drillhole QA/QC Population</th><td>{q['total_holes']} holes / {q['total_intervals']} intervals ({q['coal_intercepts']} coal)</td><th>QA/QC Flagged Issues</th><td>Dups: {q['duplicate_collars']} · Overlaps: {q['interval_overlaps']} · Gaps: {q['interval_gaps']}</td></tr>
       <tr><th>Reconciliation Factors</th><td>F1={rec.get('f1_model_to_mine') or '—'} · F2={rec.get('f2_mine_to_plant') or '—'} · F3={rec.get('f3_model_to_plant') or '—'}</td><th>Spatial Compliance</th><td>{rec.get('spatial_compliance_pct') or '—'}%</td></tr>
     </tbody>
@@ -642,14 +693,14 @@ class ComplianceReportService:
   <h2>4. Competent Person Sign-Off &amp; Consent</h2>
   <div class="sig">
     <div>
-      <strong>Competent Person:</strong> {esc(cp['cp_name'])}<br>
-      <strong>Qualifications:</strong> {esc(cp['cp_qualifications'])}<br>
-      <strong>Registration:</strong> {esc(cp['cp_registration_body'])} #{esc(cp['cp_registration_number'])}
+      <strong>Competent Person:</strong> {esc(str(cp['cp_name'] or 'NOT PROVIDED'))}<br>
+      <strong>Qualifications:</strong> {esc(str(cp['cp_qualifications'] or 'NOT PROVIDED'))}<br>
+      <strong>Registration:</strong> {esc(str(cp['cp_registration_body'] or 'NOT PROVIDED'))} #{esc(str(cp['cp_registration_number'] or 'NOT PROVIDED'))}
     </div>
     <div>
-      <strong>Company / Mandate:</strong> {esc(cp['company_name'])}<br>
+      <strong>Company / Mandate:</strong> {esc(str(cp['company_name'] or 'NOT PROVIDED'))}<br>
       <strong>Signature:</strong> ___________________________<br>
-      <strong>Date:</strong> {esc(cp['effective_date'])}
+      <strong>Date:</strong> {esc(str(cp['effective_date'] or 'NOT PROVIDED'))}
     </div>
   </div>
   {render_brand_footer(f"Audit Digest {report['sha256_digest'][:16]}")}

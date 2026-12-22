@@ -17,6 +17,7 @@ from ..domain import models_scheduling, models_resource, models_calendar
 from ..services.compliance_report_service import ComplianceReportService
 from ..services.report_branding import REPORT_BRAND_CSS, render_brand_footer, render_brand_header
 from ..services.report_generator_service import ReportGeneratorService
+from ..services.security import UserContext, get_current_user
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 
@@ -106,49 +107,101 @@ def get_available_tables(db: Session = Depends(get_db)):
 
 
 @router.post("/query")
-def execute_query(query: dict, db: Session = Depends(get_db)):
-    """Execute an ad-hoc query from Query Builder."""
-    # This is a simplified query executor
-    # In production, this would parse and validate the query safely
+def execute_query(
+    query: dict,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Execute a bounded, site-scoped query against allowlisted reporting tables."""
+    from ..services.security import filter_query_by_site
+
     table_name = query.get("from_table", "tasks")
     columns = query.get("select_columns", ["*"])
-    limit = query.get("limit", 100)
-    
-    # For safety, we only allow predefined tables
+    raw_limit = query.get("limit", 100)
+    try:
+        limit = max(1, min(500, int(raw_limit)))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="limit must be an integer between 1 and 500") from exc
+
     allowed_tables = {
-        "tasks": models_scheduling.Task,
-        "schedule_versions": models_scheduling.ScheduleVersion,
-        "resources": models_resource.Resource,
-        "activity_areas": models_resource.ActivityArea,
-        "periods": models_calendar.Period
+        "tasks": (
+            models_scheduling.Task,
+            [
+                "task_id", "schedule_version_id", "period_id", "resource_id",
+                "activity_area_id", "activity_id", "material_type_id",
+                "planned_quantity", "planned_duration_hours", "task_type", "status",
+            ],
+        ),
+        "schedule_versions": (
+            models_scheduling.ScheduleVersion,
+            ["version_id", "site_id", "name", "status", "created_at", "published_at"],
+        ),
+        "resources": (
+            models_resource.Resource,
+            ["resource_id", "site_id", "name", "resource_type", "base_rate", "base_rate_units", "hourly_cost"],
+        ),
+        "activity_areas": (
+            models_resource.ActivityArea,
+            ["area_id", "site_id", "name", "bench_level", "phase_name", "is_active"],
+        ),
+        "periods": (
+            models_calendar.Period,
+            ["period_id", "calendar_id", "name", "start_datetime", "end_datetime", "duration_hours", "is_working_period"],
+        ),
     }
-    
+
     if table_name not in allowed_tables:
-        return {"error": f"Table '{table_name}' not available", "rows": [], "columns": columns}
-    
-    model = allowed_tables[table_name]
-    results = db.query(model).limit(limit).all()
-    
-    # Convert to dict representation
+        raise HTTPException(status_code=400, detail=f"Table '{table_name}' not available")
+
+    model, allowed_cols = allowed_tables[table_name]
+    if not isinstance(columns, list) or not columns:
+        raise HTTPException(status_code=400, detail="select_columns must be a non-empty list")
+    if columns == ["*"]:
+        selected_cols = allowed_cols
+    else:
+        bad_cols = [c for c in columns if c not in allowed_cols]
+        if bad_cols:
+            raise HTTPException(status_code=400, detail=f"Disallowed columns: {bad_cols}")
+        selected_cols = list(columns)
+
+    q = db.query(model)
+    if table_name == "tasks":
+        q = filter_query_by_site(
+            q.join(
+                models_scheduling.ScheduleVersion,
+                models_scheduling.Task.schedule_version_id == models_scheduling.ScheduleVersion.version_id,
+            ),
+            models_scheduling.ScheduleVersion.site_id,
+            current_user,
+        )
+    elif table_name == "periods":
+        q = filter_query_by_site(
+            q.join(
+                models_calendar.Calendar,
+                models_calendar.Period.calendar_id == models_calendar.Calendar.calendar_id,
+            ),
+            models_calendar.Calendar.site_id,
+            current_user,
+        )
+    else:
+        q = filter_query_by_site(q, model.site_id, current_user)
+
+    results = q.limit(limit).all()
+
     rows = []
     for r in results:
         row = {}
-        for col in columns:
-            if col == "*":
-                # Get all attributes
-                for key in dir(r):
-                    if not key.startswith('_') and not callable(getattr(r, key)):
-                        val = getattr(r, key, None)
-                        if not isinstance(val, (list, dict)) or isinstance(val, (str, int, float, bool, type(None))):
-                            row[key] = val
-            elif hasattr(r, col):
-                row[col] = getattr(r, col, None)
+        for col in selected_cols:
+            val = getattr(r, col, None)
+            if hasattr(val, "isoformat"):
+                val = val.isoformat()
+            row[col] = val
         rows.append(row)
-    
+
     return {
-        "columns": columns if columns != ["*"] else list(rows[0].keys()) if rows else [],
+        "columns": selected_cols,
         "rows": rows,
-        "rowCount": len(rows)
+        "rowCount": len(rows),
     }
 
 
@@ -633,25 +686,33 @@ def get_executive_pack(
         return pack
 
     if format == "csv":
-        lines = [
-            "Section,Metric,Value",
-            f"Site,Name,{pack['site']['name']}",
-            f"Geology,Boreholes,{pack['geology_inventory']['boreholes']}",
-            f"Geology,Surfaces,{pack['geology_inventory']['surfaces']}",
-            f"Schedule,Version,{pack['schedule']['version_name'] or 'None'}",
-            f"Schedule,Total Tonnes,{pack['schedule']['total_tonnes']}",
-            f"Schedule,Coal Tonnes,{pack['schedule']['coal_tonnes']}",
-            f"Schedule,Waste Tonnes,{pack['schedule']['waste_tonnes']}",
-            f"Schedule,Stripping Ratio,{pack['schedule']['stripping_ratio'] or ''}",
-            f"Haulage,Peak Trucks,{pack['haulage']['peak_trucks_required']}",
-            f"Haulage,Total Cost,{pack['haulage']['total_haulage_cost']}",
-            f"CHPP,Product Tonnes,{pack['chpp']['total_product_tonnes']}",
-            f"Reconciliation,F1 Model-to-Mine,{pack['reconciliation']['f1_model_to_mine'] or ''}",
-            f"Reconciliation,F2 Mine-to-Plant,{pack['reconciliation']['f2_mine_to_plant'] or ''}",
-            f"Reconciliation,F3 Model-to-Plant,{pack['reconciliation']['f3_model_to_plant'] or ''}",
+        from ..services.csv_safety import sanitize_csv_cell
+        import csv as _csv
+        import io as _io
+
+        buf = _io.StringIO()
+        w = _csv.writer(buf)
+        raw_rows = [
+            ["Section", "Metric", "Value"],
+            ["Site", "Name", pack["site"]["name"]],
+            ["Geology", "Boreholes", pack["geology_inventory"]["boreholes"]],
+            ["Geology", "Surfaces", pack["geology_inventory"]["surfaces"]],
+            ["Schedule", "Version", pack["schedule"]["version_name"] or "None"],
+            ["Schedule", "Total Tonnes", pack["schedule"]["total_tonnes"]],
+            ["Schedule", "Coal Tonnes", pack["schedule"]["coal_tonnes"]],
+            ["Schedule", "Waste Tonnes", pack["schedule"]["waste_tonnes"]],
+            ["Schedule", "Stripping Ratio", pack["schedule"]["stripping_ratio"] or ""],
+            ["Haulage", "Peak Trucks", pack["haulage"]["peak_trucks_required"]],
+            ["Haulage", "Total Cost", pack["haulage"]["total_haulage_cost"]],
+            ["CHPP", "Product Tonnes", pack["chpp"]["total_product_tonnes"]],
+            ["Reconciliation", "F1 Model-to-Mine", pack["reconciliation"]["f1_model_to_mine"] or ""],
+            ["Reconciliation", "F2 Mine-to-Plant", pack["reconciliation"]["f2_mine_to_plant"] or ""],
+            ["Reconciliation", "F3 Model-to-Plant", pack["reconciliation"]["f3_model_to_plant"] or ""],
         ]
+        for rr in raw_rows:
+            w.writerow([sanitize_csv_cell(c) for c in rr])
         return PlainTextResponse(
-            content="\n".join(lines),
+            content=buf.getvalue(),
             media_type="text/csv",
             headers={"Content-Disposition": f"attachment; filename=executive_pack_{site_id[:8]}.csv"},
         )
@@ -710,7 +771,9 @@ def generate_compliance_report(
             section_overrides=payload.section_overrides,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        code = 404 if "not found" in msg.lower() else 422
+        raise HTTPException(status_code=code, detail=msg) from exc
 
     fmt = (payload.format or "json").strip().lower()
     if fmt == "html":

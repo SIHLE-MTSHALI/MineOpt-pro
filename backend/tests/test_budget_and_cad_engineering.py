@@ -39,6 +39,8 @@ def eng_client(tmp_path, monkeypatch):
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as client:
         client.post("/auth/register", json={"username": "deep_eng", "password": "StrongPassword!999"})
+        from tests.conftest import grant_role_in_db
+        grant_role_in_db(TestingSessionLocal, "deep_eng", "admin")
         tok = client.post("/auth/token", data={"username": "deep_eng", "password": "StrongPassword!999"}).json()["access_token"]
         yield client, {"Authorization": f"Bearer {tok}"}
     app.dependency_overrides.clear()

@@ -54,7 +54,27 @@ def register_user(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Register a standard planner account (never auto-grants admin)."""
+    """Register a least-privilege viewer account when public registration is enabled."""
+    import os
+    from ..services.security import auth_rate_limiter
+
+    env = os.environ.get("ENVIRONMENT", "development").lower()
+    allow_reg_env = os.environ.get("ALLOW_PUBLIC_REGISTRATION")
+    if allow_reg_env is not None:
+        allow_reg = allow_reg_env.lower() == "true"
+    else:
+        allow_reg = env != "production"
+    if not allow_reg:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration is disabled; contact an administrator.",
+        )
+
+    ip_address = request.client.host if request.client else "unknown"
+    reg_key = f"reg:{ip_address}"
+    auth_rate_limiter.check(reg_key, max_events=10, window_seconds=600)
+    auth_rate_limiter.record(reg_key)
+
     existing = (
         db.query(models_core.User)
         .filter(models_core.User.username == user.username)
@@ -73,11 +93,7 @@ def register_user(
         if existing_email:
             raise HTTPException(status_code=400, detail="Email already registered")
 
-    planner_role = _get_or_create_role(
-        db,
-        "planner",
-        ["SITE_READ", "SCHEDULE_EDIT", "FLOW_EDIT", "GEOLOGY_EDIT", "SHIFT_EDIT"],
-    )
+    viewer_role = _get_or_create_role(db, "viewer", ["SITE_READ"])
 
     new_user = models_core.User(
         username=user.username,
@@ -86,7 +102,7 @@ def register_user(
         password_hash=AuthService.get_password_hash(user.password),
         is_active=True,
     )
-    new_user.roles.append(planner_role)
+    new_user.roles.append(viewer_role)
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
@@ -115,8 +131,12 @@ def login_for_access_token(
     db: Session = Depends(get_db),
 ):
     """Authenticate user credentials against bcrypt hashes and issue JWTs."""
+    from ..services.security import auth_rate_limiter
+
     ip_address = request.client.host if request.client else "unknown"
     user_agent = request.headers.get("user-agent", "")
+    login_key = f"login:{ip_address}:{form_data.username.lower()}"
+    auth_rate_limiter.check(login_key, max_events=10, window_seconds=300)
 
     user = (
         db.query(models_core.User)
@@ -125,6 +145,7 @@ def login_for_access_token(
     )
 
     if not user or not user.is_active:
+        auth_rate_limiter.record(login_key)
         audit_logger.log_auth_event(
             db=db,
             event_type="failed_login",
@@ -140,6 +161,7 @@ def login_for_access_token(
         )
 
     if not AuthService.verify_password(form_data.password, user.password_hash):
+        auth_rate_limiter.record(login_key)
         audit_logger.log_auth_event(
             db=db,
             event_type="failed_login",
@@ -154,6 +176,8 @@ def login_for_access_token(
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    auth_rate_limiter.clear_key(login_key)
 
     roles = [r.name.lower() for r in (user.roles or [])] or ["viewer"]
     sites = site_access_checker.get_user_sites(db, user)
@@ -186,7 +210,7 @@ def login_for_access_token(
         user_id=user.user_id,
         success=True,
         ip_address=ip_address,
-        details={"session_id": session.session_id},
+        details={"method": "password"},
     )
 
     return {

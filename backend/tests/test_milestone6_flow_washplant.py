@@ -277,6 +277,8 @@ def test_flow_router_crud_and_optimize_api(api_client):
         "/auth/register",
         json={"username": "flow_eng", "password": "StrongPassword!666"},
     )
+    from tests.conftest import grant_role_in_db
+    grant_role_in_db(SessionLocal, "flow_eng", "admin")
     tok = client.post(
         "/auth/token",
         data={"username": "flow_eng", "password": "StrongPassword!666"},

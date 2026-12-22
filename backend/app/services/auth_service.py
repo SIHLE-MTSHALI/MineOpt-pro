@@ -17,7 +17,11 @@ _INSECURE_SECRET_PLACEHOLDERS = {
     "secret",
     "your-super-secret-jwt-key-here-change-this",
     "your-super-secret-key-change-in-production",
+    "dev-only-change-in-production",
+    "mineopt_secret",
     "change-me",
+    "changeme",
+    "change-this",
 }
 
 _DEV_EPHEMERAL_SECRET: Optional[str] = None
@@ -33,7 +37,11 @@ def get_jwt_secret_key() -> str:
     env = os.environ.get("ENVIRONMENT", "development").lower()
     secret = os.environ.get("SECRET_KEY", "").strip()
 
-    if secret and secret not in _INSECURE_SECRET_PLACEHOLDERS:
+    if secret and secret.lower() not in _INSECURE_SECRET_PLACEHOLDERS:
+        if env == "production" and len(secret) < 32:
+            raise RuntimeError(
+                "SECRET_KEY must be at least 32 characters long in production."
+            )
         return secret
 
     if env == "production":

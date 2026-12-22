@@ -241,7 +241,18 @@ async def import_wash_table_csv(
     if not table:
         raise HTTPException(status_code=404, detail="Wash table not found")
 
-    raw_bytes = await file.read()
+    max_bytes = 25 * 1024 * 1024
+    chunks = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="CSV upload exceeds 25 MB limit")
+        chunks.append(chunk)
+    raw_bytes = b"".join(chunks)
     text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
     if not text:
         raise HTTPException(status_code=400, detail="Uploaded CSV file is empty")

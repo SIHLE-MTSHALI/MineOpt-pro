@@ -774,6 +774,8 @@ def optimize_material_flow(
     )
     try:
         return material_flow_optimizer.optimize(db, cfg)
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

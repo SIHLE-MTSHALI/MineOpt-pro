@@ -49,6 +49,8 @@ def wave3_env(tmp_path):
             "/auth/register",
             json={"username": "mine_admin", "password": "StrongPassword!999"},
         )
+        from tests.conftest import grant_role_in_db
+        grant_role_in_db(TestingSessionLocal, "mine_admin", "admin")
         tok = client.post(
             "/auth/token",
             data={"username": "mine_admin", "password": "StrongPassword!999"},

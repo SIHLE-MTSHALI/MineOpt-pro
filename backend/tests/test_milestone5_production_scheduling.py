@@ -336,6 +336,8 @@ def test_published_immutability_fork_runs_and_diagnostics_api(api_client):
         "/auth/register",
         json={"username": "planner_m5", "password": "StrongPassword!555"},
     )
+    from tests.conftest import grant_role_in_db
+    grant_role_in_db(SessionLocal, "planner_m5", "admin")
     tok = client.post(
         "/auth/token",
         data={"username": "planner_m5", "password": "StrongPassword!555"},

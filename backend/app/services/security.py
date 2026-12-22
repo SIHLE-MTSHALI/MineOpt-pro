@@ -2,14 +2,18 @@
 Security, RBAC, DB-backed Session Management, and Persistent Audit Logging.
 """
 
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-from typing import Any, Dict, List, Optional
+import os
+import threading
+import time
+from typing import Any, Dict, List, Optional, Set
 import uuid
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
@@ -346,6 +350,262 @@ def require_role(role: str):
         return user
 
     return check_role
+
+
+def require_any_role(*roles: str):
+    """Require the authenticated user to hold at least one of `roles` (or admin)."""
+    allowed = {r.lower() for r in roles}
+
+    def check_roles(user: UserContext = Depends(get_current_user)) -> UserContext:
+        if not user.is_admin and not any(r in allowed for r in user.roles):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"One of roles {sorted(allowed)} required",
+            )
+        return user
+
+    return check_roles
+
+
+class AuthRateLimiter:
+    """In-memory sliding-window rate limiter for login and registration endpoints."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._events: Dict[str, deque] = defaultdict(deque)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._events.clear()
+
+    def _disabled(self) -> bool:
+        return os.environ.get("DISABLE_AUTH_RATE_LIMIT", "false").lower() == "true"
+
+    def check(self, key: str, max_events: int, window_seconds: int) -> None:
+        if self._disabled():
+            return
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            dq = self._events[key]
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= max_events:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many authentication attempts; please try again later.",
+                )
+
+    def record(self, key: str) -> None:
+        if self._disabled():
+            return
+        with self._lock:
+            self._events[key].append(time.monotonic())
+
+    def clear_key(self, key: str) -> None:
+        with self._lock:
+            self._events.pop(key, None)
+
+
+auth_rate_limiter = AuthRateLimiter()
+
+
+def filter_query_by_site(query, site_column, user: UserContext):
+    """Restrict a SQLAlchemy query to sites accessible by `user`."""
+    if user.is_admin or "*" in user.site_access:
+        return query
+    if not user.site_access:
+        return query.filter(site_column.in_([]))
+    return query.filter(site_column.in_(user.site_access))
+
+
+_WRITE_ROLES = {"admin", "planner", "geologist", "operator"}
+_READ_ONLY_POST_PATHS = {"/reporting/query", "/quality/calculate-blend"}
+_SELF_SERVICE_PATHS = {"/settings/preferences"}
+
+
+def _resolve_candidate_site_ids(db: Session, ids: Dict[str, str]) -> Set[str]:
+    """Resolve owning site_id(s) for path/query/body resource identifiers."""
+    from ..domain import (
+        ActivityArea,
+        BlockModelDefinition,
+        BoreholeCollar,
+        CADString,
+        Calendar,
+        Crew,
+        CustomerOrder,
+        DemandSchedule,
+        EquipmentUnit,
+        FlowArc,
+        FlowNetwork,
+        FlowNode,
+        LeaveAndMaintenanceWindow,
+        MaterialType,
+        MineBudgetScenario,
+        Period,
+        Personnel,
+        QualityField,
+        RasterOverlay,
+        Resource,
+        RosterTemplate,
+        ScheduleVersion,
+        Surface,
+        Task,
+        WashTable,
+    )
+
+    resolved: Set[str] = set()
+    if ids.get("site_id"):
+        resolved.add(ids["site_id"])
+
+    def _add(val: Optional[str]) -> None:
+        if val:
+            resolved.add(str(val))
+
+    for key in ("version_id", "schedule_version_id"):
+        vid = ids.get(key)
+        if vid:
+            row = db.query(ScheduleVersion.site_id).filter_by(version_id=vid).first()
+            if row:
+                _add(row[0])
+
+    if ids.get("task_id"):
+        row = (
+            db.query(ScheduleVersion.site_id)
+            .join(Task, Task.schedule_version_id == ScheduleVersion.version_id)
+            .filter(Task.task_id == ids["task_id"])
+            .first()
+        )
+        if row:
+            _add(row[0])
+
+    direct_lookups = (
+        ("network_id", FlowNetwork, "network_id", "site_id"),
+        ("scenario_id", MineBudgetScenario, "scenario_id", "site_id"),
+        ("surface_id", Surface, "surface_id", "site_id"),
+        ("raster_id", RasterOverlay, "raster_id", "site_id"),
+        ("string_id", CADString, "string_id", "site_id"),
+        ("model_id", BlockModelDefinition, "model_id", "site_id"),
+        ("block_model_id", BlockModelDefinition, "model_id", "site_id"),
+        ("calendar_id", Calendar, "calendar_id", "site_id"),
+        ("collar_id", BoreholeCollar, "collar_id", "site_id"),
+        ("table_id", WashTable, "wash_table_id", "site_id"),
+        ("area_id", ActivityArea, "area_id", "site_id"),
+        ("resource_id", Resource, "resource_id", "site_id"),
+        ("material_type_id", MaterialType, "material_type_id", "site_id"),
+        ("quality_field_id", QualityField, "quality_field_id", "site_id"),
+        ("unit_id", EquipmentUnit, "unit_id", "site_id"),
+        ("crew_id", Crew, "crew_id", "site_id"),
+        ("template_id", RosterTemplate, "template_id", "site_id"),
+        ("personnel_id", Personnel, "personnel_id", "site_id"),
+        ("window_id", LeaveAndMaintenanceWindow, "window_id", "site_id"),
+    )
+    for param, model, pk_col, site_col in direct_lookups:
+        val = ids.get(param)
+        if not val or not hasattr(model, pk_col) or not hasattr(model, site_col):
+            continue
+        row = db.query(getattr(model, site_col)).filter(getattr(model, pk_col) == val).first()
+        if row:
+            _add(row[0])
+
+    if ids.get("period_id"):
+        row = (
+            db.query(Calendar.site_id)
+            .join(Period, Period.calendar_id == Calendar.calendar_id)
+            .filter(Period.period_id == ids["period_id"])
+            .first()
+        )
+        if row:
+            _add(row[0])
+
+    if ids.get("order_id") and hasattr(DemandSchedule, "site_id") and hasattr(CustomerOrder, "demand_schedule_id"):
+        row = (
+            db.query(DemandSchedule.site_id)
+            .join(CustomerOrder, CustomerOrder.demand_schedule_id == DemandSchedule.demand_schedule_id)
+            .filter(CustomerOrder.order_id == ids["order_id"])
+            .first()
+        )
+        if row:
+            _add(row[0])
+
+    for param, child_model, pk_col in (
+        ("node_id", FlowNode, "node_id"),
+        ("arc_id", FlowArc, "arc_id"),
+    ):
+        val = ids.get(param)
+        if val:
+            row = (
+                db.query(FlowNetwork.site_id)
+                .join(child_model, child_model.network_id == FlowNetwork.network_id)
+                .filter(getattr(child_model, pk_col) == val)
+                .first()
+            )
+            if row:
+                _add(row[0])
+
+    return resolved
+
+
+async def enforce_site_scope(
+    request: Request,
+    current_user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserContext:
+    """Central RBAC write-check & tenant site-access guard across business routers."""
+    if current_user.is_admin:
+        return current_user
+
+    path = request.url.path.rstrip("/")
+    if (
+        request.method in {"POST", "PUT", "PATCH", "DELETE"}
+        and path not in _READ_ONLY_POST_PATHS
+        and path not in _SELF_SERVICE_PATHS
+        and not any(r in _WRITE_ROLES for r in current_user.roles)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Write access requires planner, geologist, operator, or admin role",
+        )
+
+    ids: Dict[str, str] = {}
+    for k, v in request.path_params.items():
+        if isinstance(v, str) and v:
+            ids[k] = v
+    for k, v in request.query_params.items():
+        if isinstance(v, str) and v and k.endswith("_id"):
+            ids.setdefault(k, v)
+
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type.lower() and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        try:
+            raw_body = await request.body()
+            if raw_body:
+                parsed = json.loads(raw_body)
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        if isinstance(v, str) and v and k.endswith("_id"):
+                            ids.setdefault(k, v)
+        except Exception:
+            pass
+
+    for sid in _resolve_candidate_site_ids(db, ids):
+        if not site_access_checker.can_access_site(current_user, sid):
+            audit_logger.log(
+                db=db,
+                user_id=current_user.user_id,
+                username=current_user.username,
+                action="access_denied",
+                resource_type="site",
+                resource_id=sid,
+                site_id=sid,
+                success=False,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to site {sid}",
+            )
+
+    return current_user
 
 
 def require_site_access(site_id: str):

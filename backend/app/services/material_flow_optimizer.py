@@ -80,6 +80,11 @@ class MaterialFlowOptimizer:
         )
         if not version:
             raise ValueError(f"ScheduleVersion '{cfg.schedule_version_id}' not found")
+        if (version.status or "").lower() in {"published", "archived"}:
+            raise PermissionError(
+                f"Schedule version '{version.name}' is {version.status} and immutable; "
+                "fork a new draft before re-optimizing material flow."
+            )
 
         network_q = db.query(FlowNetwork).filter(FlowNetwork.site_id == cfg.site_id)
         if cfg.network_id:
@@ -647,6 +652,12 @@ class MaterialFlowOptimizer:
         db.query(WashPlantOperatingPoint).filter(
             WashPlantOperatingPoint.schedule_version_id == cfg.schedule_version_id
         ).delete(synchronize_session=False)
+        from ..domain.models_schedule_results import DecisionExplanation
+        if hasattr(DecisionExplanation, "rule_name"):
+            db.query(DecisionExplanation).filter(
+                DecisionExplanation.schedule_version_id == cfg.schedule_version_id,
+                DecisionExplanation.rule_name.in_(["CHPP_CUTPOINT", "MATERIAL_FLOW", "FLOW_BLENDING"]),
+            ).delete(synchronize_session=False)
 
         # Persist aggregated FlowResult rows per (arc, period)
         flows_out: List[Dict[str, Any]] = []

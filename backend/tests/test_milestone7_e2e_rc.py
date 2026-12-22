@@ -76,6 +76,8 @@ def test_full_4_pillar_rc_end_to_end_workflow(rc_uat_client):
         json={"username": "chief_engineer", "password": "EnterprisePassword!2026"},
     )
     assert reg.status_code == 201
+    from tests.conftest import grant_role_in_db
+    grant_role_in_db(SessionLocal, "chief_engineer", "admin")
     tok = client.post(
         "/auth/token",
         data={"username": "chief_engineer", "password": "EnterprisePassword!2026"},

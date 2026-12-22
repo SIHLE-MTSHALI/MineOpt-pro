@@ -42,6 +42,8 @@ def mv_client(tmp_path, monkeypatch):
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as client:
         client.post("/auth/register", json={"username": "mv_eng", "password": "StrongPassword!999"})
+        from tests.conftest import grant_role_in_db
+        grant_role_in_db(TestingSessionLocal, "mv_eng", "admin")
         tok = client.post("/auth/token", data={"username": "mv_eng", "password": "StrongPassword!999"}).json()["access_token"]
         yield client, {"Authorization": f"Bearer {tok}"}
     app.dependency_overrides.clear()
@@ -306,7 +308,12 @@ def test_stratigraphy_contours_fence_and_mining_model(mv_client):
     assert rj["totals"]["total_rom_reserves_tonnes"] == pytest.approx(
         rj["totals"]["proved_rom_tonnes"] + rj["totals"]["probable_rom_tonnes"], rel=1e-3
     )
-    assert rj["totals"]["saleable_product_tonnes"] <= rj["totals"]["total_rom_reserves_tonnes"]
+    assert rj["is_statutory_compliant"] is False
+    assert rj["readiness_status"] == "INCOMPLETE_DRAFT"
+    assert (
+        rj["totals"]["saleable_product_tonnes"] is None
+        or rj["totals"]["saleable_product_tonnes"] <= rj["totals"]["total_rom_reserves_tonnes"]
+    )
     assert len(rj["table_1"]) == 4
     assert len(rj["sha256_digest"]) == 64
 

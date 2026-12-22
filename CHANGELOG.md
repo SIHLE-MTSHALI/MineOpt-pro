@@ -2,6 +2,30 @@
 
 All notable releases of **MineOpt Pro** are documented here.
 
+The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
+
+## [2.1.0] — 2026-12-22 (Stage P0: Security Containment, Non-Destructive Safety & Honest Reporting)
+
+### Added
+- **Version Tracking Foundation**: Added root `VERSION` (`2.1.0`), `backend/app/version.py` (`APP_VERSION` wired into FastAPI metadata and `/health`), `frontend/package.json` (`2.1.0`), and [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
+- **Central Site-Scope & RBAC Guard (`C-01`, `S-01`)**: Added `enforce_site_scope`, `require_any_role`, `filter_query_by_site`, and `AuthRateLimiter` in `backend/app/services/security.py`, plus `POST /admin/users/{user_id}/sites` for explicit site membership management.
+- **Shared CSV Formula Sanitizer (`S-05`)**: Added `backend/app/services/csv_safety.py` (`sanitize_csv_cell`) and applied it across all CSV exporters (`report_generator_service`, `compliance_report_service`, `budget_service`, `reporting_router`, `csv_export_router`).
+- **P0 Security & Safety Regression Suite**: Added `backend/tests/test_p0_security_and_safety.py` covering two-tenant isolation, RBAC enforcement, production secret checks, login rate limiting, non-destructive infeasible shift solves, published schedule immutability, fail-closed drafting memos, CSV/XML safety, and query bounds.
+
+### Security
+- **Admin & Business Router Lockdown (`C-01`)**: Mounted `admin_router` exclusively with `require_role("admin")` and added handler-level admin checks across all admin endpoints; mounted all 32 business routers with `[get_current_user, enforce_site_scope]`; filtered `/config/*` list routes by user site membership.
+- **Least-Privilege Registration & Rate Limiting (`C-01`, `S-04`)**: Disabled public registration by default in production (`ALLOW_PUBLIC_REGISTRATION=false`), assigned least-privilege `viewer` role when registration is enabled in dev/test, and enforced sliding-window rate limits on `/auth/token` and `/auth/register`.
+- **Secrets, Audit Logs & Exposure Hardening (`C-02`, `D-02`, `D-12`, `S-06`)**: Added `dev-only-change-in-production`, `mineopt_secret`, `changeme`, and `change-this` to `_INSECURE_SECRET_PLACEHOLDERS`; enforced minimum 32-char `SECRET_KEY` in production; removed `session_id` from login audit details; bound Compose backend port to `127.0.0.1:8000` with `/health/ready`; required non-default `POSTGRES_PASSWORD` and closed exposed DB/Redis/backend ports in `docker-compose.prod.yml`; removed hardcoded `ChangeMe!Demo2026` fallbacks from seed scripts.
+- **HTTP Headers, Uploads, XML & Error Hygiene (`S-02`, `S-03`, `S-08`, `S-09`, `D-07`)**: Added `Content-Security-Policy`, `Permissions-Policy`, and production `Strict-Transport-Security` headers in FastAPI and Nginx (repeated in `location` blocks that set `add_header`); replaced `window.open().document.write()` with `Blob` URLs in `AdminPanel` and `BudgetingPanel`; enforced 25 MB streaming caps on CSV upload routes; rejected LandXML `<!DOCTYPE`/`<!ENTITY` declarations (`400`); scrubbed raw parser exception details; fixed all production `npm audit --omit=dev` advisories (`0` vulnerabilities).
+
+### Fixed
+- **Non-Destructive Shift Solver (`C-03`)**: `shift_scheduling_service.solve_roster` now returns immediately without deleting existing `ShiftAssignment` rows or modifying `ResourcePeriodParameters` when CP-SAT fails or is infeasible; `POST /shift-scheduling/solve` returns HTTP `409` with diagnostics.
+- **Published Schedule & Flow Immutability (`O-10`)**: `MaterialFlowOptimizer.optimize` refuses `Published`/`Archived` versions with `PermissionError` (mapped to HTTP `409`) and clears stale flow `DecisionExplanation` rows on draft re-solve; `POST /schedule/versions/{id}/publish` rejects already-published/archived versions (`409`) and empty 0-task versions (`422`).
+- **Bounded, Site-Scoped Reporting Query (`S-01`)**: `POST /reporting/query` clamps `limit` to `1..500`, uses explicit per-table column allowlists (no `dir()` reflection), and filters rows to accessible sites.
+
+### Changed
+- **Honest Fail-Closed Technical Drafting Memo (`C-04`, `S-07`)**: Retitled compliance outputs to `Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)`, rejected unknown `standard` values (`422`), removed fabricated `0.86` yield, `0.85` probable-reserve, GTIS uplift, and placeholder Competent Person defaults, surfaced `missing_inputs` and `INCOMPLETE_DRAFT` readiness, escaped `moisture_basis` and all HTML fields, and computed `payload_integrity_sha256` over the complete report payload.
+
 ## [2.0.0] — Commercial Open-Cast Engineering Platform
 
 ### Added
