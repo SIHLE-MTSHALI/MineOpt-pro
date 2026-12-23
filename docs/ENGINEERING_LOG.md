@@ -4,6 +4,22 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.6.5 — 2026-12-23 — Expanded 14-Screenshot README Workspace Showcase
+
+- **GitHub Issue:** `#131`
+- **Git Tag:** `v2.6.5`
+- **Previous Revision:** `10790b25` (`v2.6.4`)
+- **Bump Rationale:** `PATCH` — documentation & media refresh expanding `README.md` Workspace Showcase from 4 to 14 live 1080p screenshots (zero runtime code/schema changes).
+- **Key Changes:**
+  - `docs/screenshots/01..14-*.png`: replaced 4 outdated Dec-17 images with 14 live, cursor-free `1920×1080` screenshots captured against the populated `Mpumalanga North Colliery` database.
+  - `README.md`: expanded `## Workspace Showcase` to a 7×2 grid with concise engineering captions and bumped Latest Release link to `v2.6.5` (video links remain on `v2.6.4` where both MP4 release assets are hosted).
+  - Synced `VERSION`, `frontend/package.json`, `CHANGELOG.md`, and `docs/API_DOCUMENTATION.md` to `2.6.5`.
+- **Verification:**
+  - Visually inspected all 14 captured PNGs via `read_file` before committing.
+  - `extract_release_notes.py --version 2.6.5`, frontend lint/tests, PII/brand checks, and `MineOpt Pro CI` verified prior to squash-merge.
+
+---
+
 ## v2.6.4 — 2026-12-23 — Schedule Quality Tab Fix & Reworked Trailer/Walkthrough Media
 
 - **GitHub Issue:** `#129`

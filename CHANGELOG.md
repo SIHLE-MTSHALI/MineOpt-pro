@@ -4,6 +4,11 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.6.5] — 2026-12-23 (Expanded 14-Screenshot README Workspace Showcase)
+
+### Documentation & Media
+- **Expanded Workspace Showcase (`#131`)**: Replaced the 4 older `docs/screenshots/` images with **14 freshly captured, cursor-free `1920×1080` screenshots** of the populated `Mpumalanga North Colliery` (`EPSG:32735`) workspace in a 7×2 `README.md` grid covering synchronized `3D + Sec` & live XYZ Pointer HUD, Coal Quality Analytics, Max-Flow Pit Optimizer, Kuz-Ram Drill & Blast, OR-Tools Production Gantt, fixed `Quality & Blending` compliance tab, Material Flow & CHPP Network Canvas, Float-Sink Wash Plant cutpoints, 3D Haulage Rimpull & Fleet Sizing, LOM Cashflow & Margin Waterfall, Tornado + 1,000-Trial Monte Carlo NPV, CP-SAT Shift & Crew Roster, `F1`/`F2`/`F3` Reconciliation, and Dual SAMREC (2016) + JORC (2012) Drafting Memo.
+
 ## [2.6.4] — 2026-12-23 (Schedule Quality Tab Fix & Reworked Trailer/Walkthrough Media)
 
 ### Fixed
