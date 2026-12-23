@@ -4,6 +4,21 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.6.6 — 2026-12-23 — Inline Playable README Videos With Sound
+
+- **GitHub Issue:** `#133`
+- **Git Tag:** `v2.6.6`
+- **Previous Revision:** `b41a8cfb` (`v2.6.5`)
+- **Bump Rationale:** `PATCH` — README video player upgrade replacing static posters with 11 native inline GitHub HTML5 players with sound (zero runtime code/schema changes).
+- **Key Changes:**
+  - `README.md`: embedded bare `user-attachments` URLs for the Product Launch Trailer (`02:04`, `8.36 MB`) and all 10 Walkthrough chapters (`01`, `02`, `03a`, `03b`, `04`–`09`, each `6.92–8.43 MB`, Part 01 expanded by default) with sound, paired with full-1080p YouTube links, clickable `?t=` chapter timestamps, and offline Release `v2.6.4` MP4 downloads.
+  - Synced `VERSION`, `frontend/package.json`, `CHANGELOG.md`, and `docs/API_DOCUMENTATION.md` to `2.6.6`.
+- **Verification:**
+  - Matched every uploaded `user-attachments` URL to its exact local MP4 via remote `ffprobe` byte size and duration (`11/11` exact matches).
+  - Verified bare URL spacing in `README.md`, `extract_release_notes.py --version 2.6.6`, frontend lint, `PII=0`, `BRAND=0`, and green `MineOpt Pro CI` prior to squash-merge.
+
+---
+
 ## v2.6.5 — 2026-12-23 — Expanded 14-Screenshot README Workspace Showcase
 
 - **GitHub Issue:** `#131`

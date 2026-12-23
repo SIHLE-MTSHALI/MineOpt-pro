@@ -4,6 +4,12 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.6.6] — 2026-12-23 (Inline Playable README Videos With Sound)
+
+### Documentation & Media
+- **Native Inline Playable Videos in `README.md` (`#133`)**: Embedded **11 byte-verified GitHub `user-attachments` MP4 videos** (720p H.264 + AAC sound, each `< 8.5 MB`) directly on bare lines so GitHub renders native HTML5 video players with sound inside the README — covering the **Product Launch Trailer (`02:04`)** plus all **10 Walkthrough chapters** (Part 03 split cleanly into `03a` DTM/borehole formats and `03b` CAD/imagery/live 3D XYZ HUD; Part 01 open by default).
+- **YouTube & Offline HD Links**: Added direct YouTube links for the full 1080p Trailer (`youtu.be/XTvstfNampQ`), continuous 1080p Walkthrough (`youtu.be/Cyq-zHbvXVM`), and clickable `?t=<seconds>` chapter jump links alongside the Release `v2.6.4` offline MP4 downloads.
+
 ## [2.6.5] — 2026-12-23 (Expanded 14-Screenshot README Workspace Showcase)
 
 ### Documentation & Media
