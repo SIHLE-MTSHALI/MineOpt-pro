@@ -4,6 +4,27 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.9.0 — 2026-12-23 — Wave 3 Re-Audit: Pit Optimizer, TIN/Boreholes, Kriging, Ramps & CAD
+
+- **GitHub Issue:** `#137`
+- **Git Tag:** `v2.9.0`
+- **Previous Revision:** `705ea935` (`v2.8.0`)
+- **Bump Rationale:** `MINOR` — multi-component Wave 3 remediation across pit optimization, hole-aware TIN clipping, borehole 3D tracing, block model compositing/NaN exclusion, kriging anisotropy, pit ramp geometry, and CAD boolean persistence (11 audit findings).
+- **Key Changes:**
+  - `backend/app/services/pit_optimizer_service.py`: true min valid seam floor + conservation verification (`C-06`), full-span slope cone builder & validator (`#31`), exact 0% discount rate, honest stated capacity, strict input validation & nested-shell verification (`#4`, `#37`).
+  - `backend/app/services/surface_tools_service.py`: Eberly hole-bridging + ear-clipping + constrained Delaunay fallback in `_clip_triangles_with_polygon` (`#32`).
+  - `backend/app/services/borehole_import_service.py`: trace extension to `total_depth` / `max_interval_depth` & linear final-segment extrapolation (`#33`).
+  - `backend/app/services/block_model_service.py`: wired `seam_domain` (`seam_name`) & `composite_length_m` with true interval splitting (`#34`); finite-only persistence and reserve exclusion (`#35`).
+  - `backend/app/services/pit_design_service.py`: fractional-turn arc-length ramp parameterization, honest measured grades & `HAUL_ROAD` compliance gate (`#36`).
+  - `backend/app/services/kriging_service.py`: consistent `anisotropy` Z scaling, exact IDW in-radius count & `_kriging_simple` radius forwarding (`#38`).
+  - `backend/app/services/cad_string_service.py`: multi-component exterior + interior hole `CADString` persistence (`#39`).
+  - `backend/tests/test_wave3_reaudit_geology_pit_tin_cad.py`: independent oracle suite for `C-06`, `#4`, and `#31`–`#39`.
+- **Verification:**
+  - `ruff check --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706 app` passed (0 errors).
+  - Full backend pytest suite, root `tests/test_root_app_module_resolution.py`, frontend lint/tests, `docs/API_DOCUMENTATION.md` regen, `extract_release_notes.py --version 2.9.0`, PII=0, BRAND=0, and `MineOpt Pro CI` verified prior to squash-merge.
+
+---
+
 ## v2.8.0 — 2026-12-23 — Wave 2 Re-Audit: Production MILP, Material Flow, CHPP & Shift Roster
 
 - **GitHub Issue:** `#136`

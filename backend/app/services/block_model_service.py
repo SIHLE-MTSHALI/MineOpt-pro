@@ -78,6 +78,10 @@ class EstimationConfig:
     # Cross-validation
     run_cross_validation: bool = True
 
+    # Geological domain & compositing (Re-Audit #34)
+    seam_domain: Optional[str] = None
+    composite_length_m: Optional[float] = None
+
 
 @dataclass 
 class BlockModelResult:
@@ -344,8 +348,13 @@ class BlockModelService:
                 result.errors.append("Block model not found")
                 return result
             
-            # Get sample data from boreholes
-            samples = self._get_samples_from_boreholes(collar_ids, config.quality_field)
+            # Get sample data from boreholes (wired with seam_domain & composite_length_m — Re-Audit #34)
+            samples = self._get_samples_from_boreholes(
+                collar_ids,
+                config.quality_field,
+                seam_domain=config.seam_domain,
+                composite_length_m=config.composite_length_m,
+            )
             
             if len(samples) < config.min_samples:
                 result.errors.append(f"Insufficient samples: {len(samples)} < {config.min_samples}")
@@ -403,35 +412,49 @@ class BlockModelService:
                     config.search_radius
                 )
             
-            # Update blocks with estimates
+            # Update blocks with estimates — never persist NaN/Inf as estimated grades (Re-Audit #35)
+            import math as _math
+            import numpy as np
+
             values = []
             for block, estimate in zip(blocks, estimates):
-                # Update quality vector
+                est_val = estimate.estimated_value
+                est_var = estimate.estimation_variance
+                is_finite = (
+                    isinstance(est_val, (int, float))
+                    and not isinstance(est_val, bool)
+                    and _math.isfinite(float(est_val))
+                )
                 if block.quality_vector is None:
                     block.quality_vector = {}
-                block.quality_vector[config.quality_field] = estimate.estimated_value
-                
-                # Set as primary if first estimation
-                if block.primary_field is None:
-                    block.primary_field = config.quality_field
-                    block.primary_value = estimate.estimated_value
-                
-                block.estimation_method = estimate.estimation_method
-                block.estimation_variance = estimate.estimation_variance
-                block.num_samples = estimate.num_samples
+
+                if is_finite:
+                    fval = float(est_val)
+                    fvar = (
+                        float(est_var)
+                        if isinstance(est_var, (int, float)) and not isinstance(est_var, bool) and _math.isfinite(float(est_var))
+                        else None
+                    )
+                    block.quality_vector[config.quality_field] = fval
+                    if block.primary_field is None:
+                        block.primary_field = config.quality_field
+                        block.primary_value = fval
+                    block.estimation_method = estimate.estimation_method
+                    block.estimation_variance = fvar
+                    block.num_samples = estimate.num_samples
+                    values.append(fval)
+                else:
+                    block.quality_vector.pop(config.quality_field, None)
+                    block.estimation_method = "unestimated"
+                    block.estimation_variance = None
+                    block.num_samples = 0
                 block.updated_at = datetime.utcnow()
-                
-                values.append(estimate.estimated_value)
-            
-            result.blocks_estimated = len(blocks)
-            
-            # Create run record
+
+            result.blocks_estimated = len(values)
             end_time = datetime.utcnow()
             duration = (end_time - start_time).total_seconds()
-            
-            import numpy as np
-            values_array = np.array(values)
-            
+            values_array = np.array(values, dtype=float) if values else np.array([], dtype=float)
+
             run = BlockModelRun(
                 model_id=model_id,
                 run_name=f"{config.quality_field}_{config.method}",
@@ -446,11 +469,11 @@ class BlockModelService:
                 min_samples=config.min_samples,
                 search_radius=config.search_radius,
                 idw_power=config.idw_power if config.method == "idw" else None,
-                blocks_estimated=len(blocks),
-                mean_value=float(np.mean(values_array)),
-                min_value=float(np.min(values_array)),
-                max_value=float(np.max(values_array)),
-                std_dev=float(np.std(values_array)),
+                blocks_estimated=len(values),
+                mean_value=float(np.mean(values_array)) if values_array.size else None,
+                min_value=float(np.min(values_array)) if values_array.size else None,
+                max_value=float(np.max(values_array)) if values_array.size else None,
+                std_dev=float(np.std(values_array)) if values_array.size else None,
                 cv_rmse=result.cv_rmse,
                 num_samples_used=len(samples),
                 sample_source="boreholes",
@@ -491,7 +514,7 @@ class BlockModelService:
             BoreholeInterval.collar_id.in_(collar_ids)
         )
         if seam_domain:
-            query = query.filter(BoreholeInterval.seam == seam_domain)
+            query = query.filter(BoreholeInterval.seam_name == seam_domain)
         intervals = query.all()
 
         collar_cache: Dict[str, Optional[BoreholeCollar]] = {}
@@ -530,32 +553,40 @@ class BlockModelService:
         for hole_id, recs in raw_by_hole.items():
             recs.sort(key=lambda r: r[0])
             if composite_length_m and composite_length_m > 0:
+                # True interval splitting with residual carryover (Re-Audit #34)
                 comp_len = float(composite_length_m)
                 bucket: List[Tuple[float, float, float, float, float]] = []
                 acc_l = 0.0
-                for _, l_m, x, y, z, v in recs:
-                    bucket.append((l_m, x, y, z, v))
-                    acc_l += l_m
-                    if acc_l >= comp_len:
-                        wsum = sum(b[0] for b in bucket)
+
+                def _flush_bucket(bkt: List[Tuple[float, float, float, float, float]]) -> None:
+                    wsum = sum(b[0] for b in bkt)
+                    if wsum > 1e-9:
                         samples.append(SamplePoint(
-                            x=sum(b[0] * b[1] for b in bucket) / wsum,
-                            y=sum(b[0] * b[2] for b in bucket) / wsum,
-                            z=sum(b[0] * b[3] for b in bucket) / wsum,
-                            value=sum(b[0] * b[4] for b in bucket) / wsum,
+                            x=sum(b[0] * b[1] for b in bkt) / wsum,
+                            y=sum(b[0] * b[2] for b in bkt) / wsum,
+                            z=sum(b[0] * b[3] for b in bkt) / wsum,
+                            value=sum(b[0] * b[4] for b in bkt) / wsum,
                             hole_id=hole_id,
                         ))
-                        bucket.clear()
-                        acc_l = 0.0
+
+                for _from_d, l_m, x, y, z, v in recs:
+                    rem_l = float(l_m)
+                    z_top = z + 0.5 * rem_l
+                    cur_offset = 0.0
+                    while rem_l > 1e-9:
+                        need = comp_len - acc_l
+                        take = min(rem_l, need)
+                        seg_mid_z = z_top - (cur_offset + 0.5 * take)
+                        bucket.append((take, x, y, seg_mid_z, v))
+                        acc_l += take
+                        cur_offset += take
+                        rem_l -= take
+                        if acc_l >= comp_len - 1e-9:
+                            _flush_bucket(bucket)
+                            bucket.clear()
+                            acc_l = 0.0
                 if bucket:
-                    wsum = sum(b[0] for b in bucket)
-                    samples.append(SamplePoint(
-                        x=sum(b[0] * b[1] for b in bucket) / wsum,
-                        y=sum(b[0] * b[2] for b in bucket) / wsum,
-                        z=sum(b[0] * b[3] for b in bucket) / wsum,
-                        value=sum(b[0] * b[4] for b in bucket) / wsum,
-                        hole_id=hole_id,
-                    ))
+                    _flush_bucket(bucket)
             else:
                 for _, _, x, y, z, v in recs:
                     samples.append(SamplePoint(x=x, y=y, z=z, value=v, hole_id=hole_id))
@@ -1080,14 +1111,27 @@ class BlockModelService:
         unestimated_blocks_excluded = 0
         estimated_block_count = 0
 
-        for b in blocks:
-            val = None
-            if cutoff_field and isinstance(b.quality_vector, dict) and cutoff_field in b.quality_vector:
-                val = b.quality_vector[cutoff_field]
-            elif b.primary_value is not None:
-                val = b.primary_value
+        import math as _math
 
-            if val is None and not (isinstance(b.quality_vector, dict) and b.quality_vector):
+        def _finite_num(v: Any) -> Optional[float]:
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                if _math.isfinite(fv):
+                    return fv
+            return None
+
+        for b in blocks:
+            raw_val = None
+            if cutoff_field and isinstance(b.quality_vector, dict) and cutoff_field in b.quality_vector:
+                raw_val = b.quality_vector[cutoff_field]
+            elif b.primary_value is not None:
+                raw_val = b.primary_value
+            val = _finite_num(raw_val)
+
+            has_finite_q = isinstance(b.quality_vector, dict) and any(
+                _finite_num(qv) is not None for qv in b.quality_vector.values()
+            )
+            if val is None and not has_finite_q:
                 unestimated_blocks_excluded += 1
                 continue
 
@@ -1130,10 +1174,11 @@ class BlockModelService:
             row["recoverable_tonnes"] += rec_t
             row["_q_den"] += insitu_t
             if val is not None:
-                row["_q_num"]["primary"] = row["_q_num"].get("primary", 0.0) + float(val) * insitu_t
+                row["_q_num"]["primary"] = row["_q_num"].get("primary", 0.0) + val * insitu_t
             for qk, qv in (b.quality_vector or {}).items():
-                if isinstance(qv, (int, float)):
-                    row["_q_num"][qk] = row["_q_num"].get(qk, 0.0) + float(qv) * insitu_t
+                fv = _finite_num(qv)
+                if fv is not None:
+                    row["_q_num"][qk] = row["_q_num"].get(qk, 0.0) + fv * insitu_t
 
         bench_rows = []
         for k_idx in sorted(by_bench.keys(), reverse=True):

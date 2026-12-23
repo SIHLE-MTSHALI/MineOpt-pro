@@ -399,10 +399,18 @@ class KrigingService:
         else:
             v_params = {"sill": sill, "range": v_range, "nugget": nugget}
 
+        aniso = getattr(params, "anisotropy", None)
+        if isinstance(aniso, (list, tuple)) and len(aniso) >= 3:
+            z_scale = max(0.05, float(aniso[2] or 1.0))
+        elif isinstance(aniso, (int, float)):
+            z_scale = max(0.05, float(aniso or 1.0))
+        else:
+            z_scale = max(0.05, float(getattr(params, "anisotropy_ratio", 1.0) or 1.0))
+
         def _fit_and_exec(local_samples: List[SamplePoint], tx: float, ty: float, tz: float) -> Tuple[float, float, str]:
             lx = np.array([s.x for s in local_samples], dtype=float)
             ly = np.array([s.y for s in local_samples], dtype=float)
-            lz = np.array([s.z for s in local_samples], dtype=float)
+            lz = np.array([s.z * z_scale for s in local_samples], dtype=float)
             lv = np.array([s.value for s in local_samples], dtype=float)
             is_3d = np.ptp(lz) > 1e-6 and OrdinaryKriging3D is not None
             if is_3d:
@@ -418,7 +426,7 @@ class KrigingService:
                     "points",
                     np.array([tx], dtype=float),
                     np.array([ty], dtype=float),
-                    np.array([tz], dtype=float),
+                    np.array([tz * z_scale], dtype=float),
                 )
                 return float(est_val[0]), max(0.0, float(est_var[0])), "ordinary_kriging_3d"
             ok2 = OrdinaryKriging(
@@ -442,7 +450,7 @@ class KrigingService:
         if not use_local_search and len(samples) >= min_samples:
             sx = np.array([s.x for s in samples], dtype=float)
             sy = np.array([s.y for s in samples], dtype=float)
-            sz = np.array([s.z for s in samples], dtype=float)
+            sz = np.array([s.z * z_scale for s in samples], dtype=float)
             sv = np.array([s.value for s in samples], dtype=float)
             is_3d = np.ptp(sz) > 1e-6 and OrdinaryKriging3D is not None
             try:
@@ -457,7 +465,7 @@ class KrigingService:
                     )
                     tx_arr = np.array([p[0] for p in target_points], dtype=float)
                     ty_arr = np.array([p[1] for p in target_points], dtype=float)
-                    tz_arr = np.array([p[2] for p in target_points], dtype=float)
+                    tz_arr = np.array([p[2] * z_scale for p in target_points], dtype=float)
                     vals_out, vars_out = ok_global.execute("points", tx_arr, ty_arr, tz_arr)
                     method_name = "ordinary_kriging_3d"
                 else:
@@ -491,8 +499,7 @@ class KrigingService:
             except Exception:
                 pass
 
-        # Local neighborhood kriging (anisotropy-scaled Z distance)
-        z_scale = max(0.05, float(getattr(params, "anisotropy_ratio", 1.0) or 1.0))
+        # Local neighborhood kriging (consistent anisotropy-scaled Z distance — Re-Audit #38)
         sample_coords = np.array([[s.x, s.y, s.z * z_scale] for s in samples], dtype=float)
         for i, (tx, ty, tz) in enumerate(target_points):
             dists = np.linalg.norm(sample_coords - np.array([tx, ty, tz * z_scale]), axis=1)
@@ -551,14 +558,21 @@ class KrigingService:
         min_samples: int,
         search_radius: Optional[float]
     ) -> List[BlockEstimate]:
-        """Simple kriging implementation without PyKrige."""
-        # For simplicity, fall back to IDW when PyKrige is not available
-        estimates = self.inverse_distance_weighting(samples, target_points)
-        
-        # Mark as kriging with fallback method
+        """Simple kriging fallback when PyKrige is unavailable (forwards neighborhood params — Re-Audit #38)."""
+        estimates = self.inverse_distance_weighting(
+            samples,
+            target_points,
+            power=2.0,
+            max_samples=max_samples,
+            search_radius=search_radius,
+        )
         for est in estimates:
-            est.estimation_method = "idw_fallback"
-        
+            if math.isfinite(est.estimated_value) and est.num_samples >= min_samples:
+                est.estimation_method = "idw_fallback"
+            else:
+                est.estimated_value = float("nan")
+                est.estimation_variance = float("nan")
+                est.estimation_method = "unestimated"
         return estimates
     
     # =========================================================================
@@ -589,10 +603,9 @@ class KrigingService:
         estimates = []
         
         for i, (tx, ty, tz) in enumerate(target_points):
-            est_value = self._idw_single_point(
+            est_value, used_count = self._idw_single_point_with_count(
                 samples, tx, ty, tz, power, max_samples, search_radius
             )
-            used_count = 0 if math.isnan(est_value) else min(len(samples), max_samples)
             
             estimates.append(BlockEstimate(
                 block_id=f"block_{i}",
@@ -616,8 +629,20 @@ class KrigingService:
         search_radius: Optional[float] = None
     ) -> float:
         """Estimate a single point using IDW."""
+        val, _ = self._idw_single_point_with_count(samples, tx, ty, tz, power, max_samples, search_radius)
+        return val
+
+    def _idw_single_point_with_count(
+        self,
+        samples: List[SamplePoint],
+        tx: float, ty: float, tz: float,
+        power: float = 2.0,
+        max_samples: int = 20,
+        search_radius: Optional[float] = None
+    ) -> Tuple[float, int]:
+        """Estimate a single point using IDW and return exact in-radius sample count (Re-Audit #38)."""
         if not samples:
-            return float("nan")
+            return float("nan"), 0
         
         # Calculate distances
         distances = []
@@ -627,7 +652,7 @@ class KrigingService:
                 distances.append((d, s.value))
         
         if not distances:
-            return float("nan")
+            return float("nan"), 0
         
         # Sort by distance and take nearest
         distances.sort(key=lambda x: x[0])
@@ -635,7 +660,7 @@ class KrigingService:
         
         # Check for coincident point
         if distances[0][0] < 0.001:
-            return distances[0][1]
+            return distances[0][1], 1
         
         # Calculate IDW weights
         weights = []
@@ -647,11 +672,12 @@ class KrigingService:
                 values.append(v)
         
         if not weights:
-            return 0.0
+            return float("nan"), 0
         
         # Weighted average
         total_weight = sum(weights)
         estimate = sum(w * v for w, v in zip(weights, values)) / total_weight
+        return estimate, len(weights)
         
         return estimate
     
