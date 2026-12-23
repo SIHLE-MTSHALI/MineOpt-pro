@@ -1,6 +1,8 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import GeologyToolsPanel from '../components/workspace/panels/GeologyToolsPanel';
+import { boreholeAPI, surfaceAPI } from '../services/api';
+import { useWorkspaceStore } from '../store/workspaceStore';
 
 const mockShowToast = jest.fn();
 const mockEstimate = jest.fn().mockResolvedValue({ blocks_estimated: 120 });
@@ -48,5 +50,30 @@ describe('GeologyToolsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /Generate Blocks/i }));
     await waitFor(() => expect(mockCreateAreas).toHaveBeenCalledTimes(1));
     expect(mockShowToast).toHaveBeenCalledWith(expect.stringContaining('3 mining areas'), 'success');
+  });
+
+  test('re-fetches boreholes and surfaces when sceneRevision increments', async () => {
+    boreholeAPI.list.mockResolvedValueOnce([]);
+    surfaceAPI.listBySite.mockResolvedValueOnce([]);
+
+    render(<GeologyToolsPanel />);
+    await waitFor(() => expect(boreholeAPI.list).toHaveBeenCalledTimes(1));
+    expect(screen.getByText(/Borehole Collars \(0\)/i)).toBeInTheDocument();
+
+    boreholeAPI.list.mockResolvedValueOnce([
+      { collar_id: 'c2', hole_id: 'MPBH-0001', elevation: 1566.7, total_depth: 43.8 },
+    ]);
+    surfaceAPI.listBySite.mockResolvedValueOnce([
+      { surface_id: 's2', name: 'topography_dtm', triangle_count: 5192 },
+    ]);
+
+    act(() => {
+      useWorkspaceStore.getState().bumpSceneRevision();
+    });
+
+    expect(await screen.findByText('MPBH-0001')).toBeInTheDocument();
+    expect(screen.getByText('topography_dtm')).toBeInTheDocument();
+    expect(boreholeAPI.list).toHaveBeenCalledTimes(2);
+    expect(surfaceAPI.listBySite).toHaveBeenCalledTimes(2);
   });
 });

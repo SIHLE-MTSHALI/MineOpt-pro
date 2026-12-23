@@ -65,6 +65,7 @@ export default function GeologyToolsPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
+  const sceneRevision = useWorkspaceStore((s) => s.sceneRevision);
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
   const setActiveContours = useWorkspaceStore((s) => s.setActiveContours);
   const workflowStage = useWorkspaceStore((s) => s.workflowStage);
@@ -277,7 +278,7 @@ export default function GeologyToolsPanel() {
     return () => {
       cancelled = true;
     };
-  }, [currentSiteId, setInspectedBoreholeId]);
+  }, [currentSiteId, sceneRevision, setInspectedBoreholeId]);
 
   // Fetch Graphic Strip Log details whenever inspectedBoreholeId changes
   useEffect(() => {
