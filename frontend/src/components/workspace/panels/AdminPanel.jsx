@@ -14,6 +14,7 @@ import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
 import { BrandMark } from '../../common/BrandLogo';
+import ReportPrintModal from '../../common/ReportPrintModal';
 
 const ADMIN_TABS = [
   { id: 'overview', label: 'Governance & Executive Pack' },
@@ -37,6 +38,7 @@ export default function AdminPanel() {
   const [auditLogs, setAuditLogs] = useState([]);
   const [health, setHealth] = useState(null);
   const [packPreview, setPackPreview] = useState(null);
+  const [printState, setPrintState] = useState({ open: false, loading: false, error: null, htmlContent: '' });
 
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -196,33 +198,45 @@ export default function AdminPanel() {
     }
   };
 
+  const downloadComplianceFile = (content, fmt) => {
+    const mime =
+      fmt === 'html'
+        ? 'text/html;charset=utf-8'
+        : fmt === 'csv'
+          ? 'text/csv;charset=utf-8'
+          : 'application/json;charset=utf-8';
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `samrec_jorc_report_${currentSiteId.slice(0, 8)}.${fmt}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
+
   const handleExportCompliance = async (fmt, openForPrint = false) => {
     if (!currentSiteId) {
       showToast('Select a mine site first to export a compliance report', 'warning');
       return;
     }
+    if (openForPrint && fmt === 'html') {
+      setPrintState({ open: true, loading: true, error: null, htmlContent: '' });
+      try {
+        const data = await requestComplianceReport('html');
+        setPrintState({ open: true, loading: false, error: null, htmlContent: data });
+      } catch (err) {
+        const msg = err?.response?.data?.detail || err?.message || 'Failed to prepare printable compliance report.';
+        setPrintState({ open: true, loading: false, error: msg, htmlContent: '' });
+        showToast(msg, 'error');
+      }
+      return;
+    }
     try {
       const data = await requestComplianceReport(fmt);
       const content = fmt === 'json' ? JSON.stringify(data, null, 2) : data;
-      if (openForPrint && fmt === 'html') {
-        const blobUrl = URL.createObjectURL(new Blob([content], { type: 'text/html;charset=utf-8' }));
-        window.open(blobUrl, '_blank', 'noopener,noreferrer');
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-        return;
-      }
-      const mime =
-        fmt === 'html'
-          ? 'text/html;charset=utf-8'
-          : fmt === 'csv'
-            ? 'text/csv;charset=utf-8'
-            : 'application/json;charset=utf-8';
-      const blob = new Blob([content], { type: mime });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `samrec_jorc_report_${currentSiteId.slice(0, 8)}.${fmt}`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadComplianceFile(content, fmt);
       showToast(`Exported Compliance Report (.${fmt.toUpperCase()})`, 'success');
     } catch (err) {
       showToast(err?.response?.data?.detail || `Failed to export .${fmt} report`, 'error');
@@ -643,6 +657,16 @@ export default function AdminPanel() {
           )}
         </div>
       )}
+      <ReportPrintModal
+        open={printState.open}
+        title="SAMREC / JORC Draft Technical Memo"
+        loading={printState.loading}
+        error={printState.error}
+        htmlContent={printState.htmlContent}
+        onRetry={() => handleExportCompliance('html', true)}
+        onDownloadHtml={() => downloadComplianceFile(printState.htmlContent, 'html')}
+        onClose={() => setPrintState({ open: false, loading: false, error: null, htmlContent: '' })}
+      />
     </div>
   );
 }

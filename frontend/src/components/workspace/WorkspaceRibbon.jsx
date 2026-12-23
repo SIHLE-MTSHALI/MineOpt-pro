@@ -36,6 +36,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useSite } from '../../context/SiteContext';
+import { useToast } from '../../context/ToastContext';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 import { cadStringAPI } from '../../services/api';
 import ProjectSetupModal from './modals/ProjectSetupModal';
@@ -57,6 +58,7 @@ const WORKFLOW_STAGES = [
 export default function WorkspaceRibbon({ onResetLayout }) {
   const { user, logout } = useAuth();
   const { sites, currentSiteId, selectSite } = useSite();
+  const { showToast } = useToast();
 
   const workflowStage = useWorkspaceStore((s) => s.workflowStage);
   const setWorkflowStage = useWorkspaceStore((s) => s.setWorkflowStage);
@@ -298,9 +300,16 @@ export default function WorkspaceRibbon({ onResetLayout }) {
                   {
                     label: 'Export CAD Strings (.DXF)',
                     icon: Download,
-                    onClick: () => {
-                      if (currentSiteId) {
-                        cadStringAPI.downloadSiteExport(currentSiteId, 'dxf').catch(() => {});
+                    onClick: async () => {
+                      if (!currentSiteId) return;
+                      try {
+                        await cadStringAPI.downloadSiteExport(currentSiteId, 'dxf');
+                        showToast('Exported CAD Strings (.DXF)', 'success');
+                      } catch (err) {
+                        showToast(
+                          err?.response?.data?.detail || err?.message || 'Failed to export CAD strings (.DXF)',
+                          'error'
+                        );
                       }
                     },
                   },

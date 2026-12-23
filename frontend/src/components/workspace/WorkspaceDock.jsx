@@ -1,98 +1,127 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef } from 'react';
 import { DockviewReact } from 'dockview';
 import ErrorBoundary from '../ui/ErrorBoundary';
 import LayerTreePanel from './panels/LayerTreePanel';
 import PropertiesInspectorPanel from './panels/PropertiesInspectorPanel';
-import Viewport3DPanel from './panels/Viewport3DPanel';
-import CadDraftingPanel from './panels/CadDraftingPanel';
-import ScheduleGanttPanel from './panels/ScheduleGanttPanel';
-import MaterialFlowPanel from './panels/MaterialFlowPanel';
-import ShiftRosterPanel from './panels/ShiftRosterPanel';
-import DiagnosticsPanel from './panels/DiagnosticsPanel';
-import GeologyToolsPanel from './panels/GeologyToolsPanel';
-import MineDesignPanel from './panels/MineDesignPanel';
-import SectionViewerPanel from './panels/SectionViewerPanel';
-import HaulagePanel from './panels/HaulagePanel';
-import BudgetingPanel from './panels/BudgetingPanel';
-import ReconciliationPanel from './panels/ReconciliationPanel';
-import AdminPanel from './panels/AdminPanel';
+import { useAuth } from '../../context/AuthContext';
+import { useSite } from '../../context/SiteContext';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 
+const Viewport3DPanel = lazy(() => import('./panels/Viewport3DPanel'));
+const CadDraftingPanel = lazy(() => import('./panels/CadDraftingPanel'));
+const ScheduleGanttPanel = lazy(() => import('./panels/ScheduleGanttPanel'));
+const MaterialFlowPanel = lazy(() => import('./panels/MaterialFlowPanel'));
+const ShiftRosterPanel = lazy(() => import('./panels/ShiftRosterPanel'));
+const DiagnosticsPanel = lazy(() => import('./panels/DiagnosticsPanel'));
+const GeologyToolsPanel = lazy(() => import('./panels/GeologyToolsPanel'));
+const MineDesignPanel = lazy(() => import('./panels/MineDesignPanel'));
+const SectionViewerPanel = lazy(() => import('./panels/SectionViewerPanel'));
+const HaulagePanel = lazy(() => import('./panels/HaulagePanel'));
+const BudgetingPanel = lazy(() => import('./panels/BudgetingPanel'));
+const ReconciliationPanel = lazy(() => import('./panels/ReconciliationPanel'));
+const AdminPanel = lazy(() => import('./panels/AdminPanel'));
+
+function PanelSlot({ fallbackTitle, resetKey, children }) {
+  return (
+    <ErrorBoundary key={resetKey} fallbackTitle={fallbackTitle}>
+      <Suspense
+        fallback={
+          <div className="flex h-full w-full items-center justify-center bg-[var(--surface-0)] text-xs text-[var(--text-secondary)]">
+            Loading panel...
+          </div>
+        }
+      >
+        {children}
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
+
+function Viewport3DSlot() {
+  const { currentSiteId } = useSite();
+  const { user } = useAuth();
+  const roleKey = Array.isArray(user?.roles)
+    ? [...user.roles].sort().join(',')
+    : user?.role || '';
+  const contextKey = `${currentSiteId || 'none'}:${user?.user_id || user?.username || 'anon'}:${roleKey}`;
+  return (
+    <PanelSlot fallbackTitle="3D CAD Viewport Error" resetKey={contextKey}>
+      <Viewport3DPanel key={contextKey} />
+    </PanelSlot>
+  );
+}
+
 const PANEL_COMPONENTS = {
-  viewport3d: () => (
-    <ErrorBoundary fallbackTitle="3D CAD Viewport Error">
-      <Viewport3DPanel />
-    </ErrorBoundary>
-  ),
+  viewport3d: Viewport3DSlot,
   layerTree: () => (
-    <ErrorBoundary fallbackTitle="Layer Tree Error">
+    <PanelSlot fallbackTitle="Layer Tree Error">
       <LayerTreePanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   properties: () => (
-    <ErrorBoundary fallbackTitle="Properties Inspector Error">
+    <PanelSlot fallbackTitle="Properties Inspector Error">
       <PropertiesInspectorPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   cadTools: () => (
-    <ErrorBoundary fallbackTitle="CAD Drafting Studio Error">
+    <PanelSlot fallbackTitle="CAD Drafting Studio Error">
       <CadDraftingPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   geology: () => (
-    <ErrorBoundary fallbackTitle="Geology Tools Error">
+    <PanelSlot fallbackTitle="Geology Tools Error">
       <GeologyToolsPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   mineDesign: () => (
-    <ErrorBoundary fallbackTitle="Mine Design Studio Error">
+    <PanelSlot fallbackTitle="Mine Design Studio Error">
       <MineDesignPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   gantt: () => (
-    <ErrorBoundary fallbackTitle="Schedule Gantt Error">
+    <PanelSlot fallbackTitle="Schedule Gantt Error">
       <ScheduleGanttPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   flow: () => (
-    <ErrorBoundary fallbackTitle="Material Flow Error">
+    <PanelSlot fallbackTitle="Material Flow Error">
       <MaterialFlowPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   budget: () => (
-    <ErrorBoundary fallbackTitle="Mine Budgeting & Cashflow Error">
+    <PanelSlot fallbackTitle="Mine Budgeting & Cashflow Error">
       <BudgetingPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   roster: () => (
-    <ErrorBoundary fallbackTitle="Shift Roster Error">
+    <PanelSlot fallbackTitle="Shift Roster Error">
       <ShiftRosterPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   diagnostics: () => (
-    <ErrorBoundary fallbackTitle="Diagnostics Error">
+    <PanelSlot fallbackTitle="Diagnostics Error">
       <DiagnosticsPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   sectionViewer: () => (
-    <ErrorBoundary fallbackTitle="2D Section Viewer Error">
+    <PanelSlot fallbackTitle="2D Section Viewer Error">
       <SectionViewerPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   haulage: () => (
-    <ErrorBoundary fallbackTitle="3D Haulage & Fleet Error">
+    <PanelSlot fallbackTitle="3D Haulage & Fleet Error">
       <HaulagePanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   reconciliation: () => (
-    <ErrorBoundary fallbackTitle="Reconciliation Error">
+    <PanelSlot fallbackTitle="Reconciliation Error">
       <ReconciliationPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
   admin: () => (
-    <ErrorBoundary fallbackTitle="Admin & Governance Error">
+    <PanelSlot fallbackTitle="Admin & Governance Error">
       <AdminPanel />
-    </ErrorBoundary>
+    </PanelSlot>
   ),
 };
 

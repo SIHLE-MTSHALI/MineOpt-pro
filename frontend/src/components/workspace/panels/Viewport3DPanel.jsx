@@ -36,6 +36,7 @@ import {
   stockpileAPI,
   surfaceAPI,
 } from '../../../services/api';
+import { useAuth } from '../../../context/AuthContext';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
@@ -167,7 +168,20 @@ function isObjectAndAncestorsVisible(obj, stopAt) {
   return Boolean(cur === stopAt ? stopAt.visible : true);
 }
 
-function PointerCoordinateTracker({
+const EMPTY_SCENE_DATA = {
+  areas: [],
+  boreholePack: null,
+  surfaces: [],
+  rasters: [],
+  stockpiles: [],
+  cadStrings: [],
+  blocks: [],
+  blockModels: [],
+  blockSize: { x: 10, y: 10, z: 5 },
+  scheduledAreaPeriod: {},
+};
+
+export function PointerCoordinateTracker({
   sceneContentRef,
   controlsRef,
   worldOrigin,
@@ -177,6 +191,7 @@ function PointerCoordinateTracker({
   clippingPlanes,
   snapMode,
   snapTargets,
+  invalidationKey,
   onCoordinateUpdate,
   onPointerLeave,
 }) {
@@ -188,6 +203,21 @@ function PointerCoordinateTracker({
   const raycasterRef = useRef(new THREE.Raycaster());
   const ndcVecRef = useRef(new THREE.Vector2());
   const camDirRef = useRef(new THREE.Vector3());
+
+  useEffect(() => {
+    if (pointerRef.current.inside) {
+      pointerRef.current.dirty = true;
+    }
+  }, [
+    invalidationKey,
+    worldOrigin,
+    workingDatumRl,
+    sceneRadius,
+    verticalExaggeration,
+    clippingPlanes,
+    snapMode,
+    snapTargets,
+  ]);
 
   useEffect(() => {
     const dom = gl?.domElement;
@@ -1161,10 +1191,16 @@ function BlastHolesOverlay({ holes, origin }) {
 }
 
 export default function Viewport3DPanel() {
+  const { user } = useAuth();
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
   const controlsRef = useRef(null);
   const sceneContentRef = useRef(null);
+  const userIdentityKey = user
+    ? `${user.user_id || user.username || 'user'}:${
+        Array.isArray(user.roles) ? [...user.roles].sort().join(',') : user.role || ''
+      }`
+    : 'anon';
 
   const layers = useWorkspaceStore((s) => s.layers);
   const cadTool = useWorkspaceStore((s) => s.cadTool);
@@ -1197,6 +1233,8 @@ export default function Viewport3DPanel() {
   const setInspectedBoreholeId = useWorkspaceStore((s) => s.setInspectedBoreholeId);
   const setCursorCoords = useWorkspaceStore((s) => s.setCursorCoords);
   const setCursorMeta = useWorkspaceStore((s) => s.setCursorMeta);
+  const sectionPlane = useWorkspaceStore((s) => s.sectionPlane);
+  const sectionLine = useWorkspaceStore((s) => s.sectionLine);
   const worldOrigin = useWorkspaceStore((s) => s.worldOrigin);
   const setWorldOrigin = useWorkspaceStore((s) => s.setWorldOrigin);
   const setSectionLine = useWorkspaceStore((s) => s.setSectionLine);
@@ -1225,18 +1263,7 @@ export default function Viewport3DPanel() {
   const blastPreviewHoles = useWorkspaceStore((s) => s.blastPreviewHoles);
   const customHeatmapData = useWorkspaceStore((s) => s.customHeatmapData);
 
-  const [sceneData, setSceneData] = useState({
-    areas: [],
-    boreholePack: null,
-    surfaces: [],
-    rasters: [],
-    stockpiles: [],
-    cadStrings: [],
-    blocks: [],
-    blockModels: [],
-    blockSize: { x: 10, y: 10, z: 5 },
-    scheduledAreaPeriod: {},
-  });
+  const [sceneData, setSceneData] = useState(EMPTY_SCENE_DATA);
   const [loading, setLoading] = useState(false);
   const [drapedState, setDrapedState] = useState({ rasterId: null, texture: null });
   const [hudTelemetry, setHudTelemetry] = useState({ azimuthDeg: 45, pxPerMeter: 0.08 });
@@ -1256,6 +1283,30 @@ export default function Viewport3DPanel() {
   const [fence3DData, setFence3DData] = useState(null);
   const [polyReserveResult, setPolyReserveResult] = useState(null);
   const initSiteRef = useRef(null);
+
+  // Immediately clear all local 3D viewport state when site or user/role changes
+  useEffect(() => {
+    let cancelled = false;
+    initSiteRef.current = null;
+    setSectionLine(null);
+    setCursorMeta({ inViewport: false, source: 'idle', snapped: false, snapKind: null, hasValue: false });
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      setSceneData(EMPTY_SCENE_DATA);
+      setDrapedState((prev) => {
+        if (prev.texture) prev.texture.dispose();
+        return { rasterId: null, texture: null };
+      });
+      setSelectedStringId('');
+      setSectionClicks([]);
+      setHeatmapData(null);
+      setFence3DData(null);
+      setPolyReserveResult(null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSiteId, userIdentityKey, setSectionLine, setCursorMeta]);
 
   useEffect(() => {
     if (!currentSiteId) return undefined;
@@ -2260,6 +2311,21 @@ export default function Viewport3DPanel() {
             clippingPlanes={clippingPlanes}
             snapMode={snapMode}
             snapTargets={snapTargets}
+            invalidationKey={[
+              currentSiteId || '',
+              userIdentityKey,
+              sceneRevision,
+              viewMode,
+              Object.entries(layers || {}).map(([k, v]) => `${k}:${v?.visible ? 1 : 0}`).join(','),
+              Object.keys(hiddenSurfaceIds || {}).filter((k) => hiddenSurfaceIds[k]).sort().join(','),
+              clippingBox?.enabled ? `${clippingBox.mode}:${clippingBox.positionPct}:${clippingBox.thicknessM}` : 'clip0',
+              sectionPlane?.enabled ? `${sectionPlane.axis}:${sectionPlane.offset}` : 'sec0',
+              sectionLine ? `${sectionLine.start?.join(',')}-${sectionLine.end?.join(',')}` : 'sl0',
+              snapMode,
+              snapTargets.length,
+              verticalExaggeration,
+              sceneData.surfaces.length,
+            ].join('|')}
             onCoordinateUpdate={handleCoordinateUpdate}
             onPointerLeave={handlePointerLeave}
           />

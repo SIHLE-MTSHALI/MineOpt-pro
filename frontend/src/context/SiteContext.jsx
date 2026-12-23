@@ -1,12 +1,22 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { configAPI } from '../services/api';
 import { useAuth } from './AuthContext';
 import { useWorkspaceStore } from '../store/workspaceStore';
 
 const SiteContext = createContext(null);
 
+function computeUserIdentityKey(isAuthenticated, user) {
+  if (!isAuthenticated || !user) return null;
+  const roles = Array.isArray(user.roles)
+    ? [...user.roles].sort().join(',')
+    : user.role || '';
+  return `${user.user_id || user.username || 'user'}:${roles}`;
+}
+
 export function SiteProvider({ children }) {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
+  const userIdentityKey = computeUserIdentityKey(isAuthenticated, user);
+  const prevIdentityRef = useRef(userIdentityKey);
   const [sites, setSites] = useState([]);
   const [currentSiteId, setCurrentSiteId] = useState(
     () => localStorage.getItem('mineopt_site_id') || null
@@ -17,7 +27,10 @@ export function SiteProvider({ children }) {
   const loadSites = useCallback(async () => {
     if (!isAuthenticated) {
       setSites([]);
+      setCurrentSiteId(null);
       setError(null);
+      localStorage.removeItem('mineopt_site_id');
+      useWorkspaceStore.getState().resetSiteScopedState?.();
       return;
     }
     setLoading(true);
@@ -33,11 +46,12 @@ export function SiteProvider({ children }) {
         const prevId = localStorage.getItem('mineopt_site_id');
         setCurrentSiteId(nextId);
         localStorage.setItem('mineopt_site_id', nextId);
-        if (prevId && prevId !== nextId) {
+        if (prevId !== nextId) {
           useWorkspaceStore.getState().resetSiteScopedState?.();
         }
       } else {
         setCurrentSiteId(null);
+        localStorage.removeItem('mineopt_site_id');
         useWorkspaceStore.getState().resetSiteScopedState?.();
       }
     } catch (err) {
@@ -49,8 +63,18 @@ export function SiteProvider({ children }) {
   }, [isAuthenticated]);
 
   useEffect(() => {
+    const identityChanged = prevIdentityRef.current !== userIdentityKey;
+    if (identityChanged) {
+      const hadPreviousUser = prevIdentityRef.current !== null;
+      prevIdentityRef.current = userIdentityKey;
+      useWorkspaceStore.getState().resetSiteScopedState?.();
+      if (!isAuthenticated || hadPreviousUser) {
+        localStorage.removeItem('mineopt_site_id');
+        setCurrentSiteId(null);
+      }
+    }
     loadSites();
-  }, [loadSites]);
+  }, [isAuthenticated, userIdentityKey, loadSites]);
 
   const selectSite = useCallback((siteId) => {
     setCurrentSiteId((prev) => {

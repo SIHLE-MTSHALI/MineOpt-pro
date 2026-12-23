@@ -451,18 +451,27 @@ export const cadStringAPI = {
     ).data,
   exportSiteUrl: (siteId, format = 'dxf') =>
     `${API_BASE_URL}/strings/site/${siteId}/export?format=${encodeURIComponent(format)}`,
-  downloadSiteExport: async (siteId, format = 'dxf') => {
+  downloadSiteExport: async (siteId, format = 'dxf', filters = {}) => {
+    if (!siteId) {
+      throw new Error('Select a mine site before exporting CAD strings.');
+    }
     const resp = await api.get(`/strings/site/${siteId}/export`, {
-      params: { format },
+      params: { format, ...filters },
       responseType: 'blob',
     });
+    const cd = resp?.headers?.['content-disposition'] || resp?.headers?.['Content-Disposition'] || '';
+    const match = /filename="?([^";]+)"?/i.exec(cd);
+    const layerSlug = filters?.layer ? `_${String(filters.layer).replace(/[^a-zA-Z0-9_-]/g, '_')}` : '';
+    const filename = match?.[1] || `cad_strings_${siteId.slice(0, 8)}${layerSlug}.${format}`;
     const url = URL.createObjectURL(resp.data);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cad_strings_${siteId.slice(0, 8)}.${format}`;
+    a.download = filename;
+    document.body.appendChild(a);
     a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-    return true;
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    return filename;
   },
 };
 
@@ -785,15 +794,16 @@ export const adminAPI = {
 };
 
 export const budgetAPI = {
-  listScenarios: async (siteId) => (await api.get(`/budget/site/${siteId}/scenarios`)).data,
+  listScenarios: async (siteId, config = {}) =>
+    (await api.get(`/budget/site/${siteId}/scenarios`, config)).data,
   createScenario: async (siteId, payload) =>
     (await api.post(`/budget/site/${siteId}/scenarios`, payload)).data,
   updateScenario: async (scenarioId, payload) =>
     (await api.put(`/budget/scenarios/${scenarioId}`, payload)).data,
   deleteScenario: async (scenarioId) =>
     (await api.delete(`/budget/scenarios/${scenarioId}`)).data,
-  evaluate: async (scenarioId) =>
-    (await api.post(`/budget/scenarios/${scenarioId}/evaluate`)).data,
+  evaluate: async (scenarioId, config = {}) =>
+    (await api.post(`/budget/scenarios/${scenarioId}/evaluate`, null, config)).data,
   exportReport: async (scenarioId, format = 'csv') =>
     (
       await api.get(`/budget/scenarios/${scenarioId}/export`, {

@@ -21,9 +21,11 @@ export function AuthProvider({ children }) {
     const stored = localStorage.getItem('token');
     if (!stored) {
       setUser(null);
+      setAuthError(null);
       setLoading(false);
       return null;
     }
+    setLoading(true);
     try {
       const me = await authAPI.getCurrentUser();
       setUser(me);
@@ -67,6 +69,7 @@ export function AuthProvider({ children }) {
         localStorage.setItem('refresh_token', data.refresh_token);
       }
       setToken(data.access_token);
+      setAuthError(null);
       const me = await authAPI.getCurrentUser();
       setUser(me);
       return me;
@@ -88,6 +91,7 @@ export function AuthProvider({ children }) {
     } catch {
       clearSession();
     } finally {
+      setAuthError(null);
       setToken(null);
       setUser(null);
     }

@@ -43,6 +43,7 @@ export default function ImportExportModal({ isOpen, onClose, initialTab = 'boreh
   // Strings DXF/STR
   const [strFile, setStrFile] = useState(null);
   const [strType, setStrType] = useState('pit_boundary');
+  const [exportError, setExportError] = useState(null);
 
   // DTM / Surface
   const [surfFile, setSurfFile] = useState(null);
@@ -128,6 +129,22 @@ export default function ImportExportModal({ isOpen, onClose, initialTab = 'boreh
       bumpSceneRevision();
     } catch (err) {
       showToast(err?.response?.data?.detail || 'CAD string import failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStringExport = async (fmt) => {
+    if (!currentSiteId) return;
+    setBusy(true);
+    setExportError(null);
+    try {
+      const filename = await cadStringAPI.downloadSiteExport(currentSiteId, fmt);
+      showToast(`Exported ${filename || fmt.toUpperCase()}`, 'success');
+    } catch (err) {
+      const msg = err?.response?.data?.detail || err?.message || `Failed to export .${fmt.toUpperCase()}`;
+      setExportError(msg);
+      showToast(msg, 'error');
     } finally {
       setBusy(false);
     }
@@ -320,14 +337,31 @@ export default function ImportExportModal({ isOpen, onClose, initialTab = 'boreh
                 </button>
               </form>
               {currentSiteId && (
-                <div className="flex items-center gap-2 pt-2 border-t border-[var(--border-hairline)]">
-                  <span className="text-[var(--text-secondary)]">Export all site strings:</span>
-                  <a href={cadStringAPI.exportSiteUrl(currentSiteId, 'dxf')} className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] px-2.5 py-1 hover:bg-[var(--surface-2)]">
-                    <Download className="h-3 w-3" /> Export DXF
-                  </a>
-                  <a href={cadStringAPI.exportSiteUrl(currentSiteId, 'str')} className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] px-2.5 py-1 hover:bg-[var(--surface-2)]">
-                    <Download className="h-3 w-3" /> Export Surpac .str
-                  </a>
+                <div className="space-y-2 pt-2 border-t border-[var(--border-hairline)]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[var(--text-secondary)]">Export all site strings:</span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleStringExport('dxf')}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] px-2.5 py-1 hover:bg-[var(--surface-2)] disabled:opacity-40"
+                    >
+                      <Download className="h-3 w-3" /> Export DXF
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleStringExport('str')}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] px-2.5 py-1 hover:bg-[var(--surface-2)] disabled:opacity-40"
+                    >
+                      <Download className="h-3 w-3" /> Export Surpac .str
+                    </button>
+                  </div>
+                  {exportError && (
+                    <div role="alert" className="text-[11px] text-[var(--status-err-text)]">
+                      {exportError}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
