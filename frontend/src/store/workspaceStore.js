@@ -26,33 +26,22 @@ const loadSavedViews = () => {
   }
 };
 
-export const useWorkspaceStore = create((set) => ({
-  theme: getInitialTheme(),
-  activeMode: 'geology', // 'cad' | 'geology' | 'design' | 'schedule' | 'haulage' | 'flow' | 'budget' | 'shifts' | 'reconciliation' | 'admin'
-  workflowStage: 'geomodel', // 'data' | 'geomodel' | 'design' | 'schedule' | 'plant' | 'budget' | 'ops'
+const cloneDefaultLayers = () =>
+  Object.fromEntries(
+    Object.entries(DEFAULT_LAYERS).map(([key, layer]) => [key, { ...layer }])
+  );
+
+export const createSiteScopedDefaults = () => ({
   activeSubTabIntent: null, // { mode, subTab, seq }
-  workflowGuideOpen: false,
-  commandPaletteOpen: false,
-  savedViewsBySite: loadSavedViews(),
   blastPreviewHoles: [],
   customHeatmapData: null,
-  layoutPreset: 'split', // 'split' | 'split-section' | 'cad-focus' | 'workbench-focus'
   cadTool: 'orbit', // 'select' | 'orbit' | 'measure' | 'section' | 'draw-string' | 'slice-bench'
-  displayMode: 'shaded-edges', // 'solid' | 'wireframe' | 'shaded-edges'
-  snapMode: 'vertex', // 'vertex' | 'edge' | 'grid' | 'off'
-  colorBy: 'material', // 'material' | 'period' | 'ash' | 'cv' | 'resource'
-  cameraPreset: 'iso', // 'iso' | 'plan' | 'north' | 'east'
   viewMode: 'pit', // 'pit' | 'xray' | 'heatmap' | 'fence' | 'lease'
-  heatmapAttribute: 'strip_ratio', // 'strip_ratio' | 'overburden_m' | 'thickness_m' | 'ash_pct' | 'cv_mj_kg'
   show3DFence: false,
   sceneCatalog: { surfaces: [], counts: { boreholes: 0, areas: 0, blocks: 0, surfaces: 0, reliefM: 0 } },
   hiddenSurfaceIds: {},
   surfaceOpacities: {},
   cameraFocusRequest: null,
-  verticalExaggeration: 3, // 1..10x Z exaggeration
-  showCoordinateGrid: true,
-  showBoreholeLabels: true,
-  showContours: true,
   activeContours: null, // { attribute, seam_name, unit, min_val, max_val, contours: [...] }
   clippingBox: { enabled: false, mode: 'ew', positionPct: 50, thicknessM: 250 },
   inspectedBoreholeId: null,
@@ -62,19 +51,41 @@ export const useWorkspaceStore = create((set) => ({
   sectionPlane: { enabled: false, axis: 'z', offset: 0 },
   sectionLine: null, // { start: [x,y], end: [x,y], swathWidth: 40 }
   draftStringPoints: [], // [[x,y,z], ...]
-  draftStringType: 'pit_boundary',
-  draftClosed: true,
   snapIndicator: null,
   measurePoints: [],
-  sceneRevision: 0,
   undoStack: [],
   redoStack: [],
-  layers: DEFAULT_LAYERS,
+  layers: cloneDefaultLayers(),
   selectedEntity: null, // { type, id, label, data }
   activeScheduleVersionId: null,
   activePeriodIndex: 0,
   isPlaying: false,
+});
+
+export const SITE_SCOPED_RESET_KEYS = Object.freeze(Object.keys(createSiteScopedDefaults()));
+
+export const useWorkspaceStore = create((set) => ({
+  theme: getInitialTheme(),
+  activeMode: 'geology', // 'cad' | 'geology' | 'design' | 'schedule' | 'haulage' | 'flow' | 'budget' | 'shifts' | 'reconciliation' | 'admin'
+  workflowStage: 'geomodel', // 'data' | 'geomodel' | 'design' | 'schedule' | 'plant' | 'budget' | 'ops'
+  workflowGuideOpen: false,
+  commandPaletteOpen: false,
+  savedViewsBySite: loadSavedViews(),
+  layoutPreset: 'split', // 'split' | 'split-section' | 'cad-focus' | 'workbench-focus'
+  displayMode: 'shaded-edges', // 'solid' | 'wireframe' | 'shaded-edges'
+  snapMode: 'vertex', // 'vertex' | 'edge' | 'grid' | 'off'
+  colorBy: 'material', // 'material' | 'period' | 'ash' | 'cv' | 'resource'
+  cameraPreset: 'iso', // 'iso' | 'plan' | 'north' | 'east'
+  heatmapAttribute: 'strip_ratio', // 'strip_ratio' | 'overburden_m' | 'thickness_m' | 'ash_pct' | 'cv_mj_kg'
+  verticalExaggeration: 3, // 1..10x Z exaggeration
+  showCoordinateGrid: true,
+  showBoreholeLabels: true,
+  showContours: true,
+  draftStringType: 'pit_boundary',
+  draftClosed: true,
+  sceneRevision: 0,
   playbackSpeed: 1,
+  ...createSiteScopedDefaults(),
 
   setTheme: (theme) => {
     if (typeof window !== 'undefined') {
@@ -303,35 +314,7 @@ export const useWorkspaceStore = create((set) => ({
   },
   setSectionPlane: (patch) =>
     set((state) => ({ sectionPlane: { ...state.sectionPlane, ...patch } })),
-  resetSiteScopedState: () =>
-    set({
-      activeScheduleVersionId: null,
-      activePeriodIndex: 0,
-      isPlaying: false,
-      selectedEntity: null,
-      selectedStringId: null,
-      selectedSurfaceId: null,
-      selectedAreaId: null,
-      highlightedAreaIds: [],
-      cursorMeta: { inViewport: false, source: 'idle', snapped: false, snapKind: null, hasValue: false },
-      draftStringPoints: [],
-      undoStack: [],
-      redoStack: [],
-      hiddenSurfaceIds: {},
-      surfaceOpacities: {},
-      activeSceneData: {
-        surfaces: [],
-        cadStrings: [],
-        annotations: [],
-        blockModels: [],
-        rasters: [],
-        boreholePack: null,
-        activityAreas: [],
-        tasks: [],
-        periods: [],
-        stockpiles: [],
-      },
-    }),
+  resetSiteScopedState: () => set(() => createSiteScopedDefaults()),
   toggleLayer: (layerId) =>
     set((state) => {
       const cur = state.layers[layerId];

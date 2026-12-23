@@ -245,7 +245,18 @@ export default function CadDraftingPanel() {
           {currentSiteId && (
             <button
               type="button"
-              onClick={() => cadStringAPI.downloadSiteExport(currentSiteId, 'dxf').catch(() => {})}
+              onClick={async () => {
+                try {
+                  const filters = layerFilter && layerFilter !== 'ALL' ? { layer: layerFilter } : {};
+                  await cadStringAPI.downloadSiteExport(currentSiteId, 'dxf', filters);
+                  showToast('Exported CAD Strings (.DXF)', 'success');
+                } catch (err) {
+                  showToast(
+                    err?.response?.data?.detail || err?.message || 'Failed to export CAD strings (.DXF)',
+                    'error'
+                  );
+                }
+              }}
               className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 hover:bg-[var(--surface-3)]"
             >
               <Download className="h-3 w-3" /> Export DXF

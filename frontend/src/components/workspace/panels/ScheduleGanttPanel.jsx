@@ -282,11 +282,27 @@ export default function ScheduleGanttPanel() {
       if (isCoal) {
         const area = areaMap[t.activity_area_id];
         const slices = area?.slice_states || [];
-        const slice =
-          slices.find((s) => s.slice_index === t.slice_index) ||
-          slices[0] ||
-          {};
-        const qv = slice.quality_vector || area?.quality_vector || t.kpi_tags || {};
+        const rawSliceIdx = t.kpi_tags?.slice_index ?? t.slice_index;
+        const matchedSlice =
+          rawSliceIdx != null
+            ? slices.find((s) => Number(s.slice_index) === Number(rawSliceIdx)) || null
+            : slices.length === 1
+              ? slices[0]
+              : null;
+        let qv = {};
+        if (matchedSlice) {
+          qv = matchedSlice.quality_vector || {};
+        } else {
+          const kt = t.kpi_tags || {};
+          const hasTagQuality =
+            kt.Ash_ADB != null || kt.ash_pct != null || kt.Ash != null ||
+            kt.CV_ARB != null || kt.cv_mj_kg != null || kt.CV != null;
+          if (hasTagQuality) {
+            qv = kt;
+          } else {
+            perMap[pid].unmatched_slices = (perMap[pid].unmatched_slices || 0) + 1;
+          }
+        }
         const rawAsh = qv.Ash_ADB ?? qv.ash_pct ?? qv.Ash;
         const rawCv = qv.CV_ARB ?? qv.cv_mj_kg ?? qv.CV;
         const ash = rawAsh != null && Number.isFinite(Number(rawAsh)) ? Number(rawAsh) : null;
@@ -308,7 +324,7 @@ export default function ScheduleGanttPanel() {
       const ash = row.ash_tonnes > 0 ? row.ash_weighted / row.ash_tonnes : null;
       const cv = row.cv_tonnes > 0 ? row.cv_weighted / row.cv_tonnes : null;
       const sr = row.coal_t > 0 ? row.waste_t / row.coal_t : null;
-      const hasMissing = row.coal_t > 0 && (ash == null || cv == null);
+      const hasMissing = row.coal_t > 0 && (ash == null || cv == null || (row.unmatched_slices || 0) > 0);
       const complianceStatus =
         row.coal_t === 0
           ? 'no_coal'
@@ -1070,7 +1086,7 @@ export default function ScheduleGanttPanel() {
                         {r.coal_t === 0 ? (
                           <span className="text-[var(--text-muted)]">Waste Only</span>
                         ) : r.compliance_status === 'unknown' ? (
-                          <span className="text-amber-400 font-medium">NO DATA</span>
+                          <span className="text-amber-400 font-medium">Unknown</span>
                         ) : r.compliant ? (
                           <span className="text-emerald-400 font-medium">IN SPEC</span>
                         ) : (

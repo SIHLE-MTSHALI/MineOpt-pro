@@ -1,6 +1,6 @@
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { useWorkspaceStore } from '../store/workspaceStore';
+import { SITE_SCOPED_RESET_KEYS, createSiteScopedDefaults, useWorkspaceStore } from '../store/workspaceStore';
 import CommandPaletteModal from '../components/workspace/CommandPaletteModal';
 import { AuthProvider, useAuth } from '../context/AuthContext';
 import { authAPI } from '../services/api';
@@ -35,19 +35,28 @@ describe('P1A Frontend Hardening (v2.2.0)', () => {
     jest.clearAllMocks();
   });
 
-  test('workspaceStore.resetSiteScopedState clears stale cross-site IDs', () => {
+  test('workspaceStore.resetSiteScopedState clears every real site-scoped store key', () => {
+    const defaults = createSiteScopedDefaults();
     useWorkspaceStore.setState({
       activeScheduleVersionId: 'ver-site-a',
-      selectedStringId: 'str-site-a',
+      customHeatmapData: { grid: [1, 2, 3] },
+      activeContours: { attribute: 'ash_pct', contours: [{}] },
+      clippingBox: { enabled: true, mode: 'ns', positionPct: 80, thicknessM: 120 },
+      inspectedBoreholeId: 'bh-site-a',
+      cursorCoords: { x: 355000, y: 4989000, z: 1050 },
+      sectionLine: { start: [0, 0], end: [100, 100], swathWidth: 50 },
+      snapIndicator: { x: 1, y: 2, z: 3 },
+      measurePoints: [[0, 0, 0]],
       activePeriodIndex: 5,
       isPlaying: true,
     });
     useWorkspaceStore.getState().resetSiteScopedState();
     const st = useWorkspaceStore.getState();
-    expect(st.activeScheduleVersionId).toBeNull();
-    expect(st.selectedStringId).toBeNull();
-    expect(st.activePeriodIndex).toBe(0);
-    expect(st.isPlaying).toBe(false);
+    for (const key of SITE_SCOPED_RESET_KEYS) {
+      expect(st[key]).toEqual(defaults[key]);
+    }
+    expect(st).not.toHaveProperty('selectedStringId');
+    expect(st).not.toHaveProperty('activeSceneData');
   });
 
   test('AuthContext preserves tokens on 503 outage and clears tokens on 401', async () => {

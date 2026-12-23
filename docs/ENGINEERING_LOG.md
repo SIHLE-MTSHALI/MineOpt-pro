@@ -4,6 +4,26 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.11.0 — 2026-12-23 — Wave 5 Re-Audit: Frontend State Isolation, Exports, Print Modal & 3D Lazy Split
+
+- **GitHub Issue:** `#139`
+- **Git Tag:** `v2.11.0`
+- **Previous Revision:** `599c4b9f` (`v2.10.0`)
+- **Bump Rationale:** `MINOR` — multi-component Wave 5 frontend remediation covering cross-site/user/role state isolation, Gantt slice resolution, authenticated exports, in-app printable preview modal, auth outage recovery, budget race guards, stationary HUD invalidation, and `React.lazy` 3D bundle splitting (8 audit findings: `#40`–`#47`).
+- **Key Changes:**
+  - `frontend/src/store/workspaceStore.js`, `frontend/src/context/SiteContext.jsx`, `frontend/src/components/workspace/panels/Viewport3DPanel.jsx`: real `SITE_SCOPED_RESET_KEYS` reset on site/logout/user/role changes, immediate local 3D viewport state clearing, exported `PointerCoordinateTracker` with `invalidationKey` (`#40`, `#46`, `#47`).
+  - `frontend/src/components/workspace/panels/ScheduleGanttPanel.jsx`: resolved `kpi_tags.slice_index` with `Unknown` status for unmatched multi-slice tasks (`#41`).
+  - `frontend/src/services/api.js`, `ImportExportModal.jsx`, `WorkspaceRibbon.jsx`, `CadDraftingPanel.jsx`: Bearer-authenticated DXF/STR exports with layer filters and error surfacing (`#42`).
+  - `frontend/src/components/common/ReportPrintModal.jsx`, `BudgetingPanel.jsx`, `AdminPanel.jsx`: sandboxed in-app printable report preview modal with loading/error/retry replacing `window.open` popups (`#43`).
+  - `frontend/src/context/AuthContext.jsx`, `frontend/src/App.jsx`: explicit outage recovery screen with Retry and Sign Out when backend is unreachable (`#44`).
+  - `frontend/src/components/workspace/panels/BudgetingPanel.jsx`: `AbortController` + sequence-token race guards and context-ready button gating (`#45`).
+  - `frontend/src/components/workspace/WorkspaceDock.jsx`: `React.lazy` + `Suspense` splitting for `Viewport3DPanel` and studio panels plus context-keyed `ErrorBoundary` (`#47`).
+  - `frontend/src/__tests__/P1AFrontendHardening.test.jsx` & `frontend/src/__tests__/Wave5FrontendHardening.test.jsx`: lifecycle and regression coverage for `#40`–`#47`.
+- **Verification:**
+  - Frontend ESLint, Jest, and Vite production build (confirming split Three.js/viewport chunks), backend fatal ruff check, full backend pytest, root module resolution test, `docs/API_DOCUMENTATION.md` regen, `extract_release_notes.py --version 2.11.0`, PII=0, BRAND=0, and `MineOpt Pro CI` verified prior to squash-merge.
+
+---
+
 ## v2.10.0 — 2026-12-23 — Wave 4 Re-Audit: Budget Financial Rigor & Compliance Report Integrity
 
 - **GitHub Issue:** `#138`

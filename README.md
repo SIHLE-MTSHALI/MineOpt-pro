@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.10.0"><strong>Latest Release: v2.10.0</strong></a> &middot;
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.11.0"><strong>Latest Release: v2.11.0</strong></a> &middot;
   <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases">All Releases</a> &middot;
   <a href="CHANGELOG.md">Changelog</a> &middot;
   <a href="docs/RELEASE_POLICY.md">Release Policy</a>

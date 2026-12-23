@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Calculator,
@@ -17,6 +17,7 @@ import { budgetAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import ReportPrintModal from '../../common/ReportPrintModal';
 
 const SUB_TABS = [
   { id: 'cashflow', label: 'LOM Cashflow & NPV' },
@@ -41,6 +42,13 @@ export default function BudgetingPanel() {
   const [mcBusy, setMcBusy] = useState(false);
   const [compareRes, setCompareRes] = useState(null);
   const [compareBusy, setCompareBusy] = useState(false);
+  const [printState, setPrintState] = useState({ open: false, loading: false, error: null, htmlContent: '' });
+
+  const activeSiteRef = useRef(currentSiteId);
+  const loadSeqRef = useRef(0);
+  const mcSeqRef = useRef(0);
+  const compareSeqRef = useRef(0);
+  const abortRef = useRef(null);
 
   useEffect(() => {
     if (activeSubTabIntent?.mode === 'budget' && activeSubTabIntent?.subTab) {
@@ -48,19 +56,30 @@ export default function BudgetingPanel() {
     }
   }, [activeSubTabIntent]);
 
-  const loadScenarios = async (isCancelled = () => false) => {
-    if (!currentSiteId || !budgetAPI?.listScenarios) {
+  const isAbortErr = (err) =>
+    err?.name === 'AbortError' || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED';
+
+  const loadScenarios = async () => {
+    const reqSite = currentSiteId;
+    const reqSeq = ++loadSeqRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    if (!reqSite || !budgetAPI?.listScenarios) {
       setScenarios([]);
       setSelectedId('');
       setDraft(null);
       setEvalRes(null);
       setMcRes(null);
+      setCompareRes(null);
+      setBusy(false);
       return;
     }
     setBusy(true);
     try {
-      const list = await budgetAPI.listScenarios(currentSiteId);
-      if (isCancelled()) return;
+      const list = await budgetAPI.listScenarios(reqSite, { signal: controller.signal });
+      if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       const arr = Array.isArray(list) ? list : [];
       setScenarios(arr);
       if (arr.length > 0) {
@@ -68,8 +87,8 @@ export default function BudgetingPanel() {
         setSelectedId(target.scenario_id);
         setDraft({ ...target });
         setMcRes(null);
-        const ev = await budgetAPI.evaluate(target.scenario_id);
-        if (isCancelled()) return;
+        const ev = await budgetAPI.evaluate(target.scenario_id, { signal: controller.signal });
+        if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
         setEvalRes(ev);
       } else {
         setSelectedId('');
@@ -78,7 +97,7 @@ export default function BudgetingPanel() {
         setMcRes(null);
       }
     } catch (err) {
-      if (isCancelled()) return;
+      if (isAbortErr(err) || reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setScenarios([]);
       setSelectedId('');
       setDraft(null);
@@ -86,66 +105,98 @@ export default function BudgetingPanel() {
       setMcRes(null);
       showToast(err?.response?.data?.detail || 'Failed to load budget scenarios', 'error');
     } finally {
-      if (!isCancelled()) setBusy(false);
+      if (reqSeq === loadSeqRef.current) setBusy(false);
     }
   };
 
   useEffect(() => {
-    let cancelled = false;
+    activeSiteRef.current = currentSiteId;
+    abortRef.current?.abort();
+    loadSeqRef.current += 1;
+    mcSeqRef.current += 1;
+    compareSeqRef.current += 1;
+    setScenarios([]);
     setSelectedId('');
     setDraft(null);
     setEvalRes(null);
     setMcRes(null);
-    loadScenarios(() => cancelled);
+    setCompareRes(null);
+    setBusy(false);
+    setMcBusy(false);
+    setCompareBusy(false);
+    setPrintState({ open: false, loading: false, error: null, htmlContent: '' });
+    loadScenarios();
     return () => {
-      cancelled = true;
+      abortRef.current?.abort();
+      loadSeqRef.current += 1;
+      mcSeqRef.current += 1;
+      compareSeqRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentSiteId]);
 
   const handleSelectScenario = async (id) => {
+    const reqSite = currentSiteId;
+    const reqSeq = ++loadSeqRef.current;
     setSelectedId(id);
     setMcRes(null);
     setEvalRes(null);
     const sc = scenarios.find((s) => s.scenario_id === id);
     if (sc) setDraft({ ...sc });
+    if (!id || !reqSite) {
+      setBusy(false);
+      return;
+    }
     setBusy(true);
     try {
       const ev = await budgetAPI.evaluate(id);
+      if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(ev);
     } catch (err) {
+      if (isAbortErr(err) || reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(null);
       showToast(err?.response?.data?.detail || 'Failed to evaluate budget scenario', 'error');
     } finally {
-      setBusy(false);
+      if (reqSeq === loadSeqRef.current) setBusy(false);
     }
   };
 
+  const contextReady = Boolean(
+    currentSiteId && !busy && draft && (!draft.site_id || draft.site_id === currentSiteId)
+  );
+
   const handleSaveAndEvaluate = async () => {
-    if (!draft?.scenario_id) return;
+    if (!draft?.scenario_id || !currentSiteId || (draft.site_id && draft.site_id !== currentSiteId)) return;
+    const reqSite = currentSiteId;
+    const reqSeq = ++loadSeqRef.current;
     setBusy(true);
     try {
       const updated = await budgetAPI.updateScenario(draft.scenario_id, {
         ...draft,
         schedule_version_id: draft.schedule_version_id || activeScheduleVersionId || null,
       });
+      if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setDraft({ ...updated });
       setScenarios((prev) => prev.map((s) => (s.scenario_id === updated.scenario_id ? updated : s)));
       const ev = await budgetAPI.evaluate(updated.scenario_id);
+      if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(ev);
       showToast(`Budget "${updated.name}" saved · NPV $${(ev.kpis.npv / 1e6).toFixed(2)}M`, 'success');
     } catch (err) {
+      if (isAbortErr(err) || reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       showToast(err?.response?.data?.detail || 'Failed to update budget', 'error');
     } finally {
-      setBusy(false);
+      if (reqSeq === loadSeqRef.current) setBusy(false);
     }
   };
 
   const handleForkScenario = async () => {
-    if (!currentSiteId || !draft) return;
+    if (!currentSiteId || !draft || (draft.site_id && draft.site_id !== currentSiteId)) return;
+    const reqSite = currentSiteId;
+    const reqSeq = ++loadSeqRef.current;
     setBusy(true);
     try {
-      const created = await budgetAPI.createScenario(currentSiteId, {
+      const created = await budgetAPI.createScenario(reqSite, {
         ...draft,
         name: `${draft.name} (Downside/Alt)`,
         scenario_id: undefined,
@@ -153,44 +204,64 @@ export default function BudgetingPanel() {
         updated_at: undefined,
         last_eval_summary: undefined,
       });
+      if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setScenarios((prev) => [...prev, created]);
       setSelectedId(created.scenario_id);
       setDraft({ ...created });
       const ev = await budgetAPI.evaluate(created.scenario_id);
+      if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(ev);
       showToast(`Forked scenario "${created.name}"`, 'success');
     } catch (err) {
+      if (isAbortErr(err) || reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       showToast(err?.response?.data?.detail || 'Scenario fork failed', 'error');
     } finally {
-      setBusy(false);
+      if (reqSeq === loadSeqRef.current) setBusy(false);
     }
+  };
+
+  const triggerDownload = (content, fmt) => {
+    const blob = new Blob([content], { type: fmt === 'html' ? 'text/html;charset=utf-8' : 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mine_budget_${selectedId.slice(0, 8)}.${fmt}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
   const handleExport = async (fmt, print = false) => {
     if (!selectedId) return;
+    const reqSite = currentSiteId;
+    if (print && fmt === 'html') {
+      setPrintState({ open: true, loading: true, error: null, htmlContent: '' });
+      try {
+        const content = await budgetAPI.exportReport(selectedId, 'html');
+        if (activeSiteRef.current !== reqSite) return;
+        setPrintState({ open: true, loading: false, error: null, htmlContent: content });
+      } catch (err) {
+        if (activeSiteRef.current !== reqSite) return;
+        const msg = err?.response?.data?.detail || err?.message || 'Failed to prepare printable budget report.';
+        setPrintState({ open: true, loading: false, error: msg, htmlContent: '' });
+        showToast(msg, 'error');
+      }
+      return;
+    }
     try {
       const content = await budgetAPI.exportReport(selectedId, fmt);
-      if (print && fmt === 'html') {
-        const blobUrl = URL.createObjectURL(new Blob([content], { type: 'text/html;charset=utf-8' }));
-        window.open(blobUrl, '_blank', 'noopener,noreferrer');
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-        return;
-      }
-      const blob = new Blob([content], { type: fmt === 'html' ? 'text/html' : 'text/csv;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `mine_budget_${selectedId.slice(0, 8)}.${fmt}`;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerDownload(content, fmt);
       showToast(`Exported Budget (.${fmt.toUpperCase()})`, 'success');
-    } catch {
-      showToast(`Failed to export .${fmt}`, 'error');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || `Failed to export .${fmt}`, 'error');
     }
   };
 
   const handleRunMonteCarlo = async () => {
-    if (!selectedId || !budgetAPI?.runMonteCarlo) return;
+    if (!selectedId || !currentSiteId || !budgetAPI?.runMonteCarlo) return;
+    const reqSite = currentSiteId;
+    const reqSeq = ++mcSeqRef.current;
     setMcBusy(true);
     try {
       const res = await budgetAPI.runMonteCarlo(selectedId, {
@@ -200,25 +271,31 @@ export default function BudgetingPanel() {
         yield_vol_pct: 4,
         capex_vol_pct: 15,
       });
+      if (reqSeq !== mcSeqRef.current || activeSiteRef.current !== reqSite) return;
       setMcRes(res);
       showToast(`Monte Carlo (1,000 trials) · P50 $${(res.p50_npv / 1e6).toFixed(2)}M`, 'success');
     } catch (err) {
+      if (isAbortErr(err) || reqSeq !== mcSeqRef.current || activeSiteRef.current !== reqSite) return;
       showToast(err?.response?.data?.detail || 'Monte Carlo simulation failed', 'error');
     } finally {
-      setMcBusy(false);
+      if (reqSeq === mcSeqRef.current) setMcBusy(false);
     }
   };
 
   const handleCompareScenarios = async () => {
     if (!currentSiteId || !budgetAPI?.compareScenarios) return;
+    const reqSite = currentSiteId;
+    const reqSeq = ++compareSeqRef.current;
     setCompareBusy(true);
     try {
-      const res = await budgetAPI.compareScenarios(currentSiteId);
+      const res = await budgetAPI.compareScenarios(reqSite);
+      if (reqSeq !== compareSeqRef.current || activeSiteRef.current !== reqSite) return;
       setCompareRes(res);
     } catch (err) {
+      if (isAbortErr(err) || reqSeq !== compareSeqRef.current || activeSiteRef.current !== reqSite) return;
       showToast(err?.response?.data?.detail || 'Scenario comparison failed', 'error');
     } finally {
-      setCompareBusy(false);
+      if (reqSeq === compareSeqRef.current) setCompareBusy(false);
     }
   };
 
@@ -293,7 +370,7 @@ export default function BudgetingPanel() {
           </select>
           <button
             type="button"
-            disabled={busy || !draft}
+            disabled={!contextReady}
             onClick={handleSaveAndEvaluate}
             className="inline-flex h-6 items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-40"
           >
@@ -301,25 +378,25 @@ export default function BudgetingPanel() {
           </button>
           <button
             type="button"
-            disabled={busy || !draft}
+            disabled={!contextReady}
             onClick={handleForkScenario}
-            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 hover:bg-[var(--surface-3)]"
+            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 hover:bg-[var(--surface-3)] disabled:opacity-40"
           >
             <GitBranch className="h-3 w-3" /> Fork
           </button>
           <button
             type="button"
-            disabled={!selectedId}
+            disabled={!selectedId || busy}
             onClick={() => handleExport('csv')}
-            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2"
+            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 disabled:opacity-40"
           >
             <Download className="h-3 w-3" /> CSV
           </button>
           <button
             type="button"
-            disabled={!selectedId}
+            disabled={!selectedId || busy}
             onClick={() => handleExport('html', true)}
-            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2"
+            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 disabled:opacity-40"
           >
             <Printer className="h-3 w-3" /> Print / PDF
           </button>
@@ -868,6 +945,16 @@ export default function BudgetingPanel() {
           </div>
         </div>
       )}
+      <ReportPrintModal
+        open={printState.open}
+        title="Mine Budget & LOM Financial Report"
+        loading={printState.loading}
+        error={printState.error}
+        htmlContent={printState.htmlContent}
+        onRetry={() => handleExport('html', true)}
+        onDownloadHtml={() => triggerDownload(printState.htmlContent, 'html')}
+        onClose={() => setPrintState({ open: false, loading: false, error: null, htmlContent: '' })}
+      />
     </div>
   );
 }

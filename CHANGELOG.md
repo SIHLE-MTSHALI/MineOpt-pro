@@ -4,6 +4,22 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.11.0] — 2026-12-23 (Wave 5 Re-Audit: Frontend State Isolation, Exports, Print Modal & 3D Lazy Split)
+
+### Fixed
+- **Site, User & Role Switch Reset (`#40`, `#47`, `#139`)**: Replaced fake keys in `workspaceStore.resetSiteScopedState` with `createSiteScopedDefaults()` / `SITE_SCOPED_RESET_KEYS` covering every real site-scoped field (`customHeatmapData`, `activeContours`, `clippingBox`, `inspectedBoreholeId`, `cursorCoords`, `sectionLine`, `snapIndicator`, `measurePoints`, `layers`, `sceneCatalog`, `hiddenSurfaceIds`, etc.); updated `SiteContext` to reset store state and persisted site ID on logout, user switch, and role change; cleared all local 3D scene/texture/HUD state in `Viewport3DPanel` immediately on site or user/role change.
+- **Gantt Quality Slice Lookup (`#41`, `#139`)**: Resolved task slice metadata in `ScheduleGanttPanel` via `kpi_tags.slice_index` (instead of top-level `t.slice_index` falling back to `slices[0]`), and marked unmatched multi-slice tasks as `Unknown` compliance rather than misreporting slice 0 grades.
+- **Authenticated DXF/STR Exports (`#42`, `#139`)**: Replaced bare unauthenticated `<a href>` export links in `ImportExportModal` with Bearer-authenticated blob downloads via `cadStringAPI.downloadSiteExport`, honored layer filters and `Content-Disposition` filenames, and surfaced export errors across `ImportExportModal`, `WorkspaceRibbon`, and `CadDraftingPanel` instead of swallowing failures.
+- **In-App Printable Report Modal (`#43`, `#139`)**: Added `ReportPrintModal` (sandboxed `<iframe srcDoc>` without `allow-scripts`, loading state, error + Retry, reliable `contentWindow.print()` and HTML download) and wired it into `BudgetingPanel` and `AdminPanel`, replacing unreliable `window.open(..., 'noopener,noreferrer')` blob popups.
+- **Auth Network Outage Recovery UI (`#44`, `#139`)**: Updated `AuthContext.refreshUser` and exported `ProtectedRoute` in `App.jsx` to render an accessible outage/retry screen when a preserved token encounters a transient 5xx/network error instead of silently redirecting to `/login`.
+- **Budget Request Race Guards (`#45`, `#139`)**: Added `AbortController` + per-site/per-request sequence tokens in `BudgetingPanel` (with `config.signal` forwarded in `budgetAPI`), guaranteed busy-flag clearing on empty/switched sites, and disabled cross-site submit actions until active site context loads.
+- **Stationary Pointer HUD Invalidation (`#46`, `#139`)**: Exported `PointerCoordinateTracker` and added `invalidationKey` tracking over layers, hidden surfaces, clipping, section planes, snap state, exaggeration, and scene revisions so HUD coordinates refresh even when the pointer and camera are stationary.
+- **3D & Studio Bundle Code-Splitting (`#47`, `#139`)**: Lazy-loaded `Viewport3DPanel` and secondary workbench panels via `React.lazy` + `Suspense` inside `WorkspaceDock.jsx` with context-keyed `ErrorBoundary` isolation, splitting Three.js/R3F out of the `WorkspacePage` entry chunk.
+
+### Testing
+- Updated `frontend/src/__tests__/P1AFrontendHardening.test.jsx` to verify every real `SITE_SCOPED_RESET_KEYS` field.
+- Added `frontend/src/__tests__/Wave5FrontendHardening.test.jsx` covering all 8 findings (`#40`–`#47`), including stationary-pointer HUD invalidation, site/user/role reset, Gantt `kpi_tags.slice_index`, authenticated export errors, `ReportPrintModal`, outage recovery UI, budgeting race guards, and `ErrorBoundary` isolation.
+
 ## [2.10.0] — 2026-12-23 (Wave 4 Re-Audit: Budget Financial Rigor & Compliance Report Integrity)
 
 ### Fixed
