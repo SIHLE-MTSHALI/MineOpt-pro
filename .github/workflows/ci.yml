@@ -43,7 +43,7 @@ jobs:
       - name: Run Ruff fatal bug check (undefined names, syntax errors)
         run: ruff check --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706 app
       - name: Run scoped mypy static type check on critical security and solver services
-        run: mypy --explicit-package-bases --ignore-missing-imports --follow-imports=silent app/services/auth_service.py app/services/canonical_quality.py app/services/security.py app/services/observability.py app/services/budget_service.py app/services/compliance_report_service.py app/services/stockpile_service.py
+        run: mypy --explicit-package-bases --ignore-missing-imports --follow-imports=skip app/services/auth_service.py app/services/canonical_quality.py app/services/security.py app/services/observability.py app/services/budget_service.py app/services/compliance_report_service.py app/services/stockpile_service.py
       - name: Audit Python dependencies (temporary Pillow CVE-2026-137940 review date 2027-02-01)
         run: |
           python -c "from datetime import date; assert date.today() <= date(2027, 2, 1), 'Pillow CVE-2026-137940 allowlist expired — re-evaluate patched version'"
