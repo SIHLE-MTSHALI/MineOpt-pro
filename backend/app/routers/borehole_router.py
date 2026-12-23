@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ._upload_utils import read_upload_bounded
 from ..services.borehole_import_service import get_borehole_import_service, BoreholeImportResult
+from ..services.security import UserContext, assert_site_access, get_current_user
 from ..domain.models_borehole import (
     BoreholeCollar, BoreholeSurvey, BoreholeInterval, 
     BoreholeAssay, Borehole3DTrace
@@ -124,12 +125,14 @@ def import_boreholes(
     assay_file: Optional[UploadFile] = File(None, description="Optional assay CSV file"),
     dtm_surface_id: Optional[str] = Form(None, description="Optional DTM surface ID for collar RL check"),
     source_format: str = Form("CSV"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """
     Import borehole data from up to 4 linked CSV/TXT files (Collar, Survey, Lithology, Assay).
     Uses chunked bulk inserts capable of ingesting 2,500+ boreholes / 30,000+ intervals rapidly.
     """
+    assert_site_access(db, current_user, site_id)
     service = get_borehole_import_service(db)
 
     collar_content = read_upload_bounded(collar_file)

@@ -596,11 +596,11 @@ class ReportGeneratorService:
             return self._generate_error_report('planned_vs_actual', 'Schedule version not found')
         
         # Get scheduled tasks
-        task_query = self.db.query(ScheduledTask).filter(
-            ScheduledTask.schedule_version_id == schedule_version_id
+        task_query = self.db.query(Task).filter(
+            Task.schedule_version_id == schedule_version_id
         )
         if period_ids:
-            task_query = task_query.filter(ScheduledTask.period_id.in_(period_ids))
+            task_query = task_query.filter(Task.period_id.in_(period_ids))
         tasks = task_query.all()
         
         # Get flow results for actuals

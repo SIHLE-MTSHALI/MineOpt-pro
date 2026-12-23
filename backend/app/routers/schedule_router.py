@@ -18,6 +18,7 @@ from ..database import get_db
 from ..domain import models_scheduling
 from ..domain.models_schedule_results import DecisionExplanation, ScheduleRunRequest
 from ..services.schedule_engine import ScheduleEngine, ScheduleRunConfig
+from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 
 router = APIRouter(prefix="/schedule", tags=["Scheduling"])
 
@@ -80,13 +81,20 @@ def create_version(version: ScheduleVersionCreate, db: Session = Depends(get_db)
 
 
 @router.get("/versions")
-def list_versions(db: Session = Depends(get_db)):
-    """List all schedule versions."""
-    return (
-        db.query(models_scheduling.ScheduleVersion)
-        .order_by(models_scheduling.ScheduleVersion.created_at.desc())
-        .all()
+def list_versions(
+    site_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """List schedule versions scoped to the user's authorized sites."""
+    query = scope_query_to_user_sites(
+        db.query(models_scheduling.ScheduleVersion),
+        models_scheduling.ScheduleVersion.site_id,
+        current_user,
+        site_id=site_id,
+        db=db,
     )
+    return query.order_by(models_scheduling.ScheduleVersion.created_at.desc()).all()
 
 
 @router.post("/versions/{version_id}/fork")

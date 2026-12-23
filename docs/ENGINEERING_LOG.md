@@ -4,6 +4,27 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.7.0 — 2026-12-23 — Wave 1 Re-Audit: Stockpile Correctness, Multi-Tenant Isolation & Fatal Lint CI
+
+- **GitHub Issues:** `#135`, `#141`
+- **Git Tag:** `v2.7.0`
+- **Previous Revision:** `b9b5817e` (`v2.6.6`)
+- **Bump Rationale:** `MINOR` — multi-component Wave 1 P0 correctness and security remediation across stockpiles, central tenant isolation, 14 list endpoints, 4 multipart upload routes, CHPP circuit endpoints, static CI linting, and 2 discovered `NameError` fixes.
+- **Key Changes:**
+  - `backend/app/services/stockpile_service.py`: removed stray `quantity_tonnes` (`C-01`), added positive dump validation & `node.capacity_tonnes` fallback (`#9`), implemented FIFO/LIFO/BlendedProportional closing-quality accounting (`#10`), enforced tracked-parcel reclaim shortfall errors (`#11`), and imported `Any`.
+  - `backend/app/services/staged_stockpile_service.py`: added `target_tonnes` capacity fallback (`#9`) and enforced `switching_rule` gates including default `tonnage_reached` (`#12`).
+  - `backend/app/services/security.py`: exported `get_authorized_site_ids`, `assert_site_access`, `scope_query_to_user_sites`; added recursive JSON `*_id`/`*_ids` extraction, `request.form()` multipart checks, `_SUPPORTED_TENANT_ID_KEYS`, and full `_resolve_candidate_site_ids` coverage across all 31 routers (`C-02.1`–`C-02.3`).
+  - `backend/app/routers/{quality,resources,config,schedule,stockpile,wash_table,shift_scheduling}_router.py`: scoped all 14 optional `site_id` list endpoints (`C-02.4`) and blocked cross-site operator reassignment (`#30` tenant guard).
+  - `backend/app/routers/{borehole,cad_string,raster,surface,flow}_router.py`: added explicit route-level `assert_site_access` defense-in-depth on multipart imports and CHPP wash-table simulations.
+  - `backend/app/routers/file_format_router.py` & `backend/app/services/report_generator_service.py`: fixed 7 `F821` undefined-name bugs (`#141`).
+  - `.github/workflows/ci.yml`: added `ruff check --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706 app`.
+  - `backend/tests/test_wave1_reaudit_stockpile_and_tenant_isolation.py`: 47 tests covering stockpile oracles, two-site isolation matrix, upload integrity, OpenAPI `*_id` coverage guard, and `#141`.
+- **Verification:**
+  - `ruff check --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706 app` passed (0 errors).
+  - Full backend pytest suite (422 tests), root `tests/test_root_app_module_resolution.py`, frontend lint/tests, `docs/API_DOCUMENTATION.md` regen, `extract_release_notes.py --version 2.7.0`, PII=0, BRAND=0, and `MineOpt Pro CI` verified prior to squash-merge.
+
+---
+
 ## v2.6.6 — 2026-12-23 — Inline Playable README Videos With Sound
 
 - **GitHub Issue:** `#133`

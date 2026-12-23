@@ -10,7 +10,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 import uuid
 
 from fastapi import Depends, HTTPException, Request, status
@@ -410,6 +410,40 @@ class AuthRateLimiter:
 auth_rate_limiter = AuthRateLimiter()
 
 
+def get_authorized_site_ids(user: UserContext) -> Optional[List[str]]:
+    """Return None for unrestricted/admin users, or the list of authorized site IDs."""
+    if user.is_admin or "*" in user.site_access:
+        return None
+    return list(user.site_access)
+
+
+def assert_site_access(
+    db: Session,
+    user: UserContext,
+    site_id: Optional[str],
+    resource_type: str = "site",
+    resource_id: Optional[str] = None,
+) -> None:
+    """Enforce that `user` may access `site_id`, logging and raising 403 on denial."""
+    if not site_id:
+        return
+    if not site_access_checker.can_access_site(user, site_id):
+        audit_logger.log(
+            db=db,
+            user_id=user.user_id,
+            username=user.username,
+            action="access_denied",
+            resource_type=resource_type,
+            resource_id=resource_id or site_id,
+            site_id=site_id,
+            success=False,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied to site {site_id}",
+        )
+
+
 def filter_query_by_site(query, site_column, user: UserContext):
     """Restrict a SQLAlchemy query to sites accessible by `user`."""
     if user.is_admin or "*" in user.site_access:
@@ -419,129 +453,491 @@ def filter_query_by_site(query, site_column, user: UserContext):
     return query.filter(site_column.in_(user.site_access))
 
 
+def scope_query_to_user_sites(
+    query,
+    site_column,
+    user: UserContext,
+    site_id: Optional[str] = None,
+    db: Optional[Session] = None,
+):
+    """Scope a query to `site_id` (checking access) or all sites authorized for `user`."""
+    if site_id:
+        if db is not None:
+            assert_site_access(db, user, site_id)
+        elif not site_access_checker.can_access_site(user, site_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to site {site_id}",
+            )
+        return query.filter(site_column == site_id)
+    return filter_query_by_site(query, site_column, user)
+
+
 _WRITE_ROLES = {"admin", "planner", "geologist", "operator"}
 _READ_ONLY_POST_PATHS = {"/reporting/query", "/quality/calculate-blend"}
 _SELF_SERVICE_PATHS = {"/settings/preferences"}
 
 
-def _resolve_candidate_site_ids(db: Session, ids: Dict[str, str]) -> Set[str]:
-    """Resolve owning site_id(s) for path/query/body resource identifiers."""
+def _singularize_id_list_key(key: str) -> str:
+    """Convert `*_ids` key to singular `*_id` key (e.g. `surface_ids` -> `surface_id`)."""
+    if key.endswith("_ids"):
+        return key[:-1]
+    return key
+
+
+def _extract_candidate_id_pairs(
+    obj: Any, out: List[Tuple[str, str]], parent_key: str = ""
+) -> None:
+    """Recursively collect all `(key, id_value)` pairs from JSON dicts/lists."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                continue
+            if k.endswith("_id") and isinstance(v, str) and v.strip():
+                out.append((k, v.strip()))
+            elif k.endswith("_ids"):
+                singular = _singularize_id_list_key(k)
+                if isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, str) and item.strip():
+                            out.append((singular, item.strip()))
+                elif isinstance(v, str) and v.strip():
+                    for item in v.split(","):
+                        if item.strip():
+                            out.append((singular, item.strip()))
+            elif isinstance(v, (dict, list)):
+                _extract_candidate_id_pairs(v, out, k)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                _extract_candidate_id_pairs(item, out, parent_key)
+
+
+_SUPPORTED_TENANT_ID_KEYS: Set[str] = {
+    "site_id",
+    "version_id",
+    "schedule_version_id",
+    "base_version_id",
+    "compare_version_id",
+    "version_a_id",
+    "version_b_id",
+    "comparison_id",
+    "run_id",
+    "request_id",
+    "job_id",
+    "task_id",
+    "network_id",
+    "scenario_id",
+    "surface_id",
+    "base_surface_id",
+    "pit_surface_id",
+    "top_surface_id",
+    "design_surface_id",
+    "upper_surface_id",
+    "lower_surface_id",
+    "roof_surface_id",
+    "floor_surface_id",
+    "surface_a_id",
+    "surface_b_id",
+    "dtm_surface_id",
+    "terrain_surface_id",
+    "seam_surface_id",
+    "clip_to_surface_id",
+    "carve_into_surface_id",
+    "raster_id",
+    "string_id",
+    "boundary_string_id",
+    "crest_string_id",
+    "toe_string_id",
+    "centerline_string_id",
+    "haul_string_id",
+    "ramp_string_id",
+    "model_id",
+    "block_model_id",
+    "calendar_id",
+    "collar_id",
+    "table_id",
+    "wash_table_id",
+    "area_id",
+    "activity_area_id",
+    "predecessor_area_id",
+    "successor_area_id",
+    "resource_id",
+    "material_type_id",
+    "field_id",
+    "quality_field_id",
+    "unit_id",
+    "equipment_unit_id",
+    "crew_id",
+    "template_id",
+    "roster_template_id",
+    "personnel_id",
+    "window_id",
+    "annotation_id",
+    "horizon_id",
+    "demand_id",
+    "demand_schedule_id",
+    "order_id",
+    "rule_id",
+    "assignment_id",
+    "qualification_id",
+    "required_qualification_id",
+    "fatigue_rule_set_id",
+    "rule_set_id",
+    "profile_id",
+    "objective_profile_id",
+    "period_id",
+    "horizon_start_period_id",
+    "horizon_end_period_id",
+    "planned_start_period_id",
+    "planned_end_period_id",
+    "target_id",
+    "objective_id",
+    "spec_id",
+    "build_spec_id",
+    "node_id",
+    "from_node_id",
+    "to_node_id",
+    "source_node_id",
+    "dest_node_id",
+    "destination_node_id",
+    "preferred_destination_node_id",
+    "arc_id",
+    "entity_id",
+    "linked_entity_id",
+}
+
+
+def _resolve_candidate_site_ids(
+    db: Session, id_pairs: List[Tuple[str, str]]
+) -> Set[str]:
+    """Resolve owning site_id(s) for all path/query/body/form resource identifiers."""
     from ..domain import (
         ActivityArea,
+        ArcQualityObjective,
         BlockModelDefinition,
+        BlockModelRun,
         BoreholeCollar,
+        BuildSpec,
+        CADAnnotation,
         CADString,
         Calendar,
         Crew,
         CustomerOrder,
         DemandSchedule,
         EquipmentUnit,
+        FatigueRuleSet,
         FlowArc,
         FlowNetwork,
         FlowNode,
+        HorizonTarget,
         LeaveAndMaintenanceWindow,
         MaterialType,
         MineBudgetScenario,
+        ObjectiveProfile,
         Period,
         Personnel,
+        PlanningHorizon,
+        PrecedenceRule,
+        Qualification,
         QualityField,
         RasterOverlay,
         Resource,
         RosterTemplate,
+        ScheduleRunRequest,
         ScheduleVersion,
+        ShiftAssignment,
+        StagedStockpileConfig,
         Surface,
+        SurfaceComparison,
+        SurfaceVersion,
         Task,
         WashTable,
     )
 
     resolved: Set[str] = set()
-    if ids.get("site_id"):
-        resolved.add(ids["site_id"])
 
     def _add(val: Optional[str]) -> None:
         if val:
             resolved.add(str(val))
 
-    for key in ("version_id", "schedule_version_id"):
-        vid = ids.get(key)
-        if vid:
-            row = db.query(ScheduleVersion.site_id).filter_by(version_id=vid).first()
+    direct_model_map = {
+        "network_id": (FlowNetwork, "network_id"),
+        "scenario_id": (MineBudgetScenario, "scenario_id"),
+        "surface_id": (Surface, "surface_id"),
+        "base_surface_id": (Surface, "surface_id"),
+        "pit_surface_id": (Surface, "surface_id"),
+        "top_surface_id": (Surface, "surface_id"),
+        "design_surface_id": (Surface, "surface_id"),
+        "upper_surface_id": (Surface, "surface_id"),
+        "lower_surface_id": (Surface, "surface_id"),
+        "roof_surface_id": (Surface, "surface_id"),
+        "floor_surface_id": (Surface, "surface_id"),
+        "surface_a_id": (Surface, "surface_id"),
+        "surface_b_id": (Surface, "surface_id"),
+        "dtm_surface_id": (Surface, "surface_id"),
+        "terrain_surface_id": (Surface, "surface_id"),
+        "seam_surface_id": (Surface, "surface_id"),
+        "clip_to_surface_id": (Surface, "surface_id"),
+        "carve_into_surface_id": (Surface, "surface_id"),
+        "raster_id": (RasterOverlay, "raster_id"),
+        "string_id": (CADString, "string_id"),
+        "boundary_string_id": (CADString, "string_id"),
+        "crest_string_id": (CADString, "string_id"),
+        "toe_string_id": (CADString, "string_id"),
+        "centerline_string_id": (CADString, "string_id"),
+        "haul_string_id": (CADString, "string_id"),
+        "ramp_string_id": (CADString, "string_id"),
+        "model_id": (BlockModelDefinition, "model_id"),
+        "block_model_id": (BlockModelDefinition, "model_id"),
+        "calendar_id": (Calendar, "calendar_id"),
+        "collar_id": (BoreholeCollar, "collar_id"),
+        "table_id": (WashTable, "wash_table_id"),
+        "wash_table_id": (WashTable, "wash_table_id"),
+        "area_id": (ActivityArea, "area_id"),
+        "activity_area_id": (ActivityArea, "area_id"),
+        "predecessor_area_id": (ActivityArea, "area_id"),
+        "successor_area_id": (ActivityArea, "area_id"),
+        "resource_id": (Resource, "resource_id"),
+        "material_type_id": (MaterialType, "material_type_id"),
+        "field_id": (QualityField, "quality_field_id"),
+        "quality_field_id": (QualityField, "quality_field_id"),
+        "unit_id": (EquipmentUnit, "unit_id"),
+        "equipment_unit_id": (EquipmentUnit, "unit_id"),
+        "crew_id": (Crew, "crew_id"),
+        "template_id": (RosterTemplate, "template_id"),
+        "roster_template_id": (RosterTemplate, "template_id"),
+        "personnel_id": (Personnel, "personnel_id"),
+        "window_id": (LeaveAndMaintenanceWindow, "window_id"),
+        "annotation_id": (CADAnnotation, "annotation_id"),
+        "horizon_id": (PlanningHorizon, "horizon_id"),
+        "demand_id": (DemandSchedule, "demand_id"),
+        "demand_schedule_id": (DemandSchedule, "demand_id"),
+        "order_id": (CustomerOrder, "order_id"),
+        "rule_id": (PrecedenceRule, "rule_id"),
+        "assignment_id": (ShiftAssignment, "assignment_id"),
+        "qualification_id": (Qualification, "qualification_id"),
+        "required_qualification_id": (Qualification, "qualification_id"),
+        "fatigue_rule_set_id": (FatigueRuleSet, "rule_set_id"),
+        "rule_set_id": (FatigueRuleSet, "rule_set_id"),
+        "profile_id": (ObjectiveProfile, "profile_id"),
+        "objective_profile_id": (ObjectiveProfile, "profile_id"),
+    }
+
+    version_keys = {
+        "version_id",
+        "schedule_version_id",
+        "base_version_id",
+        "compare_version_id",
+        "version_a_id",
+        "version_b_id",
+    }
+    period_keys = {
+        "period_id",
+        "horizon_start_period_id",
+        "horizon_end_period_id",
+        "planned_start_period_id",
+        "planned_end_period_id",
+    }
+    node_keys = {
+        "node_id",
+        "from_node_id",
+        "to_node_id",
+        "source_node_id",
+        "dest_node_id",
+        "destination_node_id",
+        "preferred_destination_node_id",
+    }
+
+    seen: Set[Tuple[str, str]] = set()
+    for key, val in id_pairs:
+        if not val or (key, val) in seen:
+            continue
+        seen.add((key, val))
+
+        if key == "site_id":
+            _add(val)
+            continue
+
+        if key in direct_model_map:
+            model, pk_col = direct_model_map[key]
+            if hasattr(model, pk_col) and hasattr(model, "site_id"):
+                row = db.query(model.site_id).filter(getattr(model, pk_col) == val).first()
+                if row:
+                    _add(row[0])
+            continue
+
+        if key in version_keys:
+            row = db.query(ScheduleVersion.site_id).filter_by(version_id=val).first()
             if row:
                 _add(row[0])
-
-    if ids.get("task_id"):
-        row = (
-            db.query(ScheduleVersion.site_id)
-            .join(Task, Task.schedule_version_id == ScheduleVersion.version_id)
-            .filter(Task.task_id == ids["task_id"])
-            .first()
-        )
-        if row:
-            _add(row[0])
-
-    direct_lookups = (
-        ("network_id", FlowNetwork, "network_id", "site_id"),
-        ("scenario_id", MineBudgetScenario, "scenario_id", "site_id"),
-        ("surface_id", Surface, "surface_id", "site_id"),
-        ("raster_id", RasterOverlay, "raster_id", "site_id"),
-        ("string_id", CADString, "string_id", "site_id"),
-        ("model_id", BlockModelDefinition, "model_id", "site_id"),
-        ("block_model_id", BlockModelDefinition, "model_id", "site_id"),
-        ("calendar_id", Calendar, "calendar_id", "site_id"),
-        ("collar_id", BoreholeCollar, "collar_id", "site_id"),
-        ("table_id", WashTable, "wash_table_id", "site_id"),
-        ("area_id", ActivityArea, "area_id", "site_id"),
-        ("resource_id", Resource, "resource_id", "site_id"),
-        ("material_type_id", MaterialType, "material_type_id", "site_id"),
-        ("quality_field_id", QualityField, "quality_field_id", "site_id"),
-        ("unit_id", EquipmentUnit, "unit_id", "site_id"),
-        ("crew_id", Crew, "crew_id", "site_id"),
-        ("template_id", RosterTemplate, "template_id", "site_id"),
-        ("personnel_id", Personnel, "personnel_id", "site_id"),
-        ("window_id", LeaveAndMaintenanceWindow, "window_id", "site_id"),
-    )
-    for param, model, pk_col, site_col in direct_lookups:
-        val = ids.get(param)
-        if not val or not hasattr(model, pk_col) or not hasattr(model, site_col):
+            srow = (
+                db.query(Surface.site_id)
+                .join(SurfaceVersion, SurfaceVersion.surface_id == Surface.surface_id)
+                .filter(SurfaceVersion.version_id == val)
+                .first()
+            )
+            if srow:
+                _add(srow[0])
             continue
-        row = db.query(getattr(model, site_col)).filter(getattr(model, pk_col) == val).first()
-        if row:
-            _add(row[0])
 
-    if ids.get("period_id"):
-        row = (
-            db.query(Calendar.site_id)
-            .join(Period, Period.calendar_id == Calendar.calendar_id)
-            .filter(Period.period_id == ids["period_id"])
-            .first()
-        )
-        if row:
-            _add(row[0])
+        if key == "comparison_id":
+            comp = (
+                db.query(SurfaceComparison.base_version_id, SurfaceComparison.compare_version_id)
+                .filter(SurfaceComparison.comparison_id == val)
+                .first()
+            )
+            if comp:
+                for cv in (comp[0], comp[1]):
+                    if cv:
+                        srow = (
+                            db.query(Surface.site_id)
+                            .join(SurfaceVersion, SurfaceVersion.surface_id == Surface.surface_id)
+                            .filter(SurfaceVersion.version_id == cv)
+                            .first()
+                        )
+                        if srow:
+                            _add(srow[0])
+            continue
 
-    if ids.get("order_id") and hasattr(DemandSchedule, "site_id") and hasattr(CustomerOrder, "demand_schedule_id"):
-        row = (
-            db.query(DemandSchedule.site_id)
-            .join(CustomerOrder, CustomerOrder.demand_schedule_id == DemandSchedule.demand_schedule_id)
-            .filter(CustomerOrder.order_id == ids["order_id"])
-            .first()
-        )
-        if row:
-            _add(row[0])
+        if key in ("run_id", "request_id"):
+            rrow = (
+                db.query(ScheduleRunRequest.site_id)
+                .filter(ScheduleRunRequest.request_id == val)
+                .first()
+            )
+            if rrow:
+                _add(rrow[0])
+            if key == "run_id":
+                brow = (
+                    db.query(BlockModelDefinition.site_id)
+                    .join(BlockModelRun, BlockModelRun.model_id == BlockModelDefinition.model_id)
+                    .filter(BlockModelRun.run_id == val)
+                    .first()
+                )
+                if brow:
+                    _add(brow[0])
+            continue
 
-    for param, child_model, pk_col in (
-        ("node_id", FlowNode, "node_id"),
-        ("arc_id", FlowArc, "arc_id"),
-    ):
-        val = ids.get(param)
-        if val:
+        if key == "job_id":
+            from .job_manager import job_manager
+
+            job = job_manager.get_job(val)
+            if job and job.get("site_id"):
+                _add(job["site_id"])
+            continue
+
+        if key == "task_id":
             row = (
-                db.query(FlowNetwork.site_id)
-                .join(child_model, child_model.network_id == FlowNetwork.network_id)
-                .filter(getattr(child_model, pk_col) == val)
+                db.query(ScheduleVersion.site_id)
+                .join(Task, Task.schedule_version_id == ScheduleVersion.version_id)
+                .filter(Task.task_id == val)
                 .first()
             )
             if row:
                 _add(row[0])
+            continue
+
+        if key in period_keys:
+            row = (
+                db.query(Calendar.site_id)
+                .join(Period, Period.calendar_id == Calendar.calendar_id)
+                .filter(Period.period_id == val)
+                .first()
+            )
+            if row:
+                _add(row[0])
+            continue
+
+        if key == "target_id":
+            trow = (
+                db.query(PlanningHorizon.site_id)
+                .join(HorizonTarget, HorizonTarget.horizon_id == PlanningHorizon.horizon_id)
+                .filter(HorizonTarget.target_id == val)
+                .first()
+            )
+            if trow:
+                _add(trow[0])
+            prow = db.query(Personnel.site_id).filter(Personnel.personnel_id == val).first()
+            if prow:
+                _add(prow[0])
+            erow = db.query(EquipmentUnit.site_id).filter(EquipmentUnit.unit_id == val).first()
+            if erow:
+                _add(erow[0])
+            continue
+
+        if key == "objective_id":
+            row = (
+                db.query(FlowNetwork.site_id)
+                .join(FlowArc, FlowArc.network_id == FlowNetwork.network_id)
+                .join(ArcQualityObjective, ArcQualityObjective.arc_id == FlowArc.arc_id)
+                .filter(ArcQualityObjective.objective_id == val)
+                .first()
+            )
+            if row:
+                _add(row[0])
+            continue
+
+        if key in ("spec_id", "build_spec_id"):
+            row = (
+                db.query(FlowNetwork.site_id)
+                .join(FlowNode, FlowNode.network_id == FlowNetwork.network_id)
+                .join(StagedStockpileConfig, StagedStockpileConfig.node_id == FlowNode.node_id)
+                .join(BuildSpec, BuildSpec.staged_config_id == StagedStockpileConfig.config_id)
+                .filter(BuildSpec.spec_id == val)
+                .first()
+            )
+            if row:
+                _add(row[0])
+            continue
+
+        if key in node_keys:
+            row = (
+                db.query(FlowNetwork.site_id)
+                .join(FlowNode, FlowNode.network_id == FlowNetwork.network_id)
+                .filter(FlowNode.node_id == val)
+                .first()
+            )
+            if row:
+                _add(row[0])
+            continue
+
+        if key == "arc_id":
+            row = (
+                db.query(FlowNetwork.site_id)
+                .join(FlowArc, FlowArc.network_id == FlowNetwork.network_id)
+                .filter(FlowArc.arc_id == val)
+                .first()
+            )
+            if row:
+                _add(row[0])
+            continue
+
+        if key in ("entity_id", "linked_entity_id"):
+            for ent_model, ent_pk in (
+                (Surface, "surface_id"),
+                (CADString, "string_id"),
+                (BoreholeCollar, "collar_id"),
+                (ActivityArea, "area_id"),
+                (BlockModelDefinition, "model_id"),
+                (RasterOverlay, "raster_id"),
+                (EquipmentUnit, "unit_id"),
+            ):
+                erow = (
+                    db.query(ent_model.site_id)
+                    .filter(getattr(ent_model, ent_pk) == val)
+                    .first()
+                )
+                if erow:
+                    _add(erow[0])
+            fnrow = (
+                db.query(FlowNetwork.site_id)
+                .join(FlowNode, FlowNode.network_id == FlowNetwork.network_id)
+                .filter(FlowNode.node_id == val)
+                .first()
+            )
+            if fnrow:
+                _add(fnrow[0])
 
     return resolved
 
@@ -567,43 +963,48 @@ async def enforce_site_scope(
             detail="Write access requires planner, geologist, operator, or admin role",
         )
 
-    ids: Dict[str, str] = {}
+    id_pairs: List[Tuple[str, str]] = []
     for k, v in request.path_params.items():
-        if isinstance(v, str) and v:
-            ids[k] = v
-    for k, v in request.query_params.items():
-        if isinstance(v, str) and v and k.endswith("_id"):
-            ids.setdefault(k, v)
+        if isinstance(v, str) and v.strip():
+            id_pairs.append((k, v.strip()))
+    for k, v in request.query_params.multi_items():
+        if isinstance(v, str) and v.strip():
+            if k.endswith("_id"):
+                id_pairs.append((k, v.strip()))
+            elif k.endswith("_ids"):
+                singular = _singularize_id_list_key(k)
+                for item in v.split(","):
+                    if item.strip():
+                        id_pairs.append((singular, item.strip()))
 
-    content_type = request.headers.get("content-type", "")
-    if "application/json" in content_type.lower() and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        try:
-            raw_body = await request.body()
-            if raw_body:
-                parsed = json.loads(raw_body)
-                if isinstance(parsed, dict):
-                    for k, v in parsed.items():
-                        if isinstance(v, str) and v and k.endswith("_id"):
-                            ids.setdefault(k, v)
-        except Exception:
-            pass
+    content_type = request.headers.get("content-type", "").lower()
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        if "application/json" in content_type:
+            try:
+                raw_body = await request.body()
+                if raw_body:
+                    parsed = json.loads(raw_body)
+                    _extract_candidate_id_pairs(parsed, id_pairs)
+            except Exception:
+                pass
+        elif "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+            try:
+                form = await request.form()
+                for k, v in form.multi_items():
+                    if not isinstance(v, str) or not v.strip():
+                        continue
+                    if k.endswith("_id"):
+                        id_pairs.append((k, v.strip()))
+                    elif k.endswith("_ids"):
+                        singular = _singularize_id_list_key(k)
+                        for item in v.split(","):
+                            if item.strip():
+                                id_pairs.append((singular, item.strip()))
+            except Exception:
+                pass
 
-    for sid in _resolve_candidate_site_ids(db, ids):
-        if not site_access_checker.can_access_site(current_user, sid):
-            audit_logger.log(
-                db=db,
-                user_id=current_user.user_id,
-                username=current_user.username,
-                action="access_denied",
-                resource_type="site",
-                resource_id=sid,
-                site_id=sid,
-                success=False,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied to site {sid}",
-            )
+    for sid in _resolve_candidate_site_ids(db, id_pairs):
+        assert_site_access(db, current_user, sid, resource_type="site", resource_id=sid)
 
     return current_user
 
@@ -615,21 +1016,7 @@ def require_site_access(site_id: str):
         user: UserContext = Depends(get_current_user),
         db: Session = Depends(get_db),
     ) -> UserContext:
-        if not site_access_checker.can_access_site(user, site_id):
-            audit_logger.log(
-                db=db,
-                user_id=user.user_id,
-                username=user.username,
-                action="access_denied",
-                resource_type="site",
-                resource_id=site_id,
-                site_id=site_id,
-                success=False,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied to site {site_id}",
-            )
+        assert_site_access(db, user, site_id, resource_type="site", resource_id=site_id)
         return user
 
     return check_access

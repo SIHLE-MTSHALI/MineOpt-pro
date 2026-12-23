@@ -4,6 +4,25 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.7.0] — 2026-12-23 (Wave 1 Re-Audit: Stockpile Correctness, Multi-Tenant Isolation & Fatal Lint CI)
+
+### Fixed
+- **Stockpile State & Capacity Crash (`C-01`, `#135`)**: Removed stray undefined `quantity_tonnes` check from `StockpileService.get_stockpile_state`, restoring `GET /stockpiles/{node_id}` and `/capacity` across empty, aggregate, parcel-tracked, and depleted stockpiles.
+- **Stockpile Quantity Validation & Capacity Fallbacks (`#9`, `#135`)**: Enforced positive-quantity validation on `dump_material` and removed duplicate tuple return in `reclaim_material` (returning HTTP `422` via `ValueError`); added `node.capacity_tonnes` fallback when `StockpileConfig.max_capacity_tonnes` is unset and `build_spec.target_tonnes` fallback for staged piles.
+- **Reclaim-Aware Closing Quality (`#10`, `#135`)**: Rewrote `StockpileService.calculate_period_balance` to model opening inventory plus chronological additions and apply period reclaim using `FIFO`, `LIFO`, or `BlendedProportional` instead of blending opening and additions without removing reclaimed lots.
+- **Tracked-Parcel Reclaim Shortfall Integrity (`#11`, `#135`)**: Raised `ValueError` (HTTP `422`) in `_reclaim_parcel_tracked` whenever requested tonnage exceeds tracked parcel inventory for `FIFO`, `LIFO`, and `BlendedProportional`, leaving inventory untouched on shortfall.
+- **Staged Stockpile Switching Rules (`#12`, `#135`)**: Enforced explicit `BuildSpec.switching_rule` gates (`manual`, `period_end`, `quality_met`, `tonnage_reached`/`target_tonnes`/`tonnage`; unsupported values remain open).
+- **Multi-Tenant Isolation Hardening (`C-02.1`–`C-02.4`, `#30` tenant guard, `#135`)**:
+  - Exported reusable `get_authorized_site_ids`, `assert_site_access`, and `scope_query_to_user_sites` helpers in `backend/app/services/security.py`.
+  - Added recursive JSON `*_id` / `*_ids` extraction and `multipart/form-data` / form parsing via `request.form()` in `enforce_site_scope` without consuming `UploadFile` streams.
+  - Rebuilt `_resolve_candidate_site_ids` to resolve every identifier pair (fixing `CustomerOrder.site_id` and `WashTable.site_id`, adding `SurfaceVersion`, `SurfaceComparison`, `ScheduleRunRequest`, `BlockModelRun`, `job_id`, `CADAnnotation`, `PlanningHorizon`, `HorizonTarget`, `DemandSchedule`, `PrecedenceRule`, `ArcQualityObjective`, `BuildSpec`, `ShiftAssignment`, `QualityField`, `entity_id`, and nested pit/surface/design aliases).
+  - Scoped all 14 optional `site_id` list endpoints (`quality_router`, `resources_router` ×2, `config_router`, `schedule_router`, `stockpile_router`, `wash_table_router`, and all 7 list routes in `shift_scheduling_router`), added cross-site FK validation on `reassign_shift_assignment`, and added explicit route-level `assert_site_access` checks on all 4 multipart upload routes and both CHPP circuit simulation endpoints.
+- **Bonus `NameError` Fixes (`#141`)**: Imported `read_upload_bounded` from `._upload_utils` in `file_format_router.py`, replaced undefined `ScheduledTask` with `Task` in `report_generator_service.py`, and added missing `Any` typing import in `stockpile_service.py`.
+
+### CI & Testing
+- Added `ruff` fatal-error static gate (`E9,F821,F822,F823,F601,F632,F701,F702,F704,F706`) to `.github/workflows/ci.yml`.
+- Added `backend/tests/test_wave1_reaudit_stockpile_and_tenant_isolation.py` (47 tests covering `C-01`, `#9`–`#12`, two-site `C-02.1`–`C-02.4` matrix, multipart upload integrity, OpenAPI `*_id` coverage guard, and `#141`).
+
 ## [2.6.6] — 2026-12-23 (Inline Playable README Videos With Sound)
 
 ### Documentation & Media

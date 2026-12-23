@@ -28,6 +28,7 @@ from ..domain.models_shift_scheduling import (
     RosterTemplate,
     ShiftAssignment,
 )
+from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 from ..services.shift_scheduling_service import shift_scheduling_service
 
 router = APIRouter(prefix="/shift-scheduling", tags=["Shift Scheduling"])
@@ -136,11 +137,13 @@ class ReassignAssignmentRequest(BaseModel):
 
 @router.get("/roster-templates")
 def list_roster_templates(
-    site_id: Optional[str] = Query(default=None), db: Session = Depends(get_db)
+    site_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    q = db.query(RosterTemplate)
-    if site_id:
-        q = q.filter(RosterTemplate.site_id == site_id)
+    q = scope_query_to_user_sites(
+        db.query(RosterTemplate), RosterTemplate.site_id, current_user, site_id=site_id, db=db
+    )
     rows = q.order_by(RosterTemplate.name.asc()).all()
     return [
         {
@@ -191,11 +194,13 @@ def create_roster_template(
 
 @router.get("/fatigue-rules")
 def list_fatigue_rules(
-    site_id: Optional[str] = Query(default=None), db: Session = Depends(get_db)
+    site_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    q = db.query(FatigueRuleSet)
-    if site_id:
-        q = q.filter(FatigueRuleSet.site_id == site_id)
+    q = scope_query_to_user_sites(
+        db.query(FatigueRuleSet), FatigueRuleSet.site_id, current_user, site_id=site_id, db=db
+    )
     rows = q.order_by(FatigueRuleSet.name.asc()).all()
     return [
         {
@@ -247,11 +252,13 @@ def create_fatigue_rule_set(
 
 @router.get("/qualifications")
 def list_qualifications(
-    site_id: Optional[str] = Query(default=None), db: Session = Depends(get_db)
+    site_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    q = db.query(Qualification)
-    if site_id:
-        q = q.filter(Qualification.site_id == site_id)
+    q = scope_query_to_user_sites(
+        db.query(Qualification), Qualification.site_id, current_user, site_id=site_id, db=db
+    )
     rows = q.order_by(Qualification.code.asc()).all()
     return [
         {
@@ -293,11 +300,13 @@ def create_qualification(
 
 @router.get("/crews")
 def list_crews(
-    site_id: Optional[str] = Query(default=None), db: Session = Depends(get_db)
+    site_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    q = db.query(Crew)
-    if site_id:
-        q = q.filter(Crew.site_id == site_id)
+    q = scope_query_to_user_sites(
+        db.query(Crew), Crew.site_id, current_user, site_id=site_id, db=db
+    )
     rows = q.order_by(Crew.name.asc()).all()
     return [
         {
@@ -340,11 +349,13 @@ def create_crew(req: CrewCreate, db: Session = Depends(get_db)):
 
 @router.get("/personnel")
 def list_personnel(
-    site_id: Optional[str] = Query(default=None), db: Session = Depends(get_db)
+    site_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    q = db.query(Personnel)
-    if site_id:
-        q = q.filter(Personnel.site_id == site_id)
+    q = scope_query_to_user_sites(
+        db.query(Personnel), Personnel.site_id, current_user, site_id=site_id, db=db
+    )
     people = q.order_by(Personnel.employee_code.asc()).all()
     out = []
     for p in people:
@@ -446,11 +457,13 @@ def assign_qualification(
 
 @router.get("/equipment-units")
 def list_equipment_units(
-    site_id: Optional[str] = Query(default=None), db: Session = Depends(get_db)
+    site_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    q = db.query(EquipmentUnit)
-    if site_id:
-        q = q.filter(EquipmentUnit.site_id == site_id)
+    q = scope_query_to_user_sites(
+        db.query(EquipmentUnit), EquipmentUnit.site_id, current_user, site_id=site_id, db=db
+    )
     units = q.order_by(EquipmentUnit.unit_code.asc()).all()
     return [
         {
@@ -508,11 +521,17 @@ def create_equipment_unit(
 
 @router.get("/windows")
 def list_windows(
-    site_id: Optional[str] = Query(default=None), db: Session = Depends(get_db)
+    site_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    q = db.query(LeaveAndMaintenanceWindow)
-    if site_id:
-        q = q.filter(LeaveAndMaintenanceWindow.site_id == site_id)
+    q = scope_query_to_user_sites(
+        db.query(LeaveAndMaintenanceWindow),
+        LeaveAndMaintenanceWindow.site_id,
+        current_user,
+        site_id=site_id,
+        db=db,
+    )
     rows = q.order_by(LeaveAndMaintenanceWindow.start_datetime.asc()).all()
     return [
         {
@@ -606,14 +625,15 @@ def get_site_roster_overview(
     site_id: str,
     calendar_id: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    templates = list_roster_templates(site_id=site_id, db=db)
-    fatigue_rules = list_fatigue_rules(site_id=site_id, db=db)
-    qualifications = list_qualifications(site_id=site_id, db=db)
-    crews = list_crews(site_id=site_id, db=db)
-    personnel = list_personnel(site_id=site_id, db=db)
-    equipment_units = list_equipment_units(site_id=site_id, db=db)
-    windows = list_windows(site_id=site_id, db=db)
+    templates = list_roster_templates(site_id=site_id, db=db, current_user=current_user)
+    fatigue_rules = list_fatigue_rules(site_id=site_id, db=db, current_user=current_user)
+    qualifications = list_qualifications(site_id=site_id, db=db, current_user=current_user)
+    crews = list_crews(site_id=site_id, db=db, current_user=current_user)
+    personnel = list_personnel(site_id=site_id, db=db, current_user=current_user)
+    equipment_units = list_equipment_units(site_id=site_id, db=db, current_user=current_user)
+    windows = list_windows(site_id=site_id, db=db, current_user=current_user)
     resources = (
         db.query(Resource)
         .filter(Resource.site_id == site_id)
@@ -752,6 +772,10 @@ def reassign_shift_assignment(
     )
     if not target:
         raise HTTPException(status_code=404, detail="Target personnel not found")
+    if target.site_id != assignment.site_id:
+        raise HTTPException(
+            status_code=400, detail="Target personnel belongs to a different site"
+        )
 
     double_booked = (
         db.query(ShiftAssignment)

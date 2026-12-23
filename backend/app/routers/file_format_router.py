@@ -31,6 +31,7 @@ from ..services.tabular_parser import (
     ImportTemplate,
     BoreholeBoreholePurpose
 )
+from ._upload_utils import read_upload_bounded
 from ..services.crs_service import get_crs_service
 
 
