@@ -4,6 +4,22 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.6.0 — 2026-12-23 — Continuous 3D Model Space Pointer XYZ Coordinate HUD & Raycast Tracker
+
+- **Git Tag:** `v2.6.0`
+- **Previous Revision:** `e6d18541` (`v2.5.0`)
+- **Key Changes:**
+  - `frontend/src/cad/pointerTracker.js`: added pure Three.js `resolvePointerWorldPoint` & `SOURCE_LABELS` with 3-tier resolution (direct geometry hit → infinite horizontal datum plane from above/below → camera-facing fallback plane for horizon/sky), `verticalExaggeration` unscaling, floating-origin restoration, and snap integration.
+  - `frontend/src/store/workspaceStore.js`: added sibling `cursorMeta` state/setter (`inViewport`, `source`, `snapped`, `snapKind`, `hasValue`), keeping `cursorCoords` `{ x, y, z }` shape untouched and resetting `cursorMeta` on site switch.
+  - `frontend/src/components/workspace/cad/Borehole3DPack.jsx`, `Fence3DPlane.jsx`, `Viewport3DPanel.jsx`: tagged all pickable 3D model meshes (`surface`, `block`, `borehole`, `stockpile`, `string`, `fence`, `raster`), added BVH bounds-tree build/dispose on `TinSurfaceMesh`, replaced un-stopped fallback `onPointerMove` bubbling with `<PointerCoordinateTracker>` (raycasting on pointer move and camera orbit/zoom, filtering clipped hits and hidden ancestors), and aligned empty-space click plane to `workingPlaneY` with `DoubleSide`.
+  - `frontend/src/components/workspace/cad/ViewportHudOverlay.jsx`, `CadStatusBar.jsx`: added isolated `<ViewportCursorCoordsHud />` anchored in the top-right 3D viewport stack (zero `<Canvas>` re-renders on hover) and synchronized live status dot + source/snap badge in `CadStatusBar`.
+  - Added `frontend/src/__tests__/PointerCoords3D.test.jsx` (6 unit & component tests).
+- **Verification:**
+  - Frontend: `eslint .` clean; Jest `15/15` suites (`38/38` tests, including `6/6` in `PointerCoords3D.test.jsx` with zero warnings after `act(...)` cleanup); `vite build` clean (`7.98s`).
+  - Backend: `generate_api_docs.py` regenerated `docs/API_DOCUMENTATION.md` (`627` lines, `version 2.6.0`); `pytest tests/test_api_endpoints.py tests/test_p2_integrity_migrations_and_docs.py -q`: **16 passed, 0 failed** (`7.32s`).
+
+---
+
 ## v2.5.0 — 2026-12-23 — Stage P2: Database Integrity, Migrations, CI/Test Isolation, Dependency Pinning & OpenAPI-Generated Docs
 
 - **Git Tag:** `v2.5.0`

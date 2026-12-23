@@ -46,11 +46,12 @@ import {
   worldToScene,
 } from '../../../cad/worldOrigin';
 import { computeSegmentMetrics, findBestSnap } from '../../../cad/snapEngine';
+import { resolvePointerWorldPoint } from '../../../cad/pointerTracker';
 import CadCommandBar from '../CadCommandBar';
 import CoordinateGridCage from '../cad/CoordinateGridCage';
 import Borehole3DPack from '../cad/Borehole3DPack';
 import Fence3DPlane from '../cad/Fence3DPlane';
-import ViewportHudOverlay from '../cad/ViewportHudOverlay';
+import ViewportHudOverlay, { ViewportCursorCoordsHud } from '../cad/ViewportHudOverlay';
 
 // Enable BVH accelerated raycasting once for CAD precision picking
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
@@ -157,6 +158,188 @@ function CameraTelemetryTracker({ controlsRef, onTelemetry }) {
   return null;
 }
 
+function isObjectAndAncestorsVisible(obj, stopAt) {
+  let cur = obj;
+  while (cur && cur !== stopAt) {
+    if (!cur.visible) return false;
+    cur = cur.parent;
+  }
+  return Boolean(cur === stopAt ? stopAt.visible : true);
+}
+
+function PointerCoordinateTracker({
+  sceneContentRef,
+  controlsRef,
+  worldOrigin,
+  workingDatumRl,
+  sceneRadius,
+  verticalExaggeration,
+  clippingPlanes,
+  snapMode,
+  snapTargets,
+  onCoordinateUpdate,
+  onPointerLeave,
+}) {
+  const { camera, gl } = useThree();
+  const pointerRef = useRef({ inside: false, ndcX: 0, ndcY: 0, dirty: false });
+  const lastCamRef = useRef({ px: NaN, py: NaN, pz: NaN, qx: NaN, qy: NaN, qz: NaN, qw: NaN });
+  const lastTickRef = useRef(0);
+  const lastEmittedRef = useRef({ x: NaN, y: NaN, z: NaN, source: '', snapped: false, snapKind: null, inViewport: false });
+  const raycasterRef = useRef(new THREE.Raycaster());
+  const ndcVecRef = useRef(new THREE.Vector2());
+  const camDirRef = useRef(new THREE.Vector3());
+
+  useEffect(() => {
+    const dom = gl?.domElement;
+    if (!dom) return undefined;
+
+    const updateNdc = (ev) => {
+      const rect = dom.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      pointerRef.current.ndcX = nx;
+      pointerRef.current.ndcY = ny;
+      pointerRef.current.inside = true;
+      pointerRef.current.dirty = true;
+    };
+
+    const handleLeave = () => {
+      pointerRef.current.inside = false;
+      pointerRef.current.dirty = false;
+      if (lastEmittedRef.current.inViewport) {
+        lastEmittedRef.current.inViewport = false;
+        onPointerLeave();
+      }
+    };
+
+    dom.addEventListener('pointerenter', updateNdc, { passive: true });
+    dom.addEventListener('pointermove', updateNdc, { passive: true });
+    dom.addEventListener('pointerleave', handleLeave, { passive: true });
+    dom.addEventListener('pointercancel', handleLeave, { passive: true });
+
+    return () => {
+      dom.removeEventListener('pointerenter', updateNdc);
+      dom.removeEventListener('pointermove', updateNdc);
+      dom.removeEventListener('pointerleave', handleLeave);
+      dom.removeEventListener('pointercancel', handleLeave);
+    };
+  }, [gl, onPointerLeave]);
+
+  useFrame(() => {
+    const ptr = pointerRef.current;
+    if (!ptr.inside) return;
+
+    const now = performance.now();
+    if (now - lastTickRef.current < 16) return;
+
+    const cp = camera.position;
+    const cq = camera.quaternion;
+    const lc = lastCamRef.current;
+    const camChanged =
+      Math.abs(cp.x - lc.px) > 1e-3 ||
+      Math.abs(cp.y - lc.py) > 1e-3 ||
+      Math.abs(cp.z - lc.pz) > 1e-3 ||
+      Math.abs(cq.x - lc.qx) > 1e-4 ||
+      Math.abs(cq.y - lc.qy) > 1e-4 ||
+      Math.abs(cq.z - lc.qz) > 1e-4 ||
+      Math.abs(cq.w - lc.qw) > 1e-4;
+
+    if (!ptr.dirty && !camChanged) return;
+
+    ptr.dirty = false;
+    lastTickRef.current = now;
+    lc.px = cp.x;
+    lc.py = cp.y;
+    lc.pz = cp.z;
+    lc.qx = cq.x;
+    lc.qy = cq.y;
+    lc.qz = cq.z;
+    lc.qw = cq.w;
+
+    const raycaster = raycasterRef.current;
+    ndcVecRef.current.set(ptr.ndcX, ptr.ndcY);
+    raycaster.setFromCamera(ndcVecRef.current, camera);
+
+    let hitPoint = null;
+    let hitSource = null;
+    const root = sceneContentRef.current;
+    if (root && root.visible) {
+      const pickables = [];
+      root.traverse((obj) => {
+        if (obj.isMesh && obj.userData?.pickSource && isObjectAndAncestorsVisible(obj, root)) {
+          pickables.push(obj);
+        }
+      });
+      if (pickables.length > 0) {
+        const hits = raycaster.intersectObjects(pickables, false);
+        for (let i = 0; i < hits.length; i++) {
+          const h = hits[i];
+          if (Array.isArray(clippingPlanes) && clippingPlanes.length > 0) {
+            let clipped = false;
+            for (let p = 0; p < clippingPlanes.length; p++) {
+              if (clippingPlanes[p].distanceToPoint(h.point) < -1e-3) {
+                clipped = true;
+                break;
+              }
+            }
+            if (clipped) continue;
+          }
+          hitPoint = h.point;
+          hitSource = h.object?.userData?.pickSource || 'surface';
+          break;
+        }
+      }
+    }
+
+    const safeVex = Math.max(1, Number(verticalExaggeration) || 1);
+    const workingPlaneY = ((Number.isFinite(workingDatumRl) ? workingDatumRl : worldOrigin.z) - worldOrigin.z) * safeVex;
+    camera.getWorldDirection(camDirRef.current);
+
+    const resolved = resolvePointerWorldPoint({
+      ray: raycaster.ray,
+      hitPoint,
+      hitSource,
+      workingPlaneY,
+      fallbackTarget: controlsRef.current?.target || null,
+      cameraDirection: camDirRef.current,
+      maxPlaneDistance: Math.max(25000, sceneRadius * 12),
+      verticalExaggeration: safeVex,
+      worldOrigin,
+      snapMode,
+      snapTargets,
+      snapToleranceM: 12.0,
+    });
+    if (!resolved) return;
+
+    const prev = lastEmittedRef.current;
+    const changed =
+      !prev.inViewport ||
+      prev.source !== resolved.source ||
+      prev.snapped !== resolved.snapped ||
+      prev.snapKind !== resolved.snapKind ||
+      Number.isNaN(prev.x) ||
+      Math.abs(prev.x - resolved.x) > 0.005 ||
+      Math.abs(prev.y - resolved.y) > 0.005 ||
+      Math.abs(prev.z - resolved.z) > 0.005;
+
+    if (changed) {
+      lastEmittedRef.current = {
+        x: resolved.x,
+        y: resolved.y,
+        z: resolved.z,
+        source: resolved.source,
+        snapped: resolved.snapped,
+        snapKind: resolved.snapKind,
+        inViewport: true,
+      };
+      onCoordinateUpdate(resolved);
+    }
+  });
+
+  return null;
+}
+
 function valueToRampColor(val, minVal, maxVal, colorBy) {
   const span = maxVal - minVal || 1;
   const t = Math.max(0, Math.min(1, ((val ?? minVal) - minVal) / span));
@@ -215,6 +398,7 @@ function InstancedBlockModel({
     <instancedMesh
       ref={meshRef}
       args={[null, null, blocks.length]}
+      userData={{ pickSource: 'block' }}
       onClick={(e) => {
         e.stopPropagation();
         const b = blocks[e.instanceId];
@@ -402,6 +586,13 @@ function TinSurfaceMesh({
     geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
     geom.setIndex(new THREE.BufferAttribute(indices, 1));
     geom.computeVertexNormals();
+    if (typeof geom.computeBoundsTree === 'function') {
+      try {
+        geom.computeBoundsTree();
+      } catch {
+        // Fallback cleanly to standard raycast if geometry is degenerate
+      }
+    }
 
     const edges =
       shadedEdges && sType === 'pit_design' ? new THREE.EdgesGeometry(geom, 14) : null;
@@ -411,6 +602,13 @@ function TinSurfaceMesh({
 
   useEffect(() => {
     return () => {
+      if (geometry && typeof geometry.disposeBoundsTree === 'function') {
+        try {
+          geometry.disposeBoundsTree();
+        } catch {
+          // Ignore if no bounds tree was built
+        }
+      }
       geometry?.dispose();
       edgesGeom?.dispose();
     };
@@ -425,9 +623,15 @@ function TinSurfaceMesh({
     <group>
       <mesh
         geometry={geometry}
-        onPointerMove={(e) => {
-          if (onHover) onHover(e.point);
-        }}
+        userData={{ pickSource: 'surface' }}
+        onPointerMove={
+          onHover
+            ? (e) => {
+                e.stopPropagation();
+                onHover(e.point);
+              }
+            : undefined
+        }
         onClick={(e) => {
           e.stopPropagation();
           if (onSceneClick && onSceneClick(e.point)) return;
@@ -510,7 +714,15 @@ function AerialRasterFallbackMesh({ raster, origin, terrainZ, opacity, onHover, 
     <mesh
       rotation={[-Math.PI / 2, 0, 0]}
       position={[cx, yLocal, cz]}
-      onPointerMove={(e) => onHover && onHover(e.point)}
+      userData={{ pickSource: 'raster' }}
+      onPointerMove={
+        onHover
+          ? (e) => {
+              e.stopPropagation();
+              onHover(e.point);
+            }
+          : undefined
+      }
       onClick={(e) => {
         e.stopPropagation();
         if (onSceneClick) onSceneClick(e.point);
@@ -633,6 +845,7 @@ function MiningBlockMesh({
   const botLocalY = (typeof geom.bottom_rl === 'number' ? geom.bottom_rl : elev - size[1] * 0.5) - origin.z;
 
   const commonHandlers = {
+    userData: { pickSource: 'block' },
     onClick: (e) => {
       e.stopPropagation();
       onSelect({
@@ -715,6 +928,7 @@ function StockpileMesh({ pile, idx, origin, sceneRadius = 120, selected, wirefra
   return (
     <mesh
       position={[x, y, z]}
+      userData={{ pickSource: 'stockpile' }}
       onClick={(e) => {
         e.stopPropagation();
         onSelect({
@@ -807,6 +1021,7 @@ function CadStringLines({ cadStrings, origin, sceneRadius = 1200, visible, opaci
         <mesh
           key={t.id}
           geometry={t.geometry}
+          userData={{ pickSource: 'string' }}
           onClick={(e) => {
             e.stopPropagation();
             onSelect({
@@ -949,6 +1164,7 @@ export default function Viewport3DPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
   const controlsRef = useRef(null);
+  const sceneContentRef = useRef(null);
 
   const layers = useWorkspaceStore((s) => s.layers);
   const cadTool = useWorkspaceStore((s) => s.cadTool);
@@ -980,6 +1196,7 @@ export default function Viewport3DPanel() {
   const setClippingBox = useWorkspaceStore((s) => s.setClippingBox);
   const setInspectedBoreholeId = useWorkspaceStore((s) => s.setInspectedBoreholeId);
   const setCursorCoords = useWorkspaceStore((s) => s.setCursorCoords);
+  const setCursorMeta = useWorkspaceStore((s) => s.setCursorMeta);
   const worldOrigin = useWorkspaceStore((s) => s.worldOrigin);
   const setWorldOrigin = useWorkspaceStore((s) => s.setWorldOrigin);
   const setSectionLine = useWorkspaceStore((s) => s.setSectionLine);
@@ -1570,12 +1787,37 @@ export default function Viewport3DPanel() {
     [verticalExaggeration]
   );
 
-  const handleScenePointerMove = (scenePt) => {
-    const rawWorld = sceneToWorld(unscaleScenePt(scenePt), worldOrigin);
-    const snapRes = findBestSnap(rawWorld, snapMode, snapTargets, 12.0);
-    setCursorCoords(snapRes.point);
-    setSnapIndicator(snapRes.snapped ? snapRes : null);
-  };
+  const handleCoordinateUpdate = useCallback(
+    (resolved) => {
+      setCursorCoords({ x: resolved.x, y: resolved.y, z: resolved.z });
+      setCursorMeta({
+        inViewport: true,
+        source: resolved.source || 'space',
+        snapped: Boolean(resolved.snapped),
+        snapKind: resolved.snapKind || null,
+        hasValue: true,
+      });
+      setSnapIndicator(
+        resolved.snapped
+          ? {
+              point: { x: resolved.x, y: resolved.y, z: resolved.z },
+              snapped: true,
+              kind: resolved.snapKind,
+            }
+          : null
+      );
+    },
+    [setCursorCoords, setCursorMeta, setSnapIndicator]
+  );
+
+  const handlePointerLeave = useCallback(() => {
+    const prev = useWorkspaceStore.getState().cursorMeta;
+    setCursorMeta({
+      ...prev,
+      inViewport: false,
+    });
+    setSnapIndicator(null);
+  }, [setCursorMeta, setSnapIndicator]);
 
   const handleScenePointClick = (scenePt) => {
     const rawWorld = sceneToWorld(unscaleScenePt(scenePt), worldOrigin);
@@ -1706,6 +1948,8 @@ export default function Viewport3DPanel() {
 
   const activeCageBounds =
     viewMode !== 'lease' && pitFocus?.cageBounds ? pitFocus.cageBounds : sceneBounds;
+  const workingDatumRl = pitFocus?.worldCenter?.[2] ?? worldOrigin.z;
+  const workingPlaneY = (workingDatumRl - worldOrigin.z) * Math.max(1, verticalExaggeration);
 
   return (
     <div className="relative flex h-full w-full flex-col bg-[var(--viewport-bg)] overflow-hidden">
@@ -1884,11 +2128,14 @@ export default function Viewport3DPanel() {
         )}
       </div>
 
-      {/* Top-Right Scene Telemetry Pill */}
-      <div className="pointer-events-none absolute right-3 top-3 z-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/88 backdrop-blur-md px-2.5 py-1 text-[11px] text-[var(--text-secondary)] tabular-nums shadow">
-        {currentSiteId
-          ? `Blocks: ${activeSceneData.blocks.length} · Areas: ${activeSceneData.areas.length} · BH: ${bhCount} · Surfaces: ${activeSceneData.surfaces.length}`
-          : 'No active site selected'}
+      {/* Top-Right Scene Telemetry Pill + Always-Visible 3D Pointer XYZ HUD */}
+      <div className="pointer-events-none absolute right-3 top-3 z-10 flex flex-col items-end gap-1.5">
+        <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-1)]/88 backdrop-blur-md px-2.5 py-1 text-[11px] text-[var(--text-secondary)] tabular-nums shadow">
+          {currentSiteId
+            ? `Blocks: ${activeSceneData.blocks.length} · Areas: ${activeSceneData.areas.length} · BH: ${bhCount} · Surfaces: ${activeSceneData.surfaces.length}`
+            : 'No active site selected'}
+        </div>
+        <ViewportCursorCoordsHud />
       </div>
 
       {/* Interactive Section Plane Controls */}
@@ -2003,6 +2250,19 @@ export default function Viewport3DPanel() {
             controlsRef={controlsRef}
           />
           <CameraTelemetryTracker controlsRef={controlsRef} onTelemetry={setHudTelemetry} />
+          <PointerCoordinateTracker
+            sceneContentRef={sceneContentRef}
+            controlsRef={controlsRef}
+            worldOrigin={worldOrigin}
+            workingDatumRl={workingDatumRl}
+            sceneRadius={sceneRadius}
+            verticalExaggeration={verticalExaggeration}
+            clippingPlanes={clippingPlanes}
+            snapMode={snapMode}
+            snapTargets={snapTargets}
+            onCoordinateUpdate={handleCoordinateUpdate}
+            onPointerLeave={handlePointerLeave}
+          />
           <ambientLight intensity={0.62} />
           <hemisphereLight args={['#f8fafc', '#0f172a', 0.68]} />
           <directionalLight
@@ -2029,17 +2289,16 @@ export default function Viewport3DPanel() {
 
           <mesh
             rotation={[-Math.PI / 2, 0, 0]}
-            position={[0, -0.5, 0]}
-            onPointerMove={(e) => handleScenePointerMove(e.point)}
+            position={[0, workingPlaneY, 0]}
             onClick={(e) => {
               if (handleScenePointClick(e.point)) e.stopPropagation();
             }}
           >
             <planeGeometry args={[Math.max(12000, sceneRadius * 8), Math.max(12000, sceneRadius * 8)]} />
-            <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+            <meshBasicMaterial transparent opacity={0} depthWrite={false} side={THREE.DoubleSide} />
           </mesh>
 
-          <group scale={[1, verticalExaggeration, 1]}>
+          <group ref={sceneContentRef} scale={[1, verticalExaggeration, 1]}>
             <CoordinateGridCage
               bounds={activeCageBounds}
               origin={worldOrigin}
@@ -2063,7 +2322,6 @@ export default function Viewport3DPanel() {
                     heatmapGrid={viewMode === 'heatmap' ? (customHeatmapData || heatmapData) : null}
                     clippingPlanes={clippingPlanes}
                     onSelect={setSelectedEntity}
-                    onHover={handleScenePointerMove}
                     onSceneClick={handleScenePointClick}
                   />
                 ))}
@@ -2077,7 +2335,6 @@ export default function Viewport3DPanel() {
                   origin={worldOrigin}
                   terrainZ={sceneBounds.max_rl}
                   opacity={layers.aerialImagery.opacity}
-                  onHover={handleScenePointerMove}
                   onSceneClick={handleScenePointClick}
                 />
               ))}
@@ -2136,7 +2393,6 @@ export default function Viewport3DPanel() {
                     opacity={layers.miningBlocks.opacity}
                     clippingPlanes={clippingPlanes}
                     onSelect={setSelectedEntity}
-                    onHoverPoint={handleScenePointerMove}
                   />
                 );
               })}
@@ -2155,7 +2411,6 @@ export default function Viewport3DPanel() {
                 vex={verticalExaggeration}
                 onSelect={setSelectedEntity}
                 onInspectBorehole={setInspectedBoreholeId}
-                onHover={handleScenePointerMove}
               />
             )}
 

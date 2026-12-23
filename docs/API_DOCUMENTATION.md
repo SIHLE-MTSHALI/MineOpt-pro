@@ -1,6 +1,6 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.5.0`.**
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.6.0`.**
 > Total mounted operations: **433** across **36** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 

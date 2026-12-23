@@ -57,6 +57,7 @@ export const useWorkspaceStore = create((set) => ({
   clippingBox: { enabled: false, mode: 'ew', positionPct: 50, thicknessM: 250 },
   inspectedBoreholeId: null,
   cursorCoords: { x: 0, y: 0, z: 0 },
+  cursorMeta: { inViewport: false, source: 'idle', snapped: false, snapKind: null, hasValue: false },
   worldOrigin: { x: 0, y: 0, z: 0 },
   sectionPlane: { enabled: false, axis: 'z', offset: 0 },
   sectionLine: null, // { start: [x,y], end: [x,y], swathWidth: 40 }
@@ -275,6 +276,7 @@ export const useWorkspaceStore = create((set) => ({
       cameraFocusRequest: { ...(req || {}), seq: (s.cameraFocusRequest?.seq || 0) + 1 },
     })),
   setCursorCoords: (cursorCoords) => set({ cursorCoords }),
+  setCursorMeta: (cursorMeta) => set({ cursorMeta }),
   setWorldOrigin: (worldOrigin) => set({ worldOrigin }),
   setSnapIndicator: (snapIndicator) => set({ snapIndicator }),
   setSectionLine: (sectionLine) => set({ sectionLine }),
@@ -311,6 +313,7 @@ export const useWorkspaceStore = create((set) => ({
       selectedSurfaceId: null,
       selectedAreaId: null,
       highlightedAreaIds: [],
+      cursorMeta: { inViewport: false, source: 'idle', snapped: false, snapKind: null, hasValue: false },
       draftStringPoints: [],
       undoStack: [],
       redoStack: [],

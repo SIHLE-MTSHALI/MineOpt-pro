@@ -4,6 +4,15 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.6.0] — 2026-12-23 (Continuous 3D Model Space Pointer XYZ Coordinate HUD & Raycast Tracker)
+
+### Added
+- **Always-Visible 3D Pointer XYZ HUD (`ViewportCursorCoordsHud`)**: Permanently displays real-time Easting (`X`), Northing (`Y`), and Elevation RL (`Z`) in `m / mRL` inside the top-right 3D viewport stack, with live source badges (`SURFACE`, `BLOCK`, `BOREHOLE`, `STOCKPILE`, `STRING`, `FENCE`, `RASTER`, `DATUM`, `3D SPACE`, `SNAP · <KIND>`) and retained `LAST` coordinates when the pointer leaves the canvas.
+- **Authoritative Pointer Coordinate Resolver (`frontend/src/cad/pointerTracker.js`)**: Pure Three.js ray/plane resolver with 3-tier fallback — (1) direct 3D geometry hit, (2) infinite horizontal working datum plane (works from both above and below in subsurface views), and (3) camera-facing target plane (guarantees finite live XYZ even when pointing at the horizon or sky) — with `verticalExaggeration` unscaling, floating-origin restoration, and active snap support.
+- **Continuous Camera-Aware Raycast Tracker (`PointerCoordinateTracker`)**: Tracks both pointer movement and camera orbit/zoom with a stationary cursor at ~60Hz, accelerates `TinSurfaceMesh` picking with `three-mesh-bvh`, respects active section `clippingPlanes` and ancestor visibility, and updates isolated `cursorMeta` state so `<Canvas>` never re-renders on pointer motion.
+- **Synchronized Status Bar Metadata (`CadStatusBar`)**: Displays live indicator dot, Easting/Northing/Elevation tooltips, and active source/snap badge synchronized with the 3D viewport HUD.
+- **Pointer Coordinate Verification Suite**: Added `frontend/src/__tests__/PointerCoords3D.test.jsx` covering geometry unscaling, datum-plane above/below intersections, sky fallback, vertex/grid snap, HUD state transitions, and status bar sync.
+
 ## [2.5.0] — 2026-12-23 (Stage P2: Database Integrity, Migrations, CI/Test Isolation, Dependency Pinning & OpenAPI-Generated Docs)
 
 ### Added

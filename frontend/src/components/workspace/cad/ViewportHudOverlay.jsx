@@ -1,5 +1,75 @@
 import React from 'react';
 import { SlidersHorizontal } from 'lucide-react';
+import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { SOURCE_LABELS } from '../../../cad/pointerTracker';
+
+function formatCoord(n, hasDisplayValue) {
+  if (!hasDisplayValue) return '—';
+  return typeof n === 'number' && Number.isFinite(n) ? n.toFixed(2) : '0.00';
+}
+
+export function ViewportCursorCoordsHud() {
+  const cursorCoords = useWorkspaceStore((s) => s.cursorCoords);
+  const cursorMeta = useWorkspaceStore((s) => s.cursorMeta);
+
+  const inViewport = Boolean(cursorMeta?.inViewport);
+  const snapped = Boolean(cursorMeta?.snapped);
+  const snapKind = cursorMeta?.snapKind;
+  const sourceKey = cursorMeta?.source || 'idle';
+  const sourceLabel = SOURCE_LABELS[sourceKey] || '3D SPACE';
+  const hasDisplayValue =
+    Boolean(cursorMeta?.hasValue) ||
+    cursorCoords.x !== 0 ||
+    cursorCoords.y !== 0 ||
+    cursorCoords.z !== 0;
+
+  const badgeText = inViewport
+    ? snapped && snapKind
+      ? `SNAP · ${String(snapKind).toUpperCase()}`
+      : sourceLabel
+    : hasDisplayValue
+      ? 'LAST'
+      : '3D POINTER';
+
+  return (
+    <div
+      data-testid="viewport-cursor-coords"
+      aria-label="3D pointer coordinates"
+      className="pointer-events-none rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-2.5 py-1.5 text-[10px] shadow-md min-w-[206px]"
+    >
+      <div className="flex items-center justify-between gap-2 pb-1 mb-1 border-b border-[var(--border-hairline)]">
+        <span className="inline-flex items-center gap-1.5 font-semibold tracking-wider text-[9px] text-[var(--text-secondary)]">
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              inViewport
+                ? snapped
+                  ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]'
+                  : 'bg-[var(--accent-primary)] shadow-[0_0_6px_rgba(56,189,248,0.85)]'
+                : 'bg-slate-500'
+            }`}
+          />
+          {badgeText}
+        </span>
+        <span className="text-[9px] text-[var(--text-muted)] font-medium">m / mRL</span>
+      </div>
+
+      <div className="grid grid-cols-[auto_1fr] gap-x-2.5 gap-y-0.5 tabular-nums font-mono text-[11px] leading-tight">
+        <span className="font-semibold text-rose-400" title="Easting (X)">X</span>
+        <span className="text-right font-medium text-[var(--text-primary)]">
+          {formatCoord(cursorCoords.x, hasDisplayValue)}
+        </span>
+        <span className="font-semibold text-emerald-400" title="Northing (Y)">Y</span>
+        <span className="text-right font-medium text-[var(--text-primary)]">
+          {formatCoord(cursorCoords.y, hasDisplayValue)}
+        </span>
+        <span className="font-semibold text-sky-400" title="Elevation RL (Z)">Z</span>
+        <span className="text-right font-medium text-[var(--text-primary)]">
+          {formatCoord(cursorCoords.z, hasDisplayValue)}
+        </span>
+      </div>
+    </div>
+  );
+}
 
 function chooseBarLengthMeters(worldWidthEstimate) {
   const target = Math.max(10, worldWidthEstimate * 0.14);

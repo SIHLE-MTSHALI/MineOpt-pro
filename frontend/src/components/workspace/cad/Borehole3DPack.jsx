@@ -219,7 +219,15 @@ export default function Borehole3DPack({
       <instancedMesh
         ref={collarRef}
         args={[null, null, pack.count]}
-        onPointerMove={(e) => onHover && onHover(e.point)}
+        userData={{ pickSource: 'borehole' }}
+        onPointerMove={
+          onHover
+            ? (e) => {
+                e.stopPropagation();
+                onHover(e.point);
+              }
+            : undefined
+        }
         onClick={(e) => {
           e.stopPropagation();
           const idx = e.instanceId;
@@ -253,7 +261,15 @@ export default function Borehole3DPack({
         <instancedMesh
           ref={segRef}
           args={[null, null, segs.length]}
-          onPointerMove={(e) => onHover && onHover(e.point)}
+          userData={{ pickSource: 'borehole' }}
+          onPointerMove={
+            onHover
+              ? (e) => {
+                  e.stopPropagation();
+                  onHover(e.point);
+                }
+              : undefined
+          }
           onClick={(e) => {
             e.stopPropagation();
             const s = segs[e.instanceId];

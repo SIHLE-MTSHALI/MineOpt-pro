@@ -130,7 +130,7 @@ export default function Fence3DPlane({
   return (
     <group>
       {objects.hostWalls.map((w) => (
-        <mesh key={w.key} geometry={w.geom}>
+        <mesh key={w.key} geometry={w.geom} userData={{ pickSource: 'fence' }}>
           <meshStandardMaterial
             color="#334155"
             transparent
@@ -142,7 +142,7 @@ export default function Fence3DPlane({
         </mesh>
       ))}
       {objects.seamWalls.map((w) => (
-        <mesh key={w.key} geometry={w.geom}>
+        <mesh key={w.key} geometry={w.geom} userData={{ pickSource: 'fence' }}>
           <meshStandardMaterial
             color={w.color}
             emissive={w.color}
