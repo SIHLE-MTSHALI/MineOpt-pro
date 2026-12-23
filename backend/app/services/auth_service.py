@@ -1,6 +1,8 @@
 """Authentication cryptography helpers: bcrypt password hashing and HS256 JWTs."""
 
+from collections import Counter
 import logging
+import math
 import os
 import secrets
 import uuid
@@ -31,29 +33,49 @@ ACCESS_TOKEN_EXPIRE_MINUTES = int(os.environ.get("ACCESS_TOKEN_EXPIRE_MINUTES", 
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.environ.get("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
 
 
+def _secret_shannon_entropy(secret: str) -> float:
+    """Compute Shannon entropy (bits per character) for secret strength validation."""
+    if not secret:
+        return 0.0
+    counts = Counter(secret)
+    length = float(len(secret))
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+def validate_secret_strength(secret: str) -> None:
+    """Enforce length, character diversity, and entropy on production signing secrets."""
+    if len(secret) < 32:
+        raise RuntimeError(
+            "SECRET_KEY must be at least 32 characters long in production."
+        )
+    if len(set(secret)) < 12 or _secret_shannon_entropy(secret) < 3.0:
+        raise RuntimeError(
+            "SECRET_KEY entropy is too low for production; generate one with "
+            "`python -c \"import secrets; print(secrets.token_urlsafe(48))\"`."
+        )
+
+
 def get_jwt_secret_key() -> str:
-    """Resolve JWT signing key from environment, refusing unsafe defaults in production."""
+    """Resolve JWT signing key from environment, refusing unsafe or low-entropy secrets in production."""
     global _DEV_EPHEMERAL_SECRET
     env = os.environ.get("ENVIRONMENT", "development").lower()
     secret = os.environ.get("SECRET_KEY", "").strip()
 
     if secret and secret.lower() not in _INSECURE_SECRET_PLACEHOLDERS:
-        if env == "production" and len(secret) < 32:
-            raise RuntimeError(
-                "SECRET_KEY must be at least 32 characters long in production."
-            )
+        if env == "production":
+            validate_secret_strength(secret)
         return secret
 
     if env == "production":
         raise RuntimeError(
-            "SECRET_KEY environment variable must be set to a strong secret in production."
+            "SECRET_KEY environment variable must be set to a strong random secret in production."
         )
 
     if _DEV_EPHEMERAL_SECRET is None:
         _DEV_EPHEMERAL_SECRET = secrets.token_urlsafe(48)
         logger.warning(
-            "SECRET_KEY not configured; using an ephemeral development signing key. "
-            "Set SECRET_KEY in .env for persistent sessions."
+            "SECRET_KEY not configured; using an ephemeral per-process development signing key. "
+            "Set SECRET_KEY in .env for persistent or multi-worker sessions."
         )
     return _DEV_EPHEMERAL_SECRET
 

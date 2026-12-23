@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, JSON, String, Table, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, JSON, String, Table, Text
 from sqlalchemy.orm import relationship
 
 from ..database import Base
@@ -109,6 +109,19 @@ class AuditLog(Base):
     ip_address = Column(String, nullable=True)
     success = Column(Boolean, default=True, nullable=False)
     details = Column(Text, nullable=True)
+
+
+class AuthRateLimitEvent(Base):
+    """Shared authentication rate-limit events for multi-worker throttling."""
+
+    __tablename__ = "auth_rate_limit_events"
+    __table_args__ = (
+        Index("ix_rate_limit_key_created", "rate_key", "created_at"),
+    )
+
+    event_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    rate_key = Column(String, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, index=True)
 
 
 # 3.2 Site

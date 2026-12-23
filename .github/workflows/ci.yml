@@ -16,15 +16,38 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Install system and Python dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev shared-mime-info
           python -m pip install --upgrade pip
-          pip install -r requirements.txt ruff
+          pip install --require-hashes -r requirements.lock
+          pip install ruff mypy pip-audit
+      - name: Verify hash-locked requirements cover requirements.txt
+        run: |
+          python -c "
+          import re, pathlib
+          req_lines = [l.strip() for l in pathlib.Path('requirements.txt').read_text(encoding='utf-8').splitlines() if l.strip() and not l.strip().startswith('#')]
+          lock_text = pathlib.Path('requirements.lock').read_text(encoding='utf-8')
+          assert '--hash=sha256:' in lock_text, 'requirements.lock missing SHA-256 hashes'
+          lock_low = lock_text.lower()
+          missing = []
+          for line in req_lines:
+              pkg = re.split(r'[<>=!~\[]', line, maxsplit=1)[0].strip().lower()
+              if f'{pkg}==' not in lock_low and f'{pkg.replace(\"_\", \"-\")}==' not in lock_low and f'{pkg.replace(\"-\", \"_\")}==' not in lock_low:
+                  missing.append(pkg)
+          assert not missing, f'Direct requirements missing from requirements.lock: {missing}'
+          print(f'Lockfile OK: {len(req_lines)} direct requirements covered with SHA-256 hashes')
+          "
       - name: Run Ruff fatal bug check (undefined names, syntax errors)
         run: ruff check --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706 app
+      - name: Run scoped mypy static type check on critical security and solver services
+        run: mypy --explicit-package-bases --ignore-missing-imports --follow-imports=silent app/services/auth_service.py app/services/canonical_quality.py app/services/security.py app/services/observability.py app/services/budget_service.py app/services/compliance_report_service.py app/services/stockpile_service.py
+      - name: Audit Python dependencies (temporary Pillow CVE-2026-137940 review date 2027-02-01)
+        run: |
+          python -c "from datetime import date; assert date.today() <= date(2027, 2, 1), 'Pillow CVE-2026-137940 allowlist expired — re-evaluate patched version'"
+          pip-audit --skip-editable --ignore-vuln CVE-2026-137940
       - name: Verify Alembic migration round-trip and ORM parity
         run: |
           rm -f /tmp/ci_alembic_check.db

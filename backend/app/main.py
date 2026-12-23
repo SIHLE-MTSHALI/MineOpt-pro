@@ -5,9 +5,11 @@ Main FastAPI application entry point.
 """
 
 from contextlib import asynccontextmanager
+import logging
 import os
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .database import Base, engine
 from . import domain  # noqa: F401  # Registers all active RC SQLAlchemy models
@@ -48,7 +50,15 @@ from .routers import (
     surface_tools_router,
     wash_table_router,
 )
+from .services.observability import (
+    correlation_id_var,
+    get_correlation_id,
+    increment_metric,
+    set_correlation_id,
+)
 from .services.security import enforce_site_scope, get_current_user, require_role
+
+_logger = logging.getLogger("mineopt.app")
 
 
 def _run_database_setup() -> None:
@@ -114,8 +124,14 @@ app.add_middleware(
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
-    """Attach baseline defensive HTTP response headers."""
-    response = await call_next(request)
+    """Attach correlation ID and baseline defensive HTTP response headers."""
+    cid = set_correlation_id(request.headers.get("X-Correlation-ID"))
+    token = correlation_id_var.set(cid)
+    try:
+        response = await call_next(request)
+    finally:
+        correlation_id_var.reset(token)
+    response.headers["X-Correlation-ID"] = cid
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -131,6 +147,19 @@ async def add_security_headers(request: Request, call_next):
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )
     return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, exc: Exception):
+    """Log unhandled errors server-side without leaking tracebacks or secrets."""
+    cid = get_correlation_id() or set_correlation_id()
+    increment_metric("unhandled_exceptions_total")
+    _logger.error("Unhandled server error [correlation_id=%s]: %s", cid, type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "correlation_id": cid},
+        headers={"X-Correlation-ID": cid},
+    )
 
 
 # Public / Health / Auth routers

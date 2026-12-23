@@ -4,6 +4,22 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.12.0] — 2026-12-23 (Wave 6 Re-Audit: Security, Hash-Locked Py3.12 Deps, Observability & Static Typing CI)
+
+### Fixed & Hardened
+- **Atomic Multi-Worker Auth Rate Limiting & Audit Redaction (`#48`, `#140`)**: Added `AuthRateLimitEvent` ORM table + Alembic migration `c3f7a8b2e1d4`, upgraded `AuthRateLimiter` with atomic `check_and_record()` supporting Redis Lua scripts, shared DB transactions, and single-lock in-memory fallback, layered per-IP / account+IP / account-wide login throttles, added `resolve_client_ip()` honoring `X-Forwarded-For` strictly from `TRUSTED_PROXY_IPS` when `TRUST_PROXY_HEADERS=true`, and sanitized `AuditLogger` details to redact secrets/tokens and hash raw `session_id` values (`sha256_ref:*`).
+- **Reproducible Hash-Locked Python 3.12 Dependencies (`#49`, `#140`)**: Added `redis>=5.0.0`, generated a full transitive Linux x86_64 Python 3.12 `backend/requirements.lock` (71 packages, 2,059 SHA-256 hashes), upgraded `backend/Dockerfile` and `.github/workflows/ci.yml` to Python 3.12 with `--require-hashes -r requirements.lock`, and added a CI lockfile-freshness gate.
+- **Pillow `CVE-2026-137940` Mitigation & Untrusted Image Validation (`#50`, `#140`)**: Enforced `PILImage.MAX_IMAGE_PIXELS = 50_000_000`, added magic-byte/dimension/mode verification in `validate_untrusted_image_bytes` prior to raster ingestion, verified `ImageMath` is unused across the codebase, and added a blocking `pip-audit` CI check with an expiring review date (`2027-02-01`) for `CVE-2026-137940`.
+- **Release Workflow Tag Ref & Main-Ancestry Gate (`#51`, `#140`)**: Passed explicit `ref:` to `actions/checkout@v4` on `workflow_dispatch` in `.github/workflows/release.yml`, validated semver tag format, and enforced `git merge-base --is-ancestor` against `origin/main`.
+- **Secret Entropy Enforcement & Deployment Posture (`#52`, `#140`)**: Added Shannon entropy & unique-character validation (`>= 32` chars, `>= 12` distinct chars, `>= 3.0` bits/char) in `auth_service.py` for production signing keys, removed the hardcoded fallback secret from `docker-compose.yml`, cleared placeholder credentials in `.env.example`, and expanded `SECURITY.md` with rotation, multi-worker, proxy, and cookie guidance.
+- **`httpOnly` Refresh Cookies, In-Memory Access Tokens & CSP (`#53`, `#140`)**: Delivered refresh tokens via `HttpOnly; SameSite=Lax; Path=/auth` cookies (`Secure` in production), migrated the frontend Axios client and `AuthContext` to hold short-lived access tokens strictly in memory (purging legacy `localStorage` keys), updated `Viewport3DPanel` raster preview fetches to use `getAccessToken()` + `credentials: 'include'`, added `frame-src 'self'` to `frontend/nginx.conf` CSP, and installed a safe unhandled exception handler returning only `correlation_id` (no tracebacks).
+- **Observability, Correlation IDs & Enriched Readiness (`#54`, `#140`)**: Added `backend/app/services/observability.py` (`X-Correlation-ID` middleware, structured JSON domain events, thread-safe metrics registry), enriched `/health/ready` to verify database, OR-Tools solver, and optional Redis connectivity, exposed metrics on `/health/detailed`, and instrumented cross-site denials, rate-limits, non-bankable valuations, incomplete compliance drafts, solver infeasibility/fallbacks, and mass-balance errors.
+- **Scoped `mypy` Static Typing in CI (Section 5, `#140`)**: Fixed all 6 baseline typing errors across `budget_service.py`, `stockpile_service.py`, `compliance_report_service.py`, and `security.py`, and enabled a blocking scoped `mypy` check over critical security and solver services in `.github/workflows/ci.yml`.
+
+### Testing
+- Added `backend/tests/test_wave6_reaudit_security_deps_obs.py` covering `#48`–`#54` and CI/Dockerfile lockfile parity.
+- Updated `frontend/src/__tests__/P1AFrontendHardening.test.jsx` to verify in-memory-only access tokens with zero `localStorage` token persistence.
+
 ## [2.11.0] — 2026-12-23 (Wave 5 Re-Audit: Frontend State Isolation, Exports, Print Modal & 3D Lazy Split)
 
 ### Fixed

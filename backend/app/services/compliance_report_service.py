@@ -129,6 +129,7 @@ class ComplianceReportService:
                 elif nxt_from - cur_to > 0.5:
                     gaps += 1
 
+        quality_field_names: List[str] = [str(q.name) for q in qfields]
         qaqc_summary = {
             "total_holes": len(collars),
             "total_intervals": len(intervals),
@@ -139,7 +140,7 @@ class ComplianceReportService:
             "elevation_min_m": round(min(elevs), 1) if elevs else 0.0,
             "elevation_max_m": round(max(elevs), 1) if elevs else 0.0,
             "elevation_relief_m": round(max(elevs) - min(elevs), 1) if elevs else 0.0,
-            "quality_fields": [q.name for q in qfields],
+            "quality_fields": quality_field_names,
         }
 
         # 2. Stratigraphic Geo-Model (Resource / Waterfall Basis)
@@ -315,8 +316,8 @@ class ComplianceReportService:
         rpeee_text = (mod_in.get("rpeee_statement") or "").strip()
 
         quality_fields_display = (
-            ", ".join(qaqc_summary["quality_fields"])
-            if qaqc_summary["quality_fields"]
+            ", ".join(quality_field_names)
+            if quality_field_names
             else "None assessed"
         )
 
@@ -549,6 +550,15 @@ class ComplianceReportService:
         strip_ratio_out = round(tot_ob_bcm / tot_rom, 2) if tot_rom > 0 else None
 
         readiness_status = "INCOMPLETE_DRAFT" if missing_inputs else "DRAFT_COMPLETE"
+        if readiness_status == "INCOMPLETE_DRAFT":
+            from .observability import record_domain_event
+
+            record_domain_event(
+                "incomplete_compliance_draft",
+                site_id=site_id,
+                details={"standard": std_key, "missing_count": len(missing_inputs)},
+                metric_name="incomplete_compliance_draft_total",
+            )
 
         report_payload: Dict[str, Any] = {
             "report_title": STANDARD_TITLES[std_key],

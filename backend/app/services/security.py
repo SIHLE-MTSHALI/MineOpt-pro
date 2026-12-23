@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_core
 from .auth_service import AuthService, REFRESH_TOKEN_EXPIRE_DAYS
+from .observability import increment_metric, record_domain_event, redact_sensitive_fields
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +156,12 @@ class SessionManager:
             .order_by(models_core.UserSession.created_at.desc())
             .all()
         )
-        return [s for s in sessions if _as_utc(s.expires_at) and _as_utc(s.expires_at) > now]
+        valid: List[models_core.UserSession] = []
+        for s in sessions:
+            exp = _as_utc(s.expires_at)
+            if exp is not None and exp > now:
+                valid.append(s)
+        return valid
 
 
 session_manager = SessionManager()
@@ -187,7 +193,7 @@ class AuditLogger:
             site_id=site_id,
             ip_address=ip_address,
             success=success,
-            details=json.dumps(details or {}),
+            details=json.dumps(redact_sensitive_fields(details)),
         )
         db.add(entry)
         db.commit()
@@ -367,12 +373,40 @@ def require_any_role(*roles: str):
     return check_roles
 
 
+def resolve_client_ip(request: Request) -> str:
+    """Resolve client IP while honoring X-Forwarded-For only from configured trusted proxies."""
+    direct_ip = request.client.host if request.client else "unknown"
+    if os.environ.get("TRUST_PROXY_HEADERS", "false").lower() != "true":
+        return direct_ip
+    raw_proxies = os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+    trusted = {ip.strip() for ip in raw_proxies.split(",") if ip.strip()}
+    if direct_ip not in trusted:
+        return direct_ip
+    xff = request.headers.get("x-forwarded-for", "")
+    hops = [h.strip() for h in xff.split(",") if h.strip()]
+    for hop in reversed(hops):
+        if hop not in trusted:
+            return hop
+    return direct_ip
+
+
+_REDIS_RL_LUA = """
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return current
+"""
+
+
 class AuthRateLimiter:
-    """In-memory sliding-window rate limiter for login and registration endpoints."""
+    """Atomic authentication rate limiter supporting Redis, shared DB, or in-memory fallback."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._events: Dict[str, deque] = defaultdict(deque)
+        self._redis_client: Any = None
+        self._redis_url_checked: str = ""
 
     def reset(self) -> None:
         with self._lock:
@@ -380,6 +414,97 @@ class AuthRateLimiter:
 
     def _disabled(self) -> bool:
         return os.environ.get("DISABLE_AUTH_RATE_LIMIT", "false").lower() == "true"
+
+    def _get_redis(self) -> Any:
+        url = os.environ.get("REDIS_URL", "").strip()
+        if not url:
+            return None
+        if url != self._redis_url_checked:
+            self._redis_url_checked = url
+            try:
+                import redis  # type: ignore[import-untyped]
+                client = redis.from_url(url, socket_connect_timeout=0.5, socket_timeout=0.5)
+                client.ping()
+                self._redis_client = client
+            except Exception:
+                self._redis_client = None
+        return self._redis_client
+
+    def _raise_429(self, key: str) -> None:
+        record_domain_event(
+            "auth_rate_limited",
+            details={"rate_key_prefix": key.split(":")[0]},
+            metric_name="rate_limited_total",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many authentication attempts; please try again later.",
+        )
+
+    def check_and_record(
+        self,
+        key: str,
+        max_events: int,
+        window_seconds: int,
+        db: Optional[Session] = None,
+    ) -> None:
+        """Atomically verify limit and record an attempt (multi-worker safe via Redis or DB)."""
+        if self._disabled():
+            return
+
+        r_client = self._get_redis()
+        if r_client is not None:
+            try:
+                count = int(r_client.eval(_REDIS_RL_LUA, 1, f"mineopt:rl:{key}", int(window_seconds * 1000)))
+                if count > max_events:
+                    self._raise_429(key)
+                return
+            except HTTPException:
+                raise
+            except Exception:
+                logger.warning("Redis rate limiter unavailable; falling back to DB/memory.")
+
+        if db is not None:
+            cutoff_dt = datetime.now(timezone.utc) - timedelta(seconds=window_seconds)
+            now_dt = datetime.now(timezone.utc)
+            with self._lock:
+                (
+                    db.query(models_core.AuthRateLimitEvent)
+                    .filter(
+                        models_core.AuthRateLimitEvent.rate_key == key,
+                        models_core.AuthRateLimitEvent.created_at < cutoff_dt,
+                    )
+                    .delete(synchronize_session=False)
+                )
+                current = (
+                    db.query(models_core.AuthRateLimitEvent)
+                    .filter(
+                        models_core.AuthRateLimitEvent.rate_key == key,
+                        models_core.AuthRateLimitEvent.created_at >= cutoff_dt,
+                    )
+                    .count()
+                )
+                if current >= max_events:
+                    db.commit()
+                    self._raise_429(key)
+                db.add(
+                    models_core.AuthRateLimitEvent(
+                        rate_key=key,
+                        created_at=now_dt,
+                    )
+                )
+                db.commit()
+            return
+
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            dq = self._events[key]
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= max_events:
+                self._raise_429(key)
+            dq.append(now)
 
     def check(self, key: str, max_events: int, window_seconds: int) -> None:
         if self._disabled():
@@ -391,10 +516,7 @@ class AuthRateLimiter:
             while dq and dq[0] < cutoff:
                 dq.popleft()
             if len(dq) >= max_events:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Too many authentication attempts; please try again later.",
-                )
+                self._raise_429(key)
 
     def record(self, key: str) -> None:
         if self._disabled():
@@ -402,9 +524,22 @@ class AuthRateLimiter:
         with self._lock:
             self._events[key].append(time.monotonic())
 
-    def clear_key(self, key: str) -> None:
+    def clear_key(self, key: str, db: Optional[Session] = None) -> None:
         with self._lock:
             self._events.pop(key, None)
+            if db is not None:
+                (
+                    db.query(models_core.AuthRateLimitEvent)
+                    .filter(models_core.AuthRateLimitEvent.rate_key == key)
+                    .delete(synchronize_session=False)
+                )
+                db.commit()
+        r_client = self._get_redis()
+        if r_client is not None:
+            try:
+                r_client.delete(f"mineopt:rl:{key}")
+            except Exception:
+                pass
 
 
 auth_rate_limiter = AuthRateLimiter()
@@ -428,6 +563,7 @@ def assert_site_access(
     if not site_id:
         return
     if not site_access_checker.can_access_site(user, site_id):
+        increment_metric("cross_site_denied_total")
         audit_logger.log(
             db=db,
             user_id=user.user_id,

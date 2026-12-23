@@ -26,9 +26,32 @@ export const clearCache = (pattern = null) => {
   }
 };
 
+let inMemoryAccessToken = null;
+
+export const getAccessToken = () => inMemoryAccessToken;
+
+export const setAccessToken = (token) => {
+  inMemoryAccessToken = token ? String(token) : null;
+};
+
+export const clearAccessToken = () => {
+  inMemoryAccessToken = null;
+  if (typeof window !== 'undefined') {
+    localStorage.removeItem('token');
+    localStorage.removeItem('refresh_token');
+  }
+};
+
+// Purge any legacy localStorage JWT artifacts from pre-v2.12.0 sessions
+if (typeof window !== 'undefined') {
+  localStorage.removeItem('token');
+  localStorage.removeItem('refresh_token');
+}
+
 export const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: DEFAULT_TIMEOUT,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -38,7 +61,7 @@ let refreshPromise = null;
 
 api.interceptors.request.use(
   (config) => {
-    const token = localStorage.getItem('token');
+    const token = getAccessToken();
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
@@ -58,40 +81,30 @@ api.interceptors.response.use(
       url.includes('/auth/token') || url.includes('/auth/register');
 
     if (status === 401 && !isAuthCredentialRoute && !config._authRetried) {
-      const refreshToken = localStorage.getItem('refresh_token');
-      if (refreshToken) {
-        config._authRetried = true;
-        try {
-          if (!refreshPromise) {
-            refreshPromise = axios
-              .post(`${API_BASE_URL}/auth/token/refresh`, {
-                refresh_token: refreshToken,
-              })
-              .finally(() => {
-                refreshPromise = null;
-              });
-          }
-          const res = await refreshPromise;
-          const newAccess = res.data?.access_token;
-          const newRefresh = res.data?.refresh_token;
-          if (newAccess) {
-            localStorage.setItem('token', newAccess);
-            if (newRefresh) {
-              localStorage.setItem('refresh_token', newRefresh);
-            }
-            config.headers = {
-              ...config.headers,
-              Authorization: `Bearer ${newAccess}`,
-            };
-            return api(config);
-          }
-        } catch {
-          // Refresh failed; fall through to clear session
+      config._authRetried = true;
+      try {
+        if (!refreshPromise) {
+          refreshPromise = axios
+            .post(`${API_BASE_URL}/auth/token/refresh`, {}, { withCredentials: true })
+            .finally(() => {
+              refreshPromise = null;
+            });
         }
+        const res = await refreshPromise;
+        const newAccess = res.data?.access_token;
+        if (newAccess) {
+          setAccessToken(newAccess);
+          config.headers = {
+            ...config.headers,
+            Authorization: `Bearer ${newAccess}`,
+          };
+          return api(config);
+        }
+      } catch {
+        // Refresh failed; fall through to clear session
       }
 
-      localStorage.removeItem('token');
-      localStorage.removeItem('refresh_token');
+      clearAccessToken();
       clearCache();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('auth:expired'));
@@ -149,13 +162,14 @@ export const authAPI = {
     });
     return res.data;
   },
+  refresh: async () =>
+    (await axios.post(`${API_BASE_URL}/auth/token/refresh`, {}, { withCredentials: true })).data,
   getCurrentUser: async () => (await api.get('/auth/users/me')).data,
   logout: async () => {
     try {
       await api.post('/auth/logout');
     } finally {
-      localStorage.removeItem('token');
-      localStorage.removeItem('refresh_token');
+      clearAccessToken();
       clearCache();
     }
   },

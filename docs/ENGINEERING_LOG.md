@@ -4,6 +4,25 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.12.0 — 2026-12-23 — Wave 6 Re-Audit: Security, Hash-Locked Py3.12 Deps, Observability & Static Typing CI
+
+- **GitHub Issue:** `#140`
+- **Git Tag:** `v2.12.0`
+- **Previous Revision:** `b2576d18` (`v2.11.0`)
+- **Bump Rationale:** `MINOR` — final Wave 6 remediation completing all 60 findings from the 2026-12-23 deep re-audit (`#48`–`#54` plus Section 5 static typing in CI).
+- **Key Changes:**
+  - `backend/app/services/observability.py`, `backend/app/main.py`, `backend/app/routers/health_router.py`: `X-Correlation-ID` middleware, safe 500 handler, redaction helper, metrics counters, enriched `/health/ready` (`database`, `solver`, `redis`), and event hooks across security, budget, compliance, and optimizer services (`#54`).
+  - `backend/app/domain/models_core.py`, `backend/migrations/versions/c3f7a8b2e1d4_add_auth_rate_limit_events.py`, `backend/app/services/security.py`, `backend/app/routers/auth_router.py`: atomic Redis/DB multi-worker rate limiting, layered login throttles, trusted proxy IP resolution, audit redaction, and `HttpOnly; SameSite=Lax; Path=/auth` refresh cookie lifecycle (`#48`, `#53`).
+  - `backend/app/services/auth_service.py`, `docker-compose.yml`, `.env.example`, `SECURITY.md`: Shannon entropy secret validation, placeholder removal, and hardened deployment docs (`#52`).
+  - `backend/app/services/raster_service.py`: `MAX_IMAGE_PIXELS = 50_000_000` and magic-byte/dimension/mode verification (`#50`).
+  - `frontend/src/services/api.js`, `AuthContext.jsx`, `Viewport3DPanel.jsx`, `nginx.conf`: in-memory access token + silent cookie refresh + `frame-src 'self'` CSP (`#53`).
+  - `backend/requirements.txt`, `backend/requirements.lock`, `backend/Dockerfile`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`: hash-locked Python 3.12 lockfile (71 pkgs, 2,059 SHA-256 hashes), `mypy` static typing CI gate, `pip-audit` with expiring `CVE-2026-137940` review (`2027-02-01`), and `release.yml` explicit tag ref + `origin/main` ancestry check (`#49`, `#50`, `#51`, Section 5).
+  - `backend/tests/test_wave6_reaudit_security_deps_obs.py` & updated `frontend/src/__tests__/P1AFrontendHardening.test.jsx`.
+- **Verification:**
+  - Ruff fatal check, scoped `mypy` (0 errors), Alembic round-trip + parity, full backend pytest, root resolution test, frontend ESLint/Jest/Vite build, `docs/API_DOCUMENTATION.md` regen, `extract_release_notes.py --version 2.12.0`, `pip-audit` (only expiring allowlisted `CVE-2026-137940`), PII=0, BRAND=0, and `MineOpt Pro CI` verified prior to squash-merge.
+
+---
+
 ## v2.11.0 — 2026-12-23 — Wave 5 Re-Audit: Frontend State Isolation, Exports, Print Modal & 3D Lazy Split
 
 - **GitHub Issue:** `#139`

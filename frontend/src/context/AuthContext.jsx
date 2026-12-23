@@ -1,35 +1,73 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { authAPI, clearCache } from '../services/api';
+import {
+  authAPI,
+  clearAccessToken,
+  clearCache,
+  getAccessToken,
+  setAccessToken,
+} from '../services/api';
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
-  const [token, setToken] = useState(() => localStorage.getItem('token'));
-  const [loading, setLoading] = useState(() => Boolean(localStorage.getItem('token')));
+  const [token, setToken] = useState(() => getAccessToken());
+  const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState(null);
 
   const clearSession = useCallback(() => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('refresh_token');
+    clearAccessToken();
     clearCache();
     setToken(null);
     setUser(null);
   }, []);
 
   const refreshUser = useCallback(async () => {
-    const stored = localStorage.getItem('token');
-    if (!stored) {
-      setUser(null);
-      setAuthError(null);
-      setLoading(false);
-      return null;
-    }
     setLoading(true);
+    let activeToken = getAccessToken();
+    if (!activeToken) {
+      // Attempt silent session restore using the httpOnly refresh cookie
+      if (typeof authAPI.refresh !== 'function') {
+        setUser(null);
+        setToken(null);
+        setAuthError(null);
+        setLoading(false);
+        return null;
+      }
+      try {
+        const refreshed = await authAPI.refresh();
+        if (refreshed?.access_token) {
+          setAccessToken(refreshed.access_token);
+          activeToken = refreshed.access_token;
+        } else {
+          setUser(null);
+          setToken(null);
+          setAuthError(null);
+          setLoading(false);
+          return null;
+        }
+      } catch (err) {
+        const st = err?.response?.status;
+        if (st === 401 || st === 403 || !st) {
+          setUser(null);
+          setToken(null);
+          setAuthError(null);
+        } else {
+          setAuthError(
+            err?.response?.data?.detail ||
+              err?.message ||
+              'Unable to reach authentication server. Please retry.'
+          );
+        }
+        setLoading(false);
+        return null;
+      }
+    }
+
     try {
       const me = await authAPI.getCurrentUser();
       setUser(me);
-      setToken(stored);
+      setToken(activeToken);
       setAuthError(null);
       return me;
     } catch (err) {
@@ -38,7 +76,8 @@ export function AuthProvider({ children }) {
         setAuthError(null);
         clearSession();
       } else {
-        // Preserve tokens during transient network or 5xx backend outages
+        // Preserve in-memory token during transient network or 5xx backend outages
+        setToken(activeToken);
         setAuthError(
           err?.response?.data?.detail ||
             err?.message ||
@@ -61,21 +100,15 @@ export function AuthProvider({ children }) {
     return () => window.removeEventListener('auth:expired', onExpired);
   }, [clearSession]);
 
-  const login = useCallback(
-    async (username, password) => {
-      const data = await authAPI.login(username, password);
-      localStorage.setItem('token', data.access_token);
-      if (data.refresh_token) {
-        localStorage.setItem('refresh_token', data.refresh_token);
-      }
-      setToken(data.access_token);
-      setAuthError(null);
-      const me = await authAPI.getCurrentUser();
-      setUser(me);
-      return me;
-    },
-    []
-  );
+  const login = useCallback(async (username, password) => {
+    const data = await authAPI.login(username, password);
+    setAccessToken(data.access_token);
+    setToken(data.access_token);
+    setAuthError(null);
+    const me = await authAPI.getCurrentUser();
+    setUser(me);
+    return me;
+  }, []);
 
   const register = useCallback(
     async (username, password, email = null) => {
@@ -91,6 +124,7 @@ export function AuthProvider({ children }) {
     } catch {
       clearSession();
     } finally {
+      clearAccessToken();
       setAuthError(null);
       setToken(null);
       setUser(null);

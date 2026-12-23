@@ -755,6 +755,14 @@ class ProductionOptimizer:
                     solver.Add(sum(vars_s) <= s_item.tonnes)
             elif s_item.tonnes > 1e-6:
                 if config.enforce_full_extraction:
+                    from .observability import record_domain_event
+
+                    record_domain_event(
+                        "solver_infeasible_no_capacity",
+                        site_id=getattr(config, "site_id", None),
+                        details={"schedule_version_id": config.schedule_version_id, "slice": f"{s_item.area_name}#{s_item.slice_index}"},
+                        metric_name="solver_infeasible_total",
+                    )
                     return ProductionScheduleResult(
                         success=False,
                         solver_status="INFEASIBLE_NO_CAPACITY",
@@ -1099,6 +1107,14 @@ class ProductionOptimizer:
 
         diagnostics_list = [summary_msg]
         if valuation_source == "default_fallback":
+            from .observability import record_domain_event
+
+            record_domain_event(
+                "solver_default_fallback_valuation",
+                site_id=getattr(config, "site_id", None),
+                details={"schedule_version_id": config.schedule_version_id},
+                metric_name="solver_fallback_total",
+            )
             diagnostics_list.append(
                 f"Default fallback valuation applied (coal ${coal_val:.2f}/t, waste ${waste_val:.2f}/t); configure a BudgetScenario for site-specific economics."
             )

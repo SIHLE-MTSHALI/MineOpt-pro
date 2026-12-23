@@ -13,6 +13,7 @@ psycopg2-binary>=2.9.9
 PyJWT>=2.8.0
 bcrypt>=4.1.0
 cryptography>=42.0.0
+redis>=5.0.0
 
 # Optimization & Scientific Computing
 numpy>=1.26.0
