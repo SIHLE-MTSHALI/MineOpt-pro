@@ -19,6 +19,8 @@ from dataclasses import dataclass
 import math
 from typing import Any, Dict, List, Optional
 
+from .canonical_quality import lookup_ash, lookup_cv
+
 
 @dataclass
 class CircuitStageInput:
@@ -82,16 +84,37 @@ def _washability_at_cutpoint(
     cutpoint_rd: float,
     ep: float,
     stream_type: str,
-) -> Dict[str, float]:
-    """Compute stage dry yield, product ash, reject ash, and product CV."""
+) -> Dict[str, Any]:
+    """Compute stage dry yield, product ash, reject ash, and product CV using canonical keys."""
+    feasibility_warnings: List[str] = []
     if wash_rows and len(wash_rows) >= 2:
         sorted_rows = sorted(wash_rows, key=lambda r: float(r["rd_cutpoint"]))
+        has_any_ash = any(
+            lookup_ash(r.get("product_quality")) is not None
+            or lookup_ash(r.get("reject_quality")) is not None
+            for r in sorted_rows
+        )
+        has_any_cv = any(
+            lookup_cv(r.get("product_quality")) is not None
+            or lookup_cv(r.get("reject_quality")) is not None
+            for r in sorted_rows
+        )
+        if not has_any_ash:
+            feasibility_warnings.append(
+                "Wash table rows missing recognizable Ash field; using feed-ash fallback for stage quality."
+            )
+        if not has_any_cv:
+            feasibility_warnings.append(
+                "Wash table rows missing recognizable CV field; using feed-CV fallback for stage quality."
+            )
+
         prev_cum = 0.0
         total_yield = 0.0
         weighted_ash = 0.0
         weighted_cv = 0.0
-        prev_prod_ash = float((sorted_rows[0].get("product_quality") or {}).get("Ash", feed_ash * 0.5))
-        prev_prod_cv = float((sorted_rows[0].get("product_quality") or {}).get("CV", feed_cv * 1.1))
+        first_pq = sorted_rows[0].get("product_quality") or {}
+        prev_prod_ash = lookup_ash(first_pq, default=feed_ash * 0.5)
+        prev_prod_cv = lookup_cv(first_pq, default=feed_cv * 1.1)
 
         for i, row in enumerate(sorted_rows):
             cum_y = max(prev_cum, min(1.0, float(row.get("cumulative_yield", 0.0))))
@@ -99,16 +122,16 @@ def _washability_at_cutpoint(
             rd = float(row["rd_cutpoint"])
             mid_rd = rd if i == 0 else 0.5 * (float(sorted_rows[i - 1]["rd_cutpoint"]) + rd)
             pq = row.get("product_quality") or {}
-            cur_cum_ash = float(pq.get("Ash", feed_ash * 0.7))
-            cur_cum_cv = float(pq.get("CV", feed_cv * 1.05))
+            cur_cum_ash = lookup_ash(pq, default=feed_ash * 0.7)
+            cur_cum_cv = lookup_cv(pq, default=feed_cv * 1.05)
             if inc_y > 1e-6:
                 inc_ash = max(
-                    2.0,
-                    min(85.0, (cur_cum_ash * cum_y - prev_prod_ash * prev_cum) / inc_y),
+                    0.0,
+                    min(100.0, (cur_cum_ash * cum_y - prev_prod_ash * prev_cum) / inc_y),
                 )
                 inc_cv = max(
-                    4.0,
-                    min(36.0, (cur_cum_cv * cum_y - prev_prod_cv * prev_cum) / inc_y),
+                    0.0,
+                    min(40.0, (cur_cum_cv * cum_y - prev_prod_cv * prev_cum) / inc_y),
                 )
             else:
                 inc_ash = cur_cum_ash
@@ -130,13 +153,17 @@ def _washability_at_cutpoint(
             p_clean_tail = _tromp_partition_to_product(tail_rd, cutpoint_rd, ep)
             mass_clean_tail = tail_mass * p_clean_tail
             rq_last = sorted_rows[-1].get("reject_quality") or {}
-            tail_ash = float(rq_last.get("Ash", min(85.0, feed_ash * 2.2)))
-            tail_cv = max(3.0, feed_cv * (1.0 - min(0.75, tail_ash / 100.0)))
+            tail_ash = lookup_ash(rq_last, default=min(85.0, feed_ash * 2.2))
+            tail_cv = lookup_cv(rq_last, default=max(0.0, feed_cv * (1.0 - min(0.95, tail_ash / 100.0))))
             total_yield += mass_clean_tail
             weighted_ash += mass_clean_tail * tail_ash
             weighted_cv += mass_clean_tail * tail_cv
 
-        total_yield = max(0.01, min(0.99, total_yield))
+        if total_yield <= 1e-6 or total_yield >= 1.0 - 1e-6:
+            feasibility_warnings.append(
+                f"Cutpoint RD {cutpoint_rd:.2f} yields degenerate dry recovery {total_yield:.4f}."
+            )
+            total_yield = max(1e-4, min(1.0 - 1e-4, total_yield))
         prod_ash = weighted_ash / total_yield
         prod_cv = weighted_cv / total_yield
         is_synthetic_fallback = False
@@ -151,14 +178,27 @@ def _washability_at_cutpoint(
         raw_yield = 0.52 + 0.50 * (1.0 - math.exp(-3.4 * (rd_norm - 1.22)))
         total_yield = max(0.15, min(0.96, raw_yield - stream_penalty - ep_loss))
         ash_reduction = max(0.28, min(0.85, 0.34 + 0.58 * (rd_norm - 1.25)))
-        prod_ash = max(4.0, min(feed_ash * 1.05, feed_ash * ash_reduction + ep * 22.0))
+        prod_ash = max(0.0, min(feed_ash * 1.05, feed_ash * ash_reduction + ep * 22.0))
         ash_delta = max(0.0, feed_ash - prod_ash)
-        prod_cv = min(33.5, feed_cv + ash_delta * 0.36)
+        prod_cv = min(36.0, feed_cv + ash_delta * 0.36)
 
     reject_yield = max(1e-6, 1.0 - total_yield)
-    # Exact analyte conservation across feed = product + reject (no destructive clamps)
+    # Exact analyte conservation across feed = product + reject (flag non-physical results)
     reject_ash = (feed_ash - total_yield * prod_ash) / reject_yield
     reject_cv = (feed_cv - total_yield * prod_cv) / reject_yield
+    is_physically_valid = True
+    if reject_ash < -1e-4 or reject_ash > 100.0 + 1e-4:
+        is_physically_valid = False
+        feasibility_warnings.append(
+            f"Non-physical reject ash ({reject_ash:.2f}%) from feed ash {feed_ash:.2f}%, "
+            f"product ash {prod_ash:.2f}% at yield {total_yield:.2%}."
+        )
+    if reject_cv < -1e-4 or reject_cv > 40.0 + 1e-4:
+        is_physically_valid = False
+        feasibility_warnings.append(
+            f"Non-physical reject CV ({reject_cv:.2f} MJ/kg) from feed CV {feed_cv:.2f} MJ/kg, "
+            f"product CV {prod_cv:.2f} MJ/kg at yield {total_yield:.2%}."
+        )
     return {
         "yield_fraction": total_yield,
         "product_ash": prod_ash,
@@ -166,6 +206,8 @@ def _washability_at_cutpoint(
         "reject_ash": reject_ash,
         "reject_cv": reject_cv,
         "is_synthetic_fallback": is_synthetic_fallback,
+        "is_physically_valid": is_physically_valid,
+        "feasibility_warnings": feasibility_warnings,
     }
 
 
@@ -180,6 +222,12 @@ def simulate_chpp_circuit(
     """Simulate a multi-stage CHPP size-fraction & bypass circuit with strict dry mass balance."""
     if feed_tonnes <= 0:
         raise ValueError("feed_tonnes must be positive")
+    if not (0.0 <= feed_ash <= 100.0):
+        raise ValueError(f"feed_ash must be between 0 and 100 (got {feed_ash})")
+    if not (0.0 < feed_cv <= 40.0):
+        raise ValueError(f"feed_cv must be between 0 and 40 MJ/kg (got {feed_cv})")
+    if not (0.0 <= feed_moisture_pct < 80.0):
+        raise ValueError(f"feed_moisture_pct must be between 0 and 80 (got {feed_moisture_pct})")
 
     raw_stages = stages if stages else DEFAULT_CIRCUIT_STAGES
     parsed: List[CircuitStageInput] = []
@@ -187,14 +235,23 @@ def simulate_chpp_circuit(
         frac = float(item.get("feed_fraction", 0.0))
         if frac < 0:
             raise ValueError("Stage feed_fraction cannot be negative")
+        p_moist = float(item.get("product_moisture_pct", 8.5) or 0.0)
+        if not (0.0 <= p_moist < 60.0):
+            raise ValueError(f"Stage product_moisture_pct must be in [0, 60) (got {p_moist})")
+        ep_val = float(item.get("tromp_ep", 0.035) or 0.0)
+        if ep_val < 0.0:
+            raise ValueError(f"Stage tromp_ep cannot be negative (got {ep_val})")
+        cut_val = item.get("cutpoint_rd")
+        if cut_val is not None and not (1.0 < float(cut_val) < 3.0):
+            raise ValueError(f"Stage cutpoint_rd must be in (1.0, 3.0) (got {cut_val})")
         parsed.append(
             CircuitStageInput(
                 stage_name=str(item.get("stage_name") or "Stage"),
                 stream_type=str(item.get("stream_type") or "dmc").lower(),
                 feed_fraction=frac,
-                cutpoint_rd=item.get("cutpoint_rd"),
-                tromp_ep=float(item.get("tromp_ep", 0.035) or 0.0),
-                product_moisture_pct=float(item.get("product_moisture_pct", 8.5) or 0.0),
+                cutpoint_rd=cut_val,
+                tromp_ep=ep_val,
+                product_moisture_pct=p_moist,
                 bypass_ash_pct=item.get("bypass_ash_pct"),
                 bypass_cv_mj_kg=item.get("bypass_cv_mj_kg"),
             )
@@ -216,6 +273,8 @@ def simulate_chpp_circuit(
     total_rej_ash_mass = 0.0
     total_rej_energy = 0.0
     any_synthetic_fallback = False
+    is_physically_valid = True
+    feasibility_warnings: List[str] = []
 
     for st in parsed:
         norm_frac = st.feed_fraction / total_frac
@@ -247,6 +306,11 @@ def simulate_chpp_circuit(
             st_synthetic = bool(res.get("is_synthetic_fallback"))
             if st_synthetic:
                 any_synthetic_fallback = True
+            if not res.get("is_physically_valid", True):
+                is_physically_valid = False
+            for fw in res.get("feasibility_warnings", []):
+                if fw not in feasibility_warnings:
+                    feasibility_warnings.append(fw)
 
         prod_dry = st_feed_dry * y_frac
         rej_dry = max(0.0, st_feed_dry - prod_dry)
@@ -313,6 +377,8 @@ def simulate_chpp_circuit(
         "blended_product_moisture_pct": round(blended_moist, 2),
         "dry_mass_balance_error_tonnes": round(mass_balance_error, 6),
         "is_synthetic_fallback": any_synthetic_fallback,
+        "is_physically_valid": is_physically_valid,
+        "feasibility_warnings": feasibility_warnings,
         "analyte_mass_balance": {
             "dry_mass_residual_t": round(mass_balance_error, 6),
             "ash_mass_residual_t": round(ash_mass_residual, 6),

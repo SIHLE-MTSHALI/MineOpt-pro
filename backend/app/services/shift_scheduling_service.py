@@ -61,14 +61,20 @@ class ShiftSchedulingService:
         """
         Determine whether a crew is rostered on duty during `period`.
 
-        Returns `(is_on_duty, token)`. If `crew` or `template` is missing or empty,
-        the crew is treated as unconstrained/available for general pool scheduling.
+        Fails closed (Re-Audit #28): missing/inactive crews, missing/inactive
+        templates, or empty patterns return `(False, reason)` instead of `"ANY"`.
         """
-        if crew is None or template is None or not template.is_active:
-            return True, "ANY"
+        if crew is None:
+            return False, "NO_CREW"
+        if not getattr(crew, "is_active", True):
+            return False, "INACTIVE_CREW"
+        if template is None:
+            return False, "NO_TEMPLATE"
+        if not getattr(template, "is_active", True):
+            return False, "INACTIVE_TEMPLATE"
         pattern = template.pattern_json or []
         if not pattern:
-            return True, "ANY"
+            return False, "EMPTY_PATTERN"
 
         period_date = period.start_datetime.date()
         day_offset = (period_date - anchor_date).days + int(crew.cycle_offset_days or 0)
@@ -96,21 +102,39 @@ class ShiftSchedulingService:
         )
 
     @staticmethod
+    def _align_dt(dt_val: datetime, ref: datetime) -> datetime:
+        """Align naive/aware datetimes safely before comparison."""
+        if (dt_val.tzinfo is None) == (ref.tzinfo is None):
+            return dt_val
+        if dt_val.tzinfo is None and ref.tzinfo is not None:
+            return dt_val.replace(tzinfo=ref.tzinfo)
+        return dt_val.replace(tzinfo=None)
+
+    @staticmethod
     def has_valid_qualification(
         person_quals: List[PersonnelQualification],
         required_qual_id: Optional[str],
         at_time: datetime,
+        period_end: Optional[datetime] = None,
     ) -> bool:
-        """Verify personnel holds an active, non-expired required qualification."""
+        """Verify personnel holds an active qualification valid across the full shift [at_time, period_end] (Re-Audit #29)."""
         if not required_qual_id:
             return True
+        shift_end = period_end if period_end is not None else at_time
         for pq in person_quals:
             if not pq.is_active:
                 continue
             if pq.qualification_id != required_qual_id:
                 continue
-            if pq.expiry_date is None or pq.expiry_date >= at_time:
-                return True
+            if pq.issued_date is not None:
+                issued = ShiftSchedulingService._align_dt(pq.issued_date, at_time)
+                if issued > at_time:
+                    continue
+            if pq.expiry_date is not None:
+                expiry = ShiftSchedulingService._align_dt(pq.expiry_date, shift_end)
+                if expiry < shift_end:
+                    continue
+            return True
         return False
 
     @staticmethod
@@ -204,12 +228,14 @@ class ShiftSchedulingService:
             .order_by(Personnel.employee_code.asc())
             .all()
         )
+        # Load ALL crews (including inactive) so inactive crews fail closed instead of resolving to None (Re-Audit #28)
         crews: Dict[str, Crew] = {
             c.crew_id: c
             for c in db.query(Crew)
-            .filter(Crew.site_id == site_id, Crew.is_active.is_(True))
+            .filter(Crew.site_id == site_id)
             .all()
         }
+        roster_warnings: List[str] = []
         templates: Dict[str, RosterTemplate] = {
             t.template_id: t
             for t in db.query(RosterTemplate)
@@ -282,6 +308,7 @@ class ShiftSchedulingService:
                         quals_by_person.get(person.personnel_id, []),
                         unit.required_qualification_id,
                         period.start_datetime,
+                        period.end_datetime,
                     ):
                         continue
                     if respect_crew_rosters and person.crew_id:
@@ -291,10 +318,14 @@ class ShiftSchedulingService:
                             if crew and crew.roster_template_id
                             else None
                         )
-                        on_duty, _ = self.evaluate_crew_shift(
+                        on_duty, token = self.evaluate_crew_shift(
                             crew, tpl, period, anchor_date
                         )
                         if not on_duty:
+                            if token in {"NO_CREW", "INACTIVE_CREW", "NO_TEMPLATE", "INACTIVE_TEMPLATE", "EMPTY_PATTERN"}:
+                                msg = f"Operator {person.employee_code} excluded ({token})."
+                                if msg not in roster_warnings:
+                                    roster_warnings.append(msg)
                             continue
 
                     var = model.NewBoolVar(f"x_p{p_idx}_u{u_idx}_t{t_idx}")
@@ -685,6 +716,7 @@ class ShiftSchedulingService:
             "capacity_updates": len(capacity_rollup_out),
             "assignments": assignments_out,
             "capacity_rollup": capacity_rollup_out,
+            "warnings": roster_warnings,
         }
 
 

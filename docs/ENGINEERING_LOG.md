@@ -4,6 +4,25 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.8.0 — 2026-12-23 — Wave 2 Re-Audit: Production MILP, Material Flow, CHPP & Shift Roster
+
+- **GitHub Issue:** `#136`
+- **Git Tag:** `v2.8.0`
+- **Previous Revision:** `d5aeae68` (`v2.7.0`)
+- **Bump Rationale:** `MINOR` — multi-component Wave 2 solver correctness remediation across production MILP, unified material flow & CHPP circuit simulation, canonical quality/assay coverage, and fail-closed shift rostering (18 audit findings).
+- **Key Changes:**
+  - `backend/app/services/production_optimizer.py`: zero waste revenue default & from `MineBudgetScenario` (`C-03`), excess target penalty reconciliation (`#26`), zero-capacity full-extraction rejection & per-slice mass conservation (`#24`), `finish_start` lag & pinned-task resource/capacity/precedence validation (`#25`, `#27`).
+  - `backend/app/services/material_flow_optimizer.py`: non-overlapping per-order-per-sink-per-period allocation (`C-04`), strict `end_datetime <= due_date` (`#16`), unified washed-product streams through stockpiles & enforced mass-balance gate (`C-05`), feed-ash-dependent washability (`#17`), unmeasured soft-quality penalties & hard `schedule_locked` (`#21`), maintenance/non-working plant hours (`#22`).
+  - `backend/app/services/canonical_quality.py` & `backend/app/services/chpp_circuit_service.py`: shared canonical key lookup (`#18`, `#23`), raw input bounds validation & `is_physically_valid` / `feasibility_warnings` flags (`#19`).
+  - `backend/app/services/quality_service.py` & `backend/app/services/quality_simulator.py`: `field_coverage` / `partial_fields` tracking blocking false compliance on partially assayed coal (`#20`).
+  - `backend/app/services/shift_scheduling_service.py`: fail-closed crew/template evaluation (`#28`), full-shift `[start, end]` qualification validity (`#29`), exclusion warnings & month-end checks (`#30`).
+  - `backend/tests/test_wave2_reaudit_solvers_flow_shift.py`: independent oracle suite for `C-03`–`C-05` and `#16`–`#30`.
+- **Verification:**
+  - `ruff check --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706 app` passed (0 errors).
+  - Full backend pytest suite, root `tests/test_root_app_module_resolution.py`, frontend lint/tests, `docs/API_DOCUMENTATION.md` regen, `extract_release_notes.py --version 2.8.0`, PII=0, BRAND=0, and `MineOpt Pro CI` verified prior to squash-merge.
+
+---
+
 ## v2.7.0 — 2026-12-23 — Wave 1 Re-Audit: Stockpile Correctness, Multi-Tenant Isolation & Fatal Lint CI
 
 - **GitHub Issues:** `#135`, `#141`
