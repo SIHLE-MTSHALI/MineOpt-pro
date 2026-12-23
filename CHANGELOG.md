@@ -4,6 +4,19 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.10.0] — 2026-12-23 (Wave 4 Re-Audit: Budget Financial Rigor & Compliance Report Integrity)
+
+### Fixed
+- **Calendar-Aligned Budget Indexing & CAPEX Validation (`#1`, `#138`)**: Preserved all leading idle/pre-strip calendar periods (`0..last_active_idx`) with explicit `calendar_period_index` discounting in `BudgetService`, validated non-negative CAPEX period indices/amounts/useful lives, and explicitly flagged out-of-horizon CAPEX items (`OUT_OF_HORIZON_CAPEX` + `excluded_out_of_horizon_capex`) instead of silently dropping them.
+- **Non-Bankable Levelized Timing & Unstaffed Labor Disclosures (`#2`, `#3`, `#138`)**: Tagged `ActivityArea`-levelized valuations as `is_bankable: false` (`illustrative_levelized_non_bankable`), flagged zero-shift-assignment budgets with `UNSTAFFED_LABOR_ASSUMPTION` and `labor_cost_modeled: false`, and surfaced valuation notices across JSON, CSV, HTML, and multi-scenario comparisons.
+- **Strict Budget Parameter Validation (`#4`, `#138`)**: Removed silent `10%` CHPP yield flooring and clamped parameter overrides across `BudgetService` and `budget_router.py`; out-of-range rates (`chpp_yield_pct` outside `(0, 100]`, negative volatilities, invalid correlations/iterations) now fail closed with `ValueError` / HTTP `422`.
+- **Depreciation Schedule, Tax-Loss Carry-Forward & Aligned Monte Carlo (`#5`, `#7`, `#138`)**: Replaced placeholder `0.25 * capex` tax deductions with straight-line CAPEX depreciation (configurable `useful_life_periods`, default `round(periods_per_year * 5)`) and cumulative tax-loss carry-forward pooling in both deterministic cashflow passes and vectorized Monte Carlo simulations; removed silent MC volatility floors and aligned physical yield bounds `[0.0, 1.0]` with unrounded period inputs so zero-volatility MC reproduces deterministic NPV identically.
+- **Single-Basis Actuals Filtering, Strict Booleans & Consistent Density (`#6`, `#8`, `#138`)**: Scoped actuals aggregation strictly to a single `actuals_source_type` (`survey` default; `weighbridge`/`plant_feed` supported; `lab_assay` excluded from tonnage totals), parsed `is_coal` strictly so string `"false"` evaluates as waste (in both `BudgetService` and dashboard stats), and used actual material `waste_tonnes` rather than hardcoded `2.30` density for haulage and breakeven strip ratios.
+- **Strict Compliance Schedule Scoping, Provenance & Illustrative Banners (`#13`–`#15`, `#138`)**: Rejected missing or cross-site explicit `schedule_version_id` requests with HTTP `404` (no silent fallback), added per-field `data_provenance` (`provided` / `derived` / `default` / `not_assessed`), removed hardcoded quality field lists and unverified affirmative Table 1 claims, required geological/modifying/RPEEE evidence for draft readiness, and embedded the prominent `"Illustrative only — not a Competent Person's Report / not JORC/SAMREC-compliant."` banner across JSON, CSV, and HTML/PDF exports.
+
+### Testing
+- Added `backend/tests/test_wave4_reaudit_budget_and_compliance.py` with independent financial/DCF/tax/MC and compliance provenance oracles covering `#1`–`#8` and `#13`–`#15`.
+
 ## [2.9.0] — 2026-12-23 (Wave 3 Re-Audit: Pit Optimizer, TIN/Boreholes, Kriging, Ramps & CAD)
 
 ### Fixed

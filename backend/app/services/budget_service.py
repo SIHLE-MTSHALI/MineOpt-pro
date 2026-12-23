@@ -30,6 +30,135 @@ DEFAULT_CAPEX = [
 ]
 
 
+VALID_ACTUALS_SOURCE_TYPES = ("survey", "weighbridge", "plant_feed")
+
+
+def _parse_strict_bool(value: Any) -> Optional[bool]:
+    """Parse booleans strictly so strings like 'false' or '0' never evaluate truthy."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if math.isfinite(float(value)) and value in (0, 1):
+            return bool(int(value))
+        return None
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in {"true", "1", "yes", "y"}:
+            return True
+        if norm in {"false", "0", "no", "n", ""}:
+            return False
+        return None
+    return None
+
+
+def _validate_scenario_parameters(sc: MineBudgetScenario) -> None:
+    """Reject out-of-range or non-finite financial parameters instead of silently clamping."""
+    def _check_finite(name: str, val: Any) -> float:
+        if val is None:
+            raise ValueError(f"INVALID_BUDGET_PARAMETER: {name} is required.")
+        try:
+            fval = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"INVALID_BUDGET_PARAMETER: {name} must be numeric.") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"INVALID_BUDGET_PARAMETER: {name} must be finite.")
+        return fval
+
+    chpp_yield = _check_finite("chpp_yield_pct", sc.chpp_yield_pct)
+    if not (0.0 < chpp_yield <= 100.0):
+        raise ValueError("INVALID_BUDGET_PARAMETER: chpp_yield_pct must be in (0, 100].")
+
+    disc = _check_finite("discount_rate_pct", sc.discount_rate_pct)
+    if not (0.0 <= disc <= 100.0):
+        raise ValueError("INVALID_BUDGET_PARAMETER: discount_rate_pct must be in [0, 100].")
+
+    tax = _check_finite("corporate_tax_pct", sc.corporate_tax_pct)
+    if not (0.0 <= tax <= 100.0):
+        raise ValueError("INVALID_BUDGET_PARAMETER: corporate_tax_pct must be in [0, 100].")
+
+    roy = _check_finite("royalty_pct", sc.royalty_pct)
+    if not (0.0 <= roy <= 100.0):
+        raise ValueError("INVALID_BUDGET_PARAMETER: royalty_pct must be in [0, 100].")
+
+    exp_split = _check_finite("export_split_pct", sc.export_split_pct)
+    if not (0.0 <= exp_split <= 100.0):
+        raise ValueError("INVALID_BUDGET_PARAMETER: export_split_pct must be in [0, 100].")
+
+    ppy = _check_finite("periods_per_year", sc.periods_per_year)
+    if ppy < 1.0:
+        raise ValueError("INVALID_BUDGET_PARAMETER: periods_per_year must be >= 1.")
+
+
+def _build_capex_and_depreciation_schedules(
+    capex_items: Optional[List[Dict[str, Any]]],
+    max_cal_idx: int,
+    periods_per_year: float,
+) -> Tuple[Dict[int, float], Dict[int, float], List[Dict[str, Any]], float, int]:
+    """Validate CAPEX schedule, compute straight-line depreciation, and flag out-of-horizon items."""
+    default_life = max(1, int(round(max(1.0, float(periods_per_year)) * 5.0)))
+    base_capex_by_idx: Dict[int, float] = {}
+    base_depr_by_idx: Dict[int, float] = {}
+    unallocated_items: List[Dict[str, Any]] = []
+    unallocated_total = 0.0
+
+    for row in capex_items or []:
+        item_name = str(row.get("item") or "Unnamed CAPEX")
+        try:
+            p_idx = int(row.get("period_index", 0) or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"INVALID_CAPEX_PERIOD: CAPEX item '{item_name}' has non-integer period_index."
+            ) from exc
+        if p_idx < 0:
+            raise ValueError(
+                f"INVALID_CAPEX_PERIOD: CAPEX item '{item_name}' has negative period_index {p_idx}."
+            )
+        try:
+            amt = float(row.get("amount", 0.0) or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"INVALID_CAPEX_PERIOD: CAPEX item '{item_name}' has non-numeric amount."
+            ) from exc
+        if not math.isfinite(amt) or amt < 0.0:
+            raise ValueError(
+                f"INVALID_CAPEX_PERIOD: CAPEX item '{item_name}' has negative or non-finite amount {amt}."
+            )
+
+        raw_life = row.get("useful_life_periods")
+        if raw_life is not None:
+            try:
+                life = int(raw_life)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"INVALID_CAPEX_PERIOD: CAPEX item '{item_name}' has non-integer useful_life_periods."
+                ) from exc
+            if life < 1:
+                raise ValueError(
+                    f"INVALID_CAPEX_PERIOD: useful_life_periods must be >= 1 for '{item_name}'."
+                )
+        else:
+            life = default_life
+
+        if p_idx > max_cal_idx:
+            unallocated_items.append({
+                "item": item_name,
+                "period_index": p_idx,
+                "amount": round(amt, 2),
+                "horizon_max_period_index": max_cal_idx,
+            })
+            unallocated_total += amt
+            continue
+
+        base_capex_by_idx[p_idx] = base_capex_by_idx.get(p_idx, 0.0) + amt
+        annual_depr = amt / float(life)
+        for t in range(p_idx, min(max_cal_idx + 1, p_idx + life)):
+            base_depr_by_idx[t] = base_depr_by_idx.get(t, 0.0) + annual_depr
+
+    return base_capex_by_idx, base_depr_by_idx, unallocated_items, unallocated_total, default_life
+
+
 def _compute_irr(cashflows: List[float], periods_per_year: float = 4.0) -> Optional[float]:
     """Compute annualized IRR (%) via robust bracketed bisection on free cashflow series."""
     if not cashflows or len(cashflows) < 2:
@@ -126,6 +255,12 @@ class BudgetService:
             data["capex_items"] = list(DEFAULT_CAPEX)
         sc = MineBudgetScenario(**data)
         self.db.add(sc)
+        try:
+            self.db.flush()
+            _validate_scenario_parameters(sc)
+        except ValueError:
+            self.db.rollback()
+            raise
         self.db.commit()
         self.db.refresh(sc)
         return sc
@@ -137,6 +272,11 @@ class BudgetService:
         for k, v in patch.items():
             if hasattr(sc, k) and k not in {"scenario_id", "site_id", "created_at"} and v is not None:
                 setattr(sc, k, v)
+        try:
+            _validate_scenario_parameters(sc)
+        except ValueError:
+            self.db.rollback()
+            raise
         sc.updated_at = datetime.datetime.utcnow()
         self.db.commit()
         self.db.refresh(sc)
@@ -154,8 +294,15 @@ class BudgetService:
         self,
         site_id: str,
         schedule_version_id: Optional[str],
+        actuals_source_type: str = "survey",
     ) -> Tuple[str, Optional[ScheduleVersion], List[Dict[str, Any]], Dict[str, Any]]:
-        """Collect period-by-period coal tonnes, waste BCM, and shift hours without fabricating volumes."""
+        """Collect period-by-period coal tonnes, waste BCM/tonnes, and shift hours without fabricating volumes."""
+        norm_source = (actuals_source_type or "survey").strip().lower()
+        if norm_source not in VALID_ACTUALS_SOURCE_TYPES:
+            raise ValueError(
+                f"INVALID_BUDGET_PARAMETER: actuals_source_type must be one of {VALID_ACTUALS_SOURCE_TYPES}."
+            )
+
         ver = None
         if schedule_version_id:
             ver = (
@@ -206,17 +353,25 @@ class BudgetService:
                 if hrs is not None and a.period_id:
                     shift_hours_by_period[a.period_id] = shift_hours_by_period.get(a.period_id, 0.0) + float(hrs)
         shift_hours_source = "shift_assignments" if shift_hours_by_period else "none"
+        labor_modeled = bool(shift_hours_by_period)
 
-        # Actual production records grouped by period
+        # Actual production records filtered strictly to a single reporting basis (never mixing sources or lab_assay)
         actuals = (
             self.db.query(ActualProductionRecord)
             .filter(ActualProductionRecord.site_id == site_id)
             .all()
         )
         actual_by_period: Dict[str, float] = {}
+        actuals_included_count = 0
+        actuals_excluded_count = 0
         for act in actuals:
+            rec_source = (getattr(act, "source_type", None) or "").strip().lower()
+            if rec_source != norm_source:
+                actuals_excluded_count += 1
+                continue
             if act.period_id:
                 actual_by_period[act.period_id] = actual_by_period.get(act.period_id, 0.0) + float(act.actual_tonnes or 0.0)
+                actuals_included_count += 1
 
         tasks: List[Task] = []
         if ver is not None:
@@ -224,8 +379,9 @@ class BudgetService:
 
         if tasks and periods:
             buckets: Dict[str, Dict[str, Any]] = {}
-            for p in periods:
+            for i, p in enumerate(periods):
                 buckets[p.period_id] = {
+                    "calendar_period_index": i,
                     "period_id": p.period_id,
                     "period_name": p.name,
                     "coal_tonnes": 0.0,
@@ -241,10 +397,14 @@ class BudgetService:
                 qty = float(t.planned_quantity or 0.0)
                 if qty <= 0:
                     continue
-                tags = t.kpi_tags or {}
+                tags = t.kpi_tags if isinstance(t.kpi_tags, dict) else {}
                 mat = mat_map.get(t.material_type_id) if t.material_type_id else None
                 mat_group = (getattr(mat, "reporting_group", None) or getattr(mat, "category", None) or "").lower()
-                is_coal = bool(tags.get("is_coal")) or mat_group in {"coal", "rom", "product"}
+                parsed_is_coal = _parse_strict_bool(tags.get("is_coal")) if "is_coal" in tags else None
+                if parsed_is_coal is not None:
+                    is_coal = parsed_is_coal
+                else:
+                    is_coal = mat_group in {"coal", "rom", "product"}
                 if is_coal:
                     buckets[pid]["coal_tonnes"] += qty
                 else:
@@ -257,19 +417,25 @@ class BudgetService:
                 if (buckets[p.period_id]["coal_tonnes"] + buckets[p.period_id]["waste_bcm"]) > 0
             ]
             if active_indices:
-                # Preserve all calendar periods from first active period through last active period
-                # (including zero-volume periods so discounting aligns with real time & CAPEX period_index)
+                # Preserve ALL calendar periods from period 0 through last active period
+                # (including leading pre-strip/idle periods) so discounting & CAPEX period_index align to real time.
                 first_idx, last_idx = active_indices[0], active_indices[-1]
-                ordered = [buckets[periods[i].period_id] for i in range(first_idx, last_idx + 1)]
+                ordered = [buckets[periods[i].period_id] for i in range(0, last_idx + 1)]
                 zero_count = sum(
                     1 for b in ordered if (b["coal_tonnes"] + b["waste_bcm"]) <= 0
                 )
                 provenance = {
                     "volume_source": "schedule_tasks",
+                    "timing_basis": "calendar_schedule",
                     "schedule_version_id": ver.version_id,
                     "schedule_version_name": ver.name,
                     "shift_hours_source": shift_hours_source,
+                    "labor_modeled": labor_modeled,
+                    "actuals_source_type": norm_source,
+                    "actuals_records_included": actuals_included_count,
+                    "actuals_records_excluded_other_sources": actuals_excluded_count,
                     "period_count": len(ordered),
+                    "leading_zero_volume_periods_preserved": first_idx,
                     "zero_volume_periods_preserved": zero_count,
                 }
                 return ("schedule_tasks", ver, ordered, provenance)
@@ -278,13 +444,18 @@ class BudgetService:
         areas = self.db.query(ActivityArea).filter(ActivityArea.site_id == site_id).all()
         tot_coal = 0.0
         tot_waste_bcm = 0.0
+        tot_waste_tonnes = 0.0
         for a in areas:
             for st in a.slice_states or []:
                 ton = float(st.get("tonnes") or 0.0)
-                if st.get("is_coal"):
+                if _parse_strict_bool(st.get("is_coal")) is True:
                     tot_coal += ton
                 else:
-                    tot_waste_bcm += float(st.get("volume_bcm") or (ton / 2.30))
+                    raw_bcm = st.get("volume_bcm")
+                    bcm = float(raw_bcm) if (raw_bcm is not None and float(raw_bcm) > 0.0) else (ton / 2.30)
+                    w_ton = ton if ton > 0.0 else (bcm * 2.30)
+                    tot_waste_bcm += bcm
+                    tot_waste_tonnes += w_ton
 
         if tot_coal <= 0 and tot_waste_bcm <= 0:
             raise ValueError(
@@ -297,20 +468,28 @@ class BudgetService:
         for idx in range(n_q):
             p = periods[idx] if idx < len(periods) else None
             out.append({
+                "calendar_period_index": idx,
                 "period_id": p.period_id if p else f"Q{idx + 1}",
                 "period_name": p.name if p else f"FY26 Q{(idx % 4) + 1} (Y{idx // 4 + 1})",
                 "coal_tonnes": round(tot_coal / n_q, 1),
                 "waste_bcm": round(tot_waste_bcm / n_q, 1),
-                "waste_tonnes": round((tot_waste_bcm / n_q) * 2.30, 1),
+                "waste_tonnes": round(tot_waste_tonnes / n_q, 1),
                 "shift_hours": shift_hours_by_period.get(p.period_id, 0.0) if p else 0.0,
                 "actual_tonnes": actual_by_period.get(p.period_id, 0.0) if p else 0.0,
             })
         provenance = {
             "volume_source": "activity_areas",
+            "timing_basis": "synthetic_uniform_levelized",
+            "is_bankable": False,
             "schedule_version_id": ver.version_id if ver else None,
             "schedule_version_name": ver.name if ver else None,
             "shift_hours_source": shift_hours_source,
+            "labor_modeled": labor_modeled,
+            "actuals_source_type": norm_source,
+            "actuals_records_included": actuals_included_count,
+            "actuals_records_excluded_other_sources": actuals_excluded_count,
             "period_count": len(out),
+            "leading_zero_volume_periods_preserved": 0,
             "zero_volume_periods_preserved": 0,
         }
         return ("activity_areas", ver, out, provenance)
@@ -325,36 +504,43 @@ class BudgetService:
         capex_mult: float = 1.0,
         include_details: bool = True,
     ) -> Dict[str, Any]:
+        _validate_scenario_parameters(sc)
+
         eff_export_price = float(sc.export_price_per_t) * price_mult
         eff_dom_price = float(sc.domestic_price_per_t) * price_mult
-        exp_frac = max(0.0, min(1.0, float(sc.export_split_pct) / 100.0))
+        exp_frac = float(sc.export_split_pct) / 100.0
         blended_price = exp_frac * eff_export_price + (1.0 - exp_frac) * eff_dom_price
-        eff_yield = max(0.10, min(1.0, (float(sc.chpp_yield_pct) / 100.0) * yield_mult))
+        raw_eff_yield = (float(sc.chpp_yield_pct) / 100.0) * float(yield_mult)
+        eff_yield = max(0.0, min(1.0, raw_eff_yield))
+        yield_clamped = abs(eff_yield - raw_eff_yield) > 1e-12
 
-        capex_by_idx: Dict[int, float] = {}
-        for row in sc.capex_items or []:
-            p_idx = int(row.get("period_index", 0) or 0)
-            amt = float(row.get("amount", 0.0) or 0.0) * capex_mult
-            capex_by_idx[p_idx] = capex_by_idx.get(p_idx, 0.0) + amt
-
-        r_annual = max(0.0, float(sc.discount_rate_pct) / 100.0)
-        ppy = max(1.0, float(sc.periods_per_year))
+        r_annual = float(sc.discount_rate_pct) / 100.0
+        ppy = float(sc.periods_per_year)
         r_per = (1.0 + r_annual) ** (1.0 / ppy) - 1.0
-        tax_rate = max(0.0, min(0.65, float(sc.corporate_tax_pct) / 100.0))
-        royalty_rate = max(0.0, min(0.5, float(sc.royalty_pct) / 100.0))
+        tax_rate = float(sc.corporate_tax_pct) / 100.0
+        royalty_rate = float(sc.royalty_pct) / 100.0
+
+        max_cal_idx = max((int(b.get("calendar_period_index", i)) for i, b in enumerate(buckets)), default=0)
+        base_capex_by_idx, base_depr_by_idx, unallocated_capex_items, unallocated_capex_total, default_life = (
+            _build_capex_and_depreciation_schedules(sc.capex_items, max_cal_idx, ppy)
+        )
 
         period_rows: List[Dict[str, Any]] = []
+        raw_periods: List[Dict[str, Any]] = []
         fcf_series: List[float] = []
         cum_fcf = 0.0
+        loss_carryforward = 0.0
         payback_period = None
 
-        tot_rev = tot_opex = tot_capex = tot_ebitda = tot_tax = tot_fcf = tot_npv = 0.0
-        tot_rom_coal = tot_saleable = tot_waste_bcm = 0.0
+        tot_rev = tot_opex = tot_capex = tot_depr = tot_ebitda = tot_tax = tot_fcf = tot_npv = 0.0
+        tot_rom_coal = tot_saleable = tot_waste_bcm = tot_waste_tonnes = 0.0
         tot_mining_cost = tot_db_cost = tot_haul_cost = tot_chpp_cost = tot_rehab_cost = tot_overhead_cost = tot_labor_cost = tot_royalty = 0.0
 
         for idx, b in enumerate(buckets):
+            cal_idx = int(b.get("calendar_period_index", idx))
             coal_t = float(b["coal_tonnes"])
             waste_bcm = float(b["waste_bcm"])
+            waste_tonnes = float(b["waste_tonnes"]) if b.get("waste_tonnes") is not None else (waste_bcm * 2.30)
             saleable_t = coal_t * eff_yield
             revenue = saleable_t * blended_price
             royalty = revenue * royalty_rate
@@ -362,29 +548,49 @@ class BudgetService:
             waste_mine = waste_bcm * float(sc.waste_mining_cost_per_bcm) * mining_cost_mult
             coal_mine = coal_t * float(sc.coal_mining_cost_per_t) * mining_cost_mult
             drill_blast = waste_bcm * float(sc.drill_blast_cost_per_bcm) * mining_cost_mult
-            total_hauled_t = coal_t + waste_bcm * 2.30
+            total_hauled_t = coal_t + waste_tonnes
             haulage = total_hauled_t * float(sc.avg_haul_distance_km) * float(sc.haulage_cost_per_t_km) * mining_cost_mult
             chpp = coal_t * float(sc.chpp_processing_cost_per_t) * mining_cost_mult
             rehab = waste_bcm * float(sc.rehab_closure_cost_per_bcm) * mining_cost_mult
             labor = float(b["shift_hours"]) * float(sc.labor_cost_per_shift_hour) * mining_cost_mult
             overhead = float(sc.fixed_overhead_per_period)
 
-            opex = waste_mine + coal_mine + drill_blast + haulage + chpp + rehab + labor + overhead + royalty
+            non_roy_opex = waste_mine + coal_mine + drill_blast + haulage + chpp + rehab + labor + overhead
+            opex = non_roy_opex + royalty
             ebitda = revenue - opex
-            capex = capex_by_idx.get(idx, 0.0)
-            taxable = max(0.0, ebitda - capex * 0.25)
+            capex = base_capex_by_idx.get(cal_idx, 0.0) * capex_mult
+            depreciation = base_depr_by_idx.get(cal_idx, 0.0) * capex_mult
+            ebit = ebitda - depreciation
+
+            if ebit < 0.0:
+                loss_applied = 0.0
+                loss_carryforward += -ebit
+                taxable = 0.0
+            else:
+                loss_applied = min(ebit, loss_carryforward)
+                loss_carryforward -= loss_applied
+                taxable = ebit - loss_applied
             tax = taxable * tax_rate
             fcf = ebitda - tax - capex
-            disc_factor = (1.0 + r_per) ** idx
+            disc_factor = (1.0 + r_per) ** cal_idx
             pv = fcf / disc_factor
             cum_fcf += fcf
-            if payback_period is None and cum_fcf >= 0 and idx > 0:
+            if payback_period is None and cum_fcf >= 0 and cal_idx > 0:
                 payback_period = b["period_name"]
 
             fcf_series.append(fcf)
+            raw_periods.append({
+                "calendar_period_index": cal_idx,
+                "revenue": revenue,
+                "non_roy_opex": non_roy_opex,
+                "capex": capex,
+                "depreciation": depreciation,
+            })
+
             tot_rev += revenue
             tot_opex += opex
             tot_capex += capex
+            tot_depr += depreciation
             tot_ebitda += ebitda
             tot_tax += tax
             tot_fcf += fcf
@@ -392,6 +598,7 @@ class BudgetService:
             tot_rom_coal += coal_t
             tot_saleable += saleable_t
             tot_waste_bcm += waste_bcm
+            tot_waste_tonnes += waste_tonnes
             tot_mining_cost += waste_mine + coal_mine
             tot_db_cost += drill_blast
             tot_haul_cost += haulage
@@ -404,15 +611,17 @@ class BudgetService:
             if include_details:
                 sr = round(waste_bcm / max(1.0, coal_t), 2) if coal_t > 0 else 0.0
                 act_t = float(b.get("actual_tonnes") or 0.0)
-                plan_t = coal_t + waste_bcm * 2.30
+                plan_t = coal_t + waste_tonnes
                 var_pct = round(((act_t - plan_t) / plan_t) * 100.0, 1) if (plan_t > 0 and act_t > 0) else None
                 period_rows.append({
-                    "period_index": idx,
+                    "period_index": cal_idx,
+                    "calendar_period_index": cal_idx,
                     "period_id": b["period_id"],
                     "period_name": b["period_name"],
                     "rom_coal_tonnes": round(coal_t, 1),
                     "saleable_tonnes": round(saleable_t, 1),
                     "waste_bcm": round(waste_bcm, 1),
+                    "waste_tonnes": round(waste_tonnes, 1),
                     "strip_ratio_bcm_t": sr,
                     "revenue": round(revenue, 2),
                     "mining_cost": round(waste_mine + coal_mine, 2),
@@ -423,11 +632,17 @@ class BudgetService:
                     "rehab_overhead_royalty": round(rehab + overhead + royalty, 2),
                     "opex": round(opex, 2),
                     "capex": round(capex, 2),
+                    "depreciation": round(depreciation, 2),
                     "ebitda": round(ebitda, 2),
+                    "ebit": round(ebit, 2),
+                    "loss_carryforward_applied": round(loss_applied, 2),
+                    "loss_carryforward_closing": round(loss_carryforward, 2),
+                    "taxable_income": round(taxable, 2),
                     "tax": round(tax, 2),
                     "free_cashflow": round(fcf, 2),
                     "cumulative_cashflow": round(cum_fcf, 2),
                     "discounted_pv": round(pv, 2),
+                    "discount_factor": round(disc_factor, 6),
                     "unit_cost_per_saleable_t": round(opex / max(1.0, saleable_t), 2) if saleable_t > 0 else 0.0,
                     "actual_tonnes": round(act_t, 1),
                     "planned_total_tonnes": round(plan_t, 1),
@@ -437,25 +652,32 @@ class BudgetService:
         irr_pct = _compute_irr(fcf_series, periods_per_year=ppy)
         aisc = (tot_opex + tot_capex) / max(1.0, tot_saleable) if tot_saleable > 0 else 0.0
         breakeven_price = aisc / max(0.5, 1.0 - royalty_rate)
-        # Estimate max economic SR before margin turns zero at blended price & unit coal revenue
+        avg_waste_dens = (tot_waste_tonnes / tot_waste_bcm) if tot_waste_bcm > 0 else 2.30
         margin_before_waste = (tot_rev - (tot_opex - tot_waste_bcm * (float(sc.waste_mining_cost_per_bcm) + float(sc.drill_blast_cost_per_bcm) + float(sc.rehab_closure_cost_per_bcm)))) / max(1.0, tot_rom_coal)
-        waste_unit_cost = max(0.5, float(sc.waste_mining_cost_per_bcm) + float(sc.drill_blast_cost_per_bcm) + float(sc.rehab_closure_cost_per_bcm) + 2.30 * float(sc.avg_haul_distance_km) * float(sc.haulage_cost_per_t_km))
+        waste_unit_cost = max(0.5, float(sc.waste_mining_cost_per_bcm) + float(sc.drill_blast_cost_per_bcm) + float(sc.rehab_closure_cost_per_bcm) + avg_waste_dens * float(sc.avg_haul_distance_km) * float(sc.haulage_cost_per_t_km))
         breakeven_sr = max(0.0, margin_before_waste / waste_unit_cost)
 
         return {
             "kpis": {
                 "blended_coal_price_per_t": round(blended_price, 2),
                 "effective_yield_pct": round(eff_yield * 100.0, 2),
+                "yield_clamped": yield_clamped,
                 "total_rom_coal_tonnes": round(tot_rom_coal, 1),
                 "total_saleable_tonnes": round(tot_saleable, 1),
                 "total_waste_bcm": round(tot_waste_bcm, 1),
+                "total_waste_tonnes": round(tot_waste_tonnes, 1),
                 "overall_strip_ratio": round(tot_waste_bcm / max(1.0, tot_rom_coal), 2) if tot_rom_coal > 0 else 0.0,
                 "lom_revenue": round(tot_rev, 2),
                 "lom_opex": round(tot_opex, 2),
                 "lom_capex": round(tot_capex, 2),
+                "lom_depreciation": round(tot_depr, 2),
+                "excluded_out_of_horizon_capex": round(unallocated_capex_total * capex_mult, 2),
                 "lom_ebitda": round(tot_ebitda, 2),
                 "ebitda_margin_pct": round((tot_ebitda / max(1.0, tot_rev)) * 100.0, 2) if tot_rev > 0 else 0.0,
                 "lom_tax": round(tot_tax, 2),
+                "closing_tax_loss_carryforward": round(loss_carryforward, 2),
+                "tax_methodology": "straight_line_depreciation_with_loss_carryforward",
+                "default_depreciation_periods": default_life,
                 "lom_free_cashflow": round(tot_fcf, 2),
                 "npv": round(tot_npv, 2),
                 "irr_pct": irr_pct,
@@ -476,16 +698,70 @@ class BudgetService:
                 "Rehab & Closure": round(tot_rehab_cost, 2),
             },
             "periods": period_rows,
+            "unallocated_capex_items": unallocated_capex_items,
+            "unallocated_capex_total": unallocated_capex_total,
+            "_raw_periods": raw_periods,
+            "_base_capex_by_idx": base_capex_by_idx,
+            "_base_depr_by_idx": base_depr_by_idx,
         }
 
-    def evaluate_scenario(self, scenario_id: str) -> Dict[str, Any]:
+    def evaluate_scenario(
+        self,
+        scenario_id: str,
+        actuals_source_type: str = "survey",
+    ) -> Dict[str, Any]:
         sc = self.get_scenario(scenario_id)
         if not sc:
             raise ValueError("Budget scenario not found")
 
         site = self.db.query(Site).filter(Site.site_id == sc.site_id).first()
-        data_source, ver, buckets, provenance = self._gather_period_volumes(sc.site_id, sc.schedule_version_id)
+        data_source, ver, buckets, provenance = self._gather_period_volumes(
+            sc.site_id, sc.schedule_version_id, actuals_source_type=actuals_source_type
+        )
         base = self._run_cashflow_pass(buckets, sc, include_details=True)
+
+        warnings: List[str] = []
+        if data_source == "activity_areas":
+            warnings.append(
+                "NON_BANKABLE_TIMING: No scheduled tasks found; ActivityArea volumes are spread uniformly "
+                "across synthetic periods. Resulting NPV/IRR is illustrative only and non-bankable."
+            )
+        if not provenance.get("labor_modeled") and float(sc.labor_cost_per_shift_hour or 0.0) > 0:
+            warnings.append(
+                "UNSTAFFED_LABOR_ASSUMPTION: No ShiftAssignment records exist for this site; workforce labor "
+                "cost is modeled as $0.00. NPV may be materially overstated."
+            )
+        for item in base["unallocated_capex_items"]:
+            warnings.append(
+                f"OUT_OF_HORIZON_CAPEX: '{item['item']}' at period_index={item['period_index']} "
+                f"({item['amount']:,.2f}) exceeds evaluated horizon max period_index={item['horizon_max_period_index']} "
+                "and is excluded from cashflow/NPV."
+            )
+
+        is_bankable = (
+            data_source == "schedule_tasks"
+            and bool(provenance.get("labor_modeled"))
+            and len(base["unallocated_capex_items"]) == 0
+        )
+        if is_bankable:
+            valuation_basis = "schedule_driven"
+            valuation_disclaimer = None
+        elif data_source == "activity_areas":
+            valuation_basis = "illustrative_levelized_non_bankable"
+            valuation_disclaimer = (
+                "Illustrative non-bankable valuation: volumes are uniformly levelized from ActivityAreas "
+                "without an executable mining schedule."
+            )
+        else:
+            valuation_basis = "schedule_driven_with_caveats"
+            valuation_disclaimer = (
+                "Schedule-driven valuation with open caveats — review warnings before financial sign-off."
+            )
+
+        provenance["is_bankable"] = is_bankable
+        provenance["valuation_basis"] = valuation_basis
+        provenance["unallocated_capex_count"] = len(base["unallocated_capex_items"])
+        provenance["unallocated_capex_total"] = round(base["unallocated_capex_total"], 2)
 
         # 4-Driver Tornado Sensitivity (-15%, -10%, +10%, +15%)
         drivers = [
@@ -518,6 +794,7 @@ class BudgetService:
         tornado.sort(key=lambda d: d["spread"], reverse=True)
 
         kpis = base["kpis"]
+        kpis["labor_cost_modeled"] = bool(provenance.get("labor_modeled"))
         cb = base["cost_breakdown"]
         sal_t = max(1.0, float(kpis["total_saleable_tonnes"]))
         p_t = float(kpis["blended_coal_price_per_t"])
@@ -549,10 +826,15 @@ class BudgetService:
             "currency": sc.currency,
             "status": sc.status,
             "data_source": data_source,
+            "is_bankable": is_bankable,
+            "valuation_basis": valuation_basis,
+            "valuation_disclaimer": valuation_disclaimer,
+            "warnings": warnings,
+            "unallocated_capex_items": base["unallocated_capex_items"],
             "provenance": provenance,
-            "schedule_version_name": ver.name if ver else "Activity Area Volume Basis",
+            "schedule_version_name": ver.name if ver else "Activity Area Volume Basis (Non-Bankable Levelized)",
             "discount_rate_pct": sc.discount_rate_pct,
-            "kpis": base["kpis"],
+            "kpis": kpis,
             "cost_breakdown": base["cost_breakdown"],
             "unit_cost_waterfall": unit_waterfall,
             "periods": base["periods"],
@@ -561,10 +843,11 @@ class BudgetService:
             "evaluated_at": datetime.datetime.utcnow().isoformat() + "Z",
         }
         sc.last_eval_summary = {
-            "npv": base["kpis"]["npv"],
-            "irr_pct": base["kpis"]["irr_pct"],
-            "lom_ebitda": base["kpis"]["lom_ebitda"],
-            "aisc_per_saleable_t": base["kpis"]["aisc_per_saleable_t"],
+            "npv": kpis["npv"],
+            "irr_pct": kpis["irr_pct"],
+            "lom_ebitda": kpis["lom_ebitda"],
+            "aisc_per_saleable_t": kpis["aisc_per_saleable_t"],
+            "is_bankable": is_bankable,
         }
         self.db.commit()
         return summary
@@ -581,27 +864,77 @@ class BudgetService:
         price_opex_corr: float = 0.25,
         price_yield_corr: float = 0.0,
         opex_capex_corr: float = 0.20,
+        actuals_source_type: str = "survey",
     ) -> Dict[str, Any]:
-        """Vectorized correlated Monte Carlo NPV scenario simulation with P10/P50/P90 & convergence SE."""
+        """Vectorized correlated Monte Carlo NPV simulation matching deterministic tax/depreciation/loss-CF."""
         import numpy as np
 
         sc = self.get_scenario(scenario_id)
         if not sc:
             raise ValueError("Budget scenario not found")
-        _, _, buckets, provenance = self._gather_period_volumes(sc.site_id, sc.schedule_version_id)
+        _validate_scenario_parameters(sc)
+
+        try:
+            n_sim = int(iterations)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("INVALID_BUDGET_PARAMETER: iterations must be an integer.") from exc
+        if not (1 <= n_sim <= 50000):
+            raise ValueError("INVALID_BUDGET_PARAMETER: iterations must be between 1 and 50000.")
+
+        for name, v in (
+            ("price_vol_pct", price_vol_pct),
+            ("opex_vol_pct", opex_vol_pct),
+            ("yield_vol_pct", yield_vol_pct),
+            ("capex_vol_pct", capex_vol_pct),
+        ):
+            fv = float(v)
+            if not math.isfinite(fv) or fv < 0.0:
+                raise ValueError(f"INVALID_BUDGET_PARAMETER: {name} must be finite and >= 0.")
+
+        for name, rho in (
+            ("price_opex_corr", price_opex_corr),
+            ("price_yield_corr", price_yield_corr),
+            ("opex_capex_corr", opex_capex_corr),
+        ):
+            fr = float(rho)
+            if not math.isfinite(fr) or not (-0.99 <= fr <= 0.99):
+                raise ValueError(f"INVALID_BUDGET_PARAMETER: {name} must be in [-0.99, 0.99].")
+
+        data_source, _, buckets, provenance = self._gather_period_volumes(
+            sc.site_id, sc.schedule_version_id, actuals_source_type=actuals_source_type
+        )
         base = self._run_cashflow_pass(buckets, sc, include_details=True)
 
-        n_sim = max(200, min(5000, int(iterations)))
+        warnings: List[str] = []
+        if data_source == "activity_areas":
+            warnings.append(
+                "NON_BANKABLE_TIMING: No scheduled tasks found; ActivityArea volumes are spread uniformly "
+                "across synthetic periods."
+            )
+        if not provenance.get("labor_modeled") and float(sc.labor_cost_per_shift_hour or 0.0) > 0:
+            warnings.append(
+                "UNSTAFFED_LABOR_ASSUMPTION: No ShiftAssignment records exist; labor cost is $0.00."
+            )
+        for item in base["unallocated_capex_items"]:
+            warnings.append(
+                f"OUT_OF_HORIZON_CAPEX: '{item['item']}' at period_index={item['period_index']} excluded."
+            )
+        is_bankable = (
+            data_source == "schedule_tasks"
+            and bool(provenance.get("labor_modeled"))
+            and len(base["unallocated_capex_items"]) == 0
+        )
+        provenance["is_bankable"] = is_bankable
+
         rng = np.random.default_rng(int(seed))
+        p_vol = float(price_vol_pct) / 100.0
+        o_vol = float(opex_vol_pct) / 100.0
+        y_vol = float(yield_vol_pct) / 100.0
+        c_vol = float(capex_vol_pct) / 100.0
 
-        p_vol = max(0.01, float(price_vol_pct) / 100.0)
-        o_vol = max(0.01, float(opex_vol_pct) / 100.0)
-        y_vol = max(0.005, float(yield_vol_pct) / 100.0)
-        c_vol = max(0.01, float(capex_vol_pct) / 100.0)
-
-        rho_po = max(-0.95, min(0.95, float(price_opex_corr)))
-        rho_py = max(-0.95, min(0.95, float(price_yield_corr)))
-        rho_oc = max(-0.95, min(0.95, float(opex_capex_corr)))
+        rho_po = float(price_opex_corr)
+        rho_py = float(price_yield_corr)
+        rho_oc = float(opex_capex_corr)
 
         # 4x4 factor correlation matrix: [price, opex, yield, capex]
         corr_mat = np.array(
@@ -615,7 +948,6 @@ class BudgetService:
         )
         eigvals = np.linalg.eigvalsh(corr_mat)
         if eigvals.min() <= 1e-8:
-            # Project to nearest positive-definite matrix cleanly
             vals, vecs = np.linalg.eigh(corr_mat)
             vals = np.maximum(vals, 1e-4)
             corr_mat = (vecs * vals) @ vecs.T
@@ -624,35 +956,45 @@ class BudgetService:
         chol = np.linalg.cholesky(corr_mat)
         z = rng.standard_normal((n_sim, 4)) @ chol.T
 
-        # Normal factor multipliers centered at 1.0 with disclosed sigma
-        p_mults = np.maximum(0.05, 1.0 + p_vol * z[:, 0])
-        o_mults = np.maximum(0.05, 1.0 + o_vol * z[:, 1])
-        base_yield_frac = max(0.01, min(1.0, float(sc.chpp_yield_pct) / 100.0))
-        y_raw_frac = base_yield_frac * (1.0 + y_vol * z[:, 2])
-        y_clipped_frac = np.clip(y_raw_frac, 0.01, 1.0)
-        yield_bounds_clipped_count = int(np.sum(np.abs(y_clipped_frac - y_raw_frac) > 1e-12))
-        y_mults = y_clipped_frac / base_yield_frac
-        c_mults = np.maximum(0.05, 1.0 + c_vol * z[:, 3])
+        # Normal factor multipliers centered at 1.0 with exact disclosed sigma (no silent floor)
+        p_mults = np.maximum(0.0, 1.0 + p_vol * z[:, 0]) if p_vol > 0.0 else np.ones(n_sim, dtype=float)
+        o_mults = np.maximum(0.0, 1.0 + o_vol * z[:, 1]) if o_vol > 0.0 else np.ones(n_sim, dtype=float)
+        base_yield_frac = float(sc.chpp_yield_pct) / 100.0
+        if y_vol > 0.0:
+            y_raw_frac = base_yield_frac * (1.0 + y_vol * z[:, 2])
+            y_clipped_frac = np.clip(y_raw_frac, 0.0, 1.0)
+            yield_bounds_clipped_count = int(np.sum(np.abs(y_clipped_frac - y_raw_frac) > 1e-12))
+            y_mults = y_clipped_frac / base_yield_frac
+        else:
+            yield_bounds_clipped_count = 0
+            y_mults = np.ones(n_sim, dtype=float)
+        c_mults = np.maximum(0.0, 1.0 + c_vol * z[:, 3]) if c_vol > 0.0 else np.ones(n_sim, dtype=float)
 
-        # Precompute exact discounted revenue / OPEX / CAPEX / Tax components per period
-        r_annual = max(0.0, float(sc.discount_rate_pct) / 100.0)
-        ppy = max(1.0, float(sc.periods_per_year))
+        r_annual = float(sc.discount_rate_pct) / 100.0
+        ppy = float(sc.periods_per_year)
         r_per = (1.0 + r_annual) ** (1.0 / ppy) - 1.0
-        tax_rate = max(0.0, min(0.65, float(sc.corporate_tax_pct) / 100.0))
-        roy_rate = max(0.0, min(0.5, float(sc.royalty_pct) / 100.0))
+        tax_rate = float(sc.corporate_tax_pct) / 100.0
+        roy_rate = float(sc.royalty_pct) / 100.0
 
+        # Exact vectorized straight-line depreciation + cumulative tax-loss carry-forward
         npv_draws = np.zeros(n_sim, dtype=float)
-        for p in base["periods"]:
-            idx = int(p["period_index"])
-            df = (1.0 + r_per) ** idx
-            rev_vec = float(p["revenue"]) * p_mults * y_mults
+        loss_pool = np.zeros(n_sim, dtype=float)
+        for rp in base["_raw_periods"]:
+            cal_idx = int(rp["calendar_period_index"])
+            df = (1.0 + r_per) ** cal_idx
+            rev_vec = float(rp["revenue"]) * p_mults * y_mults
             roy_vec = rev_vec * roy_rate
-            base_roy = float(p["revenue"]) * roy_rate
-            non_roy_opex = max(0.0, float(p["opex"]) - base_roy)
-            opex_vec = roy_vec + non_roy_opex * o_mults
-            capex_vec = float(p["capex"]) * c_mults
+            opex_vec = roy_vec + float(rp["non_roy_opex"]) * o_mults
+            capex_vec = float(rp["capex"]) * c_mults
+            depr_vec = float(rp["depreciation"]) * c_mults
             ebitda_vec = rev_vec - opex_vec
-            tax_vec = np.maximum(0.0, ebitda_vec - capex_vec * 0.25) * tax_rate
+            ebit_vec = ebitda_vec - depr_vec
+            new_loss = np.maximum(0.0, -ebit_vec)
+            pos_ebit = np.maximum(0.0, ebit_vec)
+            applied = np.minimum(pos_ebit, loss_pool)
+            loss_pool = loss_pool - applied + new_loss
+            taxable_vec = pos_ebit - applied
+            tax_vec = taxable_vec * tax_rate
             fcf_vec = ebitda_vec - tax_vec - capex_vec
             npv_draws += fcf_vec / df
 
@@ -679,6 +1021,8 @@ class BudgetService:
             "scenario_name": sc.name,
             "seed": int(seed),
             "iterations": n_sim,
+            "is_bankable": is_bankable,
+            "warnings": warnings,
             "provenance": provenance,
             "base_npv": base["kpis"]["npv"],
             "mean_npv": round(float(np.mean(npv_draws)), 2),
@@ -697,11 +1041,13 @@ class BudgetService:
             },
             "assumptions": {
                 "distribution": "correlated_multivariate_normal_factors",
-                "price_sigma_pct": price_vol_pct,
-                "opex_sigma_pct": opex_vol_pct,
-                "yield_sigma_pct": yield_vol_pct,
-                "capex_sigma_pct": capex_vol_pct,
-                "physical_yield_bounds": [0.01, 1.0],
+                "effective_iterations": n_sim,
+                "price_sigma_pct": float(price_vol_pct),
+                "opex_sigma_pct": float(opex_vol_pct),
+                "yield_sigma_pct": float(yield_vol_pct),
+                "capex_sigma_pct": float(capex_vol_pct),
+                "physical_yield_bounds": [0.0, 1.0],
+                "tax_methodology": "straight_line_depreciation_with_loss_carryforward",
             },
             "model_disclaimer": "Scenario sensitivity simulation — not a calibrated statistical risk measure.",
             "histogram": histogram,
@@ -719,6 +1065,9 @@ class BudgetService:
                 "scenario_id": sc.scenario_id,
                 "name": sc.name,
                 "status": sc.status,
+                "is_bankable": ev["is_bankable"],
+                "valuation_basis": ev["valuation_basis"],
+                "warnings": ev["warnings"],
                 "npv": k["npv"],
                 "irr_pct": k["irr_pct"],
                 "lom_revenue": k["lom_revenue"],
@@ -732,35 +1081,56 @@ class BudgetService:
         compared.sort(key=lambda r: r["npv"], reverse=True)
         return {"site_id": site_id, "count": len(compared), "scenarios": compared}
 
-    def export_csv(self, scenario_id: str) -> str:
+    def export_csv(self, scenario_id: str, actuals_source_type: str = "survey") -> str:
         from .csv_safety import sanitize_csv_cell
 
-        rep = self.evaluate_scenario(scenario_id)
+        rep = self.evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type)
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["MineOpt Pro Mine Budget & LOM Cashflow Model"])
+        if not rep["is_bankable"]:
+            w.writerow([sanitize_csv_cell(rep.get("valuation_disclaimer") or "Non-bankable illustrative valuation — review warnings.")])
+        for warn in rep.get("warnings") or []:
+            w.writerow(["WARNING", sanitize_csv_cell(warn)])
         w.writerow(["Site", sanitize_csv_cell(rep["site_name"]), "Scenario", sanitize_csv_cell(rep["scenario_name"]), "Currency", sanitize_csv_cell(rep["currency"])])
         prov = rep.get("provenance") or {}
-        w.writerow(["Volume Source", sanitize_csv_cell(prov.get("volume_source", rep.get("data_source", "unknown"))), "Shift Hours Source", sanitize_csv_cell(prov.get("shift_hours_source", "none")), "Zero-Volume Periods Preserved", prov.get("zero_volume_periods_preserved", 0)])
         k = rep["kpis"]
-        w.writerow(["LOM Revenue", k["lom_revenue"], "LOM OPEX", k["lom_opex"], "LOM CAPEX", k["lom_capex"]])
-        w.writerow(["LOM EBITDA", k["lom_ebitda"], "NPV", k["npv"], "IRR (%)", k["irr_pct"] if k["irr_pct"] is not None else "N/A", "AISC ($/t)", k["aisc_per_saleable_t"]])
+        w.writerow([
+            "Volume Source", sanitize_csv_cell(prov.get("volume_source", rep.get("data_source", "unknown"))),
+            "Valuation Basis", sanitize_csv_cell(rep["valuation_basis"]),
+            "Is Bankable", rep["is_bankable"],
+            "Shift Hours Source", sanitize_csv_cell(prov.get("shift_hours_source", "none")),
+            "Tax Methodology", sanitize_csv_cell(k["tax_methodology"]),
+            "Zero-Volume Periods Preserved", prov.get("zero_volume_periods_preserved", 0),
+        ])
+        w.writerow(["LOM Revenue", k["lom_revenue"], "LOM OPEX", k["lom_opex"], "LOM CAPEX", k["lom_capex"], "LOM Depreciation", k["lom_depreciation"]])
+        w.writerow(["LOM EBITDA", k["lom_ebitda"], "NPV", k["npv"], "IRR (%)", k["irr_pct"] if k["irr_pct"] is not None else "N/A", "AISC ($/t)", k["aisc_per_saleable_t"], "Closing Tax Loss CF", k["closing_tax_loss_carryforward"]])
         w.writerow([])
-        w.writerow(["Period", "ROM Coal (t)", "Saleable (t)", "Waste (BCM)", "Strip Ratio", "Revenue", "OPEX", "CAPEX", "EBITDA", "Tax", "Free Cash Flow", "Cumulative FCF", "Unit Cost ($/t)"])
+        w.writerow(["Period Index", "Period", "ROM Coal (t)", "Saleable (t)", "Waste (BCM)", "Strip Ratio", "Revenue", "OPEX", "CAPEX", "Depreciation", "EBITDA", "Taxable Income", "Tax", "Free Cash Flow", "Cumulative FCF", "Unit Cost ($/t)"])
         for p in rep["periods"]:
             w.writerow([
-                sanitize_csv_cell(p["period_name"]), p["rom_coal_tonnes"], p["saleable_tonnes"], p["waste_bcm"],
-                p["strip_ratio_bcm_t"], p["revenue"], p["opex"], p["capex"], p["ebitda"],
-                p["tax"], p["free_cashflow"], p["cumulative_cashflow"], p["unit_cost_per_saleable_t"],
+                p["period_index"], sanitize_csv_cell(p["period_name"]), p["rom_coal_tonnes"], p["saleable_tonnes"], p["waste_bcm"],
+                p["strip_ratio_bcm_t"], p["revenue"], p["opex"], p["capex"], p["depreciation"], p["ebitda"],
+                p["taxable_income"], p["tax"], p["free_cashflow"], p["cumulative_cashflow"], p["unit_cost_per_saleable_t"],
             ])
         return buf.getvalue()
 
-    def export_html(self, scenario_id: str) -> str:
-        rep = self.evaluate_scenario(scenario_id)
+    def export_html(self, scenario_id: str, actuals_source_type: str = "survey") -> str:
+        rep = self.evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type)
         k = rep["kpis"]
         cur = html.escape(rep["currency"])
+        warnings_html = ""
+        if rep.get("warnings") or not rep["is_bankable"]:
+            items = "".join(f"<li>{html.escape(w)}</li>" for w in (rep.get("warnings") or []))
+            ul_html = f'<ul style="margin:6px 0 0 18px;padding:0;">{items}</ul>' if items else ""
+            banner_txt = html.escape(rep.get("valuation_disclaimer") or "Valuation carries open caveats.")
+            warnings_html = (
+                f"<div style='background:#FEF3C7;border:2px solid #D97706;padding:10px 14px;border-radius:4px;"
+                f"margin-bottom:12px;font-size:11px;color:#78350F;'><strong>VALUATION NOTICE — {banner_txt}</strong>"
+                f"{ul_html}</div>"
+            )
         rows_html = "\n".join(
-            f"<tr><td>{html.escape(p['period_name'])}</td>"
+            f"<tr><td>{p['period_index']}</td><td>{html.escape(p['period_name'])}</td>"
             f"<td class='n'>{p['rom_coal_tonnes']:,.0f}</td>"
             f"<td class='n'>{p['saleable_tonnes']:,.0f}</td>"
             f"<td class='n'>{p['waste_bcm']:,.0f}</td>"
@@ -768,7 +1138,9 @@ class BudgetService:
             f"<td class='n'>{p['revenue']:,.0f}</td>"
             f"<td class='n'>{p['opex']:,.0f}</td>"
             f"<td class='n'>{p['capex']:,.0f}</td>"
+            f"<td class='n'>{p['depreciation']:,.0f}</td>"
             f"<td class='n'>{p['ebitda']:,.0f}</td>"
+            f"<td class='n'>{p['tax']:,.0f}</td>"
             f"<td class='n'>{p['free_cashflow']:,.0f}</td></tr>"
             for p in rep["periods"]
         )
@@ -776,11 +1148,11 @@ class BudgetService:
             title=f"LOM Financial & Operating Budget Report — {rep['scenario_name']}",
             category="LOM Financial Valuation",
             meta_lines=[
-                f"<strong>Site:</strong> {html.escape(rep['site_name'])} &middot; <strong>Scenario:</strong> {html.escape(rep['scenario_name'])} &middot; <strong>Source:</strong> {html.escape(rep['schedule_version_name'])}"
+                f"<strong>Site:</strong> {html.escape(rep['site_name'])} &middot; <strong>Scenario:</strong> {html.escape(rep['scenario_name'])} &middot; <strong>Source:</strong> {html.escape(rep['schedule_version_name'])} &middot; <strong>Basis:</strong> {html.escape(rep['valuation_basis'])}"
             ],
             doc_ref=f"Evaluated {rep['evaluated_at'][:10]}",
         )
-        footer_html = render_brand_footer(f"Discount Rate {rep['discount_rate_pct']}% · Currency {cur}")
+        footer_html = render_brand_footer(f"Discount Rate {rep['discount_rate_pct']}% · Currency {cur} · Tax: Depreciation + Loss CF")
         return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Mine Budget Report — {html.escape(rep['scenario_name'])}</title>
 <style>
@@ -792,6 +1164,7 @@ class BudgetService:
   .card .val {{ font-size: 13.5px; font-weight: 800; margin-top: 2px; color: #0F172A; font-variant-numeric: tabular-nums; }}
 </style></head><body>
 {header_html}
+{warnings_html}
 <div class="cards">
   <div class="card"><div class="lbl">LOM Revenue ({cur})</div><div class="val">{k['lom_revenue']/1e6:,.2f} M</div></div>
   <div class="card"><div class="lbl">LOM OPEX ({cur})</div><div class="val">{k['lom_opex']/1e6:,.2f} M</div></div>
@@ -801,7 +1174,7 @@ class BudgetService:
   <div class="card"><div class="lbl">AISC / Breakeven</div><div class="val">{cur} {k['aisc_per_saleable_t']:.2f}/t · SR {k['breakeven_strip_ratio']}</div></div>
 </div>
 <table>
-  <thead><tr><th>Period</th><th class='n'>ROM Coal (t)</th><th class='n'>Saleable (t)</th><th class='n'>Waste (BCM)</th><th class='n'>SR</th><th class='n'>Revenue</th><th class='n'>OPEX</th><th class='n'>CAPEX</th><th class='n'>EBITDA</th><th class='n'>Free Cash Flow</th></tr></thead>
+  <thead><tr><th>Idx</th><th>Period</th><th class='n'>ROM Coal (t)</th><th class='n'>Saleable (t)</th><th class='n'>Waste (BCM)</th><th class='n'>SR</th><th class='n'>Revenue</th><th class='n'>OPEX</th><th class='n'>CAPEX</th><th class='n'>Depr.</th><th class='n'>EBITDA</th><th class='n'>Tax</th><th class='n'>Free Cash Flow</th></tr></thead>
   <tbody>{rows_html}</tbody>
 </table>
 {footer_html}

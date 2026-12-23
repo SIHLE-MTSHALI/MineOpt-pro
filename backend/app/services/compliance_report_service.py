@@ -27,6 +27,10 @@ from .report_branding import REPORT_BRAND_CSS, render_brand_footer, render_brand
 from .seam_modeling_service import SeamModelingService
 
 
+ILLUSTRATIVE_DISCLAIMER_BANNER = (
+    "Illustrative only — not a Competent Person's Report / not JORC/SAMREC-compliant."
+)
+
 STANDARD_TITLES = {
     "SAMREC_2016": "SAMREC (2016) / SANS 10320 Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)",
     "JORC_2012": "JORC (2012) Table 1 Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)",
@@ -152,15 +156,22 @@ class ComplianceReportService:
         attr_pct = max(1.0, min(100.0, float(cp_in.get("attribution_pct", 100.0))))
         attr_frac = attr_pct / 100.0
 
-        # Schedule & CHPP data
+        # Schedule & CHPP data — strict site-scoped lookup when schedule_version_id is explicitly provided
         sv = None
-        if schedule_version_id:
+        if schedule_version_id is not None and str(schedule_version_id).strip() != "":
             sv = (
                 self.db.query(ScheduleVersion)
-                .filter(ScheduleVersion.version_id == schedule_version_id)
+                .filter(
+                    ScheduleVersion.version_id == schedule_version_id,
+                    ScheduleVersion.site_id == site_id,
+                )
                 .first()
             )
-        if not sv:
+            if sv is None:
+                raise ValueError(
+                    f"Schedule version '{schedule_version_id}' not found for site '{site_id}'"
+                )
+        else:
             sv = (
                 self.db.query(ScheduleVersion)
                 .filter(ScheduleVersion.site_id == site_id)
@@ -289,6 +300,7 @@ class ComplianceReportService:
         sched_waste_t = max(0.0, sched_total_t - sched_coal_t)
 
         # 3. Build 4-Section JORC (2012) & SAMREC (2016) Table 1 Disclosure Matrix
+        # Never emit affirmative claims, hardcoded quality fields, or 'Data Populated' when evidence is absent.
         grid_sp = (strat or {}).get("grid_spacing_m", 180.0)
         bow_m = (strat or {}).get("bow_depth_m", 3.5)
         meas_r = mod_factors.get("measured_radius_m", 450.0)
@@ -299,6 +311,41 @@ class ComplianceReportService:
         floor_d = mod_factors.get("floor_dilution_m", 0.05)
         coal_rd = mod_factors.get("coal_density", 1.38)
         min_thk = mod_factors.get("min_mining_thickness_m", 0.8)
+        mod_factors_source_label = "derived from stratigraphic model" if mod_factors else "unverified default"
+        rpeee_text = (mod_in.get("rpeee_statement") or "").strip()
+
+        quality_fields_display = (
+            ", ".join(qaqc_summary["quality_fields"])
+            if qaqc_summary["quality_fields"]
+            else "None assessed"
+        )
+
+        if sec_ov.get("s2_aggregation"):
+            s2_agg_status = "Data Populated"
+            s2_agg_comment = sec_ov["s2_aggregation"]
+        elif collars and seam_rows and intervals:
+            s2_agg_status = "Requires CP Narrative"
+            s2_agg_comment = (
+                f"Composited across {len(intervals)} intervals ({coal_ivs} coal intercepts) and "
+                f"{len(seam_rows)} modeled seams; selective high-grade cutting policy requires Competent Person confirmation."
+            )
+        else:
+            s2_agg_status = "Not Assessed"
+            s2_agg_comment = "No drillhole or seam dataset available; data aggregation and cutting policy have not been assessed."
+
+        has_classification = bool(seam_rows and (tot_meas + tot_ind + tot_inf) > 0)
+        if rpeee_text:
+            rpeee_status = "Data Populated"
+            rpeee_comment = rpeee_text
+        elif tot_rom > 0:
+            rpeee_status = "Not Assessed"
+            rpeee_comment = (
+                "RPEEE has not been assessed by a Competent Person. Unverified draft context only: "
+                f"strip ratio {round(tot_ob_bcm / tot_rom, 2)} BCM/t, weighted ROM CV {avg_cv} MJ/kg, Ash {avg_ash}% ADB."
+            )
+        else:
+            rpeee_status = "Not Assessed"
+            rpeee_comment = "RPEEE has not been assessed by a Competent Person."
 
         table1_sections = [
             {
@@ -308,22 +355,30 @@ class ComplianceReportService:
                     {
                         "criterion": "Drilling Techniques & Survey Control",
                         "code_ref": "JORC S1 / SAMREC T1.1-1.3",
-                        "status": "Data Populated" if collars else "Requires CP Narrative",
+                        "status": "Data Populated" if collars else "Not Assessed",
                         "commentary": sec_ov.get("s1_drilling") or (
-                            f"{len(collars)} vertical & downhole-surveyed drillholes imported in CRS EPSG:{site.crs_epsg or 'Local'} "
-                            f"({site.crs_name or 'Metric'}) with collar elevations ranging "
-                            f"{qaqc_summary['elevation_min_m']}–{qaqc_summary['elevation_max_m']} mRL "
-                            f"({qaqc_summary['elevation_relief_m']} m relief) and {len(intervals)} geological intervals."
+                            (
+                                f"{len(collars)} drillholes imported in CRS EPSG:{site.crs_epsg or 'Local'} "
+                                f"({site.crs_name or 'Metric'}) with collar elevations ranging "
+                                f"{qaqc_summary['elevation_min_m']}–{qaqc_summary['elevation_max_m']} mRL "
+                                f"({qaqc_summary['elevation_relief_m']} m relief) and {len(intervals)} geological intervals."
+                            )
+                            if collars
+                            else "No drillhole collars imported; drilling techniques and survey control have not been assessed."
                         ),
                     },
                     {
                         "criterion": "Verification, QA/QC & Database Integrity",
                         "code_ref": "JORC S1 / SAMREC T1.4-1.7",
-                        "status": "Data Populated" if collars else "Requires CP Narrative",
+                        "status": "Data Populated" if collars else "Not Assessed",
                         "commentary": sec_ov.get("s1_qaqc") or (
-                            f"Automated borehole QA/QC audit completed across {len(collars)} collars: "
-                            f"{dup_collars} duplicate XY collars, {overlaps} overlapping intervals, and {gaps} logging gaps >0.5m detected. "
-                            f"Assay quality fields validated: {', '.join(qaqc_summary['quality_fields']) or 'Ash, CV, Moisture, RD'}."
+                            (
+                                f"Automated borehole QA/QC audit completed across {len(collars)} collars: "
+                                f"{dup_collars} duplicate XY collars, {overlaps} overlapping intervals, and {gaps} logging gaps >0.5m detected. "
+                                f"Assay quality fields configured: {quality_fields_display}."
+                            )
+                            if collars
+                            else f"No drillhole collars or assay records imported; QA/QC and database integrity have not been assessed. Assay quality fields configured: {quality_fields_display}."
                         ),
                     },
                 ],
@@ -335,21 +390,22 @@ class ComplianceReportService:
                     {
                         "criterion": "Mineral Tenement & Geological Deposit Type",
                         "code_ref": "JORC S2 / SAMREC T2.1-2.3",
-                        "status": "Data Populated" if seam_rows else "Requires CP Narrative",
+                        "status": "Data Populated" if seam_rows else "Not Assessed",
                         "commentary": sec_ov.get("s2_geology") or (
-                            f"Multi-seam flat-to-gently-dipping coal stratigraphy across {len(seam_rows)} correlated seams "
-                            f"({', '.join(r['seam_name'] for r in seam_rows) or 'Pending seam build'}) with {coal_ivs} coal seam intercepts "
-                            f"stored on conformable Roof/Floor TIN grids."
+                            (
+                                f"Multi-seam coal stratigraphy across {len(seam_rows)} correlated seams "
+                                f"({', '.join(r['seam_name'] for r in seam_rows)}) with {coal_ivs} coal seam intercepts "
+                                "stored on conformable Roof/Floor TIN grids."
+                            )
+                            if seam_rows
+                            else "No stratigraphic seam model built; geological deposit continuity has not been assessed."
                         ),
                     },
                     {
                         "criterion": "Exploration Data Aggregation & Balanced Reporting",
                         "code_ref": "JORC S2 / SAMREC T2.4-2.6",
-                        "status": "Data Populated",
-                        "commentary": (
-                            f"Thickness- and density-weighted seam compositing applied over all drillhole intercepts; "
-                            f"no selective high-grade cutting applied prior to surface/block modeling."
-                        ),
+                        "status": s2_agg_status,
+                        "commentary": s2_agg_comment,
                     },
                 ],
             },
@@ -360,32 +416,38 @@ class ComplianceReportService:
                     {
                         "criterion": "Geological Interpretation & Estimation Methodology",
                         "code_ref": "JORC S3 / SAMREC T3.1-3.4 / SANS 10320",
-                        "status": "Data Populated" if seam_rows else "Requires CP Narrative",
+                        "status": "Data Populated" if seam_rows else "Not Assessed",
                         "commentary": sec_ov.get("s3_estimation") or (
-                            f"Conformable top-down stratigraphic grid interpolation at {grid_sp} m spacing clamped below Base-of-Weathering "
-                            f"({bow_m} m below natural topography DTM). Minimum mineable seam thickness cutoff = {min_thk} m; "
-                            f"in-situ coal density = {coal_rd} t/m3; Geological Loss discount = {geo_loss_pct:.1f}%. "
-                            f"{len(block_models)} ordinary-kriged 3D resource block model(s) complement seam grids."
+                            (
+                                f"Conformable top-down stratigraphic grid interpolation at {grid_sp} m spacing clamped below Base-of-Weathering "
+                                f"({bow_m} m below natural topography DTM). Minimum mineable seam thickness cutoff = {min_thk} m; "
+                                f"in-situ coal density = {coal_rd} t/m3 ({mod_factors_source_label}); Geological Loss discount = {geo_loss_pct:.1f}% "
+                                f"({'provided' if 'geological_loss_pct' in mod_in else 'default'}). "
+                                f"{len(block_models)} 3D resource block model(s) registered."
+                            )
+                            if seam_rows
+                            else "No stratigraphic seam model built; estimation methodology has not been assessed."
                         ),
                     },
                     {
                         "criterion": "Classification Criteria (Measured / Indicated / Inferred)",
                         "code_ref": "JORC S3 / SAMREC T3.5 / SANS 10320 Cl. 6",
-                        "status": "Data Populated" if seam_rows else "Requires CP Narrative",
+                        "status": "Data Populated" if has_classification else "Not Assessed",
                         "commentary": (
-                            f"Drillhole distance-to-sample Point of Observation classification: Measured <= {meas_r} m "
-                            f"({round(tot_meas / 1e6, 2)} Mt), Indicated <= {ind_r} m ({round(tot_ind / 1e6, 2)} Mt), "
-                            f"Inferred > {ind_r} m ({round(tot_inf / 1e6, 2)} Mt). Inferred resources are strictly excluded from Coal Reserves."
+                            (
+                                f"Drillhole distance-to-sample Point of Observation classification: Measured <= {meas_r} m "
+                                f"({round(tot_meas / 1e6, 2)} Mt), Indicated <= {ind_r} m ({round(tot_ind / 1e6, 2)} Mt), "
+                                f"Inferred > {ind_r} m ({round(tot_inf / 1e6, 2)} Mt). Inferred resources are strictly excluded from Coal Reserves."
+                            )
+                            if has_classification
+                            else "No classified Mineral Resource tonnage is available; resource classification has not been assessed."
                         ),
                     },
                     {
                         "criterion": "RPEEE Statement (Reasonable Prospects for Eventual Economic Extraction)",
                         "code_ref": "SAMREC Cl. 20 / JORC Cl. 20",
-                        "status": "Requires CP Narrative" if not mod_in.get("rpeee_statement") else "Data Populated",
-                        "commentary": mod_in.get("rpeee_statement") or (
-                            f"Assessed within open-cast strip mining limits using overall strip ratio {round(tot_ob_bcm / max(1.0, tot_rom), 2) if tot_rom > 0 else 0.0} BCM/t, "
-                            f"weighted ROM CV {avg_cv} MJ/kg, Ash {avg_ash}% ADB, and CHPP beneficiation viability."
-                        ),
+                        "status": rpeee_status,
+                        "commentary": rpeee_comment,
                     },
                 ],
             },
@@ -396,26 +458,34 @@ class ComplianceReportService:
                     {
                         "criterion": "Mine Design, Modifying Factors & Production Schedule",
                         "code_ref": "JORC S4 / SAMREC T4.1-4.3",
-                        "status": "Data Populated" if (areas or pit_surfaces) else "Requires CP Narrative",
+                        "status": "Data Populated" if (areas or pit_surfaces or tasks) else "Not Assessed",
                         "commentary": sec_ov.get("s4_mining") or (
-                            f"{len(pit_surfaces)} 3D pit shell surface(s) designed with {len(areas)} geological strip/panel mining blocks. "
-                            f"Modifying factors: roof loss {roof_l} m, floor loss {floor_l} m, roof dilution {roof_d} m, "
-                            f"floor dilution {floor_d} m (dilution RD {mod_factors.get('dilution_density', 2.35)} t/m3, Ash {mod_factors.get('dilution_ash', 75.0)}%). "
-                            f"Active OR-Tools schedule ({sv.name if sv else 'None'}) plans {round(sched_coal_t, 1):,.1f} t coal and "
-                            f"{round(sched_waste_t, 1):,.1f} t waste ({len(tasks)} tasks)."
+                            (
+                                f"{len(pit_surfaces)} 3D pit shell surface(s) designed with {len(areas)} geological strip/panel mining blocks. "
+                                f"Modifying factors ({mod_factors_source_label}): roof loss {roof_l} m, floor loss {floor_l} m, roof dilution {roof_d} m, "
+                                f"floor dilution {floor_d} m (dilution RD {mod_factors.get('dilution_density', 2.35)} t/m3, Ash {mod_factors.get('dilution_ash', 75.0)}%). "
+                                f"Active schedule ({sv.name if sv else 'None'}) plans {round(sched_coal_t, 1):,.1f} t coal and "
+                                f"{round(sched_waste_t, 1):,.1f} t waste ({len(tasks)} tasks)."
+                            )
+                            if (areas or pit_surfaces or tasks)
+                            else "No pit design surfaces, mining blocks, or schedule tasks found; modifying factors and production scheduling have not been assessed."
                         ),
                     },
                     {
                         "criterion": "Metallurgical / CHPP Processing & Reconciliation",
                         "code_ref": "JORC S4 / SAMREC T4.4-4.7",
-                        "status": "Data Populated" if (wp_ops or wash_tables) else "Requires CP Narrative",
+                        "status": "Data Populated" if (wp_ops or wash_tables) else "Not Assessed",
                         "commentary": (
-                            f"Beneficiation modeled using {len(wash_tables)} float-sink washability table(s) across {len(wp_ops)} CHPP operating periods "
-                            f"(cutpoint RD {', '.join(str(x) for x in rd_cutpoints) or 'Not Set'}); "
-                            f"effective yield {f'{round(chpp_yield_frac * 100, 1)}%' if chpp_yield_frac is not None else 'Not Available'} "
-                            f"(scheduled plant product {round(prod_sum, 1):,.1f} t, reject {round(rej_sum, 1):,.1f} t). "
-                            f"Actuals reconciliation: F1={recon.get('f1_model_to_mine') or 'N/A'}, F2={recon.get('f2_mine_to_plant') or 'N/A'}, "
-                            f"F3={recon.get('f3_model_to_plant') or 'N/A'}, Spatial Compliance={recon.get('spatial_compliance_pct') or 'N/A'}%."
+                            (
+                                f"Beneficiation modeled using {len(wash_tables)} float-sink washability table(s) across {len(wp_ops)} CHPP operating periods "
+                                f"(cutpoint RD {', '.join(str(x) for x in rd_cutpoints) or 'Not Set'}); "
+                                f"effective yield {f'{round(chpp_yield_frac * 100, 1)}%' if chpp_yield_frac is not None else 'Not Available'} "
+                                f"(source: {yield_source or 'not_assessed'}; scheduled plant product {round(prod_sum, 1):,.1f} t, reject {round(rej_sum, 1):,.1f} t). "
+                                f"Actuals reconciliation: F1={recon.get('f1_model_to_mine') or 'N/A'}, F2={recon.get('f2_mine_to_plant') or 'N/A'}, "
+                                f"F3={recon.get('f3_model_to_plant') or 'N/A'}, Spatial Compliance={recon.get('spatial_compliance_pct') or 'N/A'}%."
+                            )
+                            if (wp_ops or wash_tables)
+                            else "No washability tables or CHPP operating points configured; metallurgical processing has not been assessed."
                         ),
                     },
                 ],
@@ -424,6 +494,39 @@ class ComplianceReportService:
 
         cp_name_val = (cp_in.get("cp_name") or "").strip() or None
         cp_reg_val = (cp_in.get("cp_registration_number") or "").strip() or None
+
+        # Evidence-backed readiness checks & explicit per-field provenance
+        data_provenance: Dict[str, str] = {
+            "drillhole_collars": "derived" if collars else "not_assessed",
+            "borehole_intervals": "derived" if intervals else "not_assessed",
+            "quality_fields": "derived" if qaqc_summary["quality_fields"] else "not_assessed",
+            "stratigraphic_seams": "derived" if seam_rows else "not_assessed",
+            "geological_loss_pct": "provided" if "geological_loss_pct" in mod_in else "default",
+            "modifying_factors": "derived" if bool(mod_factors) else "default",
+            "chpp_yield_pct": (
+                "derived"
+                if yield_source == "schedule_chpp_operating_points"
+                else ("default" if yield_source == "wash_table_midpoint_unverified" else "not_assessed")
+            ),
+            "schedule": "derived" if (sv is not None and len(tasks) > 0) else "not_assessed",
+            "rpeee_statement": "provided" if bool(rpeee_text) else "not_assessed",
+            "competent_person": "provided" if (cp_name_val and cp_reg_val) else "not_assessed",
+        }
+
+        if not collars:
+            missing_inputs.append("No drillhole collars imported")
+        if not seam_rows:
+            missing_inputs.append("No stratigraphic seams modeled")
+        if not qaqc_summary["quality_fields"]:
+            missing_inputs.append("No assay quality fields configured")
+        if "geological_loss_pct" not in mod_in:
+            missing_inputs.append("Geological loss percentage is using an unverified default")
+        if not mod_factors:
+            missing_inputs.append("Mining modifying factors (loss/dilution/cutoffs) are using unverified defaults")
+        if yield_source == "wash_table_midpoint_unverified":
+            missing_inputs.append("CHPP yield is from an unverified wash-table midpoint rather than scheduled plant operating points")
+        if not rpeee_text:
+            missing_inputs.append("RPEEE economic extraction assessment not provided by Competent Person")
         if not cp_name_val or not cp_reg_val:
             missing_inputs.append("Competent Person name and registration number required")
 
@@ -436,7 +539,7 @@ class ComplianceReportService:
             "effective_date": (cp_in.get("effective_date") or "").strip() or None,
             "attribution_pct": attr_pct,
             "consent_statement": (
-                "DRAFT TECHNICAL MEMO — NOT FOR STATUTORY, INVESTOR, OR REGULATORY USE. "
+                f"{ILLUSTRATIVE_DISCLAIMER_BANNER} "
                 "Requires independent Competent Person review, verified modifying factors, and signed consent."
             ),
         }
@@ -450,9 +553,11 @@ class ComplianceReportService:
         report_payload: Dict[str, Any] = {
             "report_title": STANDARD_TITLES[std_key],
             "standard": std_key,
+            "disclaimer_banner": ILLUSTRATIVE_DISCLAIMER_BANNER,
             "readiness_status": readiness_status,
             "is_statutory_compliant": False,
             "missing_inputs": missing_inputs,
+            "data_provenance": data_provenance,
             "yield_source": yield_source,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "site": {
@@ -526,8 +631,10 @@ class ComplianceReportService:
 
         t = report["totals"]
         cp = report["competent_person"]
+        banner = report.get("disclaimer_banner") or ILLUSTRATIVE_DISCLAIMER_BANNER
         buf = _io.StringIO()
         w = _csv.writer(buf)
+        w.writerow([sanitize_csv_cell(banner)])
         w.writerow([
             "Section", "Category/Seam", "GTIS (t)", "TTIS (t)", "MTIS (t)",
             "Measured (t)", "Indicated (t)", "Inferred (t)", "Proved ROM (t)",
@@ -585,6 +692,8 @@ class ComplianceReportService:
         rec = report["reconciliation"]
         sch = report["schedule_summary"]
         mod = report["modifying_factors"]
+        prov = report.get("data_provenance") or {}
+        banner = report.get("disclaimer_banner") or ILLUSTRATIVE_DISCLAIMER_BANNER
 
         seam_trs = "".join(
             f"<tr><td><strong>{esc(s['seam_name'])}</strong></td>"
@@ -621,6 +730,7 @@ class ComplianceReportService:
   @page {{ size: A4; margin: 16mm; }}
   {REPORT_BRAND_CSS}
   .warn {{ background: #FFFBEB; border: 1px solid #FCD34D; padding: 8px 12px; border-radius: 4px; font-size: 11px; margin-bottom: 14px; }}
+  .illustrative-banner {{ background: #FEF2F2; border: 2px solid #B91C1C; color: #7F1D1D; padding: 9px 14px; border-radius: 4px; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; margin-bottom: 12px; print-color-adjust: exact; -webkit-print-color-adjust: exact; }}
   .kpis {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 12px 0; }}
   .kpi {{ border: 1px solid #CBD5E1; border-radius: 4px; padding: 8px 10px; background: #FFFFFF; }}
   .kpi small {{ display: block; color: #64748B; font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.04em; }}
@@ -640,6 +750,8 @@ class ComplianceReportService:
       ],
       doc_ref=f"DRAFT · {esc(str(cp['effective_date'] or 'PENDING'))}",
   )}
+
+  <div class="illustrative-banner">{esc(banner)}</div>
 
   <div class="warn">
     <strong>DRAFT — NOT FOR STATUTORY USE:</strong> {esc(cp['consent_statement'])} Mineral Resources are reported inclusive of Mineral Reserves. Inferred Mineral Resources are strictly excluded from Coal Reserve totals.
@@ -679,8 +791,8 @@ class ComplianceReportService:
   <h2>2. Modifying Factors, Drillhole QA/QC &amp; Operational Reconciliation</h2>
   <table>
     <tbody>
-      <tr><th>Geological Loss Discount</th><td>{mod['geological_loss_pct']:.1f}%</td><th>Mining Loss (Roof + Floor)</th><td>{mod['roof_loss_m'] + mod['floor_loss_m']:.2f} m</td></tr>
-      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m'] + mod['floor_dilution_m']:.2f} m</td><th>Effective CHPP Yield</th><td>{f"{mod['chpp_yield_pct']:.2f}%" if mod['chpp_yield_pct'] is not None else 'Not Available'} ({esc(str(mod['moisture_basis']))})</td></tr>
+      <tr><th>Geological Loss Discount</th><td>{mod['geological_loss_pct']:.1f}% <span class="badge">{esc(str(prov.get('geological_loss_pct', 'default')))}</span></td><th>Mining Loss (Roof + Floor)</th><td>{mod['roof_loss_m'] + mod['floor_loss_m']:.2f} m <span class="badge">{esc(str(prov.get('modifying_factors', 'default')))}</span></td></tr>
+      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m'] + mod['floor_dilution_m']:.2f} m <span class="badge">{esc(str(prov.get('modifying_factors', 'default')))}</span></td><th>Effective CHPP Yield</th><td>{f"{mod['chpp_yield_pct']:.2f}%" if mod['chpp_yield_pct'] is not None else 'Not Available'} ({esc(str(mod['moisture_basis']))}) <span class="badge">{esc(str(prov.get('chpp_yield_pct', 'not_assessed')))}</span></td></tr>
       <tr><th>Drillhole QA/QC Population</th><td>{q['total_holes']} holes / {q['total_intervals']} intervals ({q['coal_intercepts']} coal)</td><th>QA/QC Flagged Issues</th><td>Dups: {q['duplicate_collars']} · Overlaps: {q['interval_overlaps']} · Gaps: {q['interval_gaps']}</td></tr>
       <tr><th>Reconciliation Factors</th><td>F1={rec.get('f1_model_to_mine') or '—'} · F2={rec.get('f2_mine_to_plant') or '—'} · F3={rec.get('f3_model_to_plant') or '—'}</td><th>Spatial Compliance</th><td>{rec.get('spatial_compliance_pct') or '—'}%</td></tr>
     </tbody>
