@@ -9,7 +9,7 @@ Comprehensive stockpile management providing:
 - Integration with quality blending
 """
 
-from typing import List, Dict, Tuple, Optional
+from typing import Any, List, Dict, Tuple, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 from dataclasses import dataclass
@@ -79,9 +79,6 @@ class StockpileService:
     
     def get_stockpile_state(self, node_id: str) -> Optional[StockpileState]:
         """Get the current state of a stockpile."""
-        if quantity_tonnes <= 0:
-            return False, "Quantity must be positive", {}
-
         node = self.db.query(FlowNode)\
             .filter(FlowNode.node_id == node_id)\
             .first()
@@ -172,9 +169,13 @@ class StockpileService:
             self.db.add(config)
             self.db.flush()
         
-        # Check capacity
+        # Validate positive deposit quantity
+        if quantity_tonnes <= 0:
+            return False, "Quantity must be positive", {}
+
+        # Check capacity (use config limit, falling back to FlowNode capacity)
         current = config.current_inventory_tonnes or 0.0
-        capacity = config.max_capacity_tonnes
+        capacity = config.max_capacity_tonnes or node.capacity_tonnes
         
         if capacity and (current + quantity_tonnes) > capacity:
             overflow = (current + quantity_tonnes) - capacity
@@ -265,7 +266,7 @@ class StockpileService:
             ReclaimResult with reclaimed quality and updated state
         """
         if quantity_tonnes <= 0:
-            return False, "Quantity must be positive", {}
+            raise ValueError("Reclaim quantity must be positive.")
 
         node = self.db.query(FlowNode)\
             .filter(FlowNode.node_id == node_id)\
@@ -294,9 +295,6 @@ class StockpileService:
         
         current = config.current_inventory_tonnes or 0.0
         current_quality = config.current_grade_vector or {}
-        
-        if quantity_tonnes <= 0:
-            raise ValueError("Reclaim quantity must be positive.")
 
         # Reject over-reclaim instead of silently clamping away inventory errors
         if quantity_tonnes > current + 1e-6:
@@ -383,6 +381,11 @@ class StockpileService:
         if method == "BlendedProportional":
             # Take proportionally from all parcels
             total_available = sum(p.quantity_tonnes for p in parcels)
+            if total_available + 1e-6 < quantity:
+                raise ValueError(
+                    f"Partial reclaim shortfall: requested {quantity:.2f}t exceeds "
+                    f"tracked parcel inventory {total_available:.2f}t."
+                )
             if total_available > 0:
                 ratio = min(quantity / total_available, 1.0)
                 
@@ -402,6 +405,13 @@ class StockpileService:
                         if parcel.parcel_id in parcel_ids:
                             parcel_ids.remove(parcel.parcel_id)
         else:
+            # Verify tracked parcels cover requested quantity before mutating
+            total_available = sum(p.quantity_tonnes for p in parcels)
+            if total_available + 1e-6 < quantity:
+                raise ValueError(
+                    f"Partial reclaim shortfall: requested {quantity:.2f}t exceeds "
+                    f"tracked parcel inventory {total_available:.2f}t."
+                )
             # FIFO or LIFO - take from sorted order
             for parcel in parcels:
                 if remaining_to_reclaim <= 0:
@@ -581,17 +591,51 @@ class StockpileService:
         
         closing = opening + additions_tonnes - reclaim_tonnes
 
-        # Historical closing quality from prior balance blended with period additions (not live state)
-        blend_sources = []
-        if opening > 0 and opening_q:
-            blend_sources.append({"quantity_tonnes": opening, "quality_vector": opening_q})
+        # Reclaim-aware closing quality respecting configured FIFO / LIFO / BlendedProportional method
+        node = self.db.query(FlowNode).filter(FlowNode.node_id == node_id).first()
+        reclaim_method = "FIFO"
+        if node and node.stockpile_config and getattr(node.stockpile_config, "reclaim_method", None):
+            reclaim_method = node.stockpile_config.reclaim_method
+
+        lots: List[Dict[str, Any]] = []
+        if opening > 1e-9:
+            lots.append({"quantity_tonnes": float(opening), "quality_vector": dict(opening_q or {})})
         for fr in additions:
-            if fr.tonnes > 0 and fr.quality_vector:
-                blend_sources.append({"quantity_tonnes": fr.tonnes, "quality_vector": fr.quality_vector})
-        if blend_sources:
-            closing_quality = quality_service.calculate_blend_quality(blend_sources).quality_vector
+            if fr.tonnes and fr.tonnes > 1e-9:
+                lots.append({"quantity_tonnes": float(fr.tonnes), "quality_vector": dict(fr.quality_vector or {})})
+
+        if closing <= 1e-6 or not lots:
+            closing_quality: Dict[str, float] = {}
         else:
-            closing_quality = dict(opening_q)
+            rem_reclaim = max(0.0, float(reclaim_tonnes))
+            if reclaim_method == "BlendedProportional":
+                tot_avail = sum(l["quantity_tonnes"] for l in lots)
+                keep_ratio = max(0.0, min(1.0, (tot_avail - rem_reclaim) / tot_avail)) if tot_avail > 0 else 0.0
+                remaining_lots = [
+                    {"quantity_tonnes": l["quantity_tonnes"] * keep_ratio, "quality_vector": l["quality_vector"]}
+                    for l in lots
+                    if l["quantity_tonnes"] * keep_ratio > 1e-9
+                ]
+            else:
+                ordered = list(reversed(lots)) if reclaim_method == "LIFO" else list(lots)
+                remaining_lots = []
+                for lot in ordered:
+                    if rem_reclaim <= 1e-9:
+                        remaining_lots.append(lot)
+                    elif lot["quantity_tonnes"] <= rem_reclaim + 1e-9:
+                        rem_reclaim -= lot["quantity_tonnes"]
+                    else:
+                        remaining_lots.append({
+                            "quantity_tonnes": lot["quantity_tonnes"] - rem_reclaim,
+                            "quality_vector": lot["quality_vector"],
+                        })
+                        rem_reclaim = 0.0
+
+            blend_sources = [l for l in remaining_lots if l["quantity_tonnes"] > 1e-9 and l["quality_vector"]]
+            if blend_sources:
+                closing_quality = quality_service.calculate_blend_quality(blend_sources).quality_vector
+            else:
+                closing_quality = {}
         
         return BalanceRecord(
             period_id=period_id,

@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_flow, models_resource
+from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 from ..services.stockpile_service import StockpileService
 from pydantic import BaseModel
 from typing import List, Optional, Dict
@@ -85,14 +86,24 @@ class CapacityCheckResponse(BaseModel):
 # =============================================================================
 
 @router.get("", response_model=List[StockpileState])
-def get_stockpiles(site_id: Optional[str] = None, db: Session = Depends(get_db)):
+def get_stockpiles(
+    site_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Get all stockpiles with their current state."""
-    query = db.query(models_flow.FlowNode)\
+    query = (
+        db.query(models_flow.FlowNode)
+        .join(models_flow.FlowNetwork)
         .filter(models_flow.FlowNode.node_type.in_(["Stockpile", "StagedStockpile"]))
-    
-    if site_id:
-        query = query.join(models_flow.FlowNetwork)\
-            .filter(models_flow.FlowNetwork.site_id == site_id)
+    )
+    query = scope_query_to_user_sites(
+        query,
+        models_flow.FlowNetwork.site_id,
+        current_user,
+        site_id=site_id,
+        db=db,
+    )
         
     nodes = query.all()
     results = []
@@ -117,9 +128,13 @@ def get_stockpiles(site_id: Optional[str] = None, db: Session = Depends(get_db))
 
 
 @router.get("/site/{site_id}")
-def get_stockpiles_by_site(site_id: str, db: Session = Depends(get_db)):
+def get_stockpiles_by_site(
+    site_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Alias: Get all stockpiles for a specific site."""
-    return get_stockpiles(site_id=site_id, db=db)
+    return get_stockpiles(site_id=site_id, db=db, current_user=current_user)
 
 
 @router.get("/{node_id}", response_model=StockpileState)

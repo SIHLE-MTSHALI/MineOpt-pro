@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain.models_wash_table import WashTable, WashTableRow, WashPlantOperatingPoint
 from ..domain.models_flow import WashPlantConfig, FlowNode, FlowNetwork
+from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 from ..services.wash_plant_service import WashPlantService
 from pydantic import BaseModel
 from typing import List, Optional, Dict
@@ -446,13 +447,24 @@ def optimize_cutpoint(
 # =============================================================================
 
 @router.get("/nodes")
-def get_wash_plant_nodes(site_id: Optional[str] = None, db: Session = Depends(get_db)):
-    """Get all wash plant nodes."""
-    query = db.query(FlowNode)\
+def get_wash_plant_nodes(
+    site_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Get all wash plant nodes scoped to the user's authorized sites."""
+    query = (
+        db.query(FlowNode)
+        .join(FlowNetwork, FlowNode.network_id == FlowNetwork.network_id)
         .filter(FlowNode.node_type == "WashPlant")
-    
-    if site_id:
-        query = query.join(FlowNode.network).filter_by(site_id=site_id)
+    )
+    query = scope_query_to_user_sites(
+        query,
+        FlowNetwork.site_id,
+        current_user,
+        site_id=site_id,
+        db=db,
+    )
     
     nodes = query.all()
     

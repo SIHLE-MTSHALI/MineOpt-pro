@@ -218,11 +218,15 @@ class StagedStockpileService:
                 reason="Quantity must be positive"
             )
 
-        # Check capacity (reject overflow rather than silently truncating)
-        max_capacity = config.default_pile_capacity_tonnes
+        # Check capacity (reject overflow against max capacity, or target_tonnes if no max is configured)
+        max_capacity = None
         if build_spec and build_spec.max_capacity_tonnes:
             max_capacity = build_spec.max_capacity_tonnes
-        
+        elif config.default_pile_capacity_tonnes:
+            max_capacity = config.default_pile_capacity_tonnes
+        elif build_spec and build_spec.target_tonnes:
+            max_capacity = build_spec.target_tonnes
+
         if max_capacity is not None:
             available = max_capacity - building_pile.current_tonnes
             if available <= 1e-6:
@@ -267,15 +271,36 @@ class StagedStockpileService:
         )
         self.db.add(transaction)
         
-        # Check if target reached & BuildSpec quality constraints satisfied → transition to Full & Complete spec
+        # Check if target reached & explicit BuildSpec switching_rule is satisfied
         if build_spec and building_pile.current_tonnes >= build_spec.target_tonnes:
             quality_ok = True
             if build_spec.quality_targets:
                 chk = quality_service.evaluate_constraints(new_quality, build_spec.quality_targets)
                 quality_ok = chk.is_compliant
-            if build_spec.switching_rule == "quality_met" and not quality_ok:
-                reason = "Target tonnage reached; awaiting BuildSpec quality compliance"
-            else:
+            rule = (build_spec.switching_rule or "tonnage_reached").strip().lower()
+            if rule == "manual":
+                reason = "Target tonnage reached; awaiting manual BuildSpec completion"
+            elif rule == "period_end":
+                if build_spec.planned_end_period_id and period_id == build_spec.planned_end_period_id:
+                    reason = (
+                        "Target tonnage and planned end period reached"
+                        if quality_ok
+                        else "Planned end period reached (off-spec quality warning)"
+                    )
+                    self._transition_pile(building_pile, "Full", reason)
+                    build_spec.status = "Complete"
+                    self._assign_next_build_spec(config)
+                else:
+                    reason = "Target tonnage reached; awaiting planned end period"
+            elif rule == "quality_met":
+                if not quality_ok:
+                    reason = "Target tonnage reached; awaiting BuildSpec quality compliance"
+                else:
+                    reason = "Target tonnage reached and BuildSpec quality met"
+                    self._transition_pile(building_pile, "Full", reason)
+                    build_spec.status = "Complete"
+                    self._assign_next_build_spec(config)
+            elif rule in {"tonnage_reached", "target_tonnes", "tonnage"}:
                 reason = (
                     "Target tonnage reached and BuildSpec quality met"
                     if quality_ok
@@ -283,8 +308,9 @@ class StagedStockpileService:
                 )
                 self._transition_pile(building_pile, "Full", reason)
                 build_spec.status = "Complete"
-                # Try to assign next build spec to an empty pile
                 self._assign_next_build_spec(config)
+            else:
+                reason = f"Unsupported switching_rule '{build_spec.switching_rule}'; pile kept open"
         else:
             reason = "Material accepted"
         

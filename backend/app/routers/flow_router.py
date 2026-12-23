@@ -30,6 +30,7 @@ from ..services.material_flow_optimizer import (
     MaterialFlowConfig,
     material_flow_optimizer,
 )
+from ..services.security import UserContext, assert_site_access, get_current_user
 
 router = APIRouter(prefix="/flow", tags=["Flow Network"])
 
@@ -874,9 +875,15 @@ def _load_wash_table_rows(db: Session, wash_table_id: Optional[str]) -> Optional
 
 @router.post("/wash-plants/simulate-circuit")
 def simulate_generic_chpp_circuit(
-    req: CircuitSimulationRequest, db: Session = Depends(get_db)
+    req: CircuitSimulationRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """Simulate a multi-stage CHPP circuit (Coarse DMC + Spirals + Flotation + Bypass)."""
+    if req.wash_table_id:
+        wt = db.query(WashTable).filter(WashTable.wash_table_id == req.wash_table_id).first()
+        if wt:
+            assert_site_access(db, current_user, wt.site_id, resource_type="wash_table", resource_id=wt.wash_table_id)
     wash_rows = _load_wash_table_rows(db, req.wash_table_id)
     stages = (
         [s.model_dump() for s in req.stages]
@@ -901,15 +908,30 @@ def simulate_generic_chpp_circuit(
 
 @router.post("/wash-plants/{node_id}/simulate-circuit")
 def simulate_node_chpp_circuit(
-    node_id: str, req: CircuitSimulationRequest, db: Session = Depends(get_db)
+    node_id: str,
+    req: CircuitSimulationRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """Simulate a multi-stage CHPP circuit bound to a WashPlant FlowNode."""
     node = db.query(FlowNode).filter(FlowNode.node_id == node_id).first()
     if not node:
         raise HTTPException(status_code=404, detail="Wash plant node not found")
+    node_site_id = node.network.site_id if node.network else None
+    if node_site_id:
+        assert_site_access(db, current_user, node_site_id, resource_type="flow_node", resource_id=node_id)
     table_id = req.wash_table_id or (
         node.wash_plant_config.wash_table_id if node.wash_plant_config else None
     )
+    if table_id:
+        wt = db.query(WashTable).filter(WashTable.wash_table_id == table_id).first()
+        if wt:
+            assert_site_access(db, current_user, wt.site_id, resource_type="wash_table", resource_id=wt.wash_table_id)
+            if node_site_id and wt.site_id != node_site_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Wash table belongs to a different site than the wash plant node",
+                )
     wash_rows = _load_wash_table_rows(db, table_id)
     stages = (
         [s.model_dump() for s in req.stages]

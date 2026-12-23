@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain.models_resource import QualityField
+from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 from ..services.quality_service import (
     QualityService, 
     quality_service,
@@ -91,11 +92,19 @@ def get_quality_fields(site_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/fields")
-def list_quality_fields(site_id: Optional[str] = None, db: Session = Depends(get_db)):
+def list_quality_fields(
+    site_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Legacy-compatible endpoint: list quality fields, optionally filtered by site."""
-    query = db.query(QualityField)
-    if site_id:
-        query = query.filter(QualityField.site_id == site_id)
+    query = scope_query_to_user_sites(
+        db.query(QualityField),
+        QualityField.site_id,
+        current_user,
+        site_id=site_id,
+        db=db,
+    )
     return query.all()
 
 

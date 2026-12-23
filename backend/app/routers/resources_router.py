@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_core, models_resource
+from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 
 router = APIRouter(prefix="/resources", tags=["Resources"])
 
@@ -44,11 +45,19 @@ class ResourceUpdateRequest(BaseModel):
 
 @router.get("")
 @router.get("/")
-def list_resources(site_id: Optional[str] = None, db: Session = Depends(get_db)):
+def list_resources(
+    site_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """List equipment fleets/resources."""
-    q = db.query(models_resource.Resource)
-    if site_id:
-        q = q.filter(models_resource.Resource.site_id == site_id)
+    q = scope_query_to_user_sites(
+        db.query(models_resource.Resource),
+        models_resource.Resource.site_id,
+        current_user,
+        site_id=site_id,
+        db=db,
+    )
     return q.all()
 
 
@@ -101,11 +110,19 @@ def delete_resource(resource_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/maintenance")
-def get_resources_maintenance(site_id: str = None, db: Session = Depends(get_db)):
+def get_resources_maintenance(
+    site_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Get maintenance schedule for resources."""
-    query = db.query(models_resource.Resource)
-    if site_id:
-        query = query.filter(models_resource.Resource.site_id == site_id)
+    query = scope_query_to_user_sites(
+        db.query(models_resource.Resource),
+        models_resource.Resource.site_id,
+        current_user,
+        site_id=site_id,
+        db=db,
+    )
     
     resources = query.all()
     

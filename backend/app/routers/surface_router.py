@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..services.surface_service import get_surface_service, TINSurface, Point3D, VolumeResult, SeamTonnage
 from ..services.ascii_grid_service import get_ascii_grid_service
 from ..services.dxf_service import get_dxf_service
+from ..services.security import UserContext, assert_site_access, get_current_user
 from fastapi.responses import Response
 
 
@@ -729,11 +730,13 @@ def import_surface_file(
     max_edge_length: Optional[float] = Form(None),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """
     Import a DTM / TIN surface from DXF (3DFACE/POLYFACE/POINT), ASCII Grid (.asc/.grd),
     LandXML (.xml), GeoTIFF DEM (.tif/.tiff), or XYZ/CSV survey points.
     """
+    assert_site_access(db, current_user, site_id)
     import io
     import os
     import xml.etree.ElementTree as ET

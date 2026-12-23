@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ._upload_utils import read_upload_bounded
 from ..services.cad_string_service import CADStringService, GradientInfo
+from ..services.security import UserContext, assert_site_access, get_current_user
 
 
 router = APIRouter(prefix="/strings", tags=["CAD Strings"])
@@ -708,8 +709,10 @@ def import_strings_file(
     layer_filter: Optional[str] = Form(None),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """Import CAD strings from DXF or Surpac .str directly into persistent site CADStrings."""
+    assert_site_access(db, current_user, site_id)
     import os
     from ..services.dxf_service import get_dxf_service
     from ..services.surpac_parser import get_surpac_parser

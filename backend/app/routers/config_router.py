@@ -8,7 +8,13 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_core, models_calendar, models_resource, models_flow, models_scheduling
 from ..services import seed_service
-from ..services.security import UserContext, filter_query_by_site, get_current_user, require_role
+from ..services.security import (
+    UserContext,
+    filter_query_by_site,
+    get_current_user,
+    require_role,
+    scope_query_to_user_sites,
+)
 
 router = APIRouter(prefix="/config", tags=["Configuration"])
 
@@ -498,11 +504,19 @@ def update_site_settings(site_id: str, updates: SiteSettingsUpdate, db: Session 
 
 
 @router.get("/resources/maintenance")
-def get_resources_maintenance(site_id: str = None, db: Session = Depends(get_db)):
+def get_resources_maintenance(
+    site_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Get maintenance schedule for resources."""
-    query = db.query(models_resource.Resource)
-    if site_id:
-        query = query.filter(models_resource.Resource.site_id == site_id)
+    query = scope_query_to_user_sites(
+        db.query(models_resource.Resource),
+        models_resource.Resource.site_id,
+        current_user,
+        site_id=site_id,
+        db=db,
+    )
     
     resources = query.all()
     

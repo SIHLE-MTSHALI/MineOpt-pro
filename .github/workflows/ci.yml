@@ -22,7 +22,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev shared-mime-info
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt ruff
+      - name: Run Ruff fatal bug check (undefined names, syntax errors)
+        run: ruff check --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706 app
       - name: Verify Alembic migration round-trip and ORM parity
         run: |
           rm -f /tmp/ci_alembic_check.db

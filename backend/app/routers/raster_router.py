@@ -20,6 +20,7 @@ from ..domain.models_core import Site
 from ..domain.models_surface import RasterOverlay
 from ._upload_utils import read_upload_bounded
 from ..services.raster_service import HillshadeParams, get_raster_service
+from ..services.security import UserContext, assert_site_access, get_current_user
 
 router = APIRouter(prefix="/raster", tags=["Raster/DEM"])
 
@@ -464,8 +465,10 @@ def upload_raster_overlay(
     name: Optional[str] = Form(None),
     is_dem: bool = Form(False),
     db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """Upload a GeoTIFF/COG/PNG/JPEG/ASC or read-only ECW orthophoto overlay."""
+    assert_site_access(db, current_user, site_id)
     if not db.query(Site).filter(Site.site_id == site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
     filename = file.filename or "overlay.tif"
