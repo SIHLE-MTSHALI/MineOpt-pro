@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.6.4"><strong>Latest Release: v2.6.4</strong></a> &middot;
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.6.5"><strong>Latest Release: v2.6.5</strong></a> &middot;
   <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases">All Releases</a> &middot;
   <a href="CHANGELOG.md">Changelog</a> &middot;
   <a href="docs/RELEASE_POLICY.md">Release Policy</a>
@@ -82,25 +82,77 @@
 
 ## Workspace Showcase
 
+> All **14** screenshots below are live, cursor-free `1920×1080` captures of the **Mpumalanga North Colliery** (`EPSG:32735`, `1,000` boreholes, `18` modeled surfaces, `6,720` block-model cells, `266` mining areas) workspace.
+
 <table>
   <tr>
     <td width="50%">
-      <strong>3D Carved Pit &amp; Max-Flow Ultimate Pit Optimizer (RF)</strong><br />
-      <img src="docs/screenshots/01-pit-optimizer.png" alt="3D Carved Pit and Ultimate Pit Optimizer" width="100%" />
+      <strong>1. Synchronized 3D + 2D Cross-Section &amp; Live XYZ Pointer HUD</strong><br />
+      <img src="docs/screenshots/01-live-3d-xyz-hud-split-section.png" alt="Synchronized 3D Carved Pit and 2D Geological Cross-Section with Live XYZ Pointer HUD" width="100%" />
     </td>
     <td width="50%">
-      <strong>Synchronized 3D + Cross-Section &amp; Quality Analytics</strong><br />
-      <img src="docs/screenshots/02-split-section-geology.png" alt="Split 3D and 2D Cross-Section with Coal Quality Analytics" width="100%" />
+      <strong>2. Coal Quality Analytics (Ash % vs CV OLS &amp; Spatial Swath)</strong><br />
+      <img src="docs/screenshots/02-geology-stratigraphy-quality-qa.png" alt="Coal Quality Analytics Scatter Fit and E-W Swath Profile" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <strong>Cunningham Kuz-Ram Drill &amp; Blast + USBM PPV</strong><br />
-      <img src="docs/screenshots/03-kuzram-drill-blast.png" alt="Kuz-Ram Fragmentation PSD and Detonation Timing Map" width="100%" />
+      <strong>3. 3D Max-Flow Ultimate Pit Optimizer (RF_40–RF_110)</strong><br />
+      <img src="docs/screenshots/03-max-flow-pit-optimizer.png" alt="3D Carved Pit and Nested Revenue Factor Max-Flow Pit Optimizer" width="100%" />
     </td>
     <td width="50%">
-      <strong>LOM Financial Studio &amp; 1,000-Trial Monte Carlo NPV</strong><br />
-      <img src="docs/screenshots/04-budget-montecarlo.png" alt="Monte Carlo NPV Histogram S-Curve and Multi-Scenario Ranking" width="100%" />
+      <strong>4. Cunningham Kuz-Ram Drill &amp; Blast + USBM PPV</strong><br />
+      <img src="docs/screenshots/04-kuzram-drill-blast.png" alt="Kuz-Ram Fragmentation PSD and Detonation Timing Map" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>5. OR-Tools MILP 12-Month Production Gantt</strong><br />
+      <img src="docs/screenshots/05-ortools-production-gantt.png" alt="OR-Tools MILP 12-Month Production Gantt Timeline" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>6. Schedule ROM Quality &amp; Blending Compliance</strong><br />
+      <img src="docs/screenshots/06-schedule-quality-blending.png" alt="Schedule ROM Quality Blending and Spec Compliance Chart" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>7. Coupled Material Flow &amp; CHPP Network Canvas</strong><br />
+      <img src="docs/screenshots/07-material-flow-network.png" alt="7-Node 7-Arc Material Flow and CHPP Network Canvas" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>8. Float-Sink Washability &amp; Multi-Stage RD Cutpoints</strong><br />
+      <img src="docs/screenshots/08-wash-plant-tromp-cutpoints.png" alt="Float-Sink Washability Curve and Multi-Stage CHPP Circuit Simulation" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>9. 3D Haulage Rimpull Cycle &amp; Truck Fleet Sizing</strong><br />
+      <img src="docs/screenshots/09-3d-haulage-rimpull-fleet.png" alt="3D Haulage Rimpull Speed Profile and Period Truck Fleet Sizing" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>10. LOM Cashflow, NPV &amp; Unit-Cost Margin Waterfall</strong><br />
+      <img src="docs/screenshots/10-budget-cashflow-waterfall.png" alt="Life-of-Mine Cashflow Chart and Unit-Cost Margin Waterfall" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>11. Tornado Sensitivity &amp; 1,000-Trial Monte Carlo NPV Risk</strong><br />
+      <img src="docs/screenshots/11-monte-carlo-npv-risk.png" alt="Tornado Sensitivity Bars and 1,000-Trial Monte Carlo NPV Histogram S-Curve" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>12. OR-Tools CP-SAT Shift &amp; Crew Roster Matrix</strong><br />
+      <img src="docs/screenshots/12-shift-crew-roster.png" alt="OR-Tools CP-SAT Shift and Crew Roster Matrix with 100% Coverage" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>13. Planned-vs-Actual Reconciliation (F1 / F2 / F3)</strong><br />
+      <img src="docs/screenshots/13-reconciliation-f1-f2-f3.png" alt="Planned-vs-Actual Reconciliation F1 F2 F3 and Stockpile Survey Adjustment" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>14. Dual SAMREC (2016) + JORC (2012) Drafting Memo</strong><br />
+      <img src="docs/screenshots/14-samrec-jorc-compliance.png" alt="Dual SAMREC 2016 and JORC 2012 Compliance Drafting Memo with SHA-256" width="100%" />
     </td>
   </tr>
 </table>
