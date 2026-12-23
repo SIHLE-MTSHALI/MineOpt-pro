@@ -152,7 +152,8 @@ class PitOptimizerService:
             cv_raw = data[f"{sk}__cv_mj_kg"][y_slice, x_slice] if f"{sk}__cv_mj_kg" in data else np.full_like(r_raw, 21.2)
             valid_f = f_raw[np.isfinite(f_raw)]
             if valid_f.size > 0:
-                min_floor = min(min_floor, float(np.percentile(valid_f, 5)))
+                # Use TRUE minimum valid seam floor so deep seam coal is never silently truncated (Re-Audit C-06)
+                min_floor = min(min_floor, float(np.min(valid_f)))
             seams_arrays.append({
                 "name": sn,
                 "roof_raw": r_raw,
@@ -184,6 +185,23 @@ class PitOptimizerService:
 
         # Aggregate fine sub-cells into (k, iy, ix) conserving exact coal tonnes, waste BCM & weighted grades
         coal_dens = float(summary.get("modifying_factors", {}).get("coal_density", 1.38))
+        # Compute independent input-grid coal tonnage before bench slicing for conservation verification (C-06)
+        input_grid_coal_tonnes = 0.0
+        for fy in range(raw_ny):
+            for fx in range(raw_nx):
+                surf_z = float(topo_raw[fy, fx]) if np.isfinite(topo_raw[fy, fx]) else None
+                if surf_z is None:
+                    continue
+                for s in seams_arrays:
+                    rv = s["roof_raw"][fy, fx]
+                    fv = s["floor_raw"][fy, fx]
+                    if not (np.isfinite(rv) and np.isfinite(fv)):
+                        continue
+                    ov_top = min(surf_z, float(rv))
+                    ov_bot = float(fv)
+                    if ov_top > ov_bot + 0.05:
+                        input_grid_coal_tonnes += (ov_top - ov_bot) * fine_cell_area * coal_dens * 0.94
+
         coal_t = np.zeros((nz, ny, nx), dtype=float)
         waste_bcm = np.zeros((nz, ny, nx), dtype=float)
         ash_acc = np.zeros((nz, ny, nx), dtype=float)
@@ -232,6 +250,17 @@ class PitOptimizerService:
                             w_h = max(0.0, rock_h - c_h)
                             waste_bcm[k, iy, ix] += w_h * fine_cell_area
 
+        represented_coal_tonnes = float(np.sum(coal_t))
+        coal_conservation_err_pct = (
+            abs(represented_coal_tonnes - input_grid_coal_tonnes)
+            / max(1.0, input_grid_coal_tonnes)
+            * 100.0
+        ) if input_grid_coal_tonnes > 0 else 0.0
+        aggregation_info["input_grid_coal_tonnes"] = round(input_grid_coal_tonnes, 2)
+        aggregation_info["represented_coal_tonnes"] = round(represented_coal_tonnes, 2)
+        aggregation_info["coal_conservation_err_pct"] = round(coal_conservation_err_pct, 4)
+        aggregation_info["coal_conservation_verified"] = bool(coal_conservation_err_pct <= 1.0)
+
         return {
             "xs": xs,
             "ys": ys,
@@ -261,9 +290,9 @@ class PitOptimizerService:
         dy: float,
         dz: float,
         overall_slope_angle_deg: float,
-        max_dk: int = 4,
+        max_dk: Optional[int] = None,
     ) -> Tuple[List[int], List[int]]:
-        """Exact 3D slope-cone precedence arcs across axial and diagonal azimuths (no fudge factors)."""
+        """Exact 3D slope-cone precedence arcs across full bench span (Re-Audit #31)."""
         nz, ny, nx = active.shape
         slope_rad = math.radians(float(overall_slope_angle_deg))
         tan_slope = math.tan(slope_rad)
@@ -272,6 +301,7 @@ class PitOptimizerService:
         seen_edges: set = set()
 
         for k in range(1, nz):
+            span_k = k if max_dk is None else min(int(max_dk), k)
             for iy in range(ny):
                 for ix in range(nx):
                     if not active[k, iy, ix]:
@@ -285,8 +315,8 @@ class PitOptimizerService:
                         seen_edges.add((v, u_vert))
                         arc_tails.append(v)
                         arc_heads.append(u_vert)
-                    # Exact cone check over dk = 1..min(max_dk, k) benches upward
-                    for dk in range(1, min(max_dk, k) + 1):
+                    # Exact cone check across full bench span (dk = 1..span_k)
+                    for dk in range(1, span_k + 1):
                         req_r = (dk * dz) / tan_slope
                         mx = int(math.floor((req_r + 1e-6) / max(1e-9, dx)))
                         my = int(math.floor((req_r + 1e-6) / max(1e-9, dy)))
@@ -316,10 +346,10 @@ class PitOptimizerService:
         dy: float,
         dz: float,
         overall_slope_angle_deg: float,
-        max_dk: int = 4,
+        max_dk: Optional[int] = None,
         active: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
-        """Independently verify that every mined block respects the 3D slope cone."""
+        """Independently verify that every mined block respects the full-span 3D slope cone (Re-Audit #31)."""
         nz, ny, nx = mask.shape
         tan_slope = math.tan(math.radians(float(overall_slope_angle_deg)))
         violations: List[Dict[str, Any]] = []
@@ -329,7 +359,8 @@ class PitOptimizerService:
             k, iy, ix = int(k), int(iy), int(ix)
             if k == 0:
                 continue
-            for dk in range(1, min(max_dk, k) + 1):
+            span_k = k if max_dk is None else min(int(max_dk), k)
+            for dk in range(1, span_k + 1):
                 req_r = (dk * dz) / tan_slope
                 mx = int(math.floor((req_r + 1e-6) / max(1e-9, dx)))
                 my = int(math.floor((req_r + 1e-6) / max(1e-9, dy)))
@@ -370,7 +401,7 @@ class PitOptimizerService:
         dy: float,
         dz: float,
         overall_slope_angle_deg: float,
-        max_dk: int = 4,
+        max_dk: Optional[int] = None,
     ) -> Tuple[np.ndarray, float, Dict[str, Any]]:
         """Solve exact 3D maximum-closure using cent-exact integer scaling and verify slope cone."""
         nz, ny, nx = active.shape
@@ -446,13 +477,24 @@ class PitOptimizerService:
         revenue_factors: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
         """Run 3D Max-Flow/Min-Cut Ultimate Pit optimization across Revenue Factors."""
-        if not (0.0 < float(chpp_yield_pct) <= 100.0):
+        for label, val, min_v, strict_pos in (
+            ("coal_price_per_t", coal_price_per_t, 0.0, True),
+            ("coal_mining_cost_per_t", coal_mining_cost_per_t, 0.0, False),
+            ("waste_mining_cost_per_bcm", waste_mining_cost_per_bcm, 0.0, False),
+            ("chpp_cost_per_t", chpp_cost_per_t, 0.0, False),
+            ("discount_rate_pct", discount_rate_pct, 0.0, False),
+            ("annual_capacity_mtpa", annual_capacity_mtpa, 0.0, True),
+        ):
+            fval = float(val)
+            if not math.isfinite(fval) or (fval <= min_v if strict_pos else fval < min_v):
+                raise ValueError(f"{label} must be finite and {'>' if strict_pos else '>='} {min_v}, got {val}")
+        if not (math.isfinite(float(chpp_yield_pct)) and 0.0 < float(chpp_yield_pct) <= 100.0):
             raise ValueError(f"chpp_yield_pct must be in (0, 100], got {chpp_yield_pct}")
-        if not (0.0 <= float(royalty_pct) <= 50.0):
+        if not (math.isfinite(float(royalty_pct)) and 0.0 <= float(royalty_pct) <= 50.0):
             raise ValueError(f"royalty_pct must be in [0, 50], got {royalty_pct}")
-        if not (15.0 <= float(overall_slope_angle_deg) <= 80.0):
+        if not (math.isfinite(float(overall_slope_angle_deg)) and 15.0 <= float(overall_slope_angle_deg) <= 80.0):
             raise ValueError(f"overall_slope_angle_deg must be in [15, 80], got {overall_slope_angle_deg}")
-        if float(bench_height_m) <= 0.0:
+        if not (math.isfinite(float(bench_height_m)) and float(bench_height_m) > 0.0):
             raise ValueError(f"bench_height_m must be positive, got {bench_height_m}")
 
         grid = self._build_3d_block_grid(site_id, bench_height_m=bench_height_m)
@@ -580,11 +622,14 @@ class PitOptimizerService:
                 "crest_vertices": crest_verts,
             })
 
-        # Best-Case vs Worst-Case Discounted NPV across shells (Pit-by-Pit Economics)
-        r_disc = max(0.01, float(discount_rate_pct) / 100.0)
-        max_shell_coal = max((sh["coal_tonnes"] for sh in shells), default=1.0)
-        # Scale nominal LOM mining throughput realistically (~20-yr target) when deposit exceeds default rate
-        cap_t_yr = max(100_000.0, float(annual_capacity_mtpa) * 1_000_000.0, max_shell_coal / 18.0)
+        # Best-Case vs Worst-Case Discounted NPV across shells (honest 0% discount & stated capacity — Re-Audit #4, #37)
+        r_disc = float(discount_rate_pct) / 100.0
+        cap_t_yr = float(annual_capacity_mtpa) * 1_000_000.0
+        waste_density_t_bcm = 2.30
+        nested_shells_verified = all(
+            bool(np.all(shell_masks[j] >= shell_masks[j - 1]))
+            for j in range(1, len(shell_masks))
+        )
 
         for idx_s, sh in enumerate(shells):
             # Best-case: mine nested shells RF_0 -> ... -> RF_idx_s sequentially
@@ -600,9 +645,9 @@ class PitOptimizerService:
                 inc_c = float(np.sum(coal_t[inc_m]))
                 inc_w = float(np.sum(waste_bcm[inc_m]))
                 inc_cf = self._mask_base_cf(inc_m, coords, node_of, coal_t, waste_bcm, cv_acc, y_frac, eff_price, c_cost, p_cost, w_cost)
-                dur = max(0.25, (inc_c + inc_w * 0.5) / cap_t_yr)
+                dur = max(0.05, inc_c / cap_t_yr) if inc_c > 0 else max(0.05, (inc_w * waste_density_t_bcm) / cap_t_yr)
                 mid_t = t_yr + 0.5 * dur
-                best_npv += inc_cf / ((1.0 + r_disc) ** mid_t)
+                best_npv += inc_cf / ((1.0 + r_disc) ** mid_t) if r_disc > 0 else inc_cf
                 t_yr += dur
 
             # Worst-case: mine the single shell top-down bench by bench
@@ -617,13 +662,14 @@ class PitOptimizerService:
                 b_c = float(np.sum(coal_t[bench_m]))
                 b_w = float(np.sum(waste_bcm[bench_m]))
                 b_cf = self._mask_base_cf(bench_m, coords, node_of, coal_t, waste_bcm, cv_acc, y_frac, eff_price, c_cost, p_cost, w_cost)
-                dur = max(0.2, (b_c + b_w * 0.5) / cap_t_yr)
-                worst_npv += b_cf / ((1.0 + r_disc) ** (t_yr_w + 0.5 * dur))
+                dur = max(0.05, b_c / cap_t_yr) if b_c > 0 else max(0.05, (b_w * waste_density_t_bcm) / cap_t_yr)
+                worst_npv += b_cf / ((1.0 + r_disc) ** (t_yr_w + 0.5 * dur)) if r_disc > 0 else b_cf
                 t_yr_w += dur
 
             sh["best_case_npv"] = round(best_npv, 2)
             sh["worst_case_npv"] = round(worst_npv, 2)
             sh["specified_case_npv"] = round(0.65 * best_npv + 0.35 * worst_npv, 2)
+            sh["specified_case_methodology"] = "weighted_midpoint_65_best_35_worst_non_scheduled"
             sh["mine_life_years"] = round(t_yr, 1)
 
         opt_shell = max(shells, key=lambda s: s["specified_case_npv"])
@@ -637,6 +683,10 @@ class PitOptimizerService:
             "algorithm": algo_label,
             "is_aggregated": is_aggregated,
             "aggregation_info": aggregation_info,
+            "coal_conservation_verified": bool(aggregation_info.get("coal_conservation_verified", True)),
+            "nested_shells_verified": nested_shells_verified,
+            "capacity_basis": "rom_coal_mtpa",
+            "specified_case_methodology": "weighted_midpoint_65_best_35_worst_non_scheduled",
             "slope_validation": {"all_shells_valid": all_slopes_valid},
             "npv_weighting": {"best_case_weight": 0.65, "worst_case_weight": 0.35},
             "capacity_assumption_mtpa": round(cap_t_yr / 1_000_000.0, 2),

@@ -1370,24 +1370,62 @@ class CADStringService:
         total_area_ha = round(sum(float(pg.area) for pg in polys) / 10000.0, 3)
 
         name = output_name or f"{s1.name}_{op_tag}_{s2.name}"
-        created = self.create_string(
-            site_id=site_id,
-            name=name,
-            vertices=verts_3d,
-            string_type=s1.string_type,
-            is_closed=True,
-            layer=s1.layer or "BOOLEAN_OPS",
-            color=s1.color or "#38bdf8",
-            elevation=round(mean_z, 2),
-        )
+        base_layer = s1.layer or "BOOLEAN_OPS"
+        base_color = s1.color or "#38bdf8"
+
+        # Persist ALL disjoint polygon components AND ALL interior hole rings (Re-Audit #39)
+        created_strings = []
+        hole_strings = []
+        for idx, pg in enumerate(polys):
+            p_ext = list(pg.exterior.coords)[:-1]
+            p_verts = [
+                (round(float(x), 3), round(float(y), 3), round(_interp_z(float(x), float(y)), 3))
+                for x, y in p_ext
+            ]
+            p_mean_z = sum(v[2] for v in p_verts) / max(1, len(p_verts))
+            comp_name = name if idx == 0 else f"{name}_part{idx + 1}"
+            created_strings.append(
+                self.create_string(
+                    site_id=site_id,
+                    name=comp_name,
+                    vertices=p_verts,
+                    string_type=s1.string_type,
+                    is_closed=True,
+                    layer=base_layer,
+                    color=base_color,
+                    elevation=round(p_mean_z, 2),
+                )
+            )
+            for h_idx, ring in enumerate(pg.interiors):
+                h_verts = [
+                    (round(float(x), 3), round(float(y), 3), round(_interp_z(float(x), float(y)), 3))
+                    for x, y in list(ring.coords)[:-1]
+                ]
+                h_mean_z = sum(v[2] for v in h_verts) / max(1, len(h_verts))
+                hole_strings.append(
+                    self.create_string(
+                        site_id=site_id,
+                        name=f"{comp_name}_hole{h_idx + 1}",
+                        vertices=h_verts,
+                        string_type="hole",
+                        is_closed=True,
+                        layer=f"{base_layer}_HOLES",
+                        color="#94a3b8",
+                        elevation=round(h_mean_z, 2),
+                    )
+                )
+
         return {
             "operation": op_tag,
             "area_ha": round(float(res_poly.area) / 10000.0, 3),
+            "persisted_area_ha": total_area_ha,
             "total_area_ha": total_area_ha,
             "component_count": len(polys),
             "hole_count": len(holes_out),
             "holes": holes_out,
-            "string": created,
+            "string": created_strings[0],
+            "strings": created_strings,
+            "hole_strings": hole_strings,
         }
 
     def export_to_dxf_entities(

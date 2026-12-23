@@ -243,6 +243,176 @@ class SurfaceToolsService:
                 new_vertices.append(self._make_vertex(surface, x, y, z))
             return idx
 
+        def _triangulate_polygon(pg: "Polygon") -> List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]]:
+            """Hole-aware, concave-safe 2D polygon triangulation using Eberly hole bridging + ear clipping (Re-Audit #32)."""
+            from shapely.geometry.polygon import orient as _orient
+            from shapely.geometry import Point as _ShapelyPoint
+
+            opg = _orient(pg, sign=1.0)
+            ext_pts = [(float(x), float(y)) for x, y in list(opg.exterior.coords)[:-1]]
+            holes = [
+                [(float(x), float(y)) for x, y in list(r.coords)[:-1]]
+                for r in opg.interiors
+                if len(r.coords) >= 4
+            ]
+
+            def _cross(a, b, c) -> float:
+                return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+            def _pt_in_tri(p, a, b, c) -> bool:
+                c1 = _cross(a, b, p)
+                c2 = _cross(b, c, p)
+                c3 = _cross(c, a, p)
+                return (c1 >= -1e-9 and c2 >= -1e-9 and c3 >= -1e-9)
+
+            def _bridge_hole(outer: List[Tuple[float, float]], hole: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+                # Pick rightmost vertex M of the hole (hole is CW, outer is CCW)
+                m_idx = max(range(len(hole)), key=lambda idx: (hole[idx][0], hole[idx][1]))
+                mx, my = hole[m_idx]
+                best_x = float("inf")
+                best_edge_pt = None
+                best_cand_idx = None
+                n_out = len(outer)
+                for i in range(n_out):
+                    ax, ay = outer[i]
+                    bx, by = outer[(i + 1) % n_out]
+                    if (ay <= my <= by) or (by <= my <= ay):
+                        if abs(by - ay) < 1e-12:
+                            if ax >= mx and ax < best_x:
+                                best_x, best_edge_pt, best_cand_idx = ax, (ax, my), i
+                            if bx >= mx and bx < best_x:
+                                best_x, best_edge_pt, best_cand_idx = bx, (bx, my), (i + 1) % n_out
+                        else:
+                            t = (my - ay) / (by - ay)
+                            ix = ax + t * (bx - ax)
+                            if ix >= mx - 1e-9 and ix < best_x:
+                                best_x = ix
+                                best_edge_pt = (ix, my)
+                                best_cand_idx = i if ax >= bx else (i + 1) % n_out
+                if best_cand_idx is None:
+                    best_cand_idx = min(range(n_out), key=lambda idx: math.hypot(outer[idx][0] - mx, outer[idx][1] - my))
+                else:
+                    # Check reflex vertices inside triangle (M, I, P)
+                    px, py = outer[best_cand_idx]
+                    m_pt = (mx, my)
+                    best_dist = math.hypot(px - mx, py - my)
+                    for i in range(n_out):
+                        v = outer[i]
+                        if i == best_cand_idx or v == m_pt:
+                            continue
+                        prev_v = outer[(i - 1) % n_out]
+                        next_v = outer[(i + 1) % n_out]
+                        if _cross(prev_v, v, next_v) < 0:  # reflex vertex on CCW outer ring
+                            tri_pts = [m_pt, best_edge_pt, (px, py)]
+                            if _cross(*tri_pts) < 0:
+                                tri_pts = [m_pt, (px, py), best_edge_pt]
+                            if _pt_in_tri(v, *tri_pts):
+                                d = math.hypot(v[0] - mx, v[1] - my)
+                                if d < best_dist:
+                                    best_dist = d
+                                    best_cand_idx = i
+                # Splice hole starting at m_idx into outer at best_cand_idx
+                reordered_hole = hole[m_idx:] + hole[:m_idx] + [hole[m_idx]]
+                return outer[: best_cand_idx + 1] + reordered_hole + [outer[best_cand_idx]] + outer[best_cand_idx + 1 :]
+
+            # Remove consecutive duplicate vertices helper
+            def _dedup(ring: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+                out = []
+                for pt in ring:
+                    if not out or math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) > 1e-9:
+                        out.append(pt)
+                if len(out) >= 2 and math.hypot(out[0][0] - out[-1][0], out[0][1] - out[-1][1]) <= 1e-9:
+                    out.pop()
+                return out
+
+            merged = _dedup(ext_pts)
+            holes_sorted = sorted((_dedup(h) for h in holes if len(_dedup(h)) >= 3), key=lambda h: max(p[0] for p in h), reverse=True)
+            for h in holes_sorted:
+                merged = _bridge_hole(merged, h)
+
+            # Ear clipping on simple CCW polygon `merged`
+            tris_out: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+            poly_work = list(merged)
+            guard = len(poly_work) * len(poly_work) + 10
+            while len(poly_work) > 3 and guard > 0:
+                guard -= 1
+                clipped_ear = False
+                n = len(poly_work)
+                for i in range(n):
+                    a = poly_work[(i - 1) % n]
+                    b = poly_work[i]
+                    c = poly_work[(i + 1) % n]
+                    if _cross(a, b, c) <= 1e-12:
+                        continue
+                    has_inside = False
+                    for j in range(n):
+                        if j in ((i - 1) % n, i, (i + 1) % n):
+                            continue
+                        pv = poly_work[j]
+                        if pv == a or pv == b or pv == c:
+                            continue
+                        if _pt_in_tri(pv, a, b, c):
+                            has_inside = True
+                            break
+                    if not has_inside:
+                        tris_out.append((a, b, c))
+                        poly_work.pop(i)
+                        clipped_ear = True
+                        break
+                if not clipped_ear:
+                    # Drop collinear spike vertex if present
+                    dropped = False
+                    for i in range(len(poly_work)):
+                        a = poly_work[(i - 1) % len(poly_work)]
+                        b = poly_work[i]
+                        c = poly_work[(i + 1) % len(poly_work)]
+                        if abs(_cross(a, b, c)) <= 1e-9:
+                            poly_work.pop(i)
+                            dropped = True
+                            break
+                    if not dropped:
+                        break
+            if len(poly_work) == 3 and _cross(poly_work[0], poly_work[1], poly_work[2]) > 1e-12:
+                tris_out.append((poly_work[0], poly_work[1], poly_work[2]))
+
+            # Verify area conservation; fall back to Shapely constrained Delaunay if available
+            area_sum = sum(0.5 * abs(_cross(t[0], t[1], t[2])) for t in tris_out)
+            if abs(area_sum - opg.area) > max(1e-5, opg.area * 1e-3):
+                try:
+                    from shapely import constrained_delaunay_triangles
+
+                    cdt = constrained_delaunay_triangles(opg)
+                    cdt_tris = []
+                    for g in getattr(cdt, "geoms", [cdt]):
+                        if g.geom_type == "Polygon" and g.area > 1e-9 and opg.covers(g.representative_point()):
+                            rc = list(g.exterior.coords)[:-1]
+                            if len(rc) == 3:
+                                cdt_tris.append((tuple(rc[0][:2]), tuple(rc[1][:2]), tuple(rc[2][:2])))
+                    if cdt_tris:
+                        return cdt_tris
+                except Exception:
+                    pass
+                # Final safe fallback: keep only filtered Delaunay triangles strictly inside opg
+                try:
+                    from scipy.spatial import Delaunay
+
+                    all_pts = list(ext_pts) + [pt for h in holes for pt in h]
+                    arr = np.array(all_pts, dtype=float)
+                    if len(arr) >= 3:
+                        dl = Delaunay(arr)
+                        dl_tris = []
+                        for i0, i1, i2 in dl.simplices:
+                            a, b, c = tuple(arr[i0]), tuple(arr[i1]), tuple(arr[i2])
+                            cx = (a[0] + b[0] + c[0]) / 3.0
+                            cy = (a[1] + b[1] + c[1]) / 3.0
+                            if opg.covers(_ShapelyPoint(cx, cy)):
+                                dl_tris.append((a, b, c))
+                        if dl_tris:
+                            return dl_tris
+                except Exception:
+                    pass
+            return tris_out
+
         for tri in surface.triangles:
             ti, tj, tk = self._triangle_indices(tri)
             p0 = self._vertex_xyz(surface.vertices[ti])
@@ -256,26 +426,17 @@ class SurfaceToolsService:
                 ring = list(pg.exterior.coords)[:-1]
                 if len(ring) < 3:
                     continue
-                if len(ring) == 3:
+                if len(ring) == 3 and not pg.interiors:
                     idxs = [_get_idx(px, py, _plane_z(p0, p1, p2, px, py)) for px, py in ring]
                     if len(set(idxs)) == 3:
                         new_triangles.append(self._make_triangle(surface, idxs[0], idxs[1], idxs[2]))
                 else:
-                    # Fan-triangulate convex clipped sub-polygon (intersection of triangle & half-spaces/edges)
-                    # Fall back to centroid fan only if needed for concave cut
-                    cx, cy = pg.representative_point().x, pg.representative_point().y
-                    if pg.is_valid and not pg.interiors:
-                        r_idxs = [_get_idx(px, py, _plane_z(p0, p1, p2, px, py)) for px, py in ring]
-                        for m in range(1, len(r_idxs) - 1):
-                            if len({r_idxs[0], r_idxs[m], r_idxs[m + 1]}) == 3:
-                                new_triangles.append(self._make_triangle(surface, r_idxs[0], r_idxs[m], r_idxs[m + 1]))
-                    else:
-                        c_idx = _get_idx(cx, cy, _plane_z(p0, p1, p2, cx, cy))
-                        r_idxs = [_get_idx(px, py, _plane_z(p0, p1, p2, px, py)) for px, py in ring]
-                        for m in range(len(r_idxs)):
-                            a_i, b_i = r_idxs[m], r_idxs[(m + 1) % len(r_idxs)]
-                            if len({c_idx, a_i, b_i}) == 3:
-                                new_triangles.append(self._make_triangle(surface, c_idx, a_i, b_i))
+                    for ta, tb, tc in _triangulate_polygon(pg):
+                        ia = _get_idx(ta[0], ta[1], _plane_z(p0, p1, p2, ta[0], ta[1]))
+                        ib = _get_idx(tb[0], tb[1], _plane_z(p0, p1, p2, tb[0], tb[1]))
+                        ic = _get_idx(tc[0], tc[1], _plane_z(p0, p1, p2, tc[0], tc[1]))
+                        if len({ia, ib, ic}) == 3:
+                            new_triangles.append(self._make_triangle(surface, ia, ib, ic))
         return new_vertices, new_triangles
 
     def clip_to_boundary(

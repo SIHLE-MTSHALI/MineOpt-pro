@@ -4,6 +4,22 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.9.0] — 2026-12-23 (Wave 3 Re-Audit: Pit Optimizer, TIN/Boreholes, Kriging, Ramps & CAD)
+
+### Fixed
+- **Pit Optimizer Deep-Seam Conservation (`C-06`, `#137`)**: Replaced 5th-percentile floor truncation in `_build_3d_block_grid` with the true minimum valid seam floor (`np.min`), eliminating silent deep-seam coal loss, and added independent input-vs-represented coal tonnage conservation checks.
+- **Full-Span 3D Slope Cone Precedence & Validation (`#31`, `#137`)**: Removed the 4-bench `max_dk` cap in both `build_slope_precedence_arcs` and `validate_pit_slope` so pits deeper than 4 benches strictly enforce and validate the full 3D slope cone.
+- **Pit DCF Validation & Honest 0% Discount Rate (`#4`, `#37`, `#137`)**: Removed the `max(0.01, ...)` discount-rate clamp and silent annual capacity inflation, added finite/domain validation on all economic inputs, converted waste BCM with explicit density (`2.30 t/bcm`), verified nested-shell monotonicity, and disclosed `specified_case_npv` interpolation methodology.
+- **Hole-Aware TIN Clipping & Difference (`#32`, `#137`)**: Replaced naive centroid/triangle fan triangulation in `SurfaceToolsService._clip_triangles_with_polygon` with Eberly hole bridging and ear clipping (with constrained Delaunay fallback), preserving exact interior-hole subtraction area and concave polygons.
+- **Borehole 3D Trace Extension (`#33`, `#137`)**: Extended minimum-curvature 3D traces to `max(total_depth, max_interval_depth)` and extrapolated beyond the last survey so vertical/deep intervals never collapse to collar elevation.
+- **Block Model Compositing, Seam Domain & NaN Exclusion (`#34`, `#35`, `#137`)**: Wired `seam_domain` (fixing `BoreholeInterval.seam` → `seam_name`) and `composite_length_m` through `EstimationConfig` and `estimate_grades` with true interval splitting and residual carryover; stopped persisting `NaN`/`Inf` grades and excluded non-finite values from `interrogate_reserves` and `BlockModelRun` stats.
+- **Pit Design Ramp Arc-Length Parameterization (`#36`, `#137`)**: Allowed fractional spiral turns, parameterized elevation by cumulative horizontal arc length, reported actual measured overall/segment grades, and gated `HAUL_ROAD` CADString emission on compliance.
+- **Kriging Anisotropy & Honest Fallback Counts (`#38`, `#137`)**: Wired `VariogramParams.anisotropy` Z scaling consistently across global/local kriging and neighborhood search, returned exact in-radius sample counts from IDW, and forwarded neighborhood parameters in `_kriging_simple` without labeling out-of-radius points as `idw_fallback`.
+- **CAD Boolean Multi-Component & Hole Persistence (`#39`, `#137`)**: Persisted every disjoint exterior polygon component and every interior hole ring as `CADString` records in `boolean_strings`, reporting exact `persisted_area_ha`.
+
+### Testing
+- Added `backend/tests/test_wave3_reaudit_geology_pit_tin_cad.py` covering `C-06`, `#4`, and `#31`–`#39`.
+
 ## [2.8.0] — 2026-12-23 (Wave 2 Re-Audit: Production MILP, Material Flow, CHPP & Shift Roster)
 
 ### Fixed

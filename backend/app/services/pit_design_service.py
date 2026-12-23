@@ -441,8 +441,9 @@ class PitDesignService:
                     continue
             cur_poly = next_poly
 
-        # 3D Helical Haul Ramp string climbing pit wall meeting target gradient (real measured length)
+        # 3D Helical Haul Ramp parameterized by horizontal arc length & gated on compliance (Re-Audit #36)
         ramp_length_m = 0.0
+        measured_overall_grade_pct = 0.0
         ramp_audit: Optional[Dict[str, Any]] = None
         if ramp_width_m > 0 and len(rings_3d) >= 2:
             total_dz = abs(cur_z - base_z)
@@ -457,57 +458,90 @@ class PitDesignService:
                 )
                 for mr in mid_rings
             ) / max(1, len(mid_rings))
-            turns = max(1.0, req_horiz / max(1.0, avg_perim))
-            n_ramp_pts = max(24, int(math.ceil(turns * n_ring_pts)))
-            ramp_pts: List[List[float]] = []
+            # Allow fractional turns so measured horizontal length matches required_horizontal_length_m
+            turns = req_horiz / max(1.0, avg_perim)
+            n_ramp_pts = max(24, int(math.ceil(max(0.25, turns) * n_ring_pts)))
             dir_sgn = -1.0 if ramp_clockwise else 1.0
-            cum_len = 0.0
-            max_seg_grade = 0.0
+
+            # Sample 2D spiral XY path first and compute exact cumulative horizontal arc length
+            raw_xy: List[Tuple[float, float, float]] = []  # (x, y, cum_s)
+            raw_s = 0.0
             for k in range(n_ramp_pts):
                 frac = k / max(1, n_ramp_pts - 1)
                 r_float = frac * (len(mid_rings) - 1)
                 r0 = min(len(mid_rings) - 2, int(r_float))
                 rt = r_float - r0
-                ang_idx = int(round(frac * turns * n_ring_pts * dir_sgn)) % n_ring_pts
-                x0, y0 = mid_rings[r0][ang_idx]
-                x1, y1 = mid_rings[r0 + 1][ang_idx]
-                z0 = sum(p[2] for p in rings_3d[r0]) / len(rings_3d[r0])
-                z1 = sum(p[2] for p in rings_3d[r0 + 1]) / len(rings_3d[r0 + 1])
+                ang_f = (frac * turns * n_ring_pts * dir_sgn) % n_ring_pts
+                a0 = int(math.floor(ang_f)) % n_ring_pts
+                a1 = (a0 + 1) % n_ring_pts
+                at = ang_f - math.floor(ang_f)
+                x0 = mid_rings[r0][a0][0] * (1.0 - at) + mid_rings[r0][a1][0] * at
+                y0 = mid_rings[r0][a0][1] * (1.0 - at) + mid_rings[r0][a1][1] * at
+                x1 = mid_rings[r0 + 1][a0][0] * (1.0 - at) + mid_rings[r0 + 1][a1][0] * at
+                y1 = mid_rings[r0 + 1][a0][1] * (1.0 - at) + mid_rings[r0 + 1][a1][1] * at
                 rx = x0 + rt * (x1 - x0)
                 ry = y0 + rt * (y1 - y0)
-                rz = z0 + rt * (z1 - z0) + 0.5
+                if raw_xy:
+                    raw_s += math.hypot(rx - raw_xy[-1][0], ry - raw_xy[-1][1])
+                raw_xy.append((rx, ry, raw_s))
+
+            total_s = max(1e-6, raw_s)
+            ramp_pts: List[List[float]] = []
+            cum_len = 0.0
+            max_seg_grade = 0.0
+            for rx, ry, s_val in raw_xy:
+                s_frac = s_val / total_s
+                rz = base_z + z_sign * s_frac * total_dz + 0.5
                 if clip_tin is not None:
                     tz = surf_svc.query_elevation(clip_tin, rx, ry)
                     if tz is not None and z_sign > 0:
-                        rz = min(rz, float(tz) + 0.4)
+                        cand_z = float(tz) + 0.4
+                        if not ramp_pts or cand_z >= ramp_pts[-1][2]:
+                            rz = min(rz, cand_z)
                 if ramp_pts:
                     seg_h = math.hypot(rx - ramp_pts[-1][0], ry - ramp_pts[-1][1])
                     seg_dz = abs(rz - ramp_pts[-1][2])
                     cum_len += seg_h
-                    if seg_h > 0.5:
+                    if seg_h > 0.25:
                         max_seg_grade = max(max_seg_grade, (seg_dz / seg_h) * 100.0)
                 ramp_pts.append([round(rx, 2), round(ry, 2), round(rz, 2)])
+
             ramp_length_m = round(cum_len, 2)
+            measured_overall_grade_pct = round((total_dz / max(1e-6, cum_len)) * 100.0, 2)
+            target_pct = grad * 100.0
+            grade_compliant = (
+                max_seg_grade <= target_pct * 1.15
+                and max_seg_grade <= 30.0
+                and abs(measured_overall_grade_pct - target_pct) <= max(1.5, target_pct * 0.20)
+            )
             ramp_audit = {
                 "measured_horizontal_length_m": ramp_length_m,
                 "required_horizontal_length_m": round(req_horiz, 2),
-                "target_grade_pct": round(grad * 100.0, 2),
+                "target_grade_pct": round(target_pct, 2),
+                "measured_overall_grade_pct": measured_overall_grade_pct,
                 "max_segment_grade_pct": round(max_seg_grade, 2),
-                "grade_compliant": max_seg_grade <= (grad * 100.0) * 1.15,
+                "grade_compliant": grade_compliant,
                 "turns": round(turns, 2),
+                "emitted": grade_compliant,
             }
-            ramp_str = CADString(
-                site_id=site_id,
-                name=f"{name_prefix}_HaulRamp_{grad*100:.0f}pct",
-                layer=f"{name_prefix.upper()}_DESIGN",
-                string_type=StringType.HAUL_ROAD.value,
-                vertex_data=ramp_pts,
-                is_closed=False,
-                elevation=base_z,
-                color="#f59e0b",
-            )
-            self.db.add(ramp_str)
-            created_strings.append(ramp_str)
+            if grade_compliant:
+                ramp_str = CADString(
+                    site_id=site_id,
+                    name=f"{name_prefix}_HaulRamp_{measured_overall_grade_pct:.1f}pct",
+                    layer=f"{name_prefix.upper()}_DESIGN",
+                    string_type=StringType.HAUL_ROAD.value,
+                    vertex_data=ramp_pts,
+                    is_closed=False,
+                    elevation=base_z,
+                    color="#f59e0b",
+                )
+                self.db.add(ramp_str)
+                created_strings.append(ramp_str)
+            else:
+                ramp_audit["rejection_reason"] = (
+                    f"Ramp geometry non-compliant: measured overall grade {measured_overall_grade_pct:.2f}% "
+                    f"(max seg {max_seg_grade:.2f}%) vs target {target_pct:.2f}%."
+                )
 
         tin = self._stitch_rings_to_tin(
             rings_3d,
@@ -557,7 +591,7 @@ class PitDesignService:
             "base_area_ha": round(base_area_m2 / 10000.0, 2),
             "excavation_volume_bcm": round(excav_bcm, 1),
             "ramp_length_m": round(ramp_length_m, 1),
-            "ramp_gradient_pct": float(ramp_gradient_pct) if ramp_width_m > 0 else 0.0,
+            "ramp_gradient_pct": measured_overall_grade_pct if ramp_width_m > 0 else 0.0,
             "slope_domains_applied": len(domains),
         }
 

@@ -652,7 +652,8 @@ class BoreholeImportService:
         collar: CollarRecord,
         surveys: List[SurveyRecord],
         interval_meters: float = 5.0,
-        include_depth: bool = False
+        include_depth: bool = False,
+        max_depth: Optional[float] = None
     ) -> List[Tuple[float, float, float, float]]:
         """
         Calculate 3D trace points for a borehole.
@@ -687,6 +688,19 @@ class BoreholeImportService:
                 depth=0.0,
                 azimuth=collar.azimuth,
                 dip=collar.dip
+            ))
+
+        # Extend trace smoothly to collar.total_depth (or max_depth) along last known orientation (Re-Audit #33)
+        ext_depth = float(collar.total_depth or 0.0)
+        if max_depth is not None:
+            ext_depth = max(ext_depth, float(max_depth))
+        if ext_depth > sorted_surveys[-1].depth + 1e-6:
+            last_s = sorted_surveys[-1]
+            sorted_surveys.append(SurveyRecord(
+                hole_id=collar.hole_id,
+                depth=ext_depth,
+                azimuth=last_s.azimuth,
+                dip=last_s.dip,
             ))
         
         # Calculate trace between survey points
@@ -1319,12 +1333,19 @@ class BoreholeImportService:
 
             trace_rows: List[Dict[str, Any]] = []
             trace_by_hole: Dict[str, List[Tuple[float, float, float, float]]] = {}
+            max_int_depth_by_hole: Dict[str, float] = {}
+            for rec_i in intervals:
+                prev_md = max_int_depth_by_hole.get(rec_i.hole_id, 0.0)
+                if rec_i.to_depth is not None and float(rec_i.to_depth) > prev_md:
+                    max_int_depth_by_hole[rec_i.hole_id] = float(rec_i.to_depth)
+
             for rec in collars:
                 cid = collar_map.get(rec.hole_id)
                 if not cid:
                     continue
                 hole_surveys = sorted(surveys_by_hole.get(rec.hole_id, []), key=lambda s: float(s.depth))
-                trace_pts = self.calculate_3d_trace(rec, hole_surveys, include_depth=True)
+                hole_max_d = max(float(rec.total_depth or 0.0), max_int_depth_by_hole.get(rec.hole_id, 0.0))
+                trace_pts = self.calculate_3d_trace(rec, hole_surveys, include_depth=True, max_depth=hole_max_d)
                 trace_by_hole[rec.hole_id] = trace_pts
                 for seq, (depth, e, n, z) in enumerate(trace_pts):
                     trace_rows.append(
@@ -1354,7 +1375,18 @@ class BoreholeImportService:
                     if mid_d <= d1:
                         t = (mid_d - d0) / max(1e-9, d1 - d0)
                         return (e0 + t * (e1 - e0), n0 + t * (n1 - n0), z0 + t * (z1 - z0))
-                return (pts[-1][1], pts[-1][2], pts[-1][3])
+                # Extrapolate linearly along final segment direction instead of collapsing to collar/last point (Re-Audit #33)
+                if len(pts) >= 2:
+                    d0, e0, n0, z0 = pts[-2]
+                    d1, e1, n1, z1 = pts[-1]
+                    dd = max(1e-9, d1 - d0)
+                    extra = mid_d - d1
+                    return (
+                        e1 + (e1 - e0) / dd * extra,
+                        n1 + (n1 - n0) / dd * extra,
+                        z1 + (z1 - z0) / dd * extra,
+                    )
+                return (pts[-1][1], pts[-1][2], pts[-1][3] - (mid_d - pts[-1][0]))
 
             interval_rows: List[Dict[str, Any]] = []
             assay_rows: List[Dict[str, Any]] = []
