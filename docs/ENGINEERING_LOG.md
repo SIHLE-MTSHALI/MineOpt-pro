@@ -4,6 +4,21 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.6.2 — 2026-12-23 — Cross-Platform GDAL CI Fix & Issue/PR/Review Engineering Workflow
+
+- **GitHub Issue:** `#125`
+- **Git Tag:** `v2.6.2`
+- **Previous Revision:** `d7067967` (`v2.6.1`)
+- **Bump Rationale:** `PATCH` — single cross-platform test fix restoring green Linux CI plus PR/review workflow documentation.
+- **Key Changes:**
+  - `backend/tests/test_wave1_production_geology_cad.py`: switched `_gdal_env` test from Windows-only literal path to cross-platform `tmp_path` verifying `PATH`, `GDAL_DRIVER_PATH`, and `GDAL_DATA`.
+  - `docs/RELEASE_POLICY.md`, `CONTRIBUTING.md`, `.github/PULL_REQUEST_TEMPLATE.md`: codified Issue → Branch → PR → Code Review → Green CI → Squash Merge → Tag → Release lifecycle.
+  - `VERSION`, `frontend/package.json`, `README.md`, `CHANGELOG.md`, `docs/API_DOCUMENTATION.md`: synced to `2.6.2`.
+- **Verification:**
+  - Local checks verified before PR; `MineOpt Pro CI` green on PR before squash-merge.
+
+---
+
 ## v2.6.1 — 2026-12-23 — Strategic SemVer Policy, Automated GitHub Releases & README Refresh
 
 - **Git Tag:** `v2.6.1`

@@ -26,6 +26,22 @@ Semantic Version segments (`MAJOR`, `MINOR`, `PATCH`) are **plain non-negative i
 
 ---
 
+## Development & Pull Request Workflow
+
+All engineering changes follow a standard **Issue → Branch → PR → Review → Green CI → Squash Merge → Release** lifecycle. Direct commits to `main` are disallowed for routine feature, fix, docs, or CI work.
+
+1. **Open a GitHub Issue** with descriptive labels (`bug`, `enhancement`, `documentation`, `infrastructure`, `testing`, `priority:*`), clear scope, acceptance criteria, and the target SemVer bump (`PATCH` / `MINOR` / `MAJOR`).
+2. **Create a scoped branch off `main`** named `<type>/<issue-id>-<short-slug>`:
+   - `fix/<id>-<slug>` · `feat/<id>-<slug>` · `chore/<id>-<slug>` · `docs/<id>-<slug>`
+3. **Implement, test locally & sync version/docs** proportionally to scope (see Release Execution Checklist below).
+4. **Open a Pull Request** against `main` using [`.github/PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md) and link the issue with `Closes #<id>`.
+5. **Conduct a structured PR code review** (`gh pr review --comment` on self-authored PRs) verifying correctness, security, cross-platform behavior, test coverage, and version/docs parity before merging.
+6. **Wait for green CI** — every required check in [`MineOpt Pro CI`](../.github/workflows/ci.yml) must pass. Never merge a failing PR.
+7. **Squash-merge & clean up** (`gh pr merge <pr> --squash --delete-branch`), closing the linked issue automatically.
+8. **Tag & verify release** — pull `main`, push the annotated tag `vX.Y.Z` to trigger [`.github/workflows/release.yml`](../.github/workflows/release.yml), and verify the live GitHub Release.
+
+---
+
 ## Release Execution Checklist
 
 Every completed version **must** complete all steps below:

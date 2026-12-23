@@ -4,8 +4,9 @@ Thank you for contributing to **MineOpt Pro**.
 
 ## Getting Started
 
-1. Fork the repository and create a branch from `main`.
-2. Set up the backend (`Python 3.11+`) and frontend (`Node 20+`):
+1. Open a labeled GitHub Issue describing the scope, acceptance criteria, and target SemVer bump (`PATCH` / `MINOR` / `MAJOR`).
+2. Fork the repository (or branch directly if you have write access) and create a scoped branch off `main` (`fix/<id>-<slug>`, `feat/<id>-<slug>`, `chore/<id>-<slug>`, or `docs/<id>-<slug>`). Do not commit directly to `main`.
+3. Set up the backend (`Python 3.11+`) and frontend (`Node 20+`):
    ```bash
    cd backend
    pip install -r requirements.txt
@@ -13,15 +14,17 @@ Thank you for contributing to **MineOpt Pro**.
    cd ../frontend
    npm ci
    ```
-3. Run the automated verification suite before opening a PR:
+4. Run the automated verification suite before opening a PR:
    ```bash
-   # Backend tests + root ASGI check
-   cd backend && pytest -q
-   cd .. && PYTHONPATH=. pytest tests -q
+   # Backend tests + root ASGI check + OpenAPI drift check
+   cd backend && pytest -q && python scripts/generate_api_docs.py --check
+   cd .. && python -m pytest tests/test_root_app_module_resolution.py -q
 
    # Frontend lint, unit tests & production build
    cd frontend && npm run lint && npm test -- --watchAll=false && npm run build
    ```
+5. Open a Pull Request using [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) with `Closes #<issue>`, complete a structured code review on the PR diff, wait for all **`MineOpt Pro CI`** checks to pass green, and squash-merge to `main` (deleting the branch).
+6. For completed versions, tag `vX.Y.Z` on `main` and push the tag to publish the GitHub Release automatically via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ## Standards
 
