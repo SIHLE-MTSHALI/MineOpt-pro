@@ -986,8 +986,8 @@ class BudgetService:
         roy_rate = float(sc.royalty_pct) / 100.0
 
         # Exact vectorized straight-line depreciation + cumulative tax-loss carry-forward
-        npv_draws = np.zeros(n_sim, dtype=float)
-        loss_pool = np.zeros(n_sim, dtype=float)
+        npv_draws: Any = np.zeros(n_sim, dtype=float)
+        loss_pool: Any = np.zeros(n_sim, dtype=float)
         for rp in base["_raw_periods"]:
             cal_idx = int(rp["calendar_period_index"])
             df = (1.0 + r_per) ** cal_idx
