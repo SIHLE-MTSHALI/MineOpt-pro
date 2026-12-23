@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from ..database import SessionLocal
+from ..services.observability import get_metrics_snapshot
 from ..services.security import UserContext, require_role
 
 from ..version import APP_VERSION as _REPO_VERSION
@@ -32,7 +33,7 @@ def health_check():
 
 @router.get("/ready")
 def readiness_check():
-    """Readiness probe verifying database connectivity."""
+    """Readiness probe verifying database, OR-Tools solver, and optional Redis connectivity."""
     checks = {}
     db = SessionLocal()
     try:
@@ -43,7 +44,26 @@ def readiness_check():
     finally:
         db.close()
 
-    all_ok = all(v == "ok" for v in checks.values())
+    try:
+        from ortools.linear_solver import pywraplp  # noqa: F401
+        from ortools.sat.python import cp_model  # noqa: F401
+        checks["solver"] = "ok"
+    except Exception:
+        checks["solver"] = "error"
+
+    redis_url = os.environ.get("REDIS_URL", "").strip()
+    if redis_url:
+        try:
+            import redis  # type: ignore[import-untyped]
+            client = redis.from_url(redis_url, socket_connect_timeout=1.5, socket_timeout=1.5)
+            client.ping()
+            checks["redis"] = "ok"
+        except Exception:
+            checks["redis"] = "error"
+    else:
+        checks["redis"] = "not_configured"
+
+    all_ok = all(v in {"ok", "not_configured"} for v in checks.values())
     payload = {
         "status": "ready" if all_ok else "not_ready",
         "checks": checks,
@@ -81,4 +101,5 @@ def detailed_health(_admin: UserContext = Depends(require_role("admin"))):
         "platform": platform.platform(),
         "environment": os.getenv("ENVIRONMENT", "development"),
         "system": system_info,
+        "metrics": get_metrics_snapshot(),
     }

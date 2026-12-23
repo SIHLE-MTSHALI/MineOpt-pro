@@ -29,11 +29,53 @@ import io
 try:
     import PIL
     from PIL import Image as PILImage
+    PILImage.MAX_IMAGE_PIXELS = 50_000_000
     # Some tests patch 'PIL.Image' directly; ensure attribute exists on PIL module.
     if not hasattr(PIL, "Image"):
         PIL.Image = PILImage
 except Exception:
     PIL = None
+    PILImage = None
+
+_ALLOWED_PIL_MODES = {"L", "LA", "RGB", "RGBA", "P", "1"}
+_MAX_IMAGE_DIM = 16384
+_MAX_IMAGE_PIXELS = 50_000_000
+
+
+def validate_untrusted_image_bytes(raw_bytes: bytes, ext: str) -> None:
+    """Validate uploaded raster/image magic bytes, dimensions, and Pillow mode (CVE-2026-137940 mitigation)."""
+    if not raw_bytes:
+        raise ValueError("INVALID_RASTER_IMAGE: Uploaded raster file is empty.")
+    norm_ext = (ext or "").strip().lower()
+    if norm_ext == ".png":
+        if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("INVALID_RASTER_IMAGE: File content does not match PNG signature.")
+    elif norm_ext in {".jpg", ".jpeg"}:
+        if not raw_bytes.startswith(b"\xff\xd8\xff"):
+            raise ValueError("INVALID_RASTER_IMAGE: File content does not match JPEG signature.")
+    elif norm_ext in {".tif", ".tiff"}:
+        if raw_bytes[:4] not in {b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"}:
+            raise ValueError("INVALID_RASTER_IMAGE: File content does not match TIFF signature.")
+    elif norm_ext == ".jp2":
+        if not (raw_bytes.startswith(b"\x00\x00\x00\x0cjP  ") or raw_bytes.startswith(b"\xff\x4f\xff\x51")):
+            raise ValueError("INVALID_RASTER_IMAGE: File content does not match JPEG2000 signature.")
+    elif norm_ext == ".asc":
+        head = raw_bytes[:256].decode("ascii", errors="ignore").lower()
+        if "ncols" not in head:
+            raise ValueError("INVALID_RASTER_IMAGE: ASCII grid header missing 'ncols'.")
+
+    if norm_ext in {".png", ".jpg", ".jpeg"} and PILImage is not None:
+        with PILImage.open(io.BytesIO(raw_bytes)) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0 or w > _MAX_IMAGE_DIM or h > _MAX_IMAGE_DIM or (w * h) > _MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    f"INVALID_RASTER_IMAGE: Image dimensions {w}x{h} exceed safety limits."
+                )
+            if img.mode not in _ALLOWED_PIL_MODES:
+                raise ValueError(
+                    f"INVALID_RASTER_IMAGE: Unsupported image mode '{img.mode}'."
+                )
+            img.verify()
 
 try:
     import numpy as np
@@ -904,6 +946,7 @@ class RasterService:
             raise RuntimeError("rasterio is required for raster ingestion")
 
         ext = Path(filename).suffix.lower()
+        validate_untrusted_image_bytes(raw_bytes, ext)
         site_dir = (storage_root / site_id).resolve()
         site_dir.mkdir(parents=True, exist_ok=True)
 

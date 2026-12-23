@@ -1,26 +1,48 @@
 """Authentication, token refresh, session management, and admin audit endpoints."""
 
 from datetime import datetime, timezone
+import os
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..domain import models_core
-from ..services.auth_service import AuthService
+from ..services.auth_service import AuthService, REFRESH_TOKEN_EXPIRE_DAYS
 from ..services.security import (
     UserContext,
     audit_logger,
+    auth_rate_limiter,
     get_current_user,
     require_role,
+    resolve_client_ip,
     session_manager,
     site_access_checker,
 )
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+REFRESH_COOKIE_NAME = "mineopt_refresh_token"
+REFRESH_COOKIE_PATH = "/auth"
+
+
+def _set_refresh_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=REFRESH_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=(os.environ.get("ENVIRONMENT", "development").lower() == "production"),
+        path=REFRESH_COOKIE_PATH,
+        max_age=REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+    )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(REFRESH_COOKIE_NAME, path=REFRESH_COOKIE_PATH)
 
 
 class UserCreate(BaseModel):
@@ -70,10 +92,9 @@ def register_user(
             detail="Public registration is disabled; contact an administrator.",
         )
 
-    ip_address = request.client.host if request.client else "unknown"
+    ip_address = resolve_client_ip(request)
     reg_key = f"reg:{ip_address}"
-    auth_rate_limiter.check(reg_key, max_events=10, window_seconds=600)
-    auth_rate_limiter.record(reg_key)
+    auth_rate_limiter.check_and_record(reg_key, max_events=10, window_seconds=600, db=db)
 
     existing = (
         db.query(models_core.User)
@@ -113,7 +134,7 @@ def register_user(
         username=new_user.username,
         user_id=new_user.user_id,
         success=True,
-        ip_address=request.client.host if request.client else None,
+        ip_address=ip_address,
     )
 
     return {
@@ -127,16 +148,20 @@ def register_user(
 @router.post("/token")
 def login_for_access_token(
     request: Request,
+    response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
-    """Authenticate user credentials against bcrypt hashes and issue JWTs."""
-    from ..services.security import auth_rate_limiter
-
-    ip_address = request.client.host if request.client else "unknown"
+    """Authenticate user credentials against bcrypt hashes and issue JWTs + httpOnly refresh cookie."""
+    ip_address = resolve_client_ip(request)
     user_agent = request.headers.get("user-agent", "")
-    login_key = f"login:{ip_address}:{form_data.username.lower()}"
-    auth_rate_limiter.check(login_key, max_events=10, window_seconds=300)
+    username_lower = form_data.username.lower()
+    login_ip_key = f"login:ip:{ip_address}"
+    login_acct_key = f"login:acct:{ip_address}:{username_lower}"
+    login_user_key = f"login:user:{username_lower}"
+    auth_rate_limiter.check_and_record(login_ip_key, max_events=30, window_seconds=300, db=db)
+    auth_rate_limiter.check_and_record(login_acct_key, max_events=10, window_seconds=300, db=db)
+    auth_rate_limiter.check_and_record(login_user_key, max_events=20, window_seconds=300, db=db)
 
     user = (
         db.query(models_core.User)
@@ -145,7 +170,6 @@ def login_for_access_token(
     )
 
     if not user or not user.is_active:
-        auth_rate_limiter.record(login_key)
         audit_logger.log_auth_event(
             db=db,
             event_type="failed_login",
@@ -161,7 +185,6 @@ def login_for_access_token(
         )
 
     if not AuthService.verify_password(form_data.password, user.password_hash):
-        auth_rate_limiter.record(login_key)
         audit_logger.log_auth_event(
             db=db,
             event_type="failed_login",
@@ -177,7 +200,7 @@ def login_for_access_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    auth_rate_limiter.clear_key(login_key)
+    auth_rate_limiter.clear_key(login_acct_key, db=db)
 
     roles = [r.name.lower() for r in (user.roles or [])] or ["viewer"]
     sites = site_access_checker.get_user_sites(db, user)
@@ -213,6 +236,7 @@ def login_for_access_token(
         details={"method": "password"},
     )
 
+    _set_refresh_cookie(response, refresh_token)
     return {
         "access_token": access_token,
         "refresh_token": refresh_token,
@@ -224,19 +248,23 @@ def login_for_access_token(
 @router.post("/token/refresh")
 def refresh_token(
     request: Request,
+    response: Response,
     body: Optional[TokenRefreshRequest] = None,
     db: Session = Depends(get_db),
 ):
-    """Issue a new access + refresh token pair for a valid refresh token."""
-    ip_address = request.client.host if request.client else "unknown"
+    """Issue a new access + refresh token pair using the httpOnly refresh cookie (or body fallback)."""
+    ip_address = resolve_client_ip(request)
+    raw_refresh = (body.refresh_token if (body and body.refresh_token) else None) or request.cookies.get(
+        REFRESH_COOKIE_NAME
+    )
 
-    if not body or not body.refresh_token:
+    if not raw_refresh:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token required",
         )
 
-    payload = AuthService.decode_token(body.refresh_token, expected_type="refresh")
+    payload = AuthService.decode_token(raw_refresh, expected_type="refresh")
     if not payload:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -283,6 +311,7 @@ def refresh_token(
         ip_address=ip_address,
     )
 
+    _set_refresh_cookie(response, new_refresh)
     return {
         "access_token": new_access,
         "refresh_token": new_refresh,
@@ -294,18 +323,20 @@ def refresh_token(
 @router.post("/logout")
 def logout(
     request: Request,
+    response: Response,
     user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Invalidate current session."""
+    """Invalidate current session and clear httpOnly refresh cookie."""
     session_manager.invalidate_session(db, user.session_id)
+    _clear_refresh_cookie(response)
     audit_logger.log_auth_event(
         db=db,
         event_type="logout",
         username=user.username,
         user_id=user.user_id,
         success=True,
-        ip_address=request.client.host if request.client else None,
+        ip_address=resolve_client_ip(request),
     )
     return {"message": "Logged out successfully"}
 
@@ -313,18 +344,20 @@ def logout(
 @router.post("/logout/all")
 def logout_all_sessions(
     request: Request,
+    response: Response,
     user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Invalidate all sessions for current user."""
+    """Invalidate all sessions for current user and clear httpOnly refresh cookie."""
     session_manager.invalidate_user_sessions(db, user.user_id)
+    _clear_refresh_cookie(response)
     audit_logger.log_auth_event(
         db=db,
         event_type="force_logout_all",
         username=user.username,
         user_id=user.user_id,
         success=True,
-        ip_address=request.client.host if request.client else None,
+        ip_address=resolve_client_ip(request),
     )
     return {"message": "All sessions logged out"}
 
@@ -385,7 +418,7 @@ def invalidate_session(
         username=user.username,
         user_id=user.user_id,
         success=True,
-        ip_address=request.client.host if request.client else None,
+        ip_address=resolve_client_ip(request),
         details={"invalidated_session": session_id},
     )
     return {"message": "Session invalidated"}

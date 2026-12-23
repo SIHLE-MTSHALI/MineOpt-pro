@@ -5,14 +5,24 @@ import CommandPaletteModal from '../components/workspace/CommandPaletteModal';
 import { AuthProvider, useAuth } from '../context/AuthContext';
 import { authAPI } from '../services/api';
 
+let mockInMemoryToken = null;
+
 jest.mock('../services/api', () => ({
   __esModule: true,
   default: { get: jest.fn(), post: jest.fn() },
   authAPI: {
     getCurrentUser: jest.fn(),
+    refresh: jest.fn().mockRejectedValue({ response: { status: 401 } }),
     login: jest.fn(),
     register: jest.fn(),
     logout: jest.fn(),
+  },
+  getAccessToken: () => mockInMemoryToken,
+  setAccessToken: (t) => {
+    mockInMemoryToken = t || null;
+  },
+  clearAccessToken: () => {
+    mockInMemoryToken = null;
   },
   clearCache: jest.fn(),
   configAPI: { getSites: jest.fn(() => Promise.resolve([])) },
@@ -32,6 +42,7 @@ function AuthProbe() {
 describe('P1A Frontend Hardening (v2.2.0)', () => {
   beforeEach(() => {
     localStorage.clear();
+    mockInMemoryToken = null;
     jest.clearAllMocks();
   });
 
@@ -59,9 +70,8 @@ describe('P1A Frontend Hardening (v2.2.0)', () => {
     expect(st).not.toHaveProperty('activeSceneData');
   });
 
-  test('AuthContext preserves tokens on 503 outage and clears tokens on 401', async () => {
-    localStorage.setItem('token', 'valid-jwt');
-    localStorage.setItem('refresh_token', 'valid-refresh');
+  test('AuthContext keeps tokens in memory only, preserves on 503 outage, and clears on 401', async () => {
+    mockInMemoryToken = 'valid-jwt';
     authAPI.getCurrentUser.mockRejectedValueOnce({ response: { status: 503, data: { detail: 'Outage' } } });
 
     const { unmount } = render(
@@ -72,8 +82,9 @@ describe('P1A Frontend Hardening (v2.2.0)', () => {
     await waitFor(() => {
       expect(screen.getByTestId('auth-err').textContent).toBe('Outage');
     });
-    expect(localStorage.getItem('token')).toBe('valid-jwt');
-    expect(localStorage.getItem('refresh_token')).toBe('valid-refresh');
+    expect(mockInMemoryToken).toBe('valid-jwt');
+    expect(localStorage.getItem('token')).toBeNull();
+    expect(localStorage.getItem('refresh_token')).toBeNull();
     unmount();
 
     authAPI.getCurrentUser.mockRejectedValueOnce({ response: { status: 401 } });
@@ -83,8 +94,9 @@ describe('P1A Frontend Hardening (v2.2.0)', () => {
       </AuthProvider>
     );
     await waitFor(() => {
-      expect(localStorage.getItem('token')).toBeNull();
+      expect(mockInMemoryToken).toBeNull();
     });
+    expect(localStorage.getItem('token')).toBeNull();
     expect(localStorage.getItem('refresh_token')).toBeNull();
   });
 

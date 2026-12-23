@@ -466,16 +466,16 @@ class BudgetService:
         n_q = max(4, min(12, len(periods) if len(periods) >= 4 else 8))
         out = []
         for idx in range(n_q):
-            p = periods[idx] if idx < len(periods) else None
+            p_opt: Optional[Period] = periods[idx] if idx < len(periods) else None
             out.append({
                 "calendar_period_index": idx,
-                "period_id": p.period_id if p else f"Q{idx + 1}",
-                "period_name": p.name if p else f"FY26 Q{(idx % 4) + 1} (Y{idx // 4 + 1})",
+                "period_id": p_opt.period_id if p_opt else f"Q{idx + 1}",
+                "period_name": p_opt.name if p_opt else f"FY26 Q{(idx % 4) + 1} (Y{idx // 4 + 1})",
                 "coal_tonnes": round(tot_coal / n_q, 1),
                 "waste_bcm": round(tot_waste_bcm / n_q, 1),
                 "waste_tonnes": round(tot_waste_tonnes / n_q, 1),
-                "shift_hours": shift_hours_by_period.get(p.period_id, 0.0) if p else 0.0,
-                "actual_tonnes": actual_by_period.get(p.period_id, 0.0) if p else 0.0,
+                "shift_hours": shift_hours_by_period.get(p_opt.period_id, 0.0) if p_opt else 0.0,
+                "actual_tonnes": actual_by_period.get(p_opt.period_id, 0.0) if p_opt else 0.0,
             })
         provenance = {
             "volume_source": "activity_areas",
@@ -746,17 +746,26 @@ class BudgetService:
         if is_bankable:
             valuation_basis = "schedule_driven"
             valuation_disclaimer = None
-        elif data_source == "activity_areas":
-            valuation_basis = "illustrative_levelized_non_bankable"
-            valuation_disclaimer = (
-                "Illustrative non-bankable valuation: volumes are uniformly levelized from ActivityAreas "
-                "without an executable mining schedule."
-            )
         else:
-            valuation_basis = "schedule_driven_with_caveats"
-            valuation_disclaimer = (
-                "Schedule-driven valuation with open caveats — review warnings before financial sign-off."
+            from .observability import record_domain_event
+
+            record_domain_event(
+                "non_bankable_budget_valuation",
+                site_id=sc.site_id,
+                details={"scenario_id": sc.scenario_id, "data_source": data_source, "warning_count": len(warnings)},
+                metric_name="non_bankable_valuation_total",
             )
+            if data_source == "activity_areas":
+                valuation_basis = "illustrative_levelized_non_bankable"
+                valuation_disclaimer = (
+                    "Illustrative non-bankable valuation: volumes are uniformly levelized from ActivityAreas "
+                    "without an executable mining schedule."
+                )
+            else:
+                valuation_basis = "schedule_driven_with_caveats"
+                valuation_disclaimer = (
+                    "Schedule-driven valuation with open caveats — review warnings before financial sign-off."
+                )
 
         provenance["is_bankable"] = is_bankable
         provenance["valuation_basis"] = valuation_basis
@@ -977,8 +986,8 @@ class BudgetService:
         roy_rate = float(sc.royalty_pct) / 100.0
 
         # Exact vectorized straight-line depreciation + cumulative tax-loss carry-forward
-        npv_draws = np.zeros(n_sim, dtype=float)
-        loss_pool = np.zeros(n_sim, dtype=float)
+        npv_draws: Any = np.zeros(n_sim, dtype=float)
+        loss_pool: Any = np.zeros(n_sim, dtype=float)
         for rp in base["_raw_periods"]:
             cal_idx = int(rp["calendar_period_index"])
             df = (1.0 + r_per) ** cal_idx

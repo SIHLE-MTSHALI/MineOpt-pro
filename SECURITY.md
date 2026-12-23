@@ -16,8 +16,9 @@ Instead, report vulnerabilities privately through **GitHub Security Advisories**
 
 Before exposing **MineOpt Pro** outside localhost:
 
-1. **Set Strong Secrets**: Always set `ENVIRONMENT=production` and a cryptographically random `SECRET_KEY` (at least 32 characters). Never use default fallback strings from `.env.example` or `docker-compose.yml`.
+1. **Set Strong Secrets & Rotation Policy**: Always set `ENVIRONMENT=production` and a high-entropy `SECRET_KEY` (minimum 32 chars, 12+ unique chars, Shannon entropy >= 3.0 bits/char; e.g., `python -c "import secrets; print(secrets.token_urlsafe(48))"`). Never use placeholders from `.env.example` or `docker-compose.yml`. Rotating `SECRET_KEY` immediately invalidates all active JWTs and requires users to re-authenticate; in multi-worker development or production, every worker must share the same `SECRET_KEY` and `REDIS_URL` (or shared database) for consistent sessions and atomic rate limiting.
 2. **Replace Demo Passwords**: Override `MINEOPT_DEMO_PASSWORD` before running any dataset seed script, or create production accounts strictly via `python -m app.cli create-admin`.
-3. **Restrict CORS**: Set `CORS_ORIGINS` to your exact HTTPS origin(s).
-4. **TLS & Database**: Terminate HTTPS in front of Nginx/Uvicorn and use PostgreSQL with encrypted credentials rather than local SQLite files.
-5. **Engineering Outputs**: All technical reserves, blast vibration (PPV), pit slope geometry, and financial valuation reports require independent Competent Person / Registered Engineer verification prior to statutory release.
+3. **Restrict CORS & Reverse Proxy Exposure**: Set `CORS_ORIGINS` to your exact HTTPS origin(s). Bind PostgreSQL, Redis, and the FastAPI backend to loopback (`127.0.0.1`) or an internal container network only — never expose Uvicorn directly to the internet. Enable `TRUST_PROXY_HEADERS=true` only when strictly behind a reverse proxy listed in `TRUSTED_PROXY_IPS`.
+4. **Browser Session & Token Model**: Refresh tokens are delivered as `HttpOnly; SameSite=Lax; Path=/auth` cookies (`Secure` in production) and short-lived access tokens are held in memory only (never stored in `localStorage`).
+5. **TLS, Database & Dependency Monitoring**: Terminate HTTPS in front of Nginx/Uvicorn and use PostgreSQL with encrypted credentials. Untrusted image uploads are restricted by magic bytes, dimensions, pixel cap (`50 MP`), and allowed Pillow modes (`ImageMath` is never used). Temporary CI advisory allowlist for Pillow `CVE-2026-137940` expires for review on **`2027-02-01`**.
+6. **Engineering Outputs**: All technical reserves, blast vibration (PPV), pit slope geometry, and financial valuation reports require independent Competent Person / Registered Engineer verification prior to statutory release.

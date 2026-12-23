@@ -30,6 +30,7 @@ import {
   calendarAPI,
   configAPI,
   geologyStudioAPI,
+  getAccessToken,
   pitDesignAPI,
   rasterAPI,
   scheduleAPI,
@@ -1548,9 +1549,10 @@ export default function Viewport3DPanel() {
     let active = true;
     let objUrl = null;
     let loadedTex = null;
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = getAccessToken();
     fetch(rasterAPI.imageUrl(rid), {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: 'include',
     })
       .then((res) => (res.ok ? res.blob() : null))
       .then((blob) => {

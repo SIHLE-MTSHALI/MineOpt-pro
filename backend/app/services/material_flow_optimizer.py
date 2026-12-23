@@ -1208,6 +1208,14 @@ class MaterialFlowOptimizer:
         )
         mass_err = round(abs(mass_in - mass_out), 6)
         if mass_err > 1e-2:
+            from .observability import record_domain_event
+
+            record_domain_event(
+                "material_flow_mass_balance_violation",
+                site_id=cfg.site_id,
+                details={"schedule_version_id": cfg.schedule_version_id, "mass_balance_error_tonnes": mass_err},
+                metric_name="mass_balance_violation_total",
+            )
             db.rollback()
             return {
                 "success": False,

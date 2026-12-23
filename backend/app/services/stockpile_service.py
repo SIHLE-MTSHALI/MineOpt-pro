@@ -129,8 +129,8 @@ class StockpileService:
         node_id: str,
         quantity_tonnes: float,
         quality_vector: Dict[str, float],
-        source_reference: str = None,
-        period_id: str = None,
+        source_reference: Optional[str] = None,
+        period_id: Optional[str] = None,
         create_parcel: bool = False,
         material_type_id: Optional[str] = None,
     ) -> Tuple[bool, str, Dict]:
@@ -251,7 +251,7 @@ class StockpileService:
         node_id: str,
         quantity_tonnes: float,
         reclaim_method: str = "FIFO",
-        period_id: str = None
+        period_id: Optional[str] = None
     ) -> ReclaimResult:
         """
         Reclaim material from a stockpile.
