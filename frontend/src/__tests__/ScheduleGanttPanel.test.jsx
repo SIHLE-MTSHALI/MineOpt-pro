@@ -129,6 +129,8 @@ describe('ScheduleGanttPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /Quality & Blending/i }));
     expect(await screen.findByRole('img', { name: /Schedule Quality Blending Chart/i })).toBeInTheDocument();
     expect(await screen.findByText(/NO DATA/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Run OR-Tools optimization to inspect decision explanations/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Binding Constraints/i)).not.toBeInTheDocument();
 
     // Fork creates a new editable Draft
     fireEvent.click(screen.getByRole('button', { name: /Fork/i }));

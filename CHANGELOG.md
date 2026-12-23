@@ -4,6 +4,16 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.6.4] — 2026-12-23 (Schedule Quality Tab Fix & Reworked Trailer/Walkthrough Media)
+
+### Fixed
+- **Schedule `Quality & Blending` Tab Rendering (`#129`)**: Scoped `Explanations & Constraints` in `frontend/src/components/workspace/panels/ScheduleGanttPanel.jsx` exclusively to `activeSubTab === 'explanations'` instead of the fallback branch of the `gantt` / `tasks` ternary, stopping it from rendering above the `Quality & Blending` chart and period compliance table. Added negative regression assertions in `frontend/src/__tests__/ScheduleGanttPanel.test.jsx`.
+
+### Documentation & Media
+- **Reworked Product Launch Trailer (`mineopt-pro-trailer.mp4` — `02:04`, `34.1 MB`)**: Completely rewritten upbeat, feature-focused narration paired with flat Swiss editorial motion graphics (`60/60` WCAG AA contrast checks) and real live 1080p MineOpt Pro footage across all 7 pipeline stages.
+- **Reworked Beginner Setup & End-to-End Walkthrough (`mineopt-pro-setup-walkthrough.mp4` — `28:57`, `159.8 MB`)**: 9 embedded chapters / 68 atomic beats trimmed strictly to each narrated window with zero silent pre-roll or reload gaps, featuring on-screen flat Swiss data-format inspector plates covering every real sample file and supported alternative format (`DTM/TIN`, `4-table boreholes`, `DXF/STR`, `GeoTIFF/ECW`, `float-sink washability`, and `operational actuals`).
+- **Flat Swiss 16:9 README Posters & Release Sync (`#129`)**: Regenerated `docs/media/trailer-poster.png` and `docs/media/walkthrough-poster.png` from real `v2.6.4` live 3D footage (showing the live `LAST` XYZ Pointer HUD) and updated `README.md` with new `v2.6.4` video links, exact durations, file sizes, and the verified 9-chapter timestamp index.
+
 ## [2.6.3] — 2026-12-23 (Live Panel Sync on Import via `sceneRevision`)
 
 ### Fixed

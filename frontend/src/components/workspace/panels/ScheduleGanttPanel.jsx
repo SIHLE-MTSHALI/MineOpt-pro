@@ -917,7 +917,7 @@ export default function ScheduleGanttPanel() {
               </tbody>
             </table>
           )
-        ) : (
+        ) : activeSubTab === 'explanations' ? (
           <div className="space-y-3 p-1">
             {explanations.length === 0 ? (
               <div className="rounded-lg border border-dashed border-[var(--border-hairline)] p-6 text-center text-[var(--text-muted)]">
@@ -971,7 +971,7 @@ export default function ScheduleGanttPanel() {
               </div>
             )}
           </div>
-        )}
+        ) : null}
 
         {activeSubTab === 'quality' && (
           <div className="space-y-3 tabular-nums">
