@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.6.5"><strong>Latest Release: v2.6.5</strong></a> &middot;
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.6.6"><strong>Latest Release: v2.6.6</strong></a> &middot;
   <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases">All Releases</a> &middot;
   <a href="CHANGELOG.md">Changelog</a> &middot;
   <a href="docs/RELEASE_POLICY.md">Release Policy</a>
@@ -34,47 +34,112 @@
 
 ## Product Trailer
 
-<div align="center">
-  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.6.4/mineopt-pro-trailer.mp4">
-    <img src="docs/media/trailer-poster.png" alt="Watch the MineOpt Pro 1080p Narrated Product Launch Trailer (02:04)" width="880" />
-  </a>
-  <p>
-    <strong>Watch the reworked 1080p narrated launch trailer (02:04 · 34.1 MB · live workspace footage &amp; audio):</strong>
-    <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.6.4/mineopt-pro-trailer.mp4"><code>mineopt-pro-trailer.mp4</code> (GitHub Release v2.6.4)</a>
-  </p>
-</div>
+Play the narrated **Product Launch Trailer (`02:04` · sound included)** directly below — no external site required:
+
+https://github.com/user-attachments/assets/f2502aca-66f9-4468-aa46-ade0f64204bf
+
+<p align="center">
+  <strong>Full 1080p on YouTube:</strong> <a href="https://youtu.be/XTvstfNampQ"><code>youtu.be/XTvstfNampQ</code></a> &middot;
+  <strong>Offline 1080p MP4 (34.1 MB):</strong> <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.6.4/mineopt-pro-trailer.mp4">Release v2.6.4</a>
+</p>
 
 ---
 
 ## Complete Beginner Setup & End-to-End Walkthrough (28:57)
 
-<div align="center">
-  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.6.4/mineopt-pro-setup-walkthrough.mp4">
-    <img src="docs/media/walkthrough-poster.png" alt="Watch the Complete Beginner-Friendly MineOpt Pro Setup & End-to-End Walkthrough (28:57)" width="880" />
-  </a>
-  <p>
-    <strong>Plain-English 1080p live narrated walkthrough — zero coding background required (28:57 · 159.8 MB):</strong>
-    <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.6.4/mineopt-pro-setup-walkthrough.mp4"><code>mineopt-pro-setup-walkthrough.mp4</code> (GitHub Release v2.6.4)</a>
-  </p>
-  <p>
-    <em>Includes dedicated on-screen data-format inspector plates explaining every expected file structure and supported alternative format (<code>.asc</code>/<code>.dxf</code>/<code>.xml</code>/<code>.grd</code>/<code>.tif</code>/<code>.csv</code>/<code>.xyz</code> DTMs, 4-table borehole CSV/TXT schemas, CAD strings, GeoTIFF/ECW aerial imagery, float-sink washability CSV, and operational actuals reconciliation CSV).</em>
-  </p>
-</div>
+Every chapter below plays **inline with sound** right inside GitHub — zero coding background required. Part 01 is expanded by default; click any chapter header to watch it inline, or watch the full continuous 1080p version on YouTube:
+
+- **Full 1080p on YouTube (`28:57`):** [`https://youtu.be/Cyq-zHbvXVM`](https://youtu.be/Cyq-zHbvXVM)
+- **Offline 1080p MP4 (`159.8 MB`):** [`mineopt-pro-setup-walkthrough.mp4` (Release v2.6.4)](https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.6.4/mineopt-pro-setup-walkthrough.mp4)
+- *Includes dedicated on-screen data-format inspector plates explaining every expected file structure and supported alternative format (`.asc`/`.dxf`/`.xml`/`.grd`/`.tif`/`.csv`/`.xyz` DTMs, 4-table borehole CSV/TXT schemas, CAD strings, GeoTIFF/ECW aerial imagery, float-sink washability CSV, and operational actuals reconciliation CSV).*
+
+<details open>
+<summary><strong>Part 01 — Getting, Configuring &amp; Starting MineOpt Pro (03:13)</strong></summary>
+
+Downloading the ZIP from GitHub, copying `.env.example` to `.env`, Docker Desktop vs manual Python/Node launch, real Alembic/admin startup log &amp; `/health` check. ([Jump on YouTube at `00:00`](https://youtu.be/Cyq-zHbvXVM?t=0))
+
+https://github.com/user-attachments/assets/ed7b3ab0-d7f0-4090-aa2c-30f33e74ac6c
+
+</details>
 
 <details>
-<summary><strong>Chapter Index (9 Embedded Chapters · 28:57)</strong></summary>
+<summary><strong>Part 02 — Signing In &amp; Setting Up a New Mine (03:16)</strong></summary>
 
-| Time | Chapter | Coverage |
-| :--- | :--- | :--- |
-| `00:00` | `Part 01` — Getting, Configuring &amp; Starting MineOpt Pro | Downloading the ZIP from GitHub, copying `.env.example` to `.env`, Docker Desktop vs manual Python/Node launch, real Alembic/admin startup log &amp; `/health` check |
-| `03:13` | `Part 02` — Signing In &amp; Setting Up a New Mine | Signing in, touring the 7-stage workspace, creating `Mpumalanga North Colliery` (`EPSG:32735`), rock densities, Ash/CV quality specs, 12-month planning calendar &amp; fleets |
-| `06:29` | `Part 03` — Stage 1: Data Formats, Importing &amp; Navigating 3D | On-screen data-format guides for DTMs (`.asc`, `.dxf`, `.xml`, `.grd`, `.tif`, `.csv`), 4-table boreholes (`1,000` BH, `0` warnings / `0` errors), DXF/STR strings &amp; GeoTIFF/ECW imagery, live 3D Pointer XYZ HUD sweep &amp; `3D + Sec` split cross-section |
-| `15:05` | `Part 04` — Stage 2: Building the Geological Model | Seam correlation matrix, E–W fence diagram, multi-seam stratigraphy (`18` surface layers), 3D elevation contours, block model (`6,720` blocks) &amp; Ash vs CV quality analytics (`10,450` pairs, `R² 0.469`) |
-| `17:26` | `Part 05` — Stage 3: Pit Design, Mining Blocks &amp; Blasting | Max-Flow Ultimate Pit Optimizer (`RF_40 ★`), nested pushbacks, 5-bench pit shell &amp; spiral haul ramp, `266` mining areas &amp; Kuz-Ram drill/blast (`71,111` holes, `X50/X80 318.3/549.9 mm`) |
-| `20:07` | `Part 06` — Stage 4: 12-Month Production Scheduling | Draft version, auto-precedence, OR-Tools SCIP/MILP solve (`47.52 Mt`: `28.98 Mt` coal + `18.54 Mt` waste across `59` tasks), **Quality &amp; Blending** compliance chart, 4D playback, fork &amp; immutable publish |
-| `21:55` | `Part 07` — Stage 5: Wash Plant, Blending &amp; 3D Haulage | 7-node/7-arc CHPP flowsheet, on-screen float-sink washability CSV format guide, live RD `1.50` cut-density simulation (`79.29%` yield), balanced mass flow &amp; rimpull fleet sizing (`14` CAT 785D trucks peak, `$28.75M` total haul cost) |
-| `24:25` | `Part 08` — Stage 6: Budget, Cashflow &amp; Financial Risk | Cost/price deck, LOM cashflow &amp; Unit-Cost Margin Waterfall (`$75.9` realized down to `$42.4/t` free margin), `±15%` tornado chart, 1,000-trial Monte Carlo (`P50 $905.51M`, `100%` Prob &gt; 0) &amp; scenario comparison |
-| `26:31` | `Part 09` — Stage 7: Crews, Actuals &amp; Technical Drafting Memos | Rotating crews &amp; personnel (`100%` coverage, `24` manned / `0` unmanned), on-screen Q1 actuals CSV format guide, `F1`/`F2`/`F3` reconciliation, Dual SAMREC (2016) + JORC (2012) drafting memo (`GTIS 261.67 Mt`, SHA-256 fingerprint) &amp; `Ctrl+K` quick-jump |
+Signing in, touring the 7-stage workspace, creating `Mpumalanga North Colliery` (`EPSG:32735`), rock densities, Ash/CV quality specs, 12-month planning calendar &amp; fleets. ([Jump on YouTube at `03:13`](https://youtu.be/Cyq-zHbvXVM?t=193))
+
+https://github.com/user-attachments/assets/43057bc2-3da6-4edb-a95e-5f5f411dfdfa
+
+</details>
+
+<details>
+<summary><strong>Part 03a — Stage 1: DTM &amp; 4-Table Borehole Data Formats (04:57)</strong></summary>
+
+On-screen data-format guides explaining every column and supported alternative format for Terrain DTMs (`.asc`, `.dxf`, `.xml`, `.grd`, `.tif`, `.csv`, `.xyz`) and 4-table boreholes (`collars`, `surveys`, `lithology`, `assays`). ([Jump on YouTube at `06:29`](https://youtu.be/Cyq-zHbvXVM?t=390))
+
+https://github.com/user-attachments/assets/64cd4829-5efb-4ee6-9091-c692c4bba181
+
+</details>
+
+<details>
+<summary><strong>Part 03b — Stage 1: CAD Strings, Aerial Imagery &amp; Live 3D XYZ HUD (03:38)</strong></summary>
+
+Importing `1,000` boreholes (`0` warnings / `0` errors), DXF/STR string formats, GeoTIFF/ECW read-only aerial imagery draping, live 3D Pointer XYZ HUD sweep &amp; `3D + Sec` split cross-section view. ([Jump on YouTube at `11:27`](https://youtu.be/Cyq-zHbvXVM?t=687))
+
+https://github.com/user-attachments/assets/da9bf17e-e20e-4770-bd9f-436dbf65469c
+
+</details>
+
+<details>
+<summary><strong>Part 04 — Stage 2: Building the Geological Model (02:21)</strong></summary>
+
+Seam correlation matrix, E–W fence diagram, multi-seam stratigraphy (`18` surface layers), 3D elevation contours, block model (`6,720` blocks) &amp; Ash vs CV quality analytics (`10,450` pairs, `R² 0.469`). ([Jump on YouTube at `15:05`](https://youtu.be/Cyq-zHbvXVM?t=905))
+
+https://github.com/user-attachments/assets/d9001aa3-7fe3-45e3-8d16-c67de1d4314c
+
+</details>
+
+<details>
+<summary><strong>Part 05 — Stage 3: Pit Design, Mining Blocks &amp; Blasting (02:42)</strong></summary>
+
+Max-Flow Ultimate Pit Optimizer (`RF_40 ★`), nested pushbacks, 5-bench pit shell &amp; spiral haul ramp, `266` mining areas &amp; Kuz-Ram drill/blast (`71,111` holes, `X50/X80 318.3/549.9 mm`). ([Jump on YouTube at `17:26`](https://youtu.be/Cyq-zHbvXVM?t=1046))
+
+https://github.com/user-attachments/assets/3be36e5a-96e3-43df-ae51-03fa38f6aa94
+
+</details>
+
+<details>
+<summary><strong>Part 06 — Stage 4: 12-Month Production Scheduling (01:48)</strong></summary>
+
+Draft version, auto-precedence, OR-Tools SCIP/MILP solve (`47.52 Mt`: `28.98 Mt` coal + `18.54 Mt` waste across `59` tasks), **Quality &amp; Blending** compliance chart, 4D playback, fork &amp; immutable publish. ([Jump on YouTube at `20:07`](https://youtu.be/Cyq-zHbvXVM?t=1208))
+
+https://github.com/user-attachments/assets/249b6922-cbb8-4285-8214-78b4a4025924
+
+</details>
+
+<details>
+<summary><strong>Part 07 — Stage 5: Wash Plant, Blending &amp; 3D Haulage (02:29)</strong></summary>
+
+7-node/7-arc CHPP flowsheet, on-screen float-sink washability CSV format guide, live RD `1.50` cut-density simulation (`79.29%` yield), balanced mass flow &amp; rimpull fleet sizing (`14` CAT 785D trucks peak, `$28.75M` total haul cost). ([Jump on YouTube at `21:55`](https://youtu.be/Cyq-zHbvXVM?t=1316))
+
+https://github.com/user-attachments/assets/c95ef421-a5b8-498d-afac-4d6aeafd5d6d
+
+</details>
+
+<details>
+<summary><strong>Part 08 — Stage 6: Budget, Cashflow &amp; Financial Risk (02:06)</strong></summary>
+
+Cost/price deck, LOM cashflow &amp; Unit-Cost Margin Waterfall (`$75.9` realized down to `$42.4/t` free margin), `±15%` tornado chart, 1,000-trial Monte Carlo (`P50 $905.51M`, `100%` Prob &gt; 0) &amp; scenario comparison. ([Jump on YouTube at `24:25`](https://youtu.be/Cyq-zHbvXVM?t=1465))
+
+https://github.com/user-attachments/assets/7bc517a7-c4a9-4fb2-9c73-5e18e6acf5fd
+
+</details>
+
+<details>
+<summary><strong>Part 09 — Stage 7: Crews, Actuals &amp; Technical Drafting Memos (02:26)</strong></summary>
+
+Rotating crews &amp; personnel (`100%` coverage, `24` manned / `0` unmanned), on-screen Q1 actuals CSV format guide, `F1`/`F2`/`F3` reconciliation, Dual SAMREC (2016) + JORC (2012) drafting memo (`GTIS 261.67 Mt`, SHA-256 fingerprint) &amp; `Ctrl+K` quick-jump. ([Jump on YouTube at `26:31`](https://youtu.be/Cyq-zHbvXVM?t=1591))
+
+https://github.com/user-attachments/assets/a4966217-ff1a-490b-8081-241d026c22f6
 
 </details>
 
