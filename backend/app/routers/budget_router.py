@@ -29,12 +29,12 @@ class BudgetScenarioCreate(BaseModel):
     haulage_cost_per_t_km: float = Field(0.28, ge=0.0)
     avg_haul_distance_km: float = Field(3.2, ge=0.0)
     chpp_processing_cost_per_t: float = Field(3.10, ge=0.0)
-    chpp_yield_pct: float = Field(86.5, gt=1.0, le=100.0)
+    chpp_yield_pct: float = Field(86.5, gt=0.0, le=100.0)
     rehab_closure_cost_per_bcm: float = Field(0.35, ge=0.0)
     fixed_overhead_per_period: float = Field(420000.0, ge=0.0)
     labor_cost_per_shift_hour: float = Field(85.0, ge=0.0)
-    discount_rate_pct: float = Field(10.0, ge=0.0, le=50.0)
-    corporate_tax_pct: float = Field(28.0, ge=0.0, le=60.0)
+    discount_rate_pct: float = Field(10.0, ge=0.0, le=100.0)
+    corporate_tax_pct: float = Field(28.0, ge=0.0, le=100.0)
     periods_per_year: float = Field(4.0, ge=1.0, le=365.0)
     capex_items: Optional[List[Dict[str, Any]]] = None
 
@@ -45,36 +45,42 @@ class BudgetScenarioUpdate(BaseModel):
     currency: Optional[str] = None
     status: Optional[str] = None
     schedule_version_id: Optional[str] = None
-    export_price_per_t: Optional[float] = None
-    domestic_price_per_t: Optional[float] = None
-    export_split_pct: Optional[float] = None
-    royalty_pct: Optional[float] = None
-    waste_mining_cost_per_bcm: Optional[float] = None
-    coal_mining_cost_per_t: Optional[float] = None
-    drill_blast_cost_per_bcm: Optional[float] = None
-    haulage_cost_per_t_km: Optional[float] = None
-    avg_haul_distance_km: Optional[float] = None
-    chpp_processing_cost_per_t: Optional[float] = None
-    chpp_yield_pct: Optional[float] = None
-    rehab_closure_cost_per_bcm: Optional[float] = None
-    fixed_overhead_per_period: Optional[float] = None
-    labor_cost_per_shift_hour: Optional[float] = None
-    discount_rate_pct: Optional[float] = None
-    corporate_tax_pct: Optional[float] = None
-    periods_per_year: Optional[float] = None
+    export_price_per_t: Optional[float] = Field(None, gt=0.0)
+    domestic_price_per_t: Optional[float] = Field(None, gt=0.0)
+    export_split_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    royalty_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    waste_mining_cost_per_bcm: Optional[float] = Field(None, ge=0.0)
+    coal_mining_cost_per_t: Optional[float] = Field(None, ge=0.0)
+    drill_blast_cost_per_bcm: Optional[float] = Field(None, ge=0.0)
+    haulage_cost_per_t_km: Optional[float] = Field(None, ge=0.0)
+    avg_haul_distance_km: Optional[float] = Field(None, ge=0.0)
+    chpp_processing_cost_per_t: Optional[float] = Field(None, ge=0.0)
+    chpp_yield_pct: Optional[float] = Field(None, gt=0.0, le=100.0)
+    rehab_closure_cost_per_bcm: Optional[float] = Field(None, ge=0.0)
+    fixed_overhead_per_period: Optional[float] = Field(None, ge=0.0)
+    labor_cost_per_shift_hour: Optional[float] = Field(None, ge=0.0)
+    discount_rate_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    corporate_tax_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    periods_per_year: Optional[float] = Field(None, ge=1.0, le=365.0)
     capex_items: Optional[List[Dict[str, Any]]] = None
 
 
 class MonteCarloRequest(BaseModel):
-    iterations: int = Field(1000, ge=200, le=5000)
-    price_vol_pct: float = Field(15.0, ge=1.0, le=60.0)
-    opex_vol_pct: float = Field(12.0, ge=1.0, le=60.0)
-    yield_vol_pct: float = Field(4.0, ge=0.5, le=25.0)
-    capex_vol_pct: float = Field(15.0, ge=1.0, le=60.0)
+    iterations: int = Field(1000, ge=1, le=50000)
+    price_vol_pct: float = Field(15.0, ge=0.0, le=60.0)
+    opex_vol_pct: float = Field(12.0, ge=0.0, le=60.0)
+    yield_vol_pct: float = Field(4.0, ge=0.0, le=25.0)
+    capex_vol_pct: float = Field(15.0, ge=0.0, le=60.0)
     seed: int = 42
-    price_opex_corr: float = Field(0.25, ge=-0.95, le=0.95)
-    price_yield_corr: float = Field(0.0, ge=-0.95, le=0.95)
-    opex_capex_corr: float = Field(0.20, ge=-0.95, le=0.95)
+    price_opex_corr: float = Field(0.25, ge=-0.99, le=0.99)
+    price_yield_corr: float = Field(0.0, ge=-0.99, le=0.99)
+    opex_capex_corr: float = Field(0.20, ge=-0.99, le=0.99)
+
+
+def _budget_error_status(msg: str) -> int:
+    if msg.startswith(("INSUFFICIENT_PLAN_DATA", "INVALID_BUDGET_PARAMETER", "INVALID_CAPEX_PERIOD")):
+        return 422
+    return 404
 
 
 def _ser_scenario(sc) -> Dict[str, Any]:
@@ -120,13 +126,19 @@ def list_budget_scenarios(site_id: str, db: Session = Depends(get_db)):
 def create_budget_scenario(site_id: str, payload: BudgetScenarioCreate, db: Session = Depends(get_db)):
     if not db.query(Site).filter(Site.site_id == site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
-    sc = BudgetService(db).create_scenario(site_id, payload.model_dump())
+    try:
+        sc = BudgetService(db).create_scenario(site_id, payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=_budget_error_status(str(exc)), detail=str(exc)) from exc
     return _ser_scenario(sc)
 
 
 @router.put("/scenarios/{scenario_id}")
 def update_budget_scenario(scenario_id: str, payload: BudgetScenarioUpdate, db: Session = Depends(get_db)):
-    sc = BudgetService(db).update_scenario(scenario_id, payload.model_dump(exclude_unset=True))
+    try:
+        sc = BudgetService(db).update_scenario(scenario_id, payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=_budget_error_status(str(exc)), detail=str(exc)) from exc
     if not sc:
         raise HTTPException(status_code=404, detail="Budget scenario not found")
     return _ser_scenario(sc)
@@ -140,29 +152,34 @@ def delete_budget_scenario(scenario_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/scenarios/{scenario_id}/evaluate")
-def evaluate_budget_scenario(scenario_id: str, db: Session = Depends(get_db)):
+def evaluate_budget_scenario(
+    scenario_id: str,
+    actuals_source_type: str = Query("survey", description="survey | weighbridge | plant_feed"),
+    db: Session = Depends(get_db),
+):
     try:
-        return BudgetService(db).evaluate_scenario(scenario_id)
+        return BudgetService(db).evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type)
     except ValueError as exc:
         msg = str(exc)
-        status = 422 if msg.startswith("INSUFFICIENT_PLAN_DATA") else 404
-        raise HTTPException(status_code=status, detail=msg) from exc
+        raise HTTPException(status_code=_budget_error_status(msg), detail=msg) from exc
 
 
 @router.post("/scenarios/{scenario_id}/monte-carlo")
 def run_monte_carlo(
     scenario_id: str,
     payload: Optional[MonteCarloRequest] = None,
+    actuals_source_type: str = Query("survey", description="survey | weighbridge | plant_feed"),
     db: Session = Depends(get_db),
 ):
     """Run vectorized Monte Carlo NPV simulation with P10/P50/P90 & cumulative probability S-curve."""
     req = payload or MonteCarloRequest()
     try:
-        return BudgetService(db).run_monte_carlo(scenario_id, **req.model_dump())
+        return BudgetService(db).run_monte_carlo(
+            scenario_id, actuals_source_type=actuals_source_type, **req.model_dump()
+        )
     except ValueError as exc:
         msg = str(exc)
-        status = 422 if msg.startswith("INSUFFICIENT_PLAN_DATA") else 404
-        raise HTTPException(status_code=status, detail=msg) from exc
+        raise HTTPException(status_code=_budget_error_status(msg), detail=msg) from exc
 
 
 @router.post("/site/{site_id}/compare")
@@ -170,25 +187,29 @@ def compare_site_scenarios(site_id: str, db: Session = Depends(get_db)):
     """Evaluate and rank all budget scenarios for a site side-by-side."""
     if not db.query(Site).filter(Site.site_id == site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
-    return BudgetService(db).compare_scenarios(site_id)
+    try:
+        return BudgetService(db).compare_scenarios(site_id)
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=_budget_error_status(msg), detail=msg) from exc
 
 
 @router.get("/scenarios/{scenario_id}/export")
 def export_budget_scenario(
     scenario_id: str,
     format: str = Query("csv", description="csv | html"),
+    actuals_source_type: str = Query("survey", description="survey | weighbridge | plant_feed"),
     db: Session = Depends(get_db),
 ):
     svc = BudgetService(db)
     try:
         if format.lower().strip() == "html":
-            return HTMLResponse(content=svc.export_html(scenario_id))
+            return HTMLResponse(content=svc.export_html(scenario_id, actuals_source_type=actuals_source_type))
         return PlainTextResponse(
-            content=svc.export_csv(scenario_id),
+            content=svc.export_csv(scenario_id, actuals_source_type=actuals_source_type),
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="mine_budget_{scenario_id[:8]}.csv"'},
         )
     except ValueError as exc:
         msg = str(exc)
-        status = 422 if msg.startswith("INSUFFICIENT_PLAN_DATA") else 404
-        raise HTTPException(status_code=status, detail=msg) from exc
+        raise HTTPException(status_code=_budget_error_status(msg), detail=msg) from exc

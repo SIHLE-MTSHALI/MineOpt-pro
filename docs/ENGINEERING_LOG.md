@@ -4,6 +4,22 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.10.0 — 2026-12-23 — Wave 4 Re-Audit: Budget Financial Rigor & Compliance Report Integrity
+
+- **GitHub Issue:** `#138`
+- **Git Tag:** `v2.10.0`
+- **Previous Revision:** `02680273` (`v2.9.0`)
+- **Bump Rationale:** `MINOR` — multi-component Wave 4 financial modeling, straight-line depreciation & tax-loss carry-forward, Monte Carlo alignment, and compliance report provenance/disclosure remediation (11 audit findings: `#1`–`#8`, `#13`–`#15`).
+- **Key Changes:**
+  - `backend/app/services/budget_service.py` & `backend/app/routers/budget_router.py`: preserved leading idle calendar periods with `calendar_period_index` discounting and out-of-horizon CAPEX flagging (`#1`), added `is_bankable` / non-bankable disclosures for levelized `ActivityArea` volumes & unstaffed labor (`#2`, `#3`), replaced silent clamps with strict parameter validation (`#4`), implemented straight-line CAPEX depreciation & cumulative tax-loss carry-forward shared identically with vectorized Monte Carlo (`#5`, `#7`), enforced single-basis `actuals_source_type` filtering excluding `lab_assay` (`#6`), and added strict boolean parsing with consistent material `waste_tonnes` haulage (`#8`).
+  - `backend/app/services/compliance_report_service.py` & `backend/app/routers/reporting_router.py`: strict site-scoped lookup for explicit `schedule_version_id` (`#13`), per-field `data_provenance` and honest unassessed Table 1 reporting (`#14`), prominent non-bankable illustrative disclaimer banner across JSON/CSV/HTML (`#15`), and strict `is_coal` parsing in dashboard stats.
+  - `backend/tests/test_wave4_reaudit_budget_and_compliance.py`: independent financial/tax/MC and compliance provenance oracle suite covering `#1`–`#8` and `#13`–`#15`.
+- **Verification:**
+  - `ruff check --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706 app` passed (0 errors).
+  - Full backend pytest suite, root `tests/test_root_app_module_resolution.py`, frontend lint/tests, `docs/API_DOCUMENTATION.md` regen, `extract_release_notes.py --version 2.10.0`, PII=0, BRAND=0, and `MineOpt Pro CI` verified prior to squash-merge.
+
+---
+
 ## v2.9.0 — 2026-12-23 — Wave 3 Re-Audit: Pit Optimizer, TIN/Boreholes, Kriging, Ramps & CAD
 
 - **GitHub Issue:** `#137`

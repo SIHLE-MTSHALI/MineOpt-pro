@@ -283,9 +283,12 @@ def get_dashboard_stats(schedule_version_id: str, db: Session = Depends(get_db))
         qty = task.planned_quantity or 0
         total_tons += qty
 
+        from ..services.budget_service import _parse_strict_bool
+
         is_coal = False
         if isinstance(task.kpi_tags, dict) and "is_coal" in task.kpi_tags:
-            is_coal = bool(task.kpi_tags["is_coal"])
+            parsed_coal = _parse_strict_bool(task.kpi_tags["is_coal"])
+            is_coal = bool(parsed_coal) if parsed_coal is not None else False
         elif task.material_type_id and task.material_type_id in mat_map:
             m = mat_map[task.material_type_id]
             cat_name = f"{m.category or ''} {m.name or ''}".lower()
