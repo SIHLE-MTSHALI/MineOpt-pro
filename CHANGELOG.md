@@ -4,6 +4,19 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.8.0] — 2026-12-23 (Wave 2 Re-Audit: Production MILP, Material Flow, CHPP & Shift Roster)
+
+### Fixed
+- **Production Optimizer Valuation & Penalty Reconciliation (`C-03`, `#26`, `#136`)**: Eliminated positive waste revenue (`waste_val = 0.0` by default and from `MineBudgetScenario`, never turning half of `waste_mining_cost_per_bcm` into a reward), removed artificial `max(1.0, ...)` floor on net coal value, aligned `target_penalties` to configured penalty rates, and reconciled excess `HorizonTarget` penalties into `total_penalty` and `DecisionExplanation.penalty_breakdown`.
+- **Production Optimizer Feasibility, Precedence & Pinning (`#24`, `#25`, `#27`, `#136`)**: Rejected zero-capacity slices under `enforce_full_extraction=True` with `INFEASIBLE_NO_CAPACITY`, verified mass conservation independently per slice, enforced `finish_start` lag and surfaced unsupported activity-only precedence rules, and rejected pins lacking valid `resource_id`, exceeding period capacity, or violating precedence rules (`INVALID_PIN`).
+- **Material Flow Multi-Order Allocation & Due Dates (`C-04`, `#16`, `#136`)**: Added explicit per-order-per-sink-per-period allocation variables bounded by physical sink inflow so shared sinks can never double-count deliveries across multiple orders; enforced strict `period.end_datetime <= due_date` with no last-period fallback.
+- **Unified Washed-Product Flow Graph & Mass Balance Gate (`C-05`, `#17`, `#21`, `#22`, `#136`)**: Tracked washed product streams end-to-end across stockpiles and pass-through nodes with feed-ash-dependent washability yield/quality adjustment, hard-enforced `mass_balance_error_tonnes <= 1e-2` (`MASS_BALANCE_ERROR` on mismatch), penalized unmeasured streams on soft quality specs, enforced `schedule_locked` routing, and respected maintenance/non-working calendar periods (`0.0` plant capacity).
+- **Canonical Coal Quality & CHPP Circuit Validation (`#18`, `#19`, `#20`, `#23`, `#136`)**: Added shared `backend/app/services/canonical_quality.py` helper; aligned `chpp_circuit_service` to read canonical `Ash_ADB`/`CV_ARB` table keys, validate raw feed/stage bounds before calculation, and flag non-physical reject ash/CV results via `is_physically_valid` and `feasibility_warnings`; tracked and enforced `field_coverage` / `partial_fields` across `QualityService` and `QualitySimulator` so partially assayed coal cannot falsely pass compliance.
+- **Shift Scheduling Fail-Closed Crews & Certificate Bounds (`#28`–`#30`, `#136`)**: Loaded all site crews including inactive ones and failed closed on missing/inactive crews, missing/inactive templates, and empty patterns; enforced qualification validity across the full shift window `[period.start_datetime, period.end_datetime]` with safe timezone alignment; surfaced exclusion warnings in `solve_roster`.
+
+### Testing
+- Added `backend/tests/test_wave2_reaudit_solvers_flow_shift.py` with independent oracle tests covering `C-03`, `C-04`, `C-05`, and `#16`–`#30`.
+
 ## [2.7.0] — 2026-12-23 (Wave 1 Re-Audit: Stockpile Correctness, Multi-Tenant Isolation & Fatal Lint CI)
 
 ### Fixed

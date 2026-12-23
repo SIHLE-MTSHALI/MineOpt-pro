@@ -37,6 +37,8 @@ class BlendQualityResult:
     total_tonnes: float
     source_count: int
     warnings: List[str]
+    field_coverage: Dict[str, float] = field(default_factory=dict)
+    partial_fields: List[str] = field(default_factory=list)
 
     def __getitem__(self, key):
         # Legacy compatibility: allow result["CV"] and metadata keys
@@ -50,6 +52,10 @@ class BlendQualityResult:
             return self.source_count
         if key == "warnings":
             return self.warnings
+        if key == "field_coverage":
+            return self.field_coverage
+        if key == "partial_fields":
+            return self.partial_fields
         raise KeyError(key)
 
     def get(self, key, default=None):
@@ -408,12 +414,26 @@ class QualityService:
             if qv:
                 all_fields.update(qv.keys())
         
-        # Calculate blended value for each field
+        # Calculate blended value and assay coverage fraction for each field (Re-Audit #20)
         result = {}
+        field_coverage: Dict[str, float] = {}
+        partial_fields: List[str] = []
         total_tonnes = sum(s.get('quantity_tonnes', 0) for s in sources)
         
         for field_name in all_fields:
             rule = field_rules.get(field_name, 'WeightedAverage')
+            measured_tonnes = sum(
+                s.get('quantity_tonnes', 0)
+                for s in sources
+                if field_name in s.get('quality_vector', {}) and s.get('quality_vector', {}).get(field_name) is not None and s.get('quantity_tonnes', 0) > 0
+            )
+            cov = (measured_tonnes / total_tonnes) if total_tonnes > 0 else 0.0
+            field_coverage[field_name] = round(cov, 4)
+            if total_tonnes > 0 and cov < 1.0 - 1e-6:
+                partial_fields.append(field_name)
+                warnings.append(
+                    f"Partial assay coverage: '{field_name}' measured on {cov * 100.0:.1f}% of blend tonnage."
+                )
             
             if rule == 'WeightedAverage':
                 weighted_sum = 0.0
@@ -421,7 +441,7 @@ class QualityService:
                 for src in sources:
                     qv = src.get('quality_vector', {})
                     tonnes = src.get('quantity_tonnes', 0)
-                    if field_name in qv and tonnes > 0:
+                    if field_name in qv and qv[field_name] is not None and tonnes > 0:
                         weighted_sum += qv[field_name] * tonnes
                         weight_total += tonnes
                 result[field_name] = round(weighted_sum / weight_total, 4) if weight_total > 0 else 0.0
@@ -455,7 +475,7 @@ class QualityService:
                 for src in sources:
                     qv = src.get('quality_vector', {})
                     tonnes = src.get('quantity_tonnes', 0)
-                    if field_name in qv and tonnes > 0:
+                    if field_name in qv and qv[field_name] is not None and tonnes > 0:
                         weighted_sum += qv[field_name] * tonnes
                         weight_total += tonnes
                 result[field_name] = round(weighted_sum / weight_total, 4) if weight_total > 0 else 0.0
@@ -464,7 +484,9 @@ class QualityService:
             quality_vector=result,
             total_tonnes=total_tonnes,
             source_count=len(sources),
-            warnings=warnings
+            warnings=warnings,
+            field_coverage=field_coverage,
+            partial_fields=partial_fields,
         )
 
     def check_spec_compliance(
@@ -549,7 +571,8 @@ class QualityService:
     def evaluate_constraints(
         quality_vector: Dict[str, float],
         constraints: List[Dict],  # List of constraint definitions
-        tolerance: float = 0.0
+        tolerance: float = 0.0,
+        field_coverage: Optional[Dict[str, float]] = None,
     ) -> ConstraintCheckResult:
         """
         Evaluate quality against a set of constraints.
@@ -588,6 +611,16 @@ class QualityService:
                 checks_unknown += 1
                 missing_fields.append(field_name)
                 violations.append(f"{field_name}: missing measurement (unknown)")
+                if is_hard:
+                    hard_violated = True
+                continue
+
+            if field_coverage is not None and field_name in field_coverage and field_coverage[field_name] < 1.0 - 1e-6:
+                checks_unknown += 1
+                missing_fields.append(field_name)
+                violations.append(
+                    f"{field_name}: partial_assay_coverage ({field_coverage[field_name] * 100.0:.1f}% measured; cannot confirm compliance)"
+                )
                 if is_hard:
                     hard_violated = True
                 continue

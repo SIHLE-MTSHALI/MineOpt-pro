@@ -142,6 +142,8 @@ class SimulationResult:
     random_seed: Optional[int] = None
     quantiles: Tuple[float, ...] = (5.0, 50.0, 95.0)
     unrecognized_wash_fields: List[str] = field(default_factory=list)
+    field_coverage: Dict[str, float] = field(default_factory=dict)
+    partial_fields: List[str] = field(default_factory=list)
     
     def to_dict(self) -> Dict:
         """Convert to serializable dictionary."""
@@ -150,6 +152,8 @@ class SimulationResult:
             "random_seed": self.random_seed,
             "quantiles": list(self.quantiles),
             "unrecognized_wash_fields": self.unrecognized_wash_fields,
+            "field_coverage": self.field_coverage,
+            "partial_fields": self.partial_fields,
             "quality_stats": self.quality_stats,
             "spec_compliance": self.spec_compliance,
             "overall_compliance": self.overall_compliance,
@@ -246,12 +250,18 @@ class QualitySimulator:
         total_quantity = sum(p.quantity_tonnes for p in parcels)
         
         blended_quality = {}
+        field_coverage: Dict[str, float] = {}
+        partial_fields: List[str] = []
         for field in all_fields:
             field_total_qty = sum(
                 p.quantity_tonnes
                 for p in parcels
                 if field in parcel_samples[p.parcel_id]['quality']
             )
+            cov = (field_total_qty / total_quantity) if total_quantity > 0 else 0.0
+            field_coverage[field] = round(cov, 4)
+            if total_quantity > 0 and cov < 1.0 - 1e-6:
+                partial_fields.append(field)
             weighted_sum = np.zeros(self.n_simulations)
             if field_total_qty > 0:
                 for parcel in parcels:
@@ -280,7 +290,10 @@ class QualitySimulator:
         
         if specs:
             for spec in specs:
-                if spec.field_name not in blended_quality:
+                if (
+                    spec.field_name not in blended_quality
+                    or field_coverage.get(spec.field_name, 0.0) < 1.0 - 1e-6
+                ):
                     spec_compliance[spec.field_name] = 0.0
                     if spec.is_hard_constraint:
                         compliance_mask[:] = False
@@ -317,6 +330,8 @@ class QualitySimulator:
             simulation_time_ms=duration_ms,
             random_seed=self.random_seed,
             quantiles=self.quantiles,
+            field_coverage=field_coverage,
+            partial_fields=partial_fields,
         )
     
     def simulate_with_wash_plant(
@@ -366,9 +381,15 @@ class QualitySimulator:
         total_output_qty = total_input_qty * yield_samples
         
         blended_quality = {}
+        wash_field_coverage: Dict[str, float] = {}
+        wash_partial_fields: List[str] = []
         
         for field in all_fields:
             field_qty = sum(p.quantity_tonnes for p in parcels if field in p.quality_distributions)
+            cov = (field_qty / total_input_qty) if total_input_qty > 0 else 0.0
+            wash_field_coverage[field] = round(cov, 4)
+            if total_input_qty > 0 and cov < 1.0 - 1e-6:
+                wash_partial_fields.append(field)
             weighted_sum = np.zeros(self.n_simulations)
             
             if field_qty > 0:
@@ -415,7 +436,10 @@ class QualitySimulator:
         
         if specs:
             for spec in specs:
-                if spec.field_name not in blended_quality:
+                if (
+                    spec.field_name not in blended_quality
+                    or wash_field_coverage.get(spec.field_name, 0.0) < 1.0 - 1e-6
+                ):
                     spec_compliance[spec.field_name] = 0.0
                     if spec.is_hard_constraint:
                         compliance_mask[:] = False
@@ -448,6 +472,8 @@ class QualitySimulator:
             random_seed=self.random_seed,
             quantiles=self.quantiles,
             unrecognized_wash_fields=unrecognized_wash_fields,
+            field_coverage=wash_field_coverage,
+            partial_fields=wash_partial_fields,
         )
     
     def _calculate_sensitivity(
