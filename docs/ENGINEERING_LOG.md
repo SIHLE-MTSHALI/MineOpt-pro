@@ -4,6 +4,24 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.6.4 — 2026-12-23 — Schedule Quality Tab Fix & Reworked Trailer/Walkthrough Media
+
+- **GitHub Issue:** `#129`
+- **Git Tag:** `v2.6.4`
+- **Previous Revision:** `31521053` (`v2.6.3`)
+- **Bump Rationale:** `PATCH` — single React tab-rendering bug fix + regression test, plus completely reworked Trailer (`02:04`, `34.1 MB`), 9-chapter synced Walkthrough (`28:57`, `159.8 MB`), flat Swiss posters, and README refresh.
+- **Key Changes:**
+  - `frontend/src/components/workspace/panels/ScheduleGanttPanel.jsx`: scoped `Explanations & Constraints` exclusively to `activeSubTab === 'explanations'` so `Quality & Blending` renders at the top of the panel without being pushed below the fold.
+  - `frontend/src/__tests__/ScheduleGanttPanel.test.jsx`: added negative assertions verifying `Explanations & Constraints` content does not render on the `Quality & Blending` tab.
+  - `docs/media/trailer-poster.png`, `docs/media/walkthrough-poster.png`, `README.md`: updated to flat Swiss 16:9 posters featuring real live `v2.6.4` 3D viewport capture with `LAST` XYZ Pointer HUD, new `v2.6.4` video asset URLs, exact durations/sizes, and exact 9-chapter timestamp index.
+  - Synced `VERSION`, `frontend/package.json`, `CHANGELOG.md`, and `docs/API_DOCUMENTATION.md` to `2.6.4`.
+- **Verification:**
+  - Midpoint frame sync audit across all 9 walkthrough chapters (68 atomic beats) verified `p06_04`, `p07_03`, `p09_01`, and `p09_03` live on screen.
+  - HyperFrames `check` passed (`0` runtime/layout/motion/audio errors, `60/60` WCAG AA contrast checks); all 12 trailer snapshots visually inspected.
+  - Frontend tests, lint, production build, release-notes extractor, and `MineOpt Pro CI` verified before squash-merge.
+
+---
+
 ## v2.6.3 — 2026-12-23 — Live Panel Sync on Import via `sceneRevision`
 
 - **GitHub Issue:** `#127`
