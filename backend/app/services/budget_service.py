@@ -1122,11 +1122,12 @@ class BudgetService:
         warnings_html = ""
         if rep.get("warnings") or not rep["is_bankable"]:
             items = "".join(f"<li>{html.escape(w)}</li>" for w in (rep.get("warnings") or []))
+            ul_html = f'<ul style="margin:6px 0 0 18px;padding:0;">{items}</ul>' if items else ""
             banner_txt = html.escape(rep.get("valuation_disclaimer") or "Valuation carries open caveats.")
             warnings_html = (
                 f"<div style='background:#FEF3C7;border:2px solid #D97706;padding:10px 14px;border-radius:4px;"
                 f"margin-bottom:12px;font-size:11px;color:#78350F;'><strong>VALUATION NOTICE — {banner_txt}</strong>"
-                f"{f'<ul style=\"margin:6px 0 0 18px;padding:0;\">{items}</ul>' if items else ''}</div>"
+                f"{ul_html}</div>"
             )
         rows_html = "\n".join(
             f"<tr><td>{p['period_index']}</td><td>{html.escape(p['period_name'])}</td>"
