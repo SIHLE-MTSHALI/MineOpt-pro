@@ -11,6 +11,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.6.1"><strong>Latest Release: v2.6.1</strong></a> &middot;
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases">All Releases</a> &middot;
+  <a href="CHANGELOG.md">Changelog</a> &middot;
+  <a href="docs/RELEASE_POLICY.md">Release Policy</a>
+</p>
+
+<p align="center">
   <a href="docs/USER_GUIDE.md">User Guide</a> &middot;
   <a href="docs/API_DOCUMENTATION.md">API Reference</a> &middot;
   <a href="docs/DEVELOPER_GUIDE.md">Developer Guide</a> &middot;
@@ -103,7 +110,7 @@ Workspace navigation follows a progressive 7-stage engineering ribbon backed by 
 
 | Stage | Workbench & Engines | Key Capabilities |
 | :--- | :--- | :--- |
-| **1. Data & CAD** | `CadDraftingPanel`, `LayerTreePanel`, `PropertiesInspectorPanel`, `SectionViewerPanel` | Multi-format ingestion (4-table CSV boreholes, AutoCAD DXF, Esri ASCII grids, GeoTIFF/ECW orthophotos, Surfer/GeoJSON), Float64 floating-origin precision, 3D CAD string geometry (offset, fillet, smooth, densify, simplify, TIN drape, `Union` / `Intersect` / `Subtract` booleans, DXF export), `3D + Sec` synchronized split cross-sections (`E–W Pit`, `N–S Pit`, `NW–SE`). |
+| **1. Data & CAD** | `CadDraftingPanel`, `LayerTreePanel`, `PropertiesInspectorPanel`, `SectionViewerPanel` | Multi-format ingestion (4-table CSV boreholes, AutoCAD DXF with `INSERT`/bulge/arc support, Esri ASCII grids, GeoTIFF/ECW orthophotos with CRS reprojection, Surfer/GeoJSON), Float64 floating-origin precision, **always-visible live 3D pointer XYZ coordinate HUD** (`ViewportCursorCoordsHud` with 3-tier BVH/datum/sky raycasting & synced `CadStatusBar`), 3D CAD string geometry (offset, fillet, smooth, densify, simplify, TIN drape, hole-preserving `Union` / `Intersect` / `Subtract` booleans, authenticated DXF export), `3D + Sec` synchronized split cross-sections (`E–W Pit`, `N–S Pit`, `NW–SE`). |
 | **2. Geology** | `GeologyToolsPanel`, `Viewport3DPanel` | `PyKrige` 2D & true 3D Ordinary Kriging, multi-seam stratigraphic surface gridding, seam correlation matrix, borehole fence correlation diagrams, Grid Math & economic strip-ratio cut-off corridors, variography, directional swath validation, and **Coal Quality Analytics** (`Ash % vs CV MJ/kg` OLS regression `R²` & `E–W`/`N–S` swath profiles). |
 | **3. Mine Design** | `MineDesignPanel` | **3D Max-Flow / Min-Cut Ultimate Pit Optimizer** (`PitOptimizerService` via OR-Tools `SimpleMaxFlow` across Revenue Factors `0.40`–`1.20` using native exact closure or volume-conserving super-cell aggregation, exact axial/diagonal slope-cone validation, Best/Worst/Specified NPV + 1-click 3D materialization), multi-sector pit shell & haul-ramp projection, nested pushback phasing, Geo-to-Mining-Model bench block slicing, dump cut/fill volumes, and **Cunningham Kuz-Ram Drill & Blast** (`X50`/`X80`, uniformity `n`, 14-point Rosin-Rammler PSD, `v_cut`/`echelon`/`row_by_row` timing, `8 ms` MIC, USBM PPV vibration). |
 | **4. Schedule** | `ScheduleGanttPanel` | Unified **OR-Tools MILP (`SCIP`/`CBC`/`GLOP`)** LOM scheduler enforcing slice mass conservation, vertical bench & explicit `PrecedenceRule` lag sequencing, task pinning, Draft -> Fork -> Immutable Published versioning, Gantt-to-3D period playback, and **Schedule Quality & Blending** compliance tracking (`Ash %`, `CV MJ/kg`, strip ratio thresholds). |
@@ -115,9 +122,9 @@ Workspace navigation follows a progressive 7-stage engineering ribbon backed by 
 
 ## Architecture & Tech Stack
 
-- **Backend (`backend/`)**: FastAPI, SQLAlchemy 2, Alembic (`72`-table ORM schema / `73` physical tables with Alembic version), PostgreSQL (primary production DB; enforced when `ENVIRONMENT=production`) / SQLite (portable dev/demo/unit tests), Google OR-Tools (`ortools`), NumPy, SciPy, PyKrige, Shapely, Rasterio, PyProj, ezdxf, WeasyPrint, `bcrypt` + `PyJWT` HS256 auth + DB-backed session revocation & audit logs (**35 mounted API routers**: `auth`, `health`, `admin`, and 32 JWT/site-scope-protected domain routers).
-- **Frontend (`frontend/`)**: React 19, Vite 7, Tailwind CSS v4, Dockview (`dockview`), Three.js + React Three Fiber (`@react-three/fiber`, `@react-three/drei`, `three-mesh-bvh`), XYFlow (`@xyflow/react`), Zustand (`workspaceStore.js`), and Lucide icons.
-- **Reporting & Exports**: SAMREC (2016) / SANS 10320 & JORC (2012) Table 1 Technical Drafting Memos (requiring independent Competent Person review and sign-off), Executive Mine Planning Packs, LOM Financial Budget Printouts, and Operational Schedule reports (JSON, formula-sanitized CSV, escaped HTML, Print-to-PDF).
+- **Backend (`backend/`)**: FastAPI, SQLAlchemy 2, Alembic (`72`-table ORM schema / `73` physical tables with Alembic version and integrity constraints/indexes), PostgreSQL (primary production DB; enforced when `ENVIRONMENT=production`) / SQLite (portable dev/demo/unit tests), pinned `requirements.lock`, Google OR-Tools (`ortools`), NumPy, SciPy, PyKrige, Shapely, Rasterio, PyProj, ezdxf, WeasyPrint, `bcrypt` + `PyJWT` HS256 auth + DB-backed session revocation & audit logs (**35 mounted API routers**: `auth`, `health`, `admin`, and 32 JWT/site-scope-protected domain routers).
+- **Frontend (`frontend/`)**: React 19, Vite 7, Tailwind CSS v4, Dockview (`dockview`), Three.js + React Three Fiber (`@react-three/fiber`, `@react-three/drei`, `three-mesh-bvh`), XYFlow (`@xyflow/react`), Zustand (`workspaceStore.js`), and Lucide icons, with `0` production `npm audit` vulnerabilities and live 3D pointer XYZ tracking (`pointerTracker.js`).
+- **Docs, CI & Reporting**: OpenAPI-generated [`docs/API_DOCUMENTATION.md`](docs/API_DOCUMENTATION.md) with CI drift/migration/audit checks (`.github/workflows/ci.yml`), automated GitHub Releases (`.github/workflows/release.yml`), SAMREC (2016) / SANS 10320 & JORC (2012) Table 1 Technical Drafting Memos (requiring independent Competent Person review and sign-off), Executive Mine Planning Packs, LOM Financial Budget Printouts, and Operational Schedule reports (JSON, formula-sanitized CSV, escaped HTML, Print-to-PDF).
 
 ---
 
@@ -176,15 +183,30 @@ For importing real public-domain **USGS Data Series 713** borehole tables placed
 All core engineering engines and UI panels are covered by automated tests:
 
 ```bash
-# Backend unit, solver, compliance & report suites (350+ tests)
+# Backend unit, security, solver oracle, migration & OpenAPI drift suites (375 tests)
 cd backend && pytest -q
 
-# Root ASGI module resolution check
+# Root ASGI module resolution check (2 tests)
 PYTHONPATH=. pytest tests -q
 
-# Frontend ESLint, Jest (13 suites / 29 tests), and Vite production build
+# OpenAPI reference freshness check
+python backend/scripts/generate_api_docs.py --check
+
+# Frontend ESLint, Jest (15 suites / 38 tests), and Vite production build
 cd frontend && npm run lint && npm test -- --watchAll=false && npm run build
 ```
+
+---
+
+## Versioning & Releases
+
+MineOpt Pro tracks a single source of truth in [`VERSION`](VERSION) (loaded by `backend/app/version.py` and mirrored in `frontend/package.json`) using **effort- and impact-proportional Semantic Versioning (`MAJOR.MINOR.PATCH`)** with unbounded numeric segments:
+
+- **`PATCH` (`x.y.Z`)** — Bug fixes, single focused UI/UX enhancements, docs, CI, or release automation updates.
+- **`MINOR` (`x.Y.0`)** — Backwards-compatible multi-component features, new workbenches, or multi-subsystem hardening stages.
+- **`MAJOR` (`X.0.0`)** — Deliberate breaking architectural, API, or database-contract overhauls.
+
+Full release history and downloadable assets are published on [GitHub Releases](https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases) (automated by [`.github/workflows/release.yml`](.github/workflows/release.yml)), with detailed notes in [`CHANGELOG.md`](CHANGELOG.md), [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md), and governance rules in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md).
 
 ---
 

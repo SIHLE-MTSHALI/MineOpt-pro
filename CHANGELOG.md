@@ -2,7 +2,18 @@
 
 All notable releases of **MineOpt Pro** are documented here.
 
-The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
+The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
+
+## [2.6.1] — 2026-12-23 (Strategic SemVer Policy, Automated GitHub Releases & README Refresh)
+
+### Added
+- **Strategic Versioning & Release Policy (`docs/RELEASE_POLICY.md`)**: Codified unbounded, effort- and impact-proportional Semantic Versioning (`PATCH` for small fixes/single UI tweaks/docs/CI, `MINOR` for multi-component features or hardening stages, `MAJOR` strictly for breaking architectural/API/DB overhauls) and a mandatory 7-step release checklist.
+- **Release Notes Extractor (`backend/scripts/extract_release_notes.py`)**: Stdlib-only CLI parsing curated `CHANGELOG.md` sections into release titles, Markdown bodies, and GitHub compare links.
+- **Automated GitHub Releases Workflow (`.github/workflows/release.yml`)**: Automatically creates or updates the GitHub Release whenever a `v*.*.*` tag is pushed (or dispatched manually), preserving any attached video/binary assets.
+
+### Changed
+- **Documentation & README Refresh (`README.md`, `CONTRIBUTING.md`)**: Updated `README.md` with the current release badge/links (`v2.6.1`), live 3D pointer XYZ coordinate HUD details, accurate verification counts (`375` backend + `2` root tests, `15` Jest suites / `38` tests, Alembic round-trip & OpenAPI drift checks), pinned lockfile & CI governance notes, and a dedicated **Versioning & Releases** section.
+- **Historical Release Backfill (`v2.0.0`–`v2.6.0`)**: Added retroactive `v2.0.1` changelog/engineering log coverage for post-`v2.0.0` walkthrough media and solver/parser fixes, and published/updated structured notes across all GitHub Releases (preserving `v2.0.0` video assets).
 
 ## [2.6.0] — 2026-12-23 (Continuous 3D Model Space Pointer XYZ Coordinate HUD & Raycast Tracker)
 
@@ -91,7 +102,16 @@ The single source of truth for the application version is [`VERSION`](VERSION) (
 ### Changed
 - **Honest Fail-Closed Technical Drafting Memo (`C-04`, `S-07`)**: Retitled compliance outputs to `Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)`, rejected unknown `standard` values (`422`), removed fabricated `0.86` yield, `0.85` probable-reserve, GTIS uplift, and placeholder Competent Person defaults, surfaced `missing_inputs` and `INCOMPLETE_DRAFT` readiness, escaped `moisture_basis` and all HTML fields, and computed `payload_integrity_sha256` over the complete report payload.
 
-## [2.0.0] — Commercial Open-Cast Engineering Platform
+## [2.0.1] — 2026-12-22 (Walkthrough Media & DTM/DXF/Block-Viz/Haulage/Shift Fixes)
+
+### Added
+- **Product Launch Trailer & Complete Setup Walkthrough**: Added narrated 1080p product trailer poster (`docs/media/trailer-poster.png`, commit `de6cf74c`) and beginner-friendly 28:43 setup & end-to-end walkthrough v2 poster and chapter index in `README.md` (`docs/media/walkthrough-poster.png`, commits `ae613eea`, `05791009`).
+
+### Fixed
+- **DTM, DXF & Block Visualization (`ae613eea`)**: Fixed surface/block-model router serialization, DXF parsing edge cases, and block visualization rendering (`surface_router.py`, `block_model_router.py`, `block_model_service.py`, `dxf_service.py`), plus `MaterialFlowPanel.jsx` workflow improvements.
+- **Haulage & Shift Solvers (`05791009`)**: Fixed haulage cycle calculation and shift scheduling solver constraints (`haulage_service.py`, `shift_scheduling_service.py`).
+
+## [2.0.0] — 2026-12-17 (Commercial Open-Cast Engineering Platform)
 
 ### Added
 - **Unified CAD-First Dockable Workspace**: 7-stage pipeline ribbon, `15` dockable React/Dockview panels, Three.js / R3F `3D Model Space` with Float64 floating-origin precision, synchronized `3D + Sec` split cross-section view (`E–W`, `N–S`, `NW–SE`), and `Ctrl+K` / `⌘K` Command Palette.

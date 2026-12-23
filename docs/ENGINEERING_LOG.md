@@ -4,6 +4,24 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.6.1 — 2026-12-23 — Strategic SemVer Policy, Automated GitHub Releases & README Refresh
+
+- **Git Tag:** `v2.6.1`
+- **Previous Revision:** `7f524c2e` (`v2.6.0`)
+- **Bump Rationale:** `PATCH` — release governance, automation, documentation, and historical GitHub Release backfill (zero runtime API/schema changes).
+- **Key Changes:**
+  - `docs/RELEASE_POLICY.md`: documented unbounded, effort- and impact-proportional SemVer rules and the 7-step release execution checklist.
+  - `backend/scripts/extract_release_notes.py`: stdlib CLI extracting titles, notes, and compare links from `CHANGELOG.md`.
+  - `.github/workflows/release.yml`: automated idempotent GitHub Release creation/update on `v*.*.*` tag pushes (preserving existing attached assets).
+  - `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `VERSION`, `frontend/package.json`: updated release links, live 3D pointer XYZ HUD docs, exact test counts, and backfilled historical `v2.0.1` (`05791009`).
+- **Verification:**
+  - `extract_release_notes.py`: parsed all 9 release titles & notes (`2.0.0` through `2.6.1`) cleanly.
+  - Backend: `generate_api_docs.py` regenerated `docs/API_DOCUMENTATION.md` (`627` lines, `version 2.6.1`); `pytest tests/test_api_endpoints.py tests/test_p2_integrity_migrations_and_docs.py -q`: **16 passed, 0 failed** (`7.54s`).
+  - Frontend: `eslint .` clean; Jest `15/15` suites (`38/38` tests, zero warnings) passed (`3.61s`).
+  - Hygiene: `PII_LINES=0`, `BRAND_LINES=0`.
+
+---
+
 ## v2.6.0 — 2026-12-23 — Continuous 3D Model Space Pointer XYZ Coordinate HUD & Raycast Tracker
 
 - **Git Tag:** `v2.6.0`
@@ -120,3 +138,15 @@ Structured log of every versioned remediation and feature milestone, linking sem
   - Backend `pytest`: **359 passed, 0 failed, 2 warnings** (including all `8/8` new tests in `tests/test_p0_security_and_safety.py`).
   - Frontend: `eslint .` clean; Jest `13/13` suites (`29/29` tests) passed; `vite build` passed (`5.97s`); `npm audit --omit=dev` -> `0 vulnerabilities`.
 - **Next Milestone:** `v2.2.0` — Stage P1A: Frontend Correctness & State Safety (`F-01`–`F-10`).
+
+---
+
+## v2.0.1 — 2026-12-22 — Walkthrough Media & DTM/DXF/Block-Viz/Haulage/Shift Fixes (Historical Backfill)
+
+- **Git Tag:** `v2.0.1` (retroactively tagged on `05791009`)
+- **Previous Revision:** `8b47422c` (`v2.0.0`)
+- **Included Commits:** `de6cf74c`, `ae613eea`, `05791009`
+- **Key Changes:**
+  - Added narrated product trailer poster (`docs/media/trailer-poster.png`) and 28:43 beginner setup walkthrough v2 poster/chapters (`docs/media/walkthrough-poster.png`) in `README.md`.
+  - Fixed DTM/DXF/block visualization handling (`surface_router.py`, `block_model_router.py`, `block_model_service.py`, `dxf_service.py`) and enhanced `MaterialFlowPanel.jsx`.
+  - Fixed haulage and shift scheduling solver issues (`haulage_service.py`, `shift_scheduling_service.py`).

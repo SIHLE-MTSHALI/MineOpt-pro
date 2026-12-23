@@ -29,3 +29,4 @@ Thank you for contributing to **MineOpt Pro**.
 - Add backend `pytest` or frontend Jest coverage for new endpoints, optimization models, and UI workflows.
 - Ensure no secrets, database files (`.db`), local paths, or personal data are committed.
 - Update relevant documentation under `docs/` or `README.md` when routes or setup commands change.
+- Follow the effort-proportional Semantic Versioning and GitHub Releases checklist in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md) (update `VERSION`, `frontend/package.json`, `CHANGELOG.md`, `docs/ENGINEERING_LOG.md`, and regenerate `docs/API_DOCUMENTATION.md`).
