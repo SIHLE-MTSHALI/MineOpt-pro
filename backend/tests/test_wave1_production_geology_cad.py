@@ -386,9 +386,9 @@ def test_seam_modeling_bow_clip_variogram_swath_and_reserves(blank_client):
     assert resv.json()["total_insitu_tonnes"] > 0
 
 
-def test_uppercase_borehole_aliases_and_ecw_bridge_env(blank_client):
-    """Verify uppercase HOLE_ID/FROM/TO/SEAM column auto-mapping and GDAL _gdal_env setup."""
-    from pathlib import Path
+def test_uppercase_borehole_aliases_and_ecw_bridge_env(blank_client, tmp_path):
+    """Verify uppercase HOLE_ID/FROM/TO/SEAM column auto-mapping and cross-platform GDAL _gdal_env setup."""
+    import os
     from app.services.raster_service import RasterService
 
     client, headers = blank_client
@@ -417,6 +417,14 @@ def test_uppercase_borehole_aliases_and_ecw_bridge_env(blank_client):
     assert seams.status_code == 200
     assert any(s["seam_name"] == "Seam_Test" for s in seams.json())
 
-    env = RasterService()._gdal_env(Path(r"C:\Program Files\GDAL\gdal_translate.exe"))
-    assert r"C:\Program Files\GDAL" in env["PATH"]
+    gdal_dir = tmp_path / "gdal_bin"
+    plugins_dir = gdal_dir / "gdalplugins"
+    data_dir = gdal_dir / "gdal-data"
+    plugins_dir.mkdir(parents=True)
+    data_dir.mkdir(parents=True)
+
+    env = RasterService()._gdal_env(gdal_dir / "gdal_translate")
+    assert env["PATH"].split(os.pathsep)[0] == str(gdal_dir)
+    assert env["GDAL_DRIVER_PATH"] == str(plugins_dir)
+    assert env["GDAL_DATA"] == str(data_dir)
 

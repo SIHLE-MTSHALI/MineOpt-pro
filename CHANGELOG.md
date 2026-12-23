@@ -4,6 +4,14 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.6.2] — 2026-12-23 (Cross-Platform GDAL CI Fix & Issue/PR/Review Engineering Workflow)
+
+### Fixed
+- **Linux CI Compatibility (`#125`)**: Replaced the hardcoded Windows path (`Path(r"C:\Program Files\GDAL\gdal_translate.exe")`) in `backend/tests/test_wave1_production_geology_cad.py::test_uppercase_borehole_aliases_and_ecw_bridge_env` with a cross-platform `tmp_path` directory layout (`gdal_bin`, `gdalplugins`, `gdal-data`), asserting `PATH` precedence, `GDAL_DRIVER_PATH`, and `GDAL_DATA` on both Windows and Linux runners.
+
+### Changed
+- **Engineering Team Delivery Workflow (`#125`)**: Codified the mandatory **Issue → Feature Branch → PR → Code Review → Green CI → Squash Merge → Annotated Tag → Automated GitHub Release** lifecycle in `docs/RELEASE_POLICY.md`, `CONTRIBUTING.md`, and `.github/PULL_REQUEST_TEMPLATE.md`.
+
 ## [2.6.1] — 2026-12-23 (Strategic SemVer Policy, Automated GitHub Releases & README Refresh)
 
 ### Added
