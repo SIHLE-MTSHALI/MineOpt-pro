@@ -4,6 +4,12 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.6.3] — 2026-12-23 (Live Panel Sync on Import via `sceneRevision`)
+
+### Fixed
+- **Immediate Workbench Asset Refresh (`#127`)**: Subscribed `GeologyToolsPanel`, `CadDraftingPanel`, and `MineDesignPanel` to `useWorkspaceStore.sceneRevision` so newly imported boreholes, DTMs, CAD strings, and surfaces appear immediately across open workbench panels without requiring a page reload or site switch (fixing stale `BOREHOLE COLLARS (0)` / `TIN SURFACES (0)` counts after import).
+- **Regression Coverage**: Added a Jest test in `frontend/src/__tests__/GeologyToolsPanel.test.jsx` asserting automatic borehole and surface reload when `bumpSceneRevision()` fires.
+
 ## [2.6.2] — 2026-12-23 (Cross-Platform GDAL CI Fix & Issue/PR/Review Engineering Workflow)
 
 ### Fixed

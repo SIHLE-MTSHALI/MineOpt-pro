@@ -26,6 +26,7 @@ export default function CadDraftingPanel() {
   const { showToast } = useToast();
 
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
+  const sceneRevision = useWorkspaceStore((s) => s.sceneRevision);
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
   const requestCameraFocus = useWorkspaceStore((s) => s.requestCameraFocus);
   const cameraPreset = useWorkspaceStore((s) => s.cameraPreset);
@@ -92,7 +93,7 @@ export default function CadDraftingPanel() {
   useEffect(() => {
     loadAssets();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentSiteId]);
+  }, [currentSiteId, sceneRevision]);
 
   const selectedString = useMemo(
     () => strings.find((s) => s.string_id === selectedId) || null,

@@ -4,6 +4,21 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.6.3 — 2026-12-23 — Live Panel Sync on Import via `sceneRevision`
+
+- **GitHub Issue:** `#127`
+- **Git Tag:** `v2.6.3`
+- **Previous Revision:** `baab1cbb` (`v2.6.2`)
+- **Bump Rationale:** `PATCH` — reactive reload bug fix across three frontend workbench panels + regression test.
+- **Key Changes:**
+  - `GeologyToolsPanel.jsx`, `CadDraftingPanel.jsx`, `MineDesignPanel.jsx`: added `sceneRevision` subscription and effect dependency so imports refresh panel lists immediately.
+  - `frontend/src/__tests__/GeologyToolsPanel.test.jsx`: added regression test verifying reload after `bumpSceneRevision()`.
+  - Synced `VERSION`, `frontend/package.json`, `README.md`, `CHANGELOG.md`, and `docs/API_DOCUMENTATION.md` to `2.6.3`.
+- **Verification:**
+  - Verified locally and via `MineOpt Pro CI` on PR before squash-merge.
+
+---
+
 ## v2.6.2 — 2026-12-23 — Cross-Platform GDAL CI Fix & Issue/PR/Review Engineering Workflow
 
 - **GitHub Issue:** `#125`

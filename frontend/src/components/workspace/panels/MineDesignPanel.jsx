@@ -41,6 +41,7 @@ export default function MineDesignPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
+  const sceneRevision = useWorkspaceStore((s) => s.sceneRevision);
   const setActiveMode = useWorkspaceStore((s) => s.setActiveMode);
   const draftStringPoints = useWorkspaceStore((s) => s.draftStringPoints);
   const activeSubTabIntent = useWorkspaceStore((s) => s.activeSubTabIntent);
@@ -169,7 +170,7 @@ export default function MineDesignPanel() {
   useEffect(() => {
     loadDesignAssets();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentSiteId]);
+  }, [currentSiteId, sceneRevision]);
 
   const getActivePolygon = () => {
     if (draftStringPoints && draftStringPoints.length >= 3) {
