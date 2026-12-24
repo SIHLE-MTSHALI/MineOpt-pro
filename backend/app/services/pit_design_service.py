@@ -302,7 +302,7 @@ class PitDesignService:
         self,
         site_id: str,
         base_vertices: List[List[float]],
-        direction: str = "up",
+        direction: str = "down",
         num_benches: int = 3,
         bench_height_m: float = 10.0,
         batter_angle_deg: float = 70.0,
@@ -315,41 +315,102 @@ class PitDesignService:
         carve_into_surface_id: Optional[str] = None,
         slope_domains: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Project multi-bench pit crest/toe CADStrings, optional helical haul ramp, and PIT_DESIGN TIN."""
+        """Project multi-bench pit crest/toe CADStrings, optional helical haul ramp, and PIT_DESIGN TIN.
+
+        Defaults to ``direction='down'`` (excavate down from crest) and enforces
+        monotonic per-vertex terrain clamping + triangle-footprint clipping in
+        both directions whenever ``clip_to_surface_id`` is provided.
+        """
         if len(base_vertices) < 3:
             raise ValueError("Base polygon requires at least 3 vertices")
+        dir_norm = (direction or "").strip().lower()
+        if dir_norm not in {"up", "down"}:
+            raise ValueError(f"Invalid projection direction '{direction}'. Must be 'down' or 'up'.")
 
-        ring_2d = self._ensure_ccw_ring([(float(v[0]), float(v[1])) for v in base_vertices])
-        base_z = float(sum(float(v[2]) if len(v) > 2 else 0.0 for v in base_vertices) / len(base_vertices))
+        raw_ring_3d = [
+            (float(v[0]), float(v[1]), float(v[2]) if len(v) > 2 else 0.0)
+            for v in base_vertices
+        ]
+        ring_2d = self._ensure_ccw_ring([(p[0], p[1]) for p in raw_ring_3d])
+        mean_raw_z = float(sum(p[2] for p in raw_ring_3d) / len(raw_ring_3d))
         poly = ShapelyPolygon(ring_2d)
 
         angle_rad = math.radians(max(15.0, min(89.5, batter_angle_deg)))
         dx_face = bench_height_m / math.tan(angle_rad)
-        sign = 1.0 if direction.lower() == "up" else -1.0
-        z_sign = 1.0 if direction.lower() == "up" else -1.0
+        sign = 1.0 if dir_norm == "up" else -1.0
+        z_sign = sign
 
         surf_svc = SurfaceService(self.db)
         clip_tin = surf_svc.load_surface(clip_to_surface_id) if clip_to_surface_id else None
+        if clip_to_surface_id and clip_tin is None:
+            raise ValueError(f"Clip terrain surface '{clip_to_surface_id}' not found")
 
-        rings_3d: List[List[Tuple[float, float, float]]] = []
+        # Per-vertex terrain sampling for the base ring (never average away slope).
+        outside_terrain_vertices = 0
+        base_mismatch_max = 0.0
+        base_3d: List[Tuple[float, float, float]] = []
+        base_covered = 0
+        for x, y in ring_2d:
+            # Find nearest original vertex Z for this (x, y) after CCW ordering.
+            nearest_raw = min(raw_ring_3d, key=lambda p: (p[0] - x) ** 2 + (p[1] - y) ** 2)
+            vz = float(nearest_raw[2])
+            if clip_tin is not None:
+                tz = surf_svc.query_elevation(clip_tin, x, y)
+                if tz is None:
+                    outside_terrain_vertices += 1
+                    base_3d.append((float(x), float(y), vz))
+                else:
+                    base_covered += 1
+                    ftz = float(tz)
+                    base_mismatch_max = max(base_mismatch_max, abs(vz - ftz))
+                    # Downward excavation drapes base crest onto terrain (or below if sub-surface);
+                    # upward pushback/toe cannot start floating above terrain.
+                    z_eff = min(vz, ftz) if (dir_norm == "up" or vz < ftz - 1e-3) else ftz
+                    base_3d.append((float(x), float(y), z_eff))
+            else:
+                base_3d.append((float(x), float(y), vz))
+
+        if clip_tin is not None and base_covered == 0:
+            raise ValueError(
+                "Base polygon lies completely outside the selected terrain surface coverage."
+            )
+
+        base_z = float(sum(p[2] for p in base_3d) / len(base_3d))
+
+        rings_3d: List[List[Tuple[float, float, float]]] = [base_3d]
         created_strings: List[CADString] = []
-        ring_areas: List[Tuple[float, float]] = [(poly.area, base_z)]
+        # Store (start_area, end_area, bench_dh) per completed bench (includes berm step-ins).
+        bench_frustums: List[Tuple[float, float, float]] = []
+        all_ring_areas: List[float] = [poly.area]
 
-        def _clamp_z_list(
-            coords_2d: List[Tuple[float, float]], target_z: float, prev_z: float
-        ) -> List[Tuple[float, float, float]]:
-            out = []
+        def _clamp_ring_to_terrain(
+            coords_2d: List[Tuple[float, float]], target_z: float
+        ) -> Tuple[List[Tuple[float, float, float]], bool, int]:
+            """Clamp every vertex monotonically at/below local terrain (never +0.5 above)."""
+            nonlocal outside_terrain_vertices
+            out: List[Tuple[float, float, float]] = []
+            covered = 0
+            daylighted = 0
             for x, y in coords_2d:
-                z = target_z
+                z = float(target_z)
                 if clip_tin is not None:
                     tz = surf_svc.query_elevation(clip_tin, x, y)
-                    if tz is not None and z_sign > 0 and z > float(tz):
-                        z = max(prev_z + 0.5, float(tz))
-                out.append((float(x), float(y), float(z)))
-            return out
+                    if tz is not None:
+                        covered += 1
+                        ftz = float(tz)
+                        if z >= ftz - 1e-6:
+                            z = ftz
+                            daylighted += 1
+                    else:
+                        outside_terrain_vertices += 1
+                        # For out-of-coverage vertices in upward mode cap to base_z
+                        # (will be trimmed by triangle-level footprint clip).
+                        if dir_norm == "up":
+                            z = min(z, base_z)
+                out.append((float(x), float(y), z))
+            all_daylighted = (clip_tin is not None and covered > 0 and daylighted == covered)
+            return out, all_daylighted, covered
 
-        base_3d = _clamp_z_list(ring_2d, base_z, base_z - 1.0)
-        rings_3d.append(base_3d)
         base_str = CADString(
             site_id=site_id,
             name=f"{name_prefix}_B0_Base",
@@ -365,6 +426,9 @@ class PitDesignService:
 
         cur_poly = poly
         cur_z = base_z
+        actual_benches_projected = 0
+        pinched_out = False
+        daylight_reached = False
         cx_cent = poly.centroid.x
         cy_cent = poly.centroid.y
         domains = [d for d in (slope_domains or []) if isinstance(d, dict)]
@@ -383,15 +447,23 @@ class PitDesignService:
                 face_offset = sign * dx_face
                 next_poly = cur_poly.buffer(face_offset, join_style=2, mitre_limit=5.0)
             if next_poly.is_empty:
+                pinched_out = True
                 break
             if hasattr(next_poly, "geoms"):
                 next_poly = max(next_poly.geoms, key=lambda g: g.area)
-            prev_z = cur_z
-            cur_z = cur_z + z_sign * bench_height_m
+
+            prev_ring_mean_z = float(sum(p[2] for p in rings_3d[-1]) / len(rings_3d[-1]))
+            target_z = prev_ring_mean_z + z_sign * bench_height_m
             ext_face = list(next_poly.exterior.coords)[:-1]
-            face_3d = _clamp_z_list(ext_face, cur_z, prev_z)
+            face_3d, all_daylighted, _ = _clamp_ring_to_terrain(ext_face, target_z)
+            face_mean_z = float(sum(p[2] for p in face_3d) / len(face_3d))
+            dh_actual = abs(face_mean_z - prev_ring_mean_z)
+            cur_z = face_mean_z
+
             rings_3d.append(face_3d)
-            ring_areas.append((next_poly.area, cur_z))
+            bench_frustums.append((cur_poly.area, next_poly.area, dh_actual))
+            all_ring_areas.append(next_poly.area)
+            actual_benches_projected += 1
 
             st_face = CADString(
                 site_id=site_id,
@@ -406,6 +478,11 @@ class PitDesignService:
             self.db.add(st_face)
             created_strings.append(st_face)
 
+            # In upward mode, once the entire covered ring daylights at terrain, stop.
+            if dir_norm == "up" and all_daylighted:
+                daylight_reached = True
+                break
+
             extra_ramp = ramp_width_m * 0.45 if (ramp_width_m > 0 and b % 2 == 1) else 0.0
             berm_step = berm_width_m + extra_ramp
             if (berm_step > 0 or domains) and b < num_benches:
@@ -419,37 +496,49 @@ class PitDesignService:
                         berm_poly = berm_poly.buffer(0)
                 else:
                     berm_poly = next_poly.buffer(sign * berm_step, join_style=2, mitre_limit=5.0)
-                if not berm_poly.is_empty:
-                    if hasattr(berm_poly, "geoms"):
-                        berm_poly = max(berm_poly.geoms, key=lambda g: g.area)
-                    ext_berm = list(berm_poly.exterior.coords)[:-1]
-                    berm_3d = _clamp_z_list(ext_berm, cur_z, prev_z)
-                    rings_3d.append(berm_3d)
-                    st_berm = CADString(
-                        site_id=site_id,
-                        name=f"{name_prefix}_B{b+1}_{'Toe' if z_sign > 0 else 'Crest'}",
-                        layer=f"{name_prefix.upper()}_DESIGN",
-                        string_type=StringType.BENCH_TOE.value if z_sign > 0 else StringType.BENCH_CREST.value,
-                        vertex_data=[list(p) for p in berm_3d],
-                        is_closed=True,
-                        elevation=cur_z,
-                        color="#7dd3fc",
-                    )
-                    self.db.add(st_berm)
-                    created_strings.append(st_berm)
-                    cur_poly = berm_poly
-                    continue
+                if berm_poly.is_empty:
+                    # Berm collapsed inward — stop cleanly at pinch-out instead of skipping berm!
+                    pinched_out = True
+                    break
+                if hasattr(berm_poly, "geoms"):
+                    berm_poly = max(berm_poly.geoms, key=lambda g: g.area)
+                ext_berm = list(berm_poly.exterior.coords)[:-1]
+                berm_3d, berm_daylighted, _ = _clamp_ring_to_terrain(ext_berm, cur_z)
+                rings_3d.append(berm_3d)
+                all_ring_areas.append(berm_poly.area)
+                st_berm = CADString(
+                    site_id=site_id,
+                    name=f"{name_prefix}_B{b+1}_{'Toe' if z_sign > 0 else 'Crest'}",
+                    layer=f"{name_prefix.upper()}_DESIGN",
+                    string_type=StringType.BENCH_TOE.value if z_sign > 0 else StringType.BENCH_CREST.value,
+                    vertex_data=[list(p) for p in berm_3d],
+                    is_closed=True,
+                    elevation=float(sum(p[2] for p in berm_3d) / len(berm_3d)),
+                    color="#7dd3fc",
+                )
+                self.db.add(st_berm)
+                created_strings.append(st_berm)
+                cur_poly = berm_poly
+                if dir_norm == "up" and berm_daylighted:
+                    daylight_reached = True
+                    break
+                continue
             cur_poly = next_poly
 
-        # 3D Helical Haul Ramp parameterized by horizontal arc length & gated on compliance (Re-Audit #36)
+        # 3D Helical Haul Ramp parameterized from post-clamp rings & gated on compliance (GEO-07)
         ramp_length_m = 0.0
         measured_overall_grade_pct = 0.0
         ramp_audit: Optional[Dict[str, Any]] = None
         if ramp_width_m > 0 and len(rings_3d) >= 2:
-            total_dz = abs(cur_z - base_z)
+            ring_mean_zs = [
+                float(sum(p[2] for p in r) / len(r)) for r in rings_3d
+            ]
+            ramp_start_z = ring_mean_zs[0]
+            ramp_end_z = ring_mean_zs[-1]
+            total_dz = abs(ramp_end_z - ramp_start_z)
             grad = max(2.0, min(20.0, float(ramp_gradient_pct))) / 100.0
             req_horiz = total_dz / grad if grad > 0 else total_dz * 10.0
-            n_ring_pts = max(36, num_benches * 12)
+            n_ring_pts = max(36, max(1, actual_benches_projected) * 12)
             mid_rings = [self._resample_ring([(p[0], p[1]) for p in r], n_ring_pts) for r in rings_3d]
             avg_perim = sum(
                 sum(
@@ -458,46 +547,47 @@ class PitDesignService:
                 )
                 for mr in mid_rings
             ) / max(1, len(mid_rings))
-            # Allow fractional turns so measured horizontal length matches required_horizontal_length_m
-            turns = req_horiz / max(1.0, avg_perim)
+            turns = req_horiz / max(1.0, avg_perim) if total_dz > 1e-6 else 0.0
             n_ramp_pts = max(24, int(math.ceil(max(0.25, turns) * n_ring_pts)))
             dir_sgn = -1.0 if ramp_clockwise else 1.0
 
-            # Sample 2D spiral XY path first and compute exact cumulative horizontal arc length
-            raw_xy: List[Tuple[float, float, float]] = []  # (x, y, cum_s)
+            raw_xy: List[Tuple[float, float, float, float]] = []  # (x, y, cum_s, interp_z)
             raw_s = 0.0
             for k in range(n_ramp_pts):
                 frac = k / max(1, n_ramp_pts - 1)
-                r_float = frac * (len(mid_rings) - 1)
-                r0 = min(len(mid_rings) - 2, int(r_float))
-                rt = r_float - r0
+                # Interpolate smoothly between start and end ring to prevent sharp
+                # artificial kinks where batter faces meet flat catch berms.
                 ang_f = (frac * turns * n_ring_pts * dir_sgn) % n_ring_pts
                 a0 = int(math.floor(ang_f)) % n_ring_pts
                 a1 = (a0 + 1) % n_ring_pts
                 at = ang_f - math.floor(ang_f)
-                x0 = mid_rings[r0][a0][0] * (1.0 - at) + mid_rings[r0][a1][0] * at
-                y0 = mid_rings[r0][a0][1] * (1.0 - at) + mid_rings[r0][a1][1] * at
-                x1 = mid_rings[r0 + 1][a0][0] * (1.0 - at) + mid_rings[r0 + 1][a1][0] * at
-                y1 = mid_rings[r0 + 1][a0][1] * (1.0 - at) + mid_rings[r0 + 1][a1][1] * at
-                rx = x0 + rt * (x1 - x0)
-                ry = y0 + rt * (y1 - y0)
+                x0 = mid_rings[0][a0][0] * (1.0 - at) + mid_rings[0][a1][0] * at
+                y0 = mid_rings[0][a0][1] * (1.0 - at) + mid_rings[0][a1][1] * at
+                x1 = mid_rings[-1][a0][0] * (1.0 - at) + mid_rings[-1][a1][0] * at
+                y1 = mid_rings[-1][a0][1] * (1.0 - at) + mid_rings[-1][a1][1] * at
+                rx = x0 + frac * (x1 - x0)
+                ry = y0 + frac * (y1 - y0)
+                iz = ramp_start_z + frac * (ramp_end_z - ramp_start_z)
                 if raw_xy:
                     raw_s += math.hypot(rx - raw_xy[-1][0], ry - raw_xy[-1][1])
-                raw_xy.append((rx, ry, raw_s))
+                raw_xy.append((rx, ry, raw_s, iz))
 
             total_s = max(1e-6, raw_s)
             ramp_pts: List[List[float]] = []
             cum_len = 0.0
             max_seg_grade = 0.0
-            for rx, ry, s_val in raw_xy:
+            ramp_max_above_terrain = 0.0
+            ramp_outside_pts = 0
+            for rx, ry, s_val, _iz in raw_xy:
                 s_frac = s_val / total_s
-                rz = base_z + z_sign * s_frac * total_dz + 0.5
+                rz = ramp_start_z + (ramp_end_z - ramp_start_z) * s_frac
                 if clip_tin is not None:
                     tz = surf_svc.query_elevation(clip_tin, rx, ry)
-                    if tz is not None and z_sign > 0:
-                        cand_z = float(tz) + 0.4
-                        if not ramp_pts or cand_z >= ramp_pts[-1][2]:
-                            rz = min(rz, cand_z)
+                    if tz is not None:
+                        rz = min(rz, float(tz))
+                        ramp_max_above_terrain = max(ramp_max_above_terrain, max(0.0, rz - float(tz)))
+                    else:
+                        ramp_outside_pts += 1
                 if ramp_pts:
                     seg_h = math.hypot(rx - ramp_pts[-1][0], ry - ramp_pts[-1][1])
                     seg_dz = abs(rz - ramp_pts[-1][2])
@@ -506,25 +596,68 @@ class PitDesignService:
                         max_seg_grade = max(max_seg_grade, (seg_dz / seg_h) * 100.0)
                 ramp_pts.append([round(rx, 2), round(ry, 2), round(rz, 2)])
 
+            # Minimum horizontal turning radius via 3-point circumradius.
+            min_turn_radius_m = float("inf")
+            for idx_r in range(1, len(ramp_pts) - 1):
+                ax, ay = ramp_pts[idx_r - 1][0], ramp_pts[idx_r - 1][1]
+                bx, by = ramp_pts[idx_r][0], ramp_pts[idx_r][1]
+                cx_r, cy_r = ramp_pts[idx_r + 1][0], ramp_pts[idx_r + 1][1]
+                ab = math.hypot(bx - ax, by - ay)
+                bc = math.hypot(cx_r - bx, cy_r - by)
+                ac = math.hypot(cx_r - ax, cy_r - ay)
+                area2 = abs((bx - ax) * (cy_r - ay) - (by - ay) * (cx_r - ax))
+                if area2 > 1e-6:
+                    r_circ = (ab * bc * ac) / (2.0 * area2)
+                    min_turn_radius_m = min(min_turn_radius_m, r_circ)
+            if not math.isfinite(min_turn_radius_m):
+                min_turn_radius_m = 0.0
+
+            post_clamp_dz = abs(ramp_pts[-1][2] - ramp_pts[0][2]) if len(ramp_pts) >= 2 else 0.0
             ramp_length_m = round(cum_len, 2)
-            measured_overall_grade_pct = round((total_dz / max(1e-6, cum_len)) * 100.0, 2)
+            measured_overall_grade_pct = round((post_clamp_dz / max(1e-6, cum_len)) * 100.0, 2)
             target_pct = grad * 100.0
+            min_req_turn_radius = max(5.0, float(ramp_width_m) * 0.75)
             grade_compliant = (
-                max_seg_grade <= target_pct * 1.15
+                post_clamp_dz > 0.1
+                and max_seg_grade <= target_pct * 1.15
                 and max_seg_grade <= 30.0
                 and abs(measured_overall_grade_pct - target_pct) <= max(1.5, target_pct * 0.20)
             )
+            turn_radius_compliant = min_turn_radius_m >= min_req_turn_radius
+            terrain_clearance_compliant = (
+                clip_tin is None or (ramp_max_above_terrain <= 1e-2 and ramp_outside_pts == 0)
+            )
+            emitted = grade_compliant and turn_radius_compliant and terrain_clearance_compliant
+            reasons: List[str] = []
+            if not grade_compliant:
+                reasons.append(
+                    f"measured overall grade {measured_overall_grade_pct:.2f}% "
+                    f"(max seg {max_seg_grade:.2f}%) vs target {target_pct:.2f}%"
+                )
+            if not turn_radius_compliant:
+                reasons.append(
+                    f"min turn radius {min_turn_radius_m:.2f}m < required {min_req_turn_radius:.2f}m"
+                )
+            if not terrain_clearance_compliant:
+                reasons.append(
+                    f"ramp exceeds terrain ({ramp_max_above_terrain:.2f}m above, {ramp_outside_pts} outside TIN)"
+                )
+
             ramp_audit = {
                 "measured_horizontal_length_m": ramp_length_m,
                 "required_horizontal_length_m": round(req_horiz, 2),
                 "target_grade_pct": round(target_pct, 2),
                 "measured_overall_grade_pct": measured_overall_grade_pct,
                 "max_segment_grade_pct": round(max_seg_grade, 2),
+                "min_turn_radius_m": round(min_turn_radius_m, 2),
+                "required_min_turn_radius_m": round(min_req_turn_radius, 2),
                 "grade_compliant": grade_compliant,
+                "turn_radius_compliant": turn_radius_compliant,
+                "terrain_clearance_compliant": terrain_clearance_compliant,
                 "turns": round(turns, 2),
-                "emitted": grade_compliant,
+                "emitted": emitted,
             }
-            if grade_compliant:
+            if emitted:
                 ramp_str = CADString(
                     site_id=site_id,
                     name=f"{name_prefix}_HaulRamp_{measured_overall_grade_pct:.1f}pct",
@@ -532,23 +665,72 @@ class PitDesignService:
                     string_type=StringType.HAUL_ROAD.value,
                     vertex_data=ramp_pts,
                     is_closed=False,
-                    elevation=base_z,
+                    elevation=ramp_start_z,
                     color="#f59e0b",
                 )
                 self.db.add(ramp_str)
                 created_strings.append(ramp_str)
             else:
                 ramp_audit["rejection_reason"] = (
-                    f"Ramp geometry non-compliant: measured overall grade {measured_overall_grade_pct:.2f}% "
-                    f"(max seg {max_seg_grade:.2f}%) vs target {target_pct:.2f}%."
+                    "Ramp geometry non-compliant: " + "; ".join(reasons) + "."
                 )
 
         tin = self._stitch_rings_to_tin(
             rings_3d,
-            name=f"{name_prefix}_PitShell_{num_benches}B",
+            name=f"{name_prefix}_PitShell_{actual_benches_projected}B",
             surface_type=SurfaceType.PIT_DESIGN.value,
             cap_base=True,
         )
+
+        # Triangle-level terrain footprint clip & geometry audit.
+        triangles_dropped_outside = 0
+        vertices_above_terrain = 0
+        max_z_above_terrain_m = 0.0
+        if clip_tin is not None and tin.triangles:
+            kept_tris = []
+            used_vids = set()
+            for tri in tin.triangles:
+                pts_tri = [tin.vertices[tri.i], tin.vertices[tri.j], tin.vertices[tri.k]]
+                # Drop any triangle with a vertex outside the terrain TIN footprint.
+                if all(surf_svc.query_elevation(clip_tin, p.x, p.y) is not None for p in pts_tri):
+                    kept_tris.append(tri)
+                    used_vids.update((tri.i, tri.j, tri.k))
+                else:
+                    triangles_dropped_outside += 1
+            if not kept_tris:
+                raise ValueError(
+                    "Projected pit surface lies outside terrain coverage after clipping; "
+                    "no valid terrain-bounded triangles remain."
+                )
+            if triangles_dropped_outside > 0:
+                from .surface_service import Triangle as _TinTri
+
+                old_to_new: Dict[int, int] = {}
+                new_verts = []
+                for old_i in sorted(used_vids):
+                    old_to_new[old_i] = len(new_verts)
+                    new_verts.append(tin.vertices[old_i])
+                new_tris = [
+                    _TinTri(
+                        i=old_to_new[t.i],
+                        j=old_to_new[t.j],
+                        k=old_to_new[t.k],
+                    )
+                    for t in kept_tris
+                ]
+                tin.vertices = new_verts
+                tin.triangles = new_tris
+                if hasattr(tin, "_compute_bounds"):
+                    tin._compute_bounds()
+
+            for v in tin.vertices:
+                tz = surf_svc.query_elevation(clip_tin, v.x, v.y)
+                if tz is not None:
+                    diff = v.z - float(tz)
+                    if diff > 1e-3:
+                        vertices_above_terrain += 1
+                        max_z_above_terrain_m = max(max_z_above_terrain_m, diff)
+
         surf_id = surf_svc.save_surface(tin, site_id, source_type="pit_design")
         self.db.commit()
 
@@ -563,29 +745,54 @@ class PitDesignService:
             )
             carved_surface_id = carve_res["surface_id"]
 
-        # Geotechnical & volumetric summary
-        top_area_m2 = max(a for a, _ in ring_areas)
-        base_area_m2 = min(a for a, _ in ring_areas)
-        pit_depth_m = abs(cur_z - base_z)
-        excav_bcm = 0.0
-        for idx_a in range(len(ring_areas) - 1):
-            a0, z0 = ring_areas[idx_a]
-            a1, z1 = ring_areas[idx_a + 1]
-            dh = abs(z1 - z0)
-            excav_bcm += dh * 0.5 * (a0 + a1)
+        # Geotechnical & volumetric summary using exact berm-ring frustums (S-4).
+        top_area_m2 = max(all_ring_areas) if all_ring_areas else 0.0
+        base_area_m2 = min(all_ring_areas) if all_ring_areas else 0.0
+        all_zs = [v.z for v in tin.vertices] if tin.vertices else [base_z]
+        min_z = float(min(all_zs))
+        max_z = float(max(all_zs))
+        pit_depth_m = abs(max_z - min_z)
+        excav_bcm = sum(dh * 0.5 * (a0 + a1) for a0, a1, dh in bench_frustums)
         horiz_step = dx_face + berm_width_m
-        osa_deg = math.degrees(math.atan2(bench_height_m, max(0.1, horiz_step))) if num_benches > 1 else batter_angle_deg
+        osa_deg = (
+            math.degrees(math.atan2(bench_height_m, max(0.1, horiz_step)))
+            if actual_benches_projected > 1
+            else batter_angle_deg
+        )
+
+        geometry_audit = {
+            "direction": dir_norm,
+            "requested_benches": num_benches,
+            "benches_projected": actual_benches_projected,
+            "pinched_out": pinched_out,
+            "daylight_reached": daylight_reached,
+            "vertices_above_terrain": vertices_above_terrain,
+            "max_z_above_terrain_m": round(max_z_above_terrain_m, 4),
+            "outside_terrain_vertices": outside_terrain_vertices,
+            "triangles_dropped_outside_terrain": triangles_dropped_outside,
+            "base_terrain_mismatch_m": round(base_mismatch_max, 3),
+            "raw_base_mean_z": round(mean_raw_z, 3),
+            "min_z": round(min_z, 3),
+            "max_z": round(max_z, 3),
+            "volume_basis": (
+                "cut_below_terrain_frustum" if clip_tin is not None else "unclipped_frustum"
+            ),
+        }
 
         return {
             "surface_id": surf_id,
             "surface_name": tin.name,
             "carved_surface_id": carved_surface_id,
             "strings_created": len(created_strings),
-            "benches_projected": num_benches,
+            "direction": dir_norm,
+            "requested_benches": num_benches,
+            "benches_projected": actual_benches_projected,
+            "pinched_out": pinched_out,
             "triangle_count": tin.triangle_count,
             "string_ids": [s.string_id for s in created_strings],
             "overall_slope_angle_deg": round(osa_deg, 1),
             "ramp_audit": ramp_audit,
+            "geometry_audit": geometry_audit,
             "pit_depth_m": round(pit_depth_m, 1),
             "top_area_ha": round(top_area_m2 / 10000.0, 2),
             "base_area_ha": round(base_area_m2 / 10000.0, 2),

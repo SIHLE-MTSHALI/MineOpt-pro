@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -16,7 +16,15 @@ router = APIRouter(prefix="/design", tags=["Pit & Strip Design"])
 class ProjectPitRequest(BaseModel):
     site_id: str
     base_vertices: List[List[float]] = Field(..., min_length=3)
-    direction: str = Field("up", description="up (from toe) | down (from crest)")
+    direction: str = Field("down", description="down (from crest, default) | up (from toe)")
+
+    @field_validator("direction")
+    @classmethod
+    def _validate_direction(cls, v: str) -> str:
+        norm = (v or "").strip().lower()
+        if norm not in {"down", "up"}:
+            raise ValueError("direction must be 'down' or 'up'")
+        return norm
     num_benches: int = Field(3, ge=1, le=40)
     bench_height_m: float = Field(10.0, gt=0.5, le=50.0)
     batter_angle_deg: float = Field(70.0, ge=15.0, le=89.5)

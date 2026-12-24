@@ -97,7 +97,7 @@ export default function MineDesignPanel() {
   const [busy, setBusy] = useState(false);
 
   // Pit & Haul Ramp parameters
-  const [direction, setDirection] = useState('up');
+  const [direction, setDirection] = useState('down');
   const [numBenches, setNumBenches] = useState(5);
   const [benchHeight, setBenchHeight] = useState(15);
   const [batterAngle, setBatterAngle] = useState(65);
@@ -627,8 +627,8 @@ export default function MineDesignPanel() {
               <label className="space-y-0.5">
                 <span className="text-[10px] text-[var(--text-secondary)]">Projection Dir</span>
                 <select value={direction} onChange={(e) => setDirection(e.target.value)} className="h-6 w-full rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5">
-                  <option value="up">Up from Toe</option>
-                  <option value="down">Down from Crest</option>
+                  <option value="down">Down from Crest (Excavation)</option>
+                  <option value="up">Up from Toe (Pushback / Fill)</option>
                 </select>
               </label>
               <label className="space-y-0.5">
@@ -736,7 +736,22 @@ export default function MineDesignPanel() {
                 <div className="flex justify-between"><span>Crest Footprint:</span><strong>{pitResult.top_area_ha} ha</strong></div>
                 <div className="flex justify-between"><span>Pit Base Area:</span><strong>{pitResult.base_area_ha} ha</strong></div>
                 <div className="flex justify-between"><span>Shell Volume:</span><strong className="text-[var(--accent-primary)]">{pitResult.excavation_volume_bcm?.toLocaleString()} BCM</strong></div>
+                <div className="flex justify-between"><span>Benches Projected:</span><strong>{pitResult.benches_projected} / {pitResult.requested_benches ?? pitResult.benches_projected}{pitResult.pinched_out ? ' (pinched)' : ''}</strong></div>
                 <div className="flex justify-between"><span>Haul Ramp Length:</span><strong>{pitResult.ramp_length_m?.toLocaleString()} m @ {pitResult.ramp_gradient_pct}%</strong></div>
+                {pitResult.ramp_audit && !pitResult.ramp_audit.emitted && (
+                  <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-300">
+                    Ramp suppressed: {pitResult.ramp_audit.rejection_reason}
+                  </div>
+                )}
+                {pitResult.geometry_audit && (
+                  <div className="flex justify-between text-[var(--text-muted)]">
+                    <span>Terrain Audit:</span>
+                    <span>
+                      {pitResult.geometry_audit.vertices_above_terrain === 0 ? 'Bounded' : `${pitResult.geometry_audit.vertices_above_terrain} above`}
+                      {pitResult.geometry_audit.triangles_dropped_outside_terrain > 0 ? ` · ${pitResult.geometry_audit.triangles_dropped_outside_terrain} clipped` : ''}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between text-[var(--text-muted)]"><span>Mesh / Strings:</span><span>{pitResult.triangle_count} tris · {pitResult.strings_created} strings</span></div>
               </div>
             ) : (
