@@ -176,24 +176,40 @@ class ProductionOptimizer:
                 "Cannot optimize a Published schedule version; fork a Draft instead."
             )
 
-        # 1. Resolve site calendar and chronological periods
-        cal_ids = [
-            c.calendar_id
-            for c in db.query(Calendar)
-            .filter(Calendar.site_id == config.site_id)
-            .all()
-        ]
-        if not cal_ids:
-            return ProductionScheduleResult(
-                success=False,
-                solver_status="NO_CALENDAR",
-                schedule_version_id=config.schedule_version_id,
-                diagnostics=["No calendar configured for site."],
+        # 1. Resolve SINGLE selected site calendar (CAL-07: never union all site calendars!)
+        from .calendar_service import get_default_calendar
+
+        if config.calendar_id:
+            selected_cal = (
+                db.query(Calendar)
+                .filter(
+                    Calendar.calendar_id == config.calendar_id,
+                    Calendar.site_id == config.site_id,
+                )
+                .first()
             )
+            if selected_cal is None:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="INVALID_CALENDAR",
+                    schedule_version_id=config.schedule_version_id,
+                    diagnostics=[
+                        f"Calendar '{config.calendar_id}' not found for site '{config.site_id}'."
+                    ],
+                )
+        else:
+            selected_cal = get_default_calendar(db, config.site_id)
+            if selected_cal is None:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="NO_CALENDAR",
+                    schedule_version_id=config.schedule_version_id,
+                    diagnostics=["No calendar configured for site."],
+                )
 
         all_periods: List[Period] = (
             db.query(Period)
-            .filter(Period.calendar_id.in_(cal_ids))
+            .filter(Period.calendar_id == selected_cal.calendar_id)
             .order_by(Period.start_datetime.asc())
             .all()
         )

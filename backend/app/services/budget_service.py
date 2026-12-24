@@ -295,6 +295,7 @@ class BudgetService:
         site_id: str,
         schedule_version_id: Optional[str],
         actuals_source_type: str = "survey",
+        calendar_id: Optional[str] = None,
     ) -> Tuple[str, Optional[ScheduleVersion], List[Dict[str, Any]], Dict[str, Any]]:
         """Collect period-by-period coal tonnes, waste BCM/tonnes, and shift hours without fabricating volumes."""
         norm_source = (actuals_source_type or "survey").strip().lower()
@@ -334,15 +335,38 @@ class BudgetService:
             tasks = self.db.query(Task).filter(Task.schedule_version_id == ver.version_id).all()
 
         selected_cal_id: Optional[str] = None
+        excluded_tasks_count = 0
+        excluded_task_ids: List[str] = []
+        excluded_task_tonnes = 0.0
+        task_cal_map: Dict[str, str] = {}
         if tasks:
             task_pids = [t.period_id for t in tasks if t.period_id]
             if task_pids:
-                cal_counts: Dict[str, int] = {}
-                for (cid,) in self.db.query(Period.calendar_id).filter(Period.period_id.in_(task_pids)).all():
-                    if cid:
-                        cal_counts[cid] = cal_counts.get(cid, 0) + 1
-                if cal_counts:
-                    selected_cal_id = max(cal_counts.items(), key=lambda kv: kv[1])[0]
+                for pid_row, cid_row in (
+                    self.db.query(Period.period_id, Period.calendar_id)
+                    .filter(Period.period_id.in_(task_pids))
+                    .all()
+                ):
+                    if pid_row and cid_row:
+                        task_cal_map[pid_row] = cid_row
+        distinct_task_cals = sorted(set(task_cal_map.values()))
+        if calendar_id:
+            cal_obj = (
+                self.db.query(Calendar)
+                .filter(Calendar.calendar_id == calendar_id, Calendar.site_id == site_id)
+                .first()
+            )
+            if cal_obj is None:
+                raise ValueError(f"INVALID_CALENDAR: Calendar '{calendar_id}' not found for site '{site_id}'.")
+            selected_cal_id = cal_obj.calendar_id
+        elif len(distinct_task_cals) > 1:
+            # CAL-08: Never silently pick modal calendar and drop tasks from other calendars!
+            raise ValueError(
+                f"MIXED_CALENDAR_SCHEDULE: Tasks span multiple calendars ({distinct_task_cals}). "
+                "Re-schedule on a single calendar or pass calendar_id explicitly."
+            )
+        elif len(distinct_task_cals) == 1:
+            selected_cal_id = distinct_task_cals[0]
         if selected_cal_id is None:
             def_cal = get_default_calendar(self.db, site_id)
             if def_cal is not None:
@@ -422,6 +446,9 @@ class BudgetService:
             for t in tasks:
                 pid = t.period_id
                 if pid not in buckets:
+                    excluded_tasks_count += 1
+                    excluded_task_ids.append(str(t.task_id))
+                    excluded_task_tonnes += max(0.0, float(t.planned_quantity or 0.0))
                     continue
                 qty = float(t.planned_quantity or 0.0)
                 if qty <= 0:
@@ -489,6 +516,9 @@ class BudgetService:
                     "active_periods_count": len(active_buckets),
                     "active_periods_with_labor": active_with_labor,
                     "unknown_material_tonnes": round(unknown_material_tonnes, 2),
+                    "excluded_other_calendar_tasks_count": excluded_tasks_count,
+                    "excluded_other_calendar_task_ids": excluded_task_ids,
+                    "excluded_other_calendar_task_tonnes": round(excluded_task_tonnes, 2),
                     "actuals_source_type": norm_source,
                     "actuals_records_included": actuals_included_count,
                     "actuals_records_excluded_other_sources": actuals_excluded_count,
@@ -779,6 +809,7 @@ class BudgetService:
         self,
         scenario_id: str,
         actuals_source_type: str = "survey",
+        calendar_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         sc = self.get_scenario(scenario_id)
         if not sc:
@@ -786,7 +817,9 @@ class BudgetService:
 
         site = self.db.query(Site).filter(Site.site_id == sc.site_id).first()
         data_source, ver, buckets, provenance = self._gather_period_volumes(
-            sc.site_id, sc.schedule_version_id, actuals_source_type=actuals_source_type
+            sc.site_id, sc.schedule_version_id,
+            actuals_source_type=actuals_source_type,
+            calendar_id=calendar_id,
         )
         base = self._run_cashflow_pass(buckets, sc, include_details=True, actuals_source_type=actuals_source_type)
 
@@ -814,10 +847,18 @@ class BudgetService:
                 "and is excluded from cashflow/NPV."
             )
 
+        excl_cnt = int(provenance.get("excluded_other_calendar_tasks_count") or 0)
+        if excl_cnt > 0:
+            warnings.append(
+                f"EXCLUDED_OTHER_CALENDAR_TASKS: {excl_cnt} task(s) "
+                f"({float(provenance.get('excluded_other_calendar_task_tonnes') or 0.0):,.1f} t) "
+                "belong to a different calendar and were excluded from valuation."
+            )
         is_bankable = (
             data_source == "schedule_tasks"
             and bool(provenance.get("labor_modeled"))
             and unk_t <= 0.0
+            and excl_cnt == 0
             and len(base["unallocated_capex_items"]) == 0
         )
         if is_bankable:

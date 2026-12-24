@@ -87,17 +87,24 @@ class ScheduleEngine:
         if config.horizon_start_period_id and config.horizon_end_period_id:
             return config.horizon_start_period_id, config.horizon_end_period_id
 
-        cal_ids = [
-            c.calendar_id
-            for c in self.db.query(Calendar)
-            .filter(Calendar.site_id == config.site_id)
-            .all()
-        ]
-        if not cal_ids:
+        from .calendar_service import get_default_calendar
+
+        if config.calendar_id:
+            selected_cal = (
+                self.db.query(Calendar)
+                .filter(
+                    Calendar.calendar_id == config.calendar_id,
+                    Calendar.site_id == config.site_id,
+                )
+                .first()
+            )
+        else:
+            selected_cal = get_default_calendar(self.db, config.site_id)
+        if selected_cal is None:
             return config.horizon_start_period_id, config.horizon_end_period_id
         periods = (
             self.db.query(Period)
-            .filter(Period.calendar_id.in_(cal_ids))
+            .filter(Period.calendar_id == selected_cal.calendar_id)
             .order_by(Period.start_datetime.asc())
             .all()
         )

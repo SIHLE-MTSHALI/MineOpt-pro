@@ -4,6 +4,19 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.23.0] — 2026-12-24 (Fourth Deep Audit Wave 11: Flexible Calendar Integrity & Cross-Service Selection)
+
+### Fixed
+- **Immutable Origin-Anchored Date Arithmetic (`CAL-01`, `#167`)**: Replaced chained boundary clamping with `_advance_from_origin(origin, gran, step_index)` across `generate_flexible_calendar` (including per-segment `Hybrid` calendars) and `split_period`, preventing Jan 31 and Feb 29 anchor drift and ensuring Jan 31–Jan 31 quarter splits emit exactly 4 children.
+- **Period-Reference Preflight & 409 Conflict Handling (`CAL-02`, `#167`)**: Added `assert_periods_unused` checking all 8 period-referencing tables (`Task`, `ShiftAssignment`, `ResourcePeriodParameters`, `HorizonTarget`, `ActualProductionRecord`, `InventoryBalance`, `FlowResult`, `WashPlantOperatingPoint`) and mapped `PeriodInUseError` / `IntegrityError` to HTTP `409 Conflict` across split, merge, and delete routes.
+- **Split Flag Recomputation & Heterogeneous Merge Guard (`CAL-03`, `#167`)**: Recomputed split child `is_working_period`/`is_maintenance_window` flags from calendar template (`working_days_of_week`, `non_working_dates`, `maintenance_dates`) + parent override; refused merging periods with mixed flags (`422`) unless `allow_heterogeneous=True`.
+- **Exact Contiguity & DST-Aware Durations (`CAL-04`, `CAL-05`, `CAL-06`, `#167`)**: Enforced exact `0s` gap/overlap contiguity in `merge_periods`; validated IANA timezones via `zoneinfo.ZoneInfo` and computed true UTC elapsed hours across DST transitions (`America/New_York` 2026-03-08 01:30–13:30 = `11.0 h`); rejected overlapping manual `POST`/`PUT` periods with HTTP `409`.
+- **Single-Calendar Selection Across Optimizers & Budget (`CAL-07`, `CAL-08`, `CAL-09`, `#167`)**: Made `production_optimizer.py` and `schedule_engine.py` honor `config.calendar_id` (site-checked, else site default); made `budget_service.py` fail closed (`MIXED_CALENDAR_SCHEDULE`) on mixed-calendar schedules or disclose excluded tasks & set `is_bankable=False` when `calendar_id` is explicit; added `calendar_id` to `FlowOptimizeRequest` and made `material_flow_optimizer.py` infer task calendar first and fail closed (`VALIDATION_ERROR`) on mixed/out-of-calendar tasks.
+- **Calendar Week Labels & Frontend Race/Delete Guards (`CAL-10`, `UI-R3`, `#167`)**: Honored `week_start_day` in `week_bucket_label`; added `AbortController` + request sequence + error toast in `ProjectSetupModal.jsx` `loadCalPeriods` and confirmation dialog (warning when deleting default calendar).
+
+### Testing
+- Added `backend/tests/test_fourth_audit_wave11_calendars.py` (`CAL-01`–`CAL-10`) and `frontend/src/__tests__/Wave11CalendarUI.test.jsx` (`CAL-10`/`UI-R3`).
+
 ## [2.22.0] — 2026-12-24 (Fourth Deep Audit Wave 10: Auth Proxy Cookie Path, Tenant Guard Relationships, Atomic Rotation & Limiter)
 
 ### Fixed & Hardened

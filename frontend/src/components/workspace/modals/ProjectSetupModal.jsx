@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Building2, Calendar, Layers, Plus, Scissors, Settings2, Star, Trash2, Truck, X } from 'lucide-react';
 import { calendarAPI, configAPI, crsAPI, resourcesAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
@@ -20,6 +20,14 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
 
   const [tab, setTab] = useState('site');
   const [busy, setBusy] = useState(false);
+  const calLoadAbortRef = useRef(null);
+  const calLoadSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      calLoadAbortRef.current?.abort();
+    };
+  }, []);
 
   // Site & CRS
   const [siteName, setSiteName] = useState('');
@@ -162,12 +170,22 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
   };
 
   const loadCalPeriods = async (calendarId) => {
+    calLoadAbortRef.current?.abort();
+    const controller = new AbortController();
+    calLoadAbortRef.current = controller;
+    const seq = ++calLoadSeqRef.current;
     try {
-      const rows = await calendarAPI.getPeriods(calendarId);
+      const rows = await calendarAPI.getPeriods(calendarId, { signal: controller.signal });
+      if (seq !== calLoadSeqRef.current) return;
       setCalPeriodRows(Array.isArray(rows) ? rows : []);
       setSelectedPeriodIds([]);
-    } catch {
+    } catch (err) {
+      if (err?.name === 'AbortError' || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
+        return;
+      }
+      if (seq !== calLoadSeqRef.current) return;
       setCalPeriodRows([]);
+      showToast(err?.response?.data?.detail || 'Failed to load calendar periods', 'error');
     }
   };
 
@@ -252,7 +270,16 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
     }
   };
 
-  const handleDeleteCalendar = async (calendarId) => {
+  const handleDeleteCalendar = async (cal) => {
+    const calendarId = typeof cal === 'string' ? cal : cal?.calendar_id;
+    const calLabel = typeof cal === 'object' && cal?.name ? `'${cal.name}'` : 'this calendar';
+    const isDefault = typeof cal === 'object' && Boolean(cal?.is_default);
+    const promptMsg = isDefault
+      ? `Delete DEFAULT calendar ${calLabel}? Downstream optimizers will fall back to the oldest remaining calendar.`
+      : `Delete calendar ${calLabel} and all of its periods?`;
+    if (typeof window !== 'undefined' && !window.confirm(promptMsg)) {
+      return;
+    }
     try {
       await calendarAPI.deleteCalendar(calendarId);
       if (expandedCalId === calendarId) {
@@ -752,7 +779,7 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
                               <Star className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                             </button>
                           )}
-                          <button type="button" title="Delete Calendar" onClick={() => handleDeleteCalendar(c.calendar_id)} className="rounded p-1 text-red-400 hover:bg-[var(--surface-1)]">
+                          <button type="button" title="Delete Calendar" onClick={() => handleDeleteCalendar(c)} className="rounded p-1 text-red-400 hover:bg-[var(--surface-1)]">
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>

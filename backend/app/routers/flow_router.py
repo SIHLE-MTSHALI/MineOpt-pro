@@ -103,6 +103,7 @@ class FlowOptimizeRequest(BaseModel):
     site_id: str
     schedule_version_id: str
     network_id: Optional[str] = None
+    calendar_id: Optional[str] = None
     mode: str = Field("schedule_locked", pattern="^(schedule_locked|co_optimized)$")
     tromp_ep: float = Field(0.04, ge=0.0, le=0.5)
     rd_candidates: Optional[List[float]] = None
@@ -811,6 +812,7 @@ def optimize_material_flow(
         site_id=req.site_id,
         schedule_version_id=req.schedule_version_id,
         network_id=req.network_id,
+        calendar_id=req.calendar_id,
         mode=req.mode,
         tromp_ep=req.tromp_ep,
         rd_candidates=req.rd_candidates or [1.35, 1.45, 1.55, 1.65, 1.75],

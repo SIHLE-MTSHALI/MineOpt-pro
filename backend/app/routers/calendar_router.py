@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -88,6 +89,7 @@ class PeriodSplitRequest(BaseModel):
 class PeriodMergeRequest(BaseModel):
     period_ids: List[str] = Field(..., min_length=2)
     new_name: Optional[str] = None
+    allow_heterogeneous: bool = False
 
 
 @router.post("/generate", status_code=201)
@@ -152,6 +154,11 @@ def create_calendar(payload: CalendarCreateRequest, db: Session = Depends(get_db
             models_calendar.Calendar.site_id == payload.site_id
         ).update({"is_default": False}, synchronize_session=False)
 
+    try:
+        tz_name = calendar_service.validate_timezone(payload.timezone)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     calendar = models_calendar.Calendar(
         site_id=payload.site_id,
         name=payload.name,
@@ -159,7 +166,7 @@ def create_calendar(payload: CalendarCreateRequest, db: Session = Depends(get_db
         period_granularity_type=calendar_service.normalize_granularity(payload.period_type or "Shift"),
         fiscal_year_start_month=payload.fiscal_year_start_month,
         week_start_day=payload.week_start_day,
-        timezone=payload.timezone,
+        timezone=tz_name,
         is_default=payload.is_default,
     )
     db.add(calendar)
@@ -215,7 +222,10 @@ def update_calendar(
     if payload.week_start_day is not None:
         cal.week_start_day = payload.week_start_day
     if payload.timezone is not None:
-        cal.timezone = payload.timezone
+        try:
+            cal.timezone = calendar_service.validate_timezone(payload.timezone)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if payload.is_default is True:
         return calendar_service.set_default_calendar(db, cal.site_id, calendar_id)
     if payload.is_default is False:
@@ -243,21 +253,22 @@ def delete_calendar(calendar_id: str, db: Session = Depends(get_db)):
         .all()
     ]
     if period_ids:
-        in_use = (
-            db.query(models_scheduling.Task.task_id)
-            .filter(models_scheduling.Task.period_id.in_(period_ids))
-            .first()
-        )
-        if in_use:
-            raise HTTPException(
-                status_code=409,
-                detail="Cannot delete calendar referenced by scheduled tasks.",
-            )
-    db.query(models_calendar.Period).filter(
-        models_calendar.Period.calendar_id == calendar_id
-    ).delete(synchronize_session=False)
-    db.delete(cal)
-    db.commit()
+        try:
+            calendar_service.assert_periods_unused(db, period_ids)
+        except calendar_service.PeriodInUseError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        db.query(models_calendar.Period).filter(
+            models_calendar.Period.calendar_id == calendar_id
+        ).delete(synchronize_session=False)
+        db.delete(cal)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete calendar because one or more periods are referenced.",
+        ) from exc
     return {"deleted": True, "calendar_id": calendar_id}
 
 
@@ -298,20 +309,24 @@ def add_period(
         raise HTTPException(status_code=400, detail="Invalid ISO datetime") from exc
     if pe <= ps:
         raise HTTPException(status_code=400, detail="end_datetime must be after start_datetime")
+    try:
+        calendar_service.assert_no_overlap(db, calendar_id, ps, pe)
+    except calendar_service.PeriodOverlapError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    tz_name = calendar_service.validate_timezone(cal.timezone or "UTC")
     grp_year, grp_q = calendar_service.fiscal_year_and_quarter(
         ps, cal.fiscal_year_start_month or 1
     )
-    iso_y, iso_w, _ = ps.isocalendar()
     period = models_calendar.Period(
         calendar_id=calendar_id,
         name=payload.name.strip(),
         start_datetime=ps,
         end_datetime=pe,
-        duration_hours=round((pe - ps).total_seconds() / 3600.0, 4),
+        duration_hours=calendar_service.elapsed_hours(ps, pe, tz_name),
         group_shift="Custom",
         group_day=ps.strftime("%Y-%m-%d"),
-        group_week=f"{iso_y}-W{iso_w:02d}",
+        group_week=calendar_service.week_bucket_label(ps, week_start_day=cal.week_start_day or 0),
         group_month=ps.strftime("%Y-%m"),
         group_quarter=grp_q,
         group_year=grp_year,
@@ -340,17 +355,44 @@ def update_period(
     )
     if not period:
         raise HTTPException(status_code=404, detail="Period not found")
+    cal = (
+        db.query(models_calendar.Calendar)
+        .filter(models_calendar.Calendar.calendar_id == period.calendar_id)
+        .first()
+    )
     if payload.name is not None:
         period.name = payload.name.strip()
-    if payload.start_datetime is not None:
-        period.start_datetime = datetime.fromisoformat(payload.start_datetime.replace("Z", ""))
-    if payload.end_datetime is not None:
-        period.end_datetime = datetime.fromisoformat(payload.end_datetime.replace("Z", ""))
-    if period.end_datetime <= period.start_datetime:
-        raise HTTPException(status_code=400, detail="end_datetime must be after start_datetime")
-    period.duration_hours = round(
-        (period.end_datetime - period.start_datetime).total_seconds() / 3600.0, 4
+    new_start = (
+        datetime.fromisoformat(payload.start_datetime.replace("Z", ""))
+        if payload.start_datetime is not None
+        else period.start_datetime
     )
+    new_end = (
+        datetime.fromisoformat(payload.end_datetime.replace("Z", ""))
+        if payload.end_datetime is not None
+        else period.end_datetime
+    )
+    if new_end <= new_start:
+        raise HTTPException(status_code=400, detail="end_datetime must be after start_datetime")
+    try:
+        calendar_service.assert_no_overlap(
+            db, period.calendar_id, new_start, new_end, exclude_period_id=period.period_id
+        )
+    except calendar_service.PeriodOverlapError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    period.start_datetime = new_start
+    period.end_datetime = new_end
+    tz_name = calendar_service.validate_timezone(cal.timezone if cal else "UTC")
+    period.duration_hours = calendar_service.elapsed_hours(new_start, new_end, tz_name)
+    if cal:
+        grp_year, grp_q = calendar_service.fiscal_year_and_quarter(
+            new_start, cal.fiscal_year_start_month or 1
+        )
+        period.group_day = new_start.strftime("%Y-%m-%d")
+        period.group_week = calendar_service.week_bucket_label(new_start, week_start_day=cal.week_start_day or 0)
+        period.group_month = new_start.strftime("%Y-%m")
+        period.group_quarter = grp_q
+        period.group_year = grp_year
     if payload.is_working_period is not None:
         period.is_working_period = payload.is_working_period
     if payload.is_maintenance_window is not None:
@@ -365,7 +407,7 @@ def update_period(
 
 @router.delete("/periods/{period_id}")
 def delete_period(period_id: str, db: Session = Depends(get_db)):
-    """Delete a period if not referenced by scheduled tasks."""
+    """Delete a period if not referenced by tasks, shifts, flows, or targets."""
     period = (
         db.query(models_calendar.Period)
         .filter(models_calendar.Period.period_id == period_id)
@@ -373,17 +415,22 @@ def delete_period(period_id: str, db: Session = Depends(get_db)):
     )
     if not period:
         raise HTTPException(status_code=404, detail="Period not found")
-    if (
-        db.query(models_scheduling.Task.task_id)
-        .filter(models_scheduling.Task.period_id == period_id)
-        .first()
-    ):
-        raise HTTPException(status_code=409, detail="Period is referenced by scheduled tasks")
+    try:
+        calendar_service.assert_periods_unused(db, [period_id])
+    except calendar_service.PeriodInUseError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     cal_id = period.calendar_id
-    db.delete(period)
-    db.flush()
-    calendar_service._resequence_periods(db, cal_id)
-    db.commit()
+    try:
+        db.delete(period)
+        db.flush()
+        calendar_service._resequence_periods(db, cal_id)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Period is referenced by dependent records and cannot be deleted.",
+        ) from exc
     return {"deleted": True, "period_id": period_id}
 
 
@@ -404,7 +451,17 @@ def split_calendar_period(
             shift_hours=payload.shift_hours,
             shifts_per_day=payload.shifts_per_day,
         )
+    except calendar_service.PeriodInUseError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot split period because it is referenced by dependent records.",
+        ) from exc
     except ValueError as exc:
+        db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -414,15 +471,29 @@ def merge_calendar_periods(
     payload: PeriodMergeRequest,
     db: Session = Depends(get_db),
 ):
-    """Merge 2+ contiguous periods into one coarser period."""
+    """Merge 2+ strictly contiguous periods into one coarser period."""
     try:
         return calendar_service.merge_periods(
             db=db,
             calendar_id=calendar_id,
             period_ids=payload.period_ids,
             new_name=payload.new_name,
+            allow_heterogeneous=payload.allow_heterogeneous,
         )
+    except calendar_service.PeriodInUseError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except calendar_service.HeterogeneousMergeError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot merge periods because one or more are referenced by dependent records.",
+        ) from exc
     except ValueError as exc:
+        db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

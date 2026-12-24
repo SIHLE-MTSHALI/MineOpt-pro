@@ -117,19 +117,58 @@ class MaterialFlowOptimizer:
                 "diagnostics": ["Flow network must contain nodes and enabled arcs."],
             }
 
+        tasks: List[Task] = (
+            db.query(Task)
+            .filter(Task.schedule_version_id == cfg.schedule_version_id)
+            .all()
+        )
+        # CAL-09: Infer calendar from tasks FIRST when not explicitly provided; never silently drop tasks!
         if cfg.calendar_id:
-            cal_ids = [cfg.calendar_id]
+            sel_cal = (
+                db.query(Calendar)
+                .filter(Calendar.calendar_id == cfg.calendar_id, Calendar.site_id == cfg.site_id)
+                .first()
+            )
+            if sel_cal is None:
+                return {
+                    "success": False,
+                    "solver_status": "VALIDATION_ERROR",
+                    "schedule_version_id": cfg.schedule_version_id,
+                    "network_id": network.network_id,
+                    "diagnostics": [f"Calendar '{cfg.calendar_id}' not found for site '{cfg.site_id}'."],
+                }
+            cal_ids = [sel_cal.calendar_id]
         else:
-            from .calendar_service import get_default_calendar
-
-            default_cal = get_default_calendar(db, cfg.site_id)
-            if default_cal is not None:
-                cal_ids = [default_cal.calendar_id]
+            task_cal_ids: List[str] = []
+            task_pids = [t.period_id for t in tasks if t.period_id]
+            if task_pids:
+                task_cal_ids = sorted(
+                    {
+                        cid
+                        for (cid,) in db.query(Period.calendar_id)
+                        .filter(Period.period_id.in_(task_pids))
+                        .all()
+                        if cid
+                    }
+                )
+            if len(task_cal_ids) > 1:
+                return {
+                    "success": False,
+                    "solver_status": "VALIDATION_ERROR",
+                    "schedule_version_id": cfg.schedule_version_id,
+                    "network_id": network.network_id,
+                    "diagnostics": [
+                        f"Tasks span multiple calendars ({task_cal_ids}). "
+                        "Specify calendar_id explicitly or re-schedule on one calendar."
+                    ],
+                }
+            if len(task_cal_ids) == 1:
+                cal_ids = task_cal_ids
             else:
-                cal_ids = [
-                    c.calendar_id
-                    for c in db.query(Calendar).filter(Calendar.site_id == cfg.site_id).all()
-                ]
+                from .calendar_service import get_default_calendar
+
+                default_cal = get_default_calendar(db, cfg.site_id)
+                cal_ids = [default_cal.calendar_id] if default_cal is not None else []
         periods: List[Period] = (
             db.query(Period)
             .filter(Period.calendar_id.in_(cal_ids))
@@ -137,11 +176,6 @@ class MaterialFlowOptimizer:
             .all()
             if cal_ids
             else []
-        )
-        tasks: List[Task] = (
-            db.query(Task)
-            .filter(Task.schedule_version_id == cfg.schedule_version_id)
-            .all()
         )
         if not periods:
             return {
@@ -153,6 +187,19 @@ class MaterialFlowOptimizer:
             }
 
         period_idx_by_id = {p.period_id: idx for idx, p in enumerate(periods)}
+        out_of_cal_tasks = [t for t in tasks if t.period_id not in period_idx_by_id]
+        if out_of_cal_tasks:
+            excl_t = sum(max(0.0, float(t.planned_quantity or 0.0)) for t in out_of_cal_tasks)
+            return {
+                "success": False,
+                "solver_status": "VALIDATION_ERROR",
+                "schedule_version_id": cfg.schedule_version_id,
+                "network_id": network.network_id,
+                "diagnostics": [
+                    f"{len(out_of_cal_tasks)} task(s) ({excl_t:,.1f} t) fall outside selected calendar "
+                    f"'{cal_ids[0]}' and cannot be silently omitted."
+                ],
+            }
         node_by_id = {n.node_id: n for n in nodes}
         mat_by_id = {
             m.material_type_id: m
