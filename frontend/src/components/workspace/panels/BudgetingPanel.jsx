@@ -48,7 +48,18 @@ export default function BudgetingPanel() {
   const loadSeqRef = useRef(0);
   const mcSeqRef = useRef(0);
   const compareSeqRef = useRef(0);
-  const abortRef = useRef(null);
+  const forkSeqRef = useRef(0);
+  const loadAbortRef = useRef(null);
+  const mcAbortRef = useRef(null);
+  const compareAbortRef = useRef(null);
+  const forkAbortRef = useRef(null);
+
+  const abortAllRequests = () => {
+    loadAbortRef.current?.abort();
+    mcAbortRef.current?.abort();
+    compareAbortRef.current?.abort();
+    forkAbortRef.current?.abort();
+  };
 
   useEffect(() => {
     if (activeSubTabIntent?.mode === 'budget' && activeSubTabIntent?.subTab) {
@@ -62,9 +73,9 @@ export default function BudgetingPanel() {
   const loadScenarios = async () => {
     const reqSite = currentSiteId;
     const reqSeq = ++loadSeqRef.current;
-    abortRef.current?.abort();
+    loadAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    loadAbortRef.current = controller;
 
     if (!reqSite || !budgetAPI?.listScenarios) {
       setScenarios([]);
@@ -111,10 +122,11 @@ export default function BudgetingPanel() {
 
   useEffect(() => {
     activeSiteRef.current = currentSiteId;
-    abortRef.current?.abort();
+    abortAllRequests();
     loadSeqRef.current += 1;
     mcSeqRef.current += 1;
     compareSeqRef.current += 1;
+    forkSeqRef.current += 1;
     setScenarios([]);
     setSelectedId('');
     setDraft(null);
@@ -127,10 +139,11 @@ export default function BudgetingPanel() {
     setPrintState({ open: false, loading: false, error: null, htmlContent: '' });
     loadScenarios();
     return () => {
-      abortRef.current?.abort();
+      abortAllRequests();
       loadSeqRef.current += 1;
       mcSeqRef.current += 1;
       compareSeqRef.current += 1;
+      forkSeqRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentSiteId]);
@@ -138,9 +151,9 @@ export default function BudgetingPanel() {
   const handleSelectScenario = async (id) => {
     const reqSite = currentSiteId;
     const reqSeq = ++loadSeqRef.current;
-    abortRef.current?.abort();
+    loadAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    loadAbortRef.current = controller;
     setSelectedId(id);
     setMcRes(null);
     setEvalRes(null);
@@ -172,9 +185,9 @@ export default function BudgetingPanel() {
     if (!draft?.scenario_id || !currentSiteId || (draft.site_id && draft.site_id !== currentSiteId)) return;
     const reqSite = currentSiteId;
     const reqSeq = ++loadSeqRef.current;
-    abortRef.current?.abort();
+    loadAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    loadAbortRef.current = controller;
     setBusy(true);
     try {
       const updated = await budgetAPI.updateScenario(
@@ -203,30 +216,37 @@ export default function BudgetingPanel() {
   const handleForkScenario = async () => {
     if (!currentSiteId || !draft || (draft.site_id && draft.site_id !== currentSiteId)) return;
     const reqSite = currentSiteId;
-    const reqSeq = ++loadSeqRef.current;
+    const reqSeq = ++forkSeqRef.current;
+    forkAbortRef.current?.abort();
+    const controller = new AbortController();
+    forkAbortRef.current = controller;
     setBusy(true);
     try {
-      const created = await budgetAPI.createScenario(reqSite, {
-        ...draft,
-        name: `${draft.name} (Downside/Alt)`,
-        scenario_id: undefined,
-        created_at: undefined,
-        updated_at: undefined,
-        last_eval_summary: undefined,
-      });
-      if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
+      const created = await budgetAPI.createScenario(
+        reqSite,
+        {
+          ...draft,
+          name: `${draft.name} (Downside/Alt)`,
+          scenario_id: undefined,
+          created_at: undefined,
+          updated_at: undefined,
+          last_eval_summary: undefined,
+        },
+        { signal: controller.signal }
+      );
+      if (reqSeq !== forkSeqRef.current || activeSiteRef.current !== reqSite) return;
       setScenarios((prev) => [...prev, created]);
       setSelectedId(created.scenario_id);
       setDraft({ ...created });
-      const ev = await budgetAPI.evaluate(created.scenario_id);
-      if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
+      const ev = await budgetAPI.evaluate(created.scenario_id, { signal: controller.signal });
+      if (reqSeq !== forkSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(ev);
       showToast(`Forked scenario "${created.name}"`, 'success');
     } catch (err) {
-      if (isAbortErr(err) || reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
+      if (isAbortErr(err) || reqSeq !== forkSeqRef.current || activeSiteRef.current !== reqSite) return;
       showToast(err?.response?.data?.detail || 'Scenario fork failed', 'error');
     } finally {
-      if (reqSeq === loadSeqRef.current) setBusy(false);
+      if (reqSeq === forkSeqRef.current) setBusy(false);
     }
   };
 
@@ -272,8 +292,9 @@ export default function BudgetingPanel() {
     if (!selectedId || !currentSiteId || !budgetAPI?.runMonteCarlo) return;
     const reqSite = currentSiteId;
     const reqSeq = ++mcSeqRef.current;
+    mcAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    mcAbortRef.current = controller;
     setMcBusy(true);
     try {
       const res = await budgetAPI.runMonteCarlo(
@@ -302,8 +323,9 @@ export default function BudgetingPanel() {
     if (!currentSiteId || !budgetAPI?.compareScenarios) return;
     const reqSite = currentSiteId;
     const reqSeq = ++compareSeqRef.current;
+    compareAbortRef.current?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    compareAbortRef.current = controller;
     setCompareBusy(true);
     try {
       const res = await budgetAPI.compareScenarios(reqSite, { signal: controller.signal });

@@ -32,6 +32,7 @@ _SESSION_REF_KEYS = {"session_id", "invalidated_session", "refresh_token_jti"}
 
 _METRICS_LOCK = threading.Lock()
 _METRICS: Dict[str, int] = {}
+_PENDING_REDIS_DELTAS: Dict[str, int] = {}
 _REDIS_METRICS_PREFIX = "mineopt:metrics"
 _REDIS_METRICS_CLIENT: Any = None
 _REDIS_METRICS_URL: str = ""
@@ -80,34 +81,82 @@ def get_correlation_id() -> str:
     return correlation_id_var.get()
 
 
+def _flush_pending_redis_deltas(r_client: Any) -> bool:
+    """Flush buffered outage metric deltas into Redis without losing concurrent writes."""
+    with _METRICS_LOCK:
+        if not _PENDING_REDIS_DELTAS:
+            return True
+        pending = list(_PENDING_REDIS_DELTAS.items())
+    for k, v in pending:
+        if v == 0:
+            with _METRICS_LOCK:
+                if _PENDING_REDIS_DELTAS.get(k) == 0:
+                    _PENDING_REDIS_DELTAS.pop(k, None)
+            continue
+        try:
+            r_client.hincrby(_REDIS_METRICS_PREFIX, k, v)
+        except Exception:
+            return False
+        with _METRICS_LOCK:
+            rem = _PENDING_REDIS_DELTAS.get(k, 0) - v
+            if rem == 0:
+                _PENDING_REDIS_DELTAS.pop(k, None)
+            else:
+                _PENDING_REDIS_DELTAS[k] = rem
+    return True
+
+
+def _mark_redis_metrics_down() -> None:
+    """Reset Redis metrics client and apply 30s retry cooldown."""
+    global _REDIS_METRICS_CLIENT, _REDIS_METRICS_NEXT_RETRY
+    _REDIS_METRICS_CLIENT = None
+    _REDIS_METRICS_NEXT_RETRY = time.monotonic() + 30.0
+
+
 def increment_metric(name: str, amount: int = 1) -> int:
-    """Thread-safely increment a metric counter (and aggregate in Redis when configured)."""
+    """Thread-safely increment a metric counter (buffering outage deltas for Redis)."""
     delta = int(amount)
     with _METRICS_LOCK:
         next_val = _METRICS.get(name, 0) + delta
         _METRICS[name] = next_val
+    redis_configured = bool(os.environ.get("REDIS_URL", "").strip())
     r_client = _get_metrics_redis()
     if r_client is not None:
+        if not _flush_pending_redis_deltas(r_client):
+            _mark_redis_metrics_down()
+            with _METRICS_LOCK:
+                _PENDING_REDIS_DELTAS[name] = _PENDING_REDIS_DELTAS.get(name, 0) + delta
+            return next_val
         try:
             return int(r_client.hincrby(_REDIS_METRICS_PREFIX, name, delta))
         except Exception:
-            pass
+            _mark_redis_metrics_down()
+            with _METRICS_LOCK:
+                _PENDING_REDIS_DELTAS[name] = _PENDING_REDIS_DELTAS.get(name, 0) + delta
+    elif redis_configured:
+        with _METRICS_LOCK:
+            _PENDING_REDIS_DELTAS[name] = _PENDING_REDIS_DELTAS.get(name, 0) + delta
     return next_val
 
 
 def get_metrics_snapshot() -> Dict[str, int]:
-    """Return merged multi-worker Redis snapshot (falling back cleanly to in-process dict)."""
+    """Return merged multi-worker Redis snapshot (flushing buffered outage deltas first)."""
     r_client = _get_metrics_redis()
     if r_client is not None:
         try:
+            _flush_pending_redis_deltas(r_client)
             raw = r_client.hgetall(_REDIS_METRICS_PREFIX)
             if raw:
-                return {
+                merged = {
                     (k.decode("utf-8") if isinstance(k, bytes) else str(k)): int(v)
                     for k, v in raw.items()
                 }
+                with _METRICS_LOCK:
+                    for k, v in _PENDING_REDIS_DELTAS.items():
+                        merged[k] = merged.get(k, 0) + v
+                return merged
         except Exception:
-            pass
+            _mark_redis_metrics_down()
     with _METRICS_LOCK:
         return dict(_METRICS)
 
@@ -126,9 +175,16 @@ def render_prometheus_metrics() -> str:
 
 
 def reset_metrics() -> None:
-    """Clear in-process metric counters (intended for unit tests)."""
+    """Clear in-process counters, pending Redis deltas, and Redis metrics hash (for tests)."""
     with _METRICS_LOCK:
         _METRICS.clear()
+        _PENDING_REDIS_DELTAS.clear()
+    r_client = _get_metrics_redis()
+    if r_client is not None:
+        try:
+            r_client.delete(_REDIS_METRICS_PREFIX)
+        except Exception:
+            pass
 
 
 def _hash_ref(value: Any) -> str:
