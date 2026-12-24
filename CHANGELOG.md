@@ -4,6 +4,17 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.14.0] — 2026-12-24 (Third Deep Audit Wave 2: Bench-Above-Terrain Fix & Haul Ramp Overhaul)
+
+### Fixed
+- **Default Downward Pit Projection & Validation (`Sec 2`, `#149`)**: Changed default `direction` to `"down"` (excavate down from crest) across `pit_design_router.py`, `pit_design_service.py`, and `MineDesignPanel.jsx` (with `"Up from Toe (Pushback / Fill)"` second) and rejected invalid directions.
+- **Per-Vertex Terrain Sampling & Monotonic Clamping (`Sec 2`, `#149`)**: Replaced scalar mean `base_z` with per-vertex `query_elevation()` draping; rewrote `_clamp_ring_to_terrain` to clamp both `"down"` and `"up"` modes strictly at/below local terrain without `+0.5 m` air offsets, terminating `"up"` projection cleanly upon reaching daylight; dropped out-of-coverage triangles so zero air triangles are emitted.
+- **Pinch-Out Reporting & Berm-Ring Frustum Volume (`S-4`, `#149`)**: Stopped silently skipping collapsed berms and reported true `benches_projected`, `requested_benches`, `pinched_out`, and full `geometry_audit`; fixed frustum volume pairing to use `berm_{b-1}.area` with `face_b.area` for multi-bench pits.
+- **Haul Ramp Clamping & Compliance Gate (`GEO-07`, `#149`)**: Removed artificial `+0.4/+0.5 m` air offsets, smoothly interpolated the spiral centerline between start and end rings (eliminating artificial berm kinks), clamped ramp vertices to local terrain in both directions, and gated `HAUL_ROAD` emission on grade, minimum turning radius, and terrain clearance compliance.
+
+### Testing
+- Added `backend/tests/test_third_audit_wave2_bench_and_ramp.py` covering flat/sloping/small-TIN terrain clipping, exact `537.0 BCM` pinch-out, exact 3-bench berm frustum oracle, and negative ramp rejection.
+
 ## [2.13.0] — 2026-12-24 (Third Deep Audit Wave 1: Model-Level Tenant Isolation & Security Core)
 
 ### Fixed & Hardened
