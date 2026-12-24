@@ -5,6 +5,7 @@ import os
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -237,9 +238,9 @@ def login_for_access_token(
     )
 
     _set_refresh_cookie(response, refresh_token)
+    # SEC-05: Deliver refresh token exclusively via httpOnly cookie (never expose in JSON).
     return {
         "access_token": access_token,
-        "refresh_token": refresh_token,
         "token_type": "bearer",
         "session_id": session.session_id,
     }
@@ -249,36 +250,32 @@ def login_for_access_token(
 def refresh_token(
     request: Request,
     response: Response,
-    body: Optional[TokenRefreshRequest] = None,
     db: Session = Depends(get_db),
 ):
-    """Issue a new access + refresh token pair using the httpOnly refresh cookie (or body fallback)."""
+    """Issue a new access + refresh token pair using ONLY the httpOnly refresh cookie (SEC-05)."""
     ip_address = resolve_client_ip(request)
-    raw_refresh = (body.refresh_token if (body and body.refresh_token) else None) or request.cookies.get(
-        REFRESH_COOKIE_NAME
-    )
+    raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+
+    def _unauth_clear(detail: str) -> JSONResponse:
+        err_resp = JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": detail},
+        )
+        _clear_refresh_cookie(err_resp)
+        return err_resp
 
     if not raw_refresh:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token required",
-        )
+        return _unauth_clear("Refresh token cookie required")
 
     payload = AuthService.decode_token(raw_refresh, expected_type="refresh")
     if not payload:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired refresh token",
-        )
+        return _unauth_clear("Invalid or expired refresh token")
 
     session_id = payload.get("session_id")
     jti = payload.get("jti")
     session = session_manager.validate_session(db, session_id)
     if not session or session.refresh_token_jti != jti:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session expired or refresh token revoked",
-        )
+        return _unauth_clear("Session expired or refresh token revoked")
 
     user = (
         db.query(models_core.User)
@@ -286,7 +283,7 @@ def refresh_token(
         .first()
     )
     if not user or not user.is_active:
-        raise HTTPException(status_code=401, detail="User inactive")
+        return _unauth_clear("User inactive")
 
     roles = [r.name.lower() for r in (user.roles or [])] or ["viewer"]
     sites = site_access_checker.get_user_sites(db, user)
@@ -314,7 +311,6 @@ def refresh_token(
     _set_refresh_cookie(response, new_refresh)
     return {
         "access_token": new_access,
-        "refresh_token": new_refresh,
         "token_type": "bearer",
         "session_id": session.session_id,
     }
@@ -324,17 +320,36 @@ def refresh_token(
 def logout(
     request: Request,
     response: Response,
-    user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Invalidate current session and clear httpOnly refresh cookie."""
-    session_manager.invalidate_session(db, user.session_id)
+    """Invalidate current session via access token OR httpOnly refresh cookie, and clear cookie (SEC-05)."""
+    session_id = None
+    username = "anonymous"
+    user_id = None
+    auth_hdr = request.headers.get("Authorization") or ""
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr.split(" ", 1)[1].strip()
+        payload = AuthService.decode_token(tok, expected_type="access")
+        if payload:
+            session_id = payload.get("session_id")
+            username = payload.get("sub") or username
+            user_id = payload.get("user_id")
+    if not session_id:
+        raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+        if raw_refresh:
+            payload = AuthService.decode_token(raw_refresh, expected_type="refresh")
+            if payload:
+                session_id = payload.get("session_id")
+                username = payload.get("sub") or username
+                user_id = payload.get("user_id")
+    if session_id:
+        session_manager.invalidate_session(db, session_id)
     _clear_refresh_cookie(response)
     audit_logger.log_auth_event(
         db=db,
         event_type="logout",
-        username=user.username,
-        user_id=user.user_id,
+        username=username,
+        user_id=user_id,
         success=True,
         ip_address=resolve_client_ip(request),
     )

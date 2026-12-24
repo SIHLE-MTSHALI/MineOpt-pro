@@ -17,10 +17,15 @@ const getInitialTheme = () => {
   return 'dark';
 };
 
-const loadSavedViews = () => {
+const savedViewsStorageKey = (userId = 'anon') =>
+  `mineopt_saved_views:${String(userId || 'anon')}`;
+
+const loadSavedViews = (userId = 'anon') => {
   if (typeof window === 'undefined') return {};
   try {
-    return JSON.parse(localStorage.getItem('mineopt_saved_views') || '{}');
+    // Purge legacy un-scoped global key to prevent cross-user leakage (UI-02)
+    localStorage.removeItem('mineopt_saved_views');
+    return JSON.parse(localStorage.getItem(savedViewsStorageKey(userId)) || '{}');
   } catch {
     return {};
   }
@@ -71,7 +76,8 @@ export const useWorkspaceStore = create((set) => ({
   workflowStage: 'geomodel', // 'data' | 'geomodel' | 'design' | 'schedule' | 'plant' | 'budget' | 'ops'
   workflowGuideOpen: false,
   commandPaletteOpen: false,
-  savedViewsBySite: loadSavedViews(),
+  savedViewsUserId: 'anon',
+  savedViewsBySite: {},
   layoutPreset: 'split', // 'split' | 'split-section' | 'cad-focus' | 'workbench-focus'
   displayMode: 'shaded-edges', // 'solid' | 'wireframe' | 'shaded-edges'
   snapMode: 'vertex', // 'vertex' | 'edge' | 'grid' | 'off'
@@ -145,6 +151,16 @@ export const useWorkspaceStore = create((set) => ({
   setWorkflowGuideOpen: (workflowGuideOpen) => set({ workflowGuideOpen: Boolean(workflowGuideOpen) }),
   toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen: Boolean(commandPaletteOpen) }),
+  setSavedViewsUser: (userId) =>
+    set(() => {
+      const uid = userId ? String(userId) : 'anon';
+      return {
+        savedViewsUserId: uid,
+        savedViewsBySite: uid === 'anon' ? {} : loadSavedViews(uid),
+      };
+    }),
+  clearSavedViewsSession: () =>
+    set(() => ({ savedViewsUserId: 'anon', savedViewsBySite: {} })),
   saveCameraView: (siteId, view) =>
     set((state) => {
       if (!siteId || !view?.name) return state;
@@ -155,7 +171,7 @@ export const useWorkspaceStore = create((set) => ({
       ];
       const nextMap = { ...state.savedViewsBySite, [siteId]: nextList };
       if (typeof window !== 'undefined') {
-        localStorage.setItem('mineopt_saved_views', JSON.stringify(nextMap));
+        localStorage.setItem(savedViewsStorageKey(state.savedViewsUserId), JSON.stringify(nextMap));
       }
       return { savedViewsBySite: nextMap };
     }),
@@ -167,7 +183,7 @@ export const useWorkspaceStore = create((set) => ({
         [siteId]: prev.filter((v) => v.id !== viewId),
       };
       if (typeof window !== 'undefined') {
-        localStorage.setItem('mineopt_saved_views', JSON.stringify(nextMap));
+        localStorage.setItem(savedViewsStorageKey(state.savedViewsUserId), JSON.stringify(nextMap));
       }
       return { savedViewsBySite: nextMap };
     }),

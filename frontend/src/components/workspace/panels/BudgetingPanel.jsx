@@ -138,6 +138,9 @@ export default function BudgetingPanel() {
   const handleSelectScenario = async (id) => {
     const reqSite = currentSiteId;
     const reqSeq = ++loadSeqRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setSelectedId(id);
     setMcRes(null);
     setEvalRes(null);
@@ -149,7 +152,7 @@ export default function BudgetingPanel() {
     }
     setBusy(true);
     try {
-      const ev = await budgetAPI.evaluate(id);
+      const ev = await budgetAPI.evaluate(id, { signal: controller.signal });
       if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(ev);
     } catch (err) {
@@ -169,16 +172,23 @@ export default function BudgetingPanel() {
     if (!draft?.scenario_id || !currentSiteId || (draft.site_id && draft.site_id !== currentSiteId)) return;
     const reqSite = currentSiteId;
     const reqSeq = ++loadSeqRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setBusy(true);
     try {
-      const updated = await budgetAPI.updateScenario(draft.scenario_id, {
-        ...draft,
-        schedule_version_id: draft.schedule_version_id || activeScheduleVersionId || null,
-      });
+      const updated = await budgetAPI.updateScenario(
+        draft.scenario_id,
+        {
+          ...draft,
+          schedule_version_id: draft.schedule_version_id || activeScheduleVersionId || null,
+        },
+        { signal: controller.signal }
+      );
       if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setDraft({ ...updated });
       setScenarios((prev) => prev.map((s) => (s.scenario_id === updated.scenario_id ? updated : s)));
-      const ev = await budgetAPI.evaluate(updated.scenario_id);
+      const ev = await budgetAPI.evaluate(updated.scenario_id, { signal: controller.signal });
       if (reqSeq !== loadSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(ev);
       showToast(`Budget "${updated.name}" saved · NPV $${(ev.kpis.npv / 1e6).toFixed(2)}M`, 'success');
@@ -262,15 +272,21 @@ export default function BudgetingPanel() {
     if (!selectedId || !currentSiteId || !budgetAPI?.runMonteCarlo) return;
     const reqSite = currentSiteId;
     const reqSeq = ++mcSeqRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
     setMcBusy(true);
     try {
-      const res = await budgetAPI.runMonteCarlo(selectedId, {
-        iterations: 1000,
-        price_vol_pct: 15,
-        opex_vol_pct: 12,
-        yield_vol_pct: 4,
-        capex_vol_pct: 15,
-      });
+      const res = await budgetAPI.runMonteCarlo(
+        selectedId,
+        {
+          iterations: 1000,
+          price_vol_pct: 15,
+          opex_vol_pct: 12,
+          yield_vol_pct: 4,
+          capex_vol_pct: 15,
+        },
+        { signal: controller.signal }
+      );
       if (reqSeq !== mcSeqRef.current || activeSiteRef.current !== reqSite) return;
       setMcRes(res);
       showToast(`Monte Carlo (1,000 trials) · P50 $${(res.p50_npv / 1e6).toFixed(2)}M`, 'success');
@@ -286,9 +302,11 @@ export default function BudgetingPanel() {
     if (!currentSiteId || !budgetAPI?.compareScenarios) return;
     const reqSite = currentSiteId;
     const reqSeq = ++compareSeqRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
     setCompareBusy(true);
     try {
-      const res = await budgetAPI.compareScenarios(reqSite);
+      const res = await budgetAPI.compareScenarios(reqSite, { signal: controller.signal });
       if (reqSeq !== compareSeqRef.current || activeSiteRef.current !== reqSite) return;
       setCompareRes(res);
     } catch (err) {

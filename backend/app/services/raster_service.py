@@ -38,15 +38,19 @@ except Exception:
     PILImage = None
 
 _ALLOWED_PIL_MODES = {"L", "LA", "RGB", "RGBA", "P", "1"}
+_ALLOWED_RASTER_UPLOAD_EXTS = {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".asc", ".jp2", ".ecw"}
 _MAX_IMAGE_DIM = 16384
 _MAX_IMAGE_PIXELS = 50_000_000
+_MAX_RASTER_BANDS = 16
 
 
 def validate_untrusted_image_bytes(raw_bytes: bytes, ext: str) -> None:
-    """Validate uploaded raster/image magic bytes, dimensions, and Pillow mode (CVE-2026-137940 mitigation)."""
+    """Validate uploaded raster/image extension, magic bytes, dimensions, and mode (SEC-07)."""
     if not raw_bytes:
         raise ValueError("INVALID_RASTER_IMAGE: Uploaded raster file is empty.")
     norm_ext = (ext or "").strip().lower()
+    if norm_ext not in _ALLOWED_RASTER_UPLOAD_EXTS:
+        raise ValueError(f"INVALID_RASTER_IMAGE: Unsupported raster extension '{norm_ext}'.")
     if norm_ext == ".png":
         if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ValueError("INVALID_RASTER_IMAGE: File content does not match PNG signature.")
@@ -64,18 +68,26 @@ def validate_untrusted_image_bytes(raw_bytes: bytes, ext: str) -> None:
         if "ncols" not in head:
             raise ValueError("INVALID_RASTER_IMAGE: ASCII grid header missing 'ncols'.")
 
-    if norm_ext in {".png", ".jpg", ".jpeg"} and PILImage is not None:
-        with PILImage.open(io.BytesIO(raw_bytes)) as img:
-            w, h = img.size
-            if w <= 0 or h <= 0 or w > _MAX_IMAGE_DIM or h > _MAX_IMAGE_DIM or (w * h) > _MAX_IMAGE_PIXELS:
-                raise ValueError(
-                    f"INVALID_RASTER_IMAGE: Image dimensions {w}x{h} exceed safety limits."
-                )
-            if img.mode not in _ALLOWED_PIL_MODES:
-                raise ValueError(
-                    f"INVALID_RASTER_IMAGE: Unsupported image mode '{img.mode}'."
-                )
-            img.verify()
+    if norm_ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".jp2"} and PILImage is not None:
+        try:
+            with PILImage.open(io.BytesIO(raw_bytes)) as img:
+                w, h = img.size
+                if w <= 0 or h <= 0 or w > _MAX_IMAGE_DIM or h > _MAX_IMAGE_DIM or (w * h) > _MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"INVALID_RASTER_IMAGE: Image dimensions {w}x{h} exceed safety limits ({_MAX_IMAGE_DIM}px / {_MAX_IMAGE_PIXELS:,}px)."
+                    )
+                if norm_ext in {".png", ".jpg", ".jpeg"} and img.mode not in _ALLOWED_PIL_MODES:
+                    raise ValueError(
+                        f"INVALID_RASTER_IMAGE: Unsupported image mode '{img.mode}'."
+                    )
+                if norm_ext in {".png", ".jpg", ".jpeg"}:
+                    img.verify()
+        except ValueError:
+            raise
+        except Exception:
+            # GeoTIFF/multi-band scientific rasters may not open in Pillow — rasterio staging check validates them strictly.
+            if norm_ext in {".png", ".jpg", ".jpeg"}:
+                raise ValueError("INVALID_RASTER_IMAGE: Corrupted or unparseable image file.")
 
 try:
     import numpy as np
@@ -947,21 +959,75 @@ class RasterService:
 
         ext = Path(filename).suffix.lower()
         validate_untrusted_image_bytes(raw_bytes, ext)
-        site_dir = (storage_root / site_id).resolve()
-        site_dir.mkdir(parents=True, exist_ok=True)
+
+        import tempfile
 
         raster_id = str(uuid.uuid4())
         safe_stem = "".join(c if (c.isalnum() or c in "-_") else "_" for c in Path(filename).stem)[:64] or "raster"
         raw_name = f"{raster_id[:8]}_{safe_stem}{ext}"
-        raw_path = site_dir / raw_name
-        raw_path.write_bytes(raw_bytes)
+        site_dir = (storage_root / site_id).resolve()
 
-        if worldfile_bytes and worldfile_ext:
-            wf_clean = worldfile_ext if worldfile_ext.startswith(".") else f".{worldfile_ext}"
-            wf_path = raw_path.with_suffix(wf_clean.lower())
-            wf_path.write_bytes(worldfile_bytes)
+        # SEC-07: Stage and validate with rasterio BEFORE persisting anything into site_dir!
+        tmp_dir_obj = tempfile.TemporaryDirectory(prefix="mineopt_raster_stage_")
+        try:
+            stage_dir = Path(tmp_dir_obj.name)
+            stage_raw = stage_dir / raw_name
+            stage_raw.write_bytes(raw_bytes)
+            stage_wf = None
+            if worldfile_bytes and worldfile_ext:
+                wf_clean = worldfile_ext if worldfile_ext.startswith(".") else f".{worldfile_ext}"
+                stage_wf = stage_raw.with_suffix(wf_clean.lower())
+                stage_wf.write_bytes(worldfile_bytes)
 
-        read_path = raw_path
+            stage_read = stage_raw
+            if ext == ".ecw":
+                if not self.check_ecw_driver():
+                    bridge_exe = self.find_gdal_ecw_bridge()
+                    if not bridge_exe:
+                        raise RuntimeError(
+                            "ECW driver unavailable on this host. Install OSGeo4W/QGIS with the "
+                            "free Hexagon ECW read-only plugin or convert `.ecw` to GeoTIFF/COG via "
+                            "`gdal_translate -of COG input.ecw output.tif`."
+                        )
+                    digest = hashlib.sha256(raw_bytes[:65536]).hexdigest()[:12]
+                    stage_tif = stage_dir / f"{raster_id[:8]}_{digest}_ecw.tif"
+                    bridge_path = Path(bridge_exe)
+                    proc = subprocess.run(
+                        [bridge_exe, "-of", "GTiff", "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE", str(stage_raw), str(stage_tif)],
+                        capture_output=True,
+                        text=True,
+                        env=self._gdal_env(bridge_path),
+                        timeout=180,
+                    )
+                    if proc.returncode != 0 or not stage_tif.is_file():
+                        raise RuntimeError(f"ECW bridge translation failed: {proc.stderr.strip()}")
+                    stage_read = stage_tif
+
+            # Pre-validate dimensions & bands strictly against unified 50M/16384/16 limits (SEC-07)
+            with rasterio.open(str(stage_read)) as vsrc:
+                vw, vh, vb = int(vsrc.width), int(vsrc.height), int(vsrc.count)
+                if vb > _MAX_RASTER_BANDS:
+                    raise ValueError(f"INVALID_RASTER_IMAGE: Raster has {vb} bands, exceeding limit {_MAX_RASTER_BANDS}.")
+                if vw <= 0 or vh <= 0 or vw > _MAX_IMAGE_DIM or vh > _MAX_IMAGE_DIM or (vw * vh) > _MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"INVALID_RASTER_IMAGE: Raster dimensions {vw}x{vh} ({vw * vh:,} pixels) exceed "
+                        f"unified safety limits ({_MAX_IMAGE_DIM}px / {_MAX_IMAGE_PIXELS:,}px)."
+                    )
+
+            # Validation passed — move verified staged files into site_dir
+            site_dir.mkdir(parents=True, exist_ok=True)
+            raw_path = site_dir / raw_name
+            shutil.move(str(stage_raw), str(raw_path))
+            if stage_wf is not None and stage_wf.is_file():
+                shutil.move(str(stage_wf), str(raw_path.with_suffix(stage_wf.suffix)))
+            read_path = raw_path
+            if stage_read != stage_raw and stage_read.is_file():
+                cached_tif = site_dir / stage_read.name
+                shutil.move(str(stage_read), str(cached_tif))
+                read_path = cached_tif
+        finally:
+            tmp_dir_obj.cleanup()
+
         src_format = self._driver_to_format("ECW" if ext == ".ecw" else "GTiff").value
         if ext == ".png":
             src_format = "png"
@@ -971,40 +1037,18 @@ class RasterService:
             src_format = "asc"
         elif ext == ".ecw":
             src_format = "ecw"
-            if not self.check_ecw_driver():
-                bridge_exe = self.find_gdal_ecw_bridge()
-                if not bridge_exe:
-                    raise RuntimeError(
-                        "ECW driver unavailable on this host. Install OSGeo4W/QGIS with the "
-                        "free Hexagon ECW read-only plugin or convert `.ecw` to GeoTIFF/COG via "
-                        "`gdal_translate -of COG input.ecw output.tif`."
-                    )
-                digest = hashlib.sha256(raw_bytes[:65536]).hexdigest()[:12]
-                cached_tif = site_dir / f"{raster_id[:8]}_{digest}_ecw.tif"
-                bridge_path = Path(bridge_exe)
-                proc = subprocess.run(
-                    [bridge_exe, "-of", "GTiff", "-co", "TILED=YES", "-co", "COMPRESS=DEFLATE", str(raw_path), str(cached_tif)],
-                    capture_output=True,
-                    text=True,
-                    env=self._gdal_env(bridge_path),
-                    timeout=180,
-                )
-                if proc.returncode != 0 or not cached_tif.is_file():
-                    raise RuntimeError(f"ECW bridge translation failed: {proc.stderr.strip()}")
-                read_path = cached_tif
 
         with rasterio.open(str(read_path)) as src:
             width = int(src.width)
             height = int(src.height)
             band_count = int(src.count)
-            # Enforce decoded pixel & band limits before reading raster arrays (G-17)
-            MAX_RASTER_PIXELS = 250_000_000
-            MAX_RASTER_BANDS = 16
-            if band_count > MAX_RASTER_BANDS:
-                raise ValueError(f"Raster has {band_count} bands, exceeding MAX_RASTER_BANDS={MAX_RASTER_BANDS}.")
-            if width * height > MAX_RASTER_PIXELS:
+            # Unified decoded pixel & band limits (50M / 16384 / 16 — SEC-07)
+            if band_count > _MAX_RASTER_BANDS:
+                raise ValueError(f"Raster has {band_count} bands, exceeding {_MAX_RASTER_BANDS}.")
+            if width > _MAX_IMAGE_DIM or height > _MAX_IMAGE_DIM or (width * height) > _MAX_IMAGE_PIXELS:
                 raise ValueError(
-                    f"Raster dimensions {width}x{height} ({width * height:,} pixels) exceed MAX_RASTER_PIXELS={MAX_RASTER_PIXELS:,}."
+                    f"Raster dimensions {width}x{height} ({width * height:,} pixels) exceed "
+                    f"unified limits ({_MAX_IMAGE_DIM}px / {_MAX_IMAGE_PIXELS:,}px)."
                 )
 
             epsg = None
