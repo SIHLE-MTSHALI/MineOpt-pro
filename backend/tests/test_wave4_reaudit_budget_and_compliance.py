@@ -130,11 +130,12 @@ def test_01_budget_leading_idle_periods_capex_alignment_and_out_of_horizon_warni
     assert ev["provenance"]["leading_zero_volume_periods_preserved"] == 2
     assert ev["provenance"]["zero_volume_periods_preserved"] == 2
 
-    r_per = (1.0 + 0.12) ** (1.0 / 4.0) - 1.0
+    # Third Deep Audit FIN-01: elapsed-time discounting over exact 90-day period timestamps
+    el_yrs_2 = (periods[2].start_datetime - periods[0].start_datetime).total_seconds() / (365.25 * 86400.0)
     assert ev["periods"][0]["capex"] == pytest.approx(1_000_000.0)
     assert ev["periods"][0]["discount_factor"] == pytest.approx(1.0, abs=1e-6)
     assert ev["periods"][2]["capex"] == pytest.approx(500_000.0)
-    assert ev["periods"][2]["discount_factor"] == pytest.approx((1.0 + r_per) ** 2, abs=1e-5)
+    assert ev["periods"][2]["discount_factor"] == pytest.approx((1.0 + 0.12) ** el_yrs_2, abs=1e-5)
 
     # Out-of-horizon CAPEX must NOT be silently dropped
     assert ev["kpis"]["excluded_out_of_horizon_capex"] == pytest.approx(2_000_000.0)
@@ -359,7 +360,8 @@ def test_05_07_budget_depreciation_loss_carryforward_and_mc_deterministic_identi
             taxable = ebit - loss_app
         tax = taxable * 0.30
         fcf = ebitda - tax - capex
-        expected_npv += fcf / ((1.0 + r_per) ** i)
+        el_yrs_i = (periods[i].start_datetime - periods[0].start_datetime).total_seconds() / (365.25 * 86400.0)
+        expected_npv += fcf / ((1.0 + 0.10) ** el_yrs_i)
 
         row = ev["periods"][i]
         assert row["depreciation"] == pytest.approx(depr, abs=1e-2)

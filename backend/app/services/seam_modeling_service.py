@@ -670,6 +670,33 @@ class SeamModelingService:
         cum_waste_bcm = float(np.sum(np.where(any_seam_valid, total_waste_m, 0.0)) * cell_area)
         cum_rom_t = float(np.sum(total_rom_t_grid))
 
+        _DEFAULTS = {
+            "min_mining_thickness_m": 0.5,
+            "roof_loss_m": 0.05,
+            "floor_loss_m": 0.05,
+            "roof_dilution_m": 0.05,
+            "floor_dilution_m": 0.05,
+            "coal_density": 1.38,
+            "dilution_density": 2.35,
+            "measured_radius_m": 450.0,
+            "indicated_radius_m": 950.0,
+        }
+        mod_factors_dict = {
+            "min_mining_thickness_m": min_mining_thickness_m,
+            "roof_loss_m": roof_loss_m,
+            "floor_loss_m": floor_loss_m,
+            "roof_dilution_m": roof_dilution_m,
+            "floor_dilution_m": floor_dilution_m,
+            "coal_density": coal_density,
+            "dilution_density": dilution_density,
+            "measured_radius_m": measured_radius_m,
+            "indicated_radius_m": indicated_radius_m,
+        }
+        mod_factors_source = {
+            k: ("default" if abs(float(v) - float(_DEFAULTS[k])) <= 1e-9 else "user_override")
+            for k, v in mod_factors_dict.items()
+        }
+
         summary = {
             "site_id": site_id,
             "seams_modeled": len(seam_results),
@@ -678,17 +705,8 @@ class SeamModelingService:
             "grid_shape": [int(ny), int(nx)],
             "bounds": [round(min_x, 2), round(min_y, 2), round(max_x, 2), round(max_y, 2)],
             "bow_depth_m": float(bow_depth_m),
-            "modifying_factors": {
-                "min_mining_thickness_m": min_mining_thickness_m,
-                "roof_loss_m": roof_loss_m,
-                "floor_loss_m": floor_loss_m,
-                "roof_dilution_m": roof_dilution_m,
-                "floor_dilution_m": floor_dilution_m,
-                "coal_density": coal_density,
-                "dilution_density": dilution_density,
-                "measured_radius_m": measured_radius_m,
-                "indicated_radius_m": indicated_radius_m,
-            },
+            "modifying_factors": mod_factors_dict,
+            "modifying_factors_source": mod_factors_source,
             "totals": {
                 "insitu_tonnes": round(sum(s["insitu_tonnes"] for s in seam_results), 1),
                 "mining_loss_tonnes": round(sum(s["mining_loss_tonnes"] for s in seam_results), 1),

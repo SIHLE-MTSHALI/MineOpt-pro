@@ -295,9 +295,15 @@ class ComplianceReportService:
         mod_factors = (strat or {}).get("modifying_factors", {})
         pit_surfaces = [s for s in surfaces if s.surface_type == SurfaceType.PIT_DESIGN.value]
 
-        # Schedule & mining model totals
+        # Schedule & mining model totals (shared strict boolean classifier — FIN-07)
+        from .material_classification import parse_strict_bool
+
         sched_total_t = sum(float(t.planned_quantity or 0.0) for t in tasks)
-        sched_coal_t = sum(float(t.planned_quantity or 0.0) for t in tasks if (t.kpi_tags or {}).get("is_coal"))
+        sched_coal_t = sum(
+            float(t.planned_quantity or 0.0)
+            for t in tasks
+            if parse_strict_bool((t.kpi_tags or {}).get("is_coal")) is True
+        )
         sched_waste_t = max(0.0, sched_total_t - sched_coal_t)
 
         # 3. Build 4-Section JORC (2012) & SAMREC (2016) Table 1 Disclosure Matrix
@@ -312,7 +318,16 @@ class ComplianceReportService:
         floor_d = mod_factors.get("floor_dilution_m", 0.05)
         coal_rd = mod_factors.get("coal_density", 1.38)
         min_thk = mod_factors.get("min_mining_thickness_m", 0.8)
-        mod_factors_source_label = "derived from stratigraphic model" if mod_factors else "unverified default"
+        # FIN-08: Distinguish persisted user overrides from built-in defaults!
+        mod_factors_src_map = (strat or {}).get("modifying_factors_source") or {}
+        has_verified_mod_override = any(
+            v == "user_override" for v in mod_factors_src_map.values()
+        )
+        mod_factors_source_label = (
+            "derived from stratigraphic model (user-overridden modifying factors)"
+            if has_verified_mod_override
+            else "unverified default assumptions"
+        )
         rpeee_text = (mod_in.get("rpeee_statement") or "").strip()
 
         quality_fields_display = (
@@ -371,15 +386,27 @@ class ComplianceReportService:
                     {
                         "criterion": "Verification, QA/QC & Database Integrity",
                         "code_ref": "JORC S1 / SAMREC T1.4-1.7",
-                        "status": "Data Populated" if collars else "Not Assessed",
+                        "status": (
+                            "Data Populated"
+                            if (collars and quality_field_names)
+                            else ("Partial" if collars else "Not Assessed")
+                        ),
                         "commentary": sec_ov.get("s1_qaqc") or (
                             (
                                 f"Automated borehole QA/QC audit completed across {len(collars)} collars: "
                                 f"{dup_collars} duplicate XY collars, {overlaps} overlapping intervals, and {gaps} logging gaps >0.5m detected. "
                                 f"Assay quality fields configured: {quality_fields_display}."
                             )
-                            if collars
-                            else f"No drillhole collars or assay records imported; QA/QC and database integrity have not been assessed. Assay quality fields configured: {quality_fields_display}."
+                            if (collars and quality_field_names)
+                            else (
+                                (
+                                    f"Collars present ({len(collars)}) with {dup_collars} duplicate XY collars, "
+                                    f"{overlaps} overlapping intervals, and {gaps} logging gaps >0.5m, "
+                                    "but NO assay QA/QC quality fields are configured — QA/QC audit is incomplete."
+                                )
+                                if collars
+                                else f"No drillhole collars or assay records imported; QA/QC and database integrity have not been assessed. Assay quality fields configured: {quality_fields_display}."
+                            )
                         ),
                     },
                 ],
@@ -503,7 +530,7 @@ class ComplianceReportService:
             "quality_fields": "derived" if qaqc_summary["quality_fields"] else "not_assessed",
             "stratigraphic_seams": "derived" if seam_rows else "not_assessed",
             "geological_loss_pct": "provided" if "geological_loss_pct" in mod_in else "default",
-            "modifying_factors": "derived" if bool(mod_factors) else "default",
+            "modifying_factors": "derived" if has_verified_mod_override else "default_unverified",
             "chpp_yield_pct": (
                 "derived"
                 if yield_source == "schedule_chpp_operating_points"
@@ -522,7 +549,7 @@ class ComplianceReportService:
             missing_inputs.append("No assay quality fields configured")
         if "geological_loss_pct" not in mod_in:
             missing_inputs.append("Geological loss percentage is using an unverified default")
-        if not mod_factors:
+        if not has_verified_mod_override:
             missing_inputs.append("Mining modifying factors (loss/dilution/cutoffs) are using unverified defaults")
         if yield_source == "wash_table_midpoint_unverified":
             missing_inputs.append("CHPP yield is from an unverified wash-table midpoint rather than scheduled plant operating points")
