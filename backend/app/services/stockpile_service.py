@@ -189,12 +189,12 @@ class StockpileService:
             overflow = (current + quantity_tonnes) - capacity
             return False, f"Capacity exceeded by {overflow:.0f}t", {}
         
-        # Calculate new blended quality
-        new_quality = quality_service.calculate_incremental_blend(
+        # Calculate new blended quality with explicit coverage tracking (FLOW-R5)
+        new_quality, _field_cov = quality_service.calculate_incremental_blend_with_coverage(
             config.current_grade_vector or {},
             current,
             quality_vector,
-            quantity_tonnes
+            quantity_tonnes,
         )
         
         # Update state

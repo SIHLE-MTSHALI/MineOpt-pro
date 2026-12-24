@@ -539,8 +539,16 @@ class KrigingService:
                     pass
 
             if allow_idw_fallback:
-                idw_est = self._idw_single_point(
-                    samples, tx, ty, tz, power=2.0, max_samples=max_samples, search_radius=search_radius
+                # GEO-R6: Apply same anisotropy transform and return exact sample count used!
+                idw_est, idw_used_count = self._idw_single_point_with_count(
+                    samples,
+                    tx,
+                    ty,
+                    tz,
+                    power=2.0,
+                    max_samples=max_samples,
+                    search_radius=search_radius,
+                    transform_fn=_transform_aniso,
                 )
                 estimates.append(BlockEstimate(
                     block_id=f"block_{i}",
@@ -548,7 +556,7 @@ class KrigingService:
                     estimated_value=idw_est,
                     estimation_variance=float("nan"),
                     estimation_method="idw_fallback",
-                    num_samples=len(local_samples),
+                    num_samples=idw_used_count,
                 ))
             else:
                 estimates.append(BlockEstimate(
@@ -651,16 +659,26 @@ class KrigingService:
         tx: float, ty: float, tz: float,
         power: float = 2.0,
         max_samples: int = 20,
-        search_radius: Optional[float] = None
+        search_radius: Optional[float] = None,
+        transform_fn: Optional[Any] = None,
     ) -> Tuple[float, int]:
-        """Estimate a single point using IDW and return exact in-radius sample count (Re-Audit #38)."""
+        """Estimate a single point using IDW and return exact in-radius sample count (Re-Audit #38, GEO-R6)."""
         if not samples:
             return float("nan"), 0
-        
-        # Calculate distances
+
+        if transform_fn is not None:
+            t_x, t_y, t_z = transform_fn(tx, ty, tz)
+        else:
+            t_x, t_y, t_z = tx, ty, tz
+
+        # Calculate distances (anisotropy-transformed when transform_fn provided)
         distances = []
         for s in samples:
-            d = math.sqrt((s.x - tx)**2 + (s.y - ty)**2 + (s.z - tz)**2)
+            if transform_fn is not None:
+                s_x, s_y, s_z = transform_fn(s.x, s.y, s.z)
+            else:
+                s_x, s_y, s_z = s.x, s.y, s.z
+            d = math.sqrt((s_x - t_x)**2 + (s_y - t_y)**2 + (s_z - t_z)**2)
             if search_radius is None or d <= search_radius:
                 distances.append((d, s.value))
         

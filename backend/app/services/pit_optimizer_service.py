@@ -713,16 +713,32 @@ class PitOptimizerService:
                     dur_s = max(0.05, (s_c + s_w * waste_density_t_bcm) / cap_t_yr)
                     spec_npv += s_cf / ((1.0 + r_disc) ** (t_yr_sp + 0.5 * dur_s)) if r_disc > 0 else s_cf
                     t_yr_sp += dur_s
-                # Clamp numerical drift to exact [worst, best] feasibility envelope.
+                # GEO-R3: Disclose raw specified NPV and clamp status instead of silent clamping.
                 lo_npv = min(worst_npv, best_npv)
                 hi_npv = max(worst_npv, best_npv)
-                spec_npv = min(hi_npv, max(lo_npv, spec_npv))
+                spec_npv_raw = spec_npv
+                spec_clamped = False
+                spec_clamp_reason = None
+                if spec_npv < lo_npv - 1e-6:
+                    spec_npv = lo_npv
+                    spec_clamped = True
+                    spec_clamp_reason = "clamped_to_worst_case_lower_bound"
+                elif spec_npv > hi_npv + 1e-6:
+                    spec_npv = hi_npv
+                    spec_clamped = True
+                    spec_clamp_reason = "clamped_to_best_case_upper_bound"
 
             sh["best_case_npv"] = round(best_npv, 2)
             sh["worst_case_npv"] = round(worst_npv, 2)
             sh["specified_case_npv"] = round(spec_npv, 2)
+            sh["specified_case_npv_raw"] = round(spec_npv_raw if len(pb_masks) > 1 else spec_npv, 2)
+            sh["specified_case_clamped"] = bool(spec_clamped if len(pb_masks) > 1 else False)
+            sh["specified_case_clamp_reason"] = spec_clamp_reason if len(pb_masks) > 1 else None
             sh["specified_case_methodology"] = "bench_lag_pushback_schedule"
-            sh["mine_life_years"] = round(t_yr, 1)
+            # GEO-R2: Report specified-case mine life years (not best-case t_yr!) and expose both.
+            sh["mine_life_years"] = round(t_yr_sp, 2)
+            sh["best_case_mine_life_years"] = round(t_yr, 2)
+            sh["specified_case_mine_life_years"] = round(t_yr_sp, 2)
 
         opt_shell = max(shells, key=lambda s: s["specified_case_npv"])
         algo_label = (

@@ -4,6 +4,18 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.26.0] — 2026-12-24 (Fourth Deep Audit Wave 14: Staged Stockpiles, CHPP Rejects, Frustum Volume, CAD Holes & Kriging)
+
+### Fixed
+- **Staged Stockpile Flush & Cycle-Scoped Coverage (`FLOW-R1`, `FLOW-R2`, `#170`)**: Flushed `Empty` transition before `_assign_next_build_spec` in `staged_stockpile_service.py` (fixing `autoflush=False` stalls); scoped assay coverage strictly to `"Addition"` transactions after the most recent depletion (`pile_tonnes_after <= 1e-6`).
+- **CHPP Energy Closure, Reject Integration & Coverage (`FLOW-R3`, `FLOW-R4`, `FLOW-R5`, `FLOW-R7`, `#170`)**: Rebalanced reject CV in `adjust_wash_for_feed_quality` to close energy balance alongside dry ash; unified fallback reference ash to `24.0%`; integrated `wp_rej_arc` into stockpile capacity and `InventoryBalance` accounting; switched `stockpile_service.py` to `calculate_incremental_blend_with_coverage` and forwarded optional `field_coverage` on `/quality/check-constraints`.
+- **Strict Canonical Quality Aliases (`FLOW-R6`, `#170`)**: Separated `CV` vs `GCV` alias groups and routed `lookup_ash`/`lookup_cv`/`lookup_moisture` through strict conflict-detecting `resolve_quality_field_value` (skipping `None` aliases cleanly while rejecting conflicting multi-basis aliases).
+- **Exact Frustum Volume & Ramp Pre-Clamp Audit (`GEO-R1`, `GEO-R8`, `#170`)**: Replaced trapezoid approximation with exact frustum `dh/3*(A0+A1+sqrt(A0*A1))` (100×100 → 80×80 × 10 = `81,333.33 m³`), fixed upward `volume_basis` label, updated Wave 2 test oracle, and exposed `max_z_above_terrain_pre_clamp_m` on ramp audits.
+- **Specified-Case Pit Life, CAD Holes & Anisotropic IDW (`GEO-R2`–`GEO-R7`, `#170`)**: Reported `mine_life_years` from `t_yr_sp` with `best_case_mine_life_years`/`specified_case_npv_raw`/`specified_case_clamped`; subtracted linked `hole` rings prior to CAD boolean ops with explicit `primary_area_m2`/`total_area_m2`; applied `_transform_aniso` and exact used sample count in IDW fallback; rejected non-finite anisotropy inputs (`422`).
+
+### Testing
+- Added `backend/tests/test_fourth_audit_wave14_flow_and_geology.py` with independent analytical oracles for `FLOW-R1`–`R7` and `GEO-R1`–`R8`; updated `test_third_audit_wave2_bench_and_ramp.py` to exact frustum oracle.
+
 ## [2.25.0] — 2026-12-24 (Fourth Deep Audit Wave 13: Dated XIRR, Unified Bankability, Tri-State Classifier & Provenance)
 
 ### Fixed

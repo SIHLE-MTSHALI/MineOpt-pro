@@ -665,9 +665,28 @@ class MaterialFlowOptimizer:
                             open_s + (sum(in_s) if in_s else 0.0) - (sum(out_s) if out_s else 0.0)
                             == inv_t
                         )
-                    if total_inv_vars:
-                        solver.Add(sum(total_inv_vars) >= min_cap)
-                        solver.Add(sum(total_inv_vars) <= max_cap)
+                    rej_in_vars = []
+                    for wp_node in plant_nodes:
+                        for a in arcs_to.get(n.node_id, []):
+                            if a.from_node_id == wp_node.node_id and (wp_node.node_id, a.arc_id, t) in wp_rej_arc:
+                                rej_in_vars.append(wp_rej_arc[(wp_node.node_id, a.arc_id, t)])
+                        syn_key = (wp_node.node_id, f"rej::{wp_node.node_id}->{n.node_id}", t)
+                        if syn_key in wp_rej_arc:
+                            rej_in_vars.append(wp_rej_arc[syn_key])
+                    # FLOW-R4: Include cumulative wash-plant reject inflows in stockpile capacity!
+                    if total_inv_vars or rej_in_vars:
+                        cum_rej_in_vars = []
+                        for t_prev in range(t + 1):
+                            for wp_node in plant_nodes:
+                                for a in arcs_to.get(n.node_id, []):
+                                    if a.from_node_id == wp_node.node_id and (wp_node.node_id, a.arc_id, t_prev) in wp_rej_arc:
+                                        cum_rej_in_vars.append(wp_rej_arc[(wp_node.node_id, a.arc_id, t_prev)])
+                                syn_k = (wp_node.node_id, f"rej::{wp_node.node_id}->{n.node_id}", t_prev)
+                                if syn_k in wp_rej_arc:
+                                    cum_rej_in_vars.append(wp_rej_arc[syn_k])
+                        tot_expr = (sum(total_inv_vars) if total_inv_vars else 0.0) + (sum(cum_rej_in_vars) if cum_rej_in_vars else 0.0)
+                        solver.Add(tot_expr >= min_cap)
+                        solver.Add(tot_expr <= max_cap)
             else:
                 # Source / Crusher / Conveyor pass-through nodes
                 for t in range(num_periods):
@@ -1251,6 +1270,7 @@ class MaterialFlowOptimizer:
         # Persist Stockpile InventoryBalance rows across periods
         balances_out: List[Dict[str, Any]] = []
         total_closing_stockpile_tonnes = 0.0
+        total_reject_in_stockpiles = 0.0
         for sp in stockpile_nodes:
             sc = sp_configs.get(sp.node_id)
             cap_sp = (
@@ -1260,6 +1280,7 @@ class MaterialFlowOptimizer:
             )
             prev_close = float(sc.current_inventory_tonnes or 0.0) if sc else 0.0
             prev_q = _normalize_quality(sc.current_grade_vector) if sc else {}
+            cum_rej_close_t = 0.0
 
             for t, period in enumerate(periods):
                 add_t = 0.0
@@ -1299,6 +1320,24 @@ class MaterialFlowOptimizer:
                         close_t += c_val
                         for qk, qv in st.quality.items():
                             close_q_num[qk] += c_val * qv
+
+                # FLOW-R4: Include wash-plant reject inflows in stockpile additions & closing balance
+                rej_add_t = 0.0
+                for wp_node in plant_nodes:
+                    for a in arcs_to.get(sp.node_id, []):
+                        rkey = (wp_node.node_id, a.arc_id, t)
+                        if rkey in wp_rej_arc:
+                            rv_sol = float(wp_rej_arc[rkey].solution_value())
+                            if rv_sol > 1e-4:
+                                rej_add_t += rv_sol
+                    syn_k = (wp_node.node_id, f"rej::{wp_node.node_id}->{sp.node_id}", t)
+                    if syn_k in wp_rej_arc:
+                        rv_sol = float(wp_rej_arc[syn_k].solution_value())
+                        if rv_sol > 1e-4:
+                            rej_add_t += rv_sol
+                add_t += rej_add_t
+                cum_rej_close_t += rej_add_t
+                close_t += cum_rej_close_t
 
                 add_q = (
                     {k: round(v / add_t, 4) for k, v in add_q_num.items()}
@@ -1353,13 +1392,14 @@ class MaterialFlowOptimizer:
                 prev_close = close_t
                 prev_q = close_q
             total_closing_stockpile_tonnes += prev_close
+            total_reject_in_stockpiles += cum_rej_close_t
 
-        # Enforced Exact Mass Balance Verification (Re-Audit C-05)
+        # Enforced Exact Mass Balance Verification (Re-Audit C-05, FLOW-R4: avoid double-counting stocked rejects!)
         total_mined_coal = sum(s.tonnes for s in raw_streams if not s.stream_id.startswith("open_"))
         mass_in = total_mined_coal + total_waste_tonnes + opening_total_tonnes
         mass_out = (
             total_product_tonnes
-            + total_reject_tonnes
+            + max(0.0, total_reject_tonnes - total_reject_in_stockpiles)
             + total_waste_tonnes
             + total_closing_stockpile_tonnes
             + total_unrouted_tonnes

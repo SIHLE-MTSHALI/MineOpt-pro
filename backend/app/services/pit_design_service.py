@@ -577,14 +577,20 @@ class PitDesignService:
             cum_len = 0.0
             max_seg_grade = 0.0
             ramp_max_above_terrain = 0.0
+            ramp_max_above_terrain_pre_clamp = 0.0
             ramp_outside_pts = 0
             for rx, ry, s_val, _iz in raw_xy:
                 s_frac = s_val / total_s
-                rz = ramp_start_z + (ramp_end_z - ramp_start_z) * s_frac
+                raw_rz = ramp_start_z + (ramp_end_z - ramp_start_z) * s_frac
+                rz = raw_rz
                 if clip_tin is not None:
                     tz = surf_svc.query_elevation(clip_tin, rx, ry)
                     if tz is not None:
-                        rz = min(rz, float(tz))
+                        # GEO-R8: Record pre-clamp overhang BEFORE clamping (avoid tautology).
+                        ramp_max_above_terrain_pre_clamp = max(
+                            ramp_max_above_terrain_pre_clamp, max(0.0, raw_rz - float(tz))
+                        )
+                        rz = min(raw_rz, float(tz))
                         ramp_max_above_terrain = max(ramp_max_above_terrain, max(0.0, rz - float(tz)))
                     else:
                         ramp_outside_pts += 1
@@ -654,6 +660,8 @@ class PitDesignService:
                 "grade_compliant": grade_compliant,
                 "turn_radius_compliant": turn_radius_compliant,
                 "terrain_clearance_compliant": terrain_clearance_compliant,
+                "max_z_above_terrain_pre_clamp_m": round(ramp_max_above_terrain_pre_clamp, 4),
+                "max_z_above_terrain_post_clamp_m": round(ramp_max_above_terrain, 4),
                 "turns": round(turns, 2),
                 "emitted": emitted,
             }
@@ -752,7 +760,11 @@ class PitDesignService:
         min_z = float(min(all_zs))
         max_z = float(max(all_zs))
         pit_depth_m = abs(max_z - min_z)
-        excav_bcm = sum(dh * 0.5 * (a0 + a1) for a0, a1, dh in bench_frustums)
+        # GEO-R1: Exact frustum volume dh/3 * (A0 + A1 + sqrt(A0 * A1)) (NOT trapezoid!).
+        excav_bcm = sum(
+            (dh / 3.0) * (a0 + a1 + math.sqrt(max(0.0, a0 * a1)))
+            for a0, a1, dh in bench_frustums
+        )
         horiz_step = dx_face + berm_width_m
         osa_deg = (
             math.degrees(math.atan2(bench_height_m, max(0.1, horiz_step)))
@@ -775,7 +787,9 @@ class PitDesignService:
             "min_z": round(min_z, 3),
             "max_z": round(max_z, 3),
             "volume_basis": (
-                "cut_below_terrain_frustum" if clip_tin is not None else "unclipped_frustum"
+                ("upward_frustum_clipped_to_terrain" if clip_tin is not None else "upward_unclipped_frustum")
+                if dir_norm == "up"
+                else ("cut_below_terrain_frustum" if clip_tin is not None else "unclipped_frustum")
             ),
         }
 

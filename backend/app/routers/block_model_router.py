@@ -261,16 +261,27 @@ def estimate_grades(
     
     aniso_tuple = None
     if request.anisotropy is not None:
-        if len(request.anisotropy) != 3 or any(float(x) <= 0.05 for x in request.anisotropy):
+        import math as _math
+        if (
+            len(request.anisotropy) != 3
+            or any(
+                not _math.isfinite(float(x)) or float(x) <= 0.05
+                for x in request.anisotropy
+            )
+        ):
             raise HTTPException(
                 status_code=422,
-                detail="anisotropy must be a 3-element list [sx, sy, sz] with values > 0.05",
+                detail="anisotropy must be a 3-element list [sx, sy, sz] of finite values > 0.05",
             )
         aniso_tuple = (
             float(request.anisotropy[0]),
             float(request.anisotropy[1]),
             float(request.anisotropy[2]),
         )
+    if request.azimuth_deg is not None:
+        import math as _math
+        if not _math.isfinite(float(request.azimuth_deg)):
+            raise HTTPException(status_code=422, detail="azimuth_deg must be finite")
 
     config = EstimationConfig(
         quality_field=request.quality_field,

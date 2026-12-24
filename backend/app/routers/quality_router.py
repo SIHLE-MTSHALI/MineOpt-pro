@@ -65,6 +65,7 @@ class ConstraintCheckRequest(BaseModel):
     quality_vector: Dict[str, float]
     constraints: List[Dict]
     tolerance: float = 0.0
+    field_coverage: Optional[Dict[str, float]] = None
 
 
 class BasisConversionRequest(BaseModel):
@@ -299,7 +300,8 @@ def check_constraints(request: ConstraintCheckRequest):
     result = quality_service.evaluate_constraints(
         request.quality_vector,
         request.constraints,
-        request.tolerance
+        request.tolerance,
+        field_coverage=request.field_coverage,
     )
     return {
         "is_compliant": result.is_compliant,
