@@ -128,7 +128,10 @@ def build_stratigraphic_model(payload: StratigraphicModelRequest, db: Session = 
     if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
     try:
-        return SeamModelingService(db).build_stratigraphic_model(**payload.model_dump())
+        return SeamModelingService(db).build_stratigraphic_model(
+            **payload.model_dump(),
+            explicit_overrides=payload.model_fields_set,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

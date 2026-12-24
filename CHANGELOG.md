@@ -4,6 +4,18 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.25.0] — 2026-12-24 (Fourth Deep Audit Wave 13: Dated XIRR, Unified Bankability, Tri-State Classifier & Provenance)
+
+### Fixed
+- **Dated XIRR (`FIN-R1`, `#169`)**: Updated `budget_service._compute_irr` to discount by true `elapsed_years` exponents whenever period timestamps are present (e.g., 2026 `-60k` → 2029 `+90k` = `14.47%` instead of uniform index `50%`).
+- **Shared Bankability Gate (`FIN-R2`, `#169`)**: Extracted `_evaluate_bankability` and reused it identically in both `evaluate_scenario` and `run_monte_carlo`, ensuring `unknown_material_tonnes > 0` and excluded other-calendar tasks block bankability in Monte Carlo as well as deterministic runs.
+- **Tri-State Material Classifier (`FIN-R3`, `FIN-R5`, `#169`)**: Added `classify_material_tristate(kpi_tags, material_type) -> "coal" | "waste" | "unknown"` in `material_classification.py` and used it identically in `budget_service.py` (Tasks **and** `ActivityArea` fallback slices) and `compliance_report_service.py`, tracking unknown material explicitly instead of defaulting it to waste.
+- **Per-Factor Modifying-Factor Provenance & Drilling Status (`FIN-R4`, `#169`)**: Marked `modifying_factors` provenance as `"derived"` only when **all** factors are explicit overrides, `"partially_verified"` when mixed (listing default factors in `missing_inputs`), and `"default_unverified"` when none; marked `Drilling Techniques & Survey Control` as `"Partial"` without explicit drilling method/survey evidence.
+- **Reconciliation Source Normalization & Non-PSD Rejection (`FIN-R6`, `FIN-R7`, `#169`)**: Normalized `source_type` on write and reused `is_comparable_mine_survey_record` in `reconciliation_service.py`; rejected non-PSD correlation matrices (`min(eigvalsh) <= 1e-8`) in `run_monte_carlo` with `INVALID_CORRELATION_MATRIX` instead of silently repairing them. Added `aisc_note` clarifying legacy lifecycle cost scope (`FIN-05`).
+
+### Testing
+- Added `backend/tests/test_fourth_audit_wave13_finance_and_compliance.py` covering `FIN-R1`–`FIN-R7`.
+
 ## [2.24.0] — 2026-12-24 (Fourth Deep Audit Wave 12: Pinned Precedence, Valuation Exposure, Shift Validator & Granularity)
 
 ### Fixed

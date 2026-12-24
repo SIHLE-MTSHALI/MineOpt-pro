@@ -295,16 +295,31 @@ class ComplianceReportService:
         mod_factors = (strat or {}).get("modifying_factors", {})
         pit_surfaces = [s for s in surfaces if s.surface_type == SurfaceType.PIT_DESIGN.value]
 
-        # Schedule & mining model totals (shared strict boolean classifier — FIN-07)
-        from .material_classification import parse_strict_bool
+        # Schedule & mining model totals (shared tri-state classifier — FIN-R3 / FIN-07)
+        from .material_classification import classify_material_tristate
+        from ..domain.models_resource import MaterialType
 
-        sched_total_t = sum(float(t.planned_quantity or 0.0) for t in tasks)
-        sched_coal_t = sum(
-            float(t.planned_quantity or 0.0)
-            for t in tasks
-            if parse_strict_bool((t.kpi_tags or {}).get("is_coal")) is True
-        )
-        sched_waste_t = max(0.0, sched_total_t - sched_coal_t)
+        mat_map_comp = {
+            m.material_type_id: m
+            for m in self.db.query(MaterialType).filter(MaterialType.site_id == site_id).all()
+        }
+        sched_total_t = 0.0
+        sched_coal_t = 0.0
+        sched_waste_t = 0.0
+        sched_unknown_t = 0.0
+        for t in tasks:
+            qty_t = float(t.planned_quantity or 0.0)
+            sched_total_t += qty_t
+            m_cls = classify_material_tristate(
+                t.kpi_tags if isinstance(t.kpi_tags, dict) else None,
+                mat_map_comp.get(t.material_type_id) if t.material_type_id else None,
+            )
+            if m_cls == "coal":
+                sched_coal_t += qty_t
+            elif m_cls == "waste":
+                sched_waste_t += qty_t
+            else:
+                sched_unknown_t += qty_t
 
         # 3. Build 4-Section JORC (2012) & SAMREC (2016) Table 1 Disclosure Matrix
         # Never emit affirmative claims, hardcoded quality fields, or 'Data Populated' when evidence is absent.
@@ -318,16 +333,27 @@ class ComplianceReportService:
         floor_d = mod_factors.get("floor_dilution_m", 0.05)
         coal_rd = mod_factors.get("coal_density", 1.38)
         min_thk = mod_factors.get("min_mining_thickness_m", 0.8)
-        # FIN-08: Distinguish persisted user overrides from built-in defaults!
+        # FIN-R4 / FIN-08: 'derived' ONLY when ALL modifying factors are explicit user overrides!
         mod_factors_src_map = (strat or {}).get("modifying_factors_source") or {}
-        has_verified_mod_override = any(
-            v == "user_override" for v in mod_factors_src_map.values()
+        default_mod_factors = sorted(
+            k for k, v in mod_factors_src_map.items() if v != "user_override"
         )
-        mod_factors_source_label = (
-            "derived from stratigraphic model (user-overridden modifying factors)"
-            if has_verified_mod_override
-            else "unverified default assumptions"
+        override_mod_factors = sorted(
+            k for k, v in mod_factors_src_map.items() if v == "user_override"
         )
+        if mod_factors_src_map and len(default_mod_factors) == 0:
+            mod_factors_provenance = "derived"
+            mod_factors_source_label = "derived from stratigraphic model (all modifying factors user-overridden)"
+        elif override_mod_factors:
+            mod_factors_provenance = "partially_verified"
+            mod_factors_source_label = (
+                f"partially verified ({len(override_mod_factors)} overridden, "
+                f"{len(default_mod_factors)} unverified defaults)"
+            )
+        else:
+            mod_factors_provenance = "default_unverified"
+            mod_factors_source_label = "unverified default assumptions"
+        has_verified_mod_override = mod_factors_provenance == "derived"
         rpeee_text = (mod_in.get("rpeee_statement") or "").strip()
 
         quality_fields_display = (
@@ -371,7 +397,12 @@ class ComplianceReportService:
                     {
                         "criterion": "Drilling Techniques & Survey Control",
                         "code_ref": "JORC S1 / SAMREC T1.1-1.3",
-                        "status": "Data Populated" if collars else "Not Assessed",
+                        # FIN-09: Without explicit drilling method / survey evidence, collars alone are Partial!
+                        "status": (
+                            "Data Populated"
+                            if sec_ov.get("s1_drilling")
+                            else ("Partial" if collars else "Not Assessed")
+                        ),
                         "commentary": sec_ov.get("s1_drilling") or (
                             (
                                 f"{len(collars)} drillholes imported in CRS EPSG:{site.crs_epsg or 'Local'} "
@@ -530,7 +561,7 @@ class ComplianceReportService:
             "quality_fields": "derived" if qaqc_summary["quality_fields"] else "not_assessed",
             "stratigraphic_seams": "derived" if seam_rows else "not_assessed",
             "geological_loss_pct": "provided" if "geological_loss_pct" in mod_in else "default",
-            "modifying_factors": "derived" if has_verified_mod_override else "default_unverified",
+            "modifying_factors": mod_factors_provenance,
             "chpp_yield_pct": (
                 "derived"
                 if yield_source == "schedule_chpp_operating_points"
@@ -549,8 +580,16 @@ class ComplianceReportService:
             missing_inputs.append("No assay quality fields configured")
         if "geological_loss_pct" not in mod_in:
             missing_inputs.append("Geological loss percentage is using an unverified default")
-        if not has_verified_mod_override:
+        if mod_factors_provenance == "default_unverified":
             missing_inputs.append("Mining modifying factors (loss/dilution/cutoffs) are using unverified defaults")
+        elif mod_factors_provenance == "partially_verified":
+            missing_inputs.append(
+                f"Some mining modifying factors remain unverified defaults: {', '.join(default_mod_factors)}"
+            )
+        if sched_unknown_t > 0.0:
+            missing_inputs.append(
+                f"{sched_unknown_t:,.1f} t of scheduled material lacks explicit coal/waste classification"
+            )
         if yield_source == "wash_table_midpoint_unverified":
             missing_inputs.append("CHPP yield is from an unverified wash-table midpoint rather than scheduled plant operating points")
         if not rpeee_text:

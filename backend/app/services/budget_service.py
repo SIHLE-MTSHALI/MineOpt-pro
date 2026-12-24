@@ -159,14 +159,59 @@ def _build_capex_and_depreciation_schedules(
     return base_capex_by_idx, base_depr_by_idx, unallocated_items, unallocated_total, default_life
 
 
-def _compute_irr(cashflows: List[float], periods_per_year: float = 4.0) -> Optional[float]:
-    """Compute annualized IRR (%) via robust bracketed bisection on free cashflow series."""
+def _compute_irr(
+    cashflows: List[float],
+    periods_per_year: float = 4.0,
+    elapsed_years: Optional[List[float]] = None,
+) -> Optional[float]:
+    """Compute annualized IRR / dated XIRR (%) via robust bracketed bisection (FIN-R1)."""
     if not cashflows or len(cashflows) < 2:
         return None
     has_pos = any(c > 0 for c in cashflows)
     has_neg = any(c < 0 for c in cashflows)
     if not (has_pos and has_neg):
         return None
+
+    use_dated = (
+        elapsed_years is not None
+        and len(elapsed_years) == len(cashflows)
+        and all(t is not None and math.isfinite(float(t)) for t in elapsed_years)
+        and (max(float(t) for t in elapsed_years) - min(float(t) for t in elapsed_years)) > 1e-9
+    )
+
+    if use_dated and elapsed_years is not None:
+        t0 = float(elapsed_years[0])
+        exps = [max(0.0, float(t) - t0) for t in elapsed_years]
+
+        def xnpv_at(r_annual: float) -> float:
+            total = 0.0
+            for cf, t_yr in zip(cashflows, exps):
+                base = 1.0 + r_annual
+                if base <= 1e-12:
+                    return float("inf")
+                total += cf / (base ** t_yr)
+            return total
+
+        lo, hi = -0.90, 10.0
+        f_lo, f_hi = xnpv_at(lo), xnpv_at(hi)
+        if f_lo * f_hi > 0:
+            return None
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            f_mid = xnpv_at(mid)
+            if abs(f_mid) < 1e-4:
+                lo = hi = mid
+                break
+            if f_lo * f_mid <= 0:
+                hi = mid
+                f_hi = f_mid
+            else:
+                lo = mid
+                f_lo = f_mid
+        annual = 0.5 * (lo + hi) * 100.0
+        if not math.isfinite(annual):
+            return None
+        return round(annual, 2)
 
     def npv_at(r_period: float) -> float:
         total = 0.0
@@ -443,6 +488,8 @@ class BudgetService:
                     "actual_tonnes": actual_by_period.get(p.period_id, 0.0),
                 }
             unknown_material_tonnes = 0.0
+            from .material_classification import classify_material_tristate
+
             for t in tasks:
                 pid = t.period_id
                 if pid not in buckets:
@@ -455,27 +502,15 @@ class BudgetService:
                     continue
                 tags = t.kpi_tags if isinstance(t.kpi_tags, dict) else {}
                 mat = mat_map.get(t.material_type_id) if t.material_type_id else None
-                mat_group = (getattr(mat, "reporting_group", None) or getattr(mat, "category", None) or "").lower()
-                parsed_is_coal = _parse_strict_bool(tags.get("is_coal")) if "is_coal" in tags else None
-                if parsed_is_coal is not None:
-                    is_coal: Optional[bool] = parsed_is_coal
-                elif mat is not None and mat_group:
-                    if mat_group in {"coal", "rom", "product"}:
-                        is_coal = True
-                    elif mat_group in {"waste", "overburden", "interburden", "reject"}:
-                        is_coal = False
-                    else:
-                        is_coal = None
-                else:
-                    is_coal = None
-                if is_coal is True:
+                m_class = classify_material_tristate(tags, mat)
+                if m_class == "coal":
                     buckets[pid]["coal_tonnes"] += qty
-                elif is_coal is False:
+                elif m_class == "waste":
                     dens = float(getattr(mat, "default_density", None) or 2.30)
                     buckets[pid]["waste_tonnes"] += qty
                     buckets[pid]["waste_bcm"] += qty / max(0.5, dens)
                 else:
-                    # FIN-06: Do NOT silently classify unknown material as zero-revenue waste
+                    # FIN-R3 / FIN-06: Do NOT silently classify unknown material as zero-revenue waste
                     buckets[pid]["unknown_tonnes"] += qty
                     unknown_material_tonnes += qty
 
@@ -529,23 +564,32 @@ class BudgetService:
                 return ("schedule_tasks", ver, ordered, provenance)
 
         # Fallback ONLY to real geological ActivityArea slice volumes (never fabricate synthetic tonnes!)
+        from .material_classification import classify_material_tristate
+
         areas = self.db.query(ActivityArea).filter(ActivityArea.site_id == site_id).all()
         tot_coal = 0.0
         tot_waste_bcm = 0.0
         tot_waste_tonnes = 0.0
+        tot_unknown_tonnes = 0.0
         for a in areas:
             for st in a.slice_states or []:
-                ton = float(st.get("tonnes") or 0.0)
-                if _parse_strict_bool(st.get("is_coal")) is True:
+                ton = float(st.get("tonnes") or st.get("quantity") or 0.0)
+                st_mat = mat_map.get(st.get("material_type_id")) if st.get("material_type_id") else None
+                m_class = classify_material_tristate(st, st_mat)
+                if m_class == "coal":
                     tot_coal += ton
-                else:
+                elif m_class == "waste":
+                    dens = float(getattr(st_mat, "default_density", None) or 2.30)
                     raw_bcm = st.get("volume_bcm")
-                    bcm = float(raw_bcm) if (raw_bcm is not None and float(raw_bcm) > 0.0) else (ton / 2.30)
-                    w_ton = ton if ton > 0.0 else (bcm * 2.30)
+                    bcm = float(raw_bcm) if (raw_bcm is not None and float(raw_bcm) > 0.0) else (ton / max(0.5, dens))
+                    w_ton = ton if ton > 0.0 else (bcm * dens)
                     tot_waste_bcm += bcm
                     tot_waste_tonnes += w_ton
+                else:
+                    # FIN-R5: Track unclassified ActivityArea slices explicitly as unknown, NOT waste!
+                    tot_unknown_tonnes += max(0.0, ton)
 
-        if tot_coal <= 0 and tot_waste_bcm <= 0:
+        if tot_coal <= 0 and tot_waste_bcm <= 0 and tot_unknown_tonnes <= 0:
             raise ValueError(
                 "INSUFFICIENT_PLAN_DATA: No scheduled tasks or activity area volumes exist for this site. "
                 "Create a production schedule or geological activity areas before evaluating a budget."
@@ -562,6 +606,7 @@ class BudgetService:
                 "coal_tonnes": round(tot_coal / n_q, 1),
                 "waste_bcm": round(tot_waste_bcm / n_q, 1),
                 "waste_tonnes": round(tot_waste_tonnes / n_q, 1),
+                "unknown_tonnes": round(tot_unknown_tonnes / n_q, 1),
                 "shift_hours": shift_hours_by_period.get(p_opt.period_id, 0.0) if p_opt else 0.0,
                 "actual_tonnes": actual_by_period.get(p_opt.period_id, 0.0) if p_opt else 0.0,
             })
@@ -569,6 +614,7 @@ class BudgetService:
             "volume_source": "activity_areas",
             "timing_basis": "synthetic_uniform_levelized",
             "is_bankable": False,
+            "unknown_material_tonnes": round(tot_unknown_tonnes, 2),
             "schedule_version_id": ver.version_id if ver else None,
             "schedule_version_name": ver.name if ver else None,
             "shift_hours_source": shift_hours_source,
@@ -618,6 +664,7 @@ class BudgetService:
         period_rows: List[Dict[str, Any]] = []
         raw_periods: List[Dict[str, Any]] = []
         fcf_series: List[float] = []
+        elapsed_yrs_series: List[float] = []
         cum_fcf = 0.0
         loss_carryforward = 0.0
         payback_period = None
@@ -673,6 +720,8 @@ class BudgetService:
                 payback_period = b["period_name"]
 
             fcf_series.append(fcf)
+            if el_yrs is not None:
+                elapsed_yrs_series.append(float(el_yrs))
             raw_periods.append({
                 "calendar_period_index": cal_idx,
                 "elapsed_years": el_yrs,
@@ -745,7 +794,11 @@ class BudgetService:
                     "tonnage_variance_pct": var_pct,
                 })
 
-        irr_pct = _compute_irr(fcf_series, periods_per_year=ppy)
+        irr_pct = _compute_irr(
+            fcf_series,
+            periods_per_year=ppy,
+            elapsed_years=elapsed_yrs_series if len(elapsed_yrs_series) == len(fcf_series) else None,
+        )
         aisc = (tot_opex + tot_capex) / max(1.0, tot_saleable) if tot_saleable > 0 else 0.0
         # FIN-05: Never double-count royalty inside breakeven price!
         non_roy_aisc = (tot_opex - tot_royalty + tot_capex) / max(1.0, tot_saleable) if tot_saleable > 0 else 0.0
@@ -782,6 +835,7 @@ class BudgetService:
                 "payback_period": payback_period or "Beyond Horizon",
                 "aisc_per_saleable_t": round(aisc, 2),
                 "all_in_lifecycle_cost_per_saleable_t": round(aisc, 2),
+                "aisc_note": "Legacy all-in lifecycle cost (includes all opex and total CAPEX including growth CAPEX).",
                 "non_royalty_cost_per_saleable_t": round(non_roy_aisc, 2),
                 "opex_per_saleable_t": round(tot_opex / max(1.0, tot_saleable), 2) if tot_saleable > 0 else 0.0,
                 "breakeven_price_per_t": round(breakeven_price, 2),
@@ -805,6 +859,53 @@ class BudgetService:
             "_base_depr_by_idx": base_depr_by_idx,
         }
 
+    @staticmethod
+    def _evaluate_bankability(
+        data_source: str,
+        provenance: Dict[str, Any],
+        base: Dict[str, Any],
+        sc: MineBudgetScenario,
+    ) -> Tuple[bool, List[str]]:
+        """Single shared bankability & warning evaluator for deterministic AND Monte Carlo runs (FIN-R2)."""
+        warnings: List[str] = []
+        if data_source == "activity_areas":
+            warnings.append(
+                "NON_BANKABLE_TIMING: No scheduled tasks found; ActivityArea volumes are spread uniformly "
+                "across synthetic periods. Resulting NPV/IRR is illustrative only and non-bankable."
+            )
+        if not provenance.get("labor_modeled") and float(sc.labor_cost_per_shift_hour or 0.0) > 0:
+            warnings.append(
+                "UNSTAFFED_LABOR_ASSUMPTION: Active production periods lack positive ShiftAssignment hours; "
+                "workforce labor cost may be understated. NPV is non-bankable until all active periods are staffed."
+            )
+        unk_t = float(provenance.get("unknown_material_tonnes") or 0.0)
+        if unk_t > 0.0:
+            warnings.append(
+                f"UNKNOWN_MATERIAL_CLASSIFICATION: {unk_t:,.1f} t of scheduled material lacks explicit "
+                "material type / is_coal classification and is excluded from coal/waste valuation."
+            )
+        excl_cnt = int(provenance.get("excluded_other_calendar_tasks_count") or 0)
+        if excl_cnt > 0:
+            warnings.append(
+                f"EXCLUDED_OTHER_CALENDAR_TASKS: {excl_cnt} task(s) "
+                f"({float(provenance.get('excluded_other_calendar_task_tonnes') or 0.0):,.1f} t) "
+                "belong to a different calendar and were excluded from valuation."
+            )
+        for item in base["unallocated_capex_items"]:
+            warnings.append(
+                f"OUT_OF_HORIZON_CAPEX: '{item['item']}' at period_index={item['period_index']} "
+                f"({item['amount']:,.2f}) exceeds evaluated horizon max period_index={item['horizon_max_period_index']} "
+                "and is excluded from cashflow/NPV."
+            )
+        is_bankable = (
+            data_source == "schedule_tasks"
+            and bool(provenance.get("labor_modeled"))
+            and unk_t <= 0.0
+            and excl_cnt == 0
+            and len(base["unallocated_capex_items"]) == 0
+        )
+        return is_bankable, warnings
+
     def evaluate_scenario(
         self,
         scenario_id: str,
@@ -823,44 +924,7 @@ class BudgetService:
         )
         base = self._run_cashflow_pass(buckets, sc, include_details=True, actuals_source_type=actuals_source_type)
 
-        warnings: List[str] = []
-        if data_source == "activity_areas":
-            warnings.append(
-                "NON_BANKABLE_TIMING: No scheduled tasks found; ActivityArea volumes are spread uniformly "
-                "across synthetic periods. Resulting NPV/IRR is illustrative only and non-bankable."
-            )
-        if not provenance.get("labor_modeled") and float(sc.labor_cost_per_shift_hour or 0.0) > 0:
-            warnings.append(
-                "UNSTAFFED_LABOR_ASSUMPTION: Active production periods lack positive ShiftAssignment hours; "
-                "workforce labor cost may be understated. NPV is non-bankable until all active periods are staffed."
-            )
-        unk_t = float(provenance.get("unknown_material_tonnes") or 0.0)
-        if unk_t > 0.0:
-            warnings.append(
-                f"UNKNOWN_MATERIAL_CLASSIFICATION: {unk_t:,.1f} t of scheduled material lacks explicit "
-                "material type / is_coal classification and is excluded from coal/waste valuation."
-            )
-        for item in base["unallocated_capex_items"]:
-            warnings.append(
-                f"OUT_OF_HORIZON_CAPEX: '{item['item']}' at period_index={item['period_index']} "
-                f"({item['amount']:,.2f}) exceeds evaluated horizon max period_index={item['horizon_max_period_index']} "
-                "and is excluded from cashflow/NPV."
-            )
-
-        excl_cnt = int(provenance.get("excluded_other_calendar_tasks_count") or 0)
-        if excl_cnt > 0:
-            warnings.append(
-                f"EXCLUDED_OTHER_CALENDAR_TASKS: {excl_cnt} task(s) "
-                f"({float(provenance.get('excluded_other_calendar_task_tonnes') or 0.0):,.1f} t) "
-                "belong to a different calendar and were excluded from valuation."
-            )
-        is_bankable = (
-            data_source == "schedule_tasks"
-            and bool(provenance.get("labor_modeled"))
-            and unk_t <= 0.0
-            and excl_cnt == 0
-            and len(base["unallocated_capex_items"]) == 0
-        )
+        is_bankable, warnings = self._evaluate_bankability(data_source, provenance, base, sc)
         if is_bankable:
             valuation_basis = "schedule_driven"
             valuation_disclaimer = None
@@ -1032,25 +1096,8 @@ class BudgetService:
         )
         base = self._run_cashflow_pass(buckets, sc, include_details=True)
 
-        warnings: List[str] = []
-        if data_source == "activity_areas":
-            warnings.append(
-                "NON_BANKABLE_TIMING: No scheduled tasks found; ActivityArea volumes are spread uniformly "
-                "across synthetic periods."
-            )
-        if not provenance.get("labor_modeled") and float(sc.labor_cost_per_shift_hour or 0.0) > 0:
-            warnings.append(
-                "UNSTAFFED_LABOR_ASSUMPTION: No ShiftAssignment records exist; labor cost is $0.00."
-            )
-        for item in base["unallocated_capex_items"]:
-            warnings.append(
-                f"OUT_OF_HORIZON_CAPEX: '{item['item']}' at period_index={item['period_index']} excluded."
-            )
-        is_bankable = (
-            data_source == "schedule_tasks"
-            and bool(provenance.get("labor_modeled"))
-            and len(base["unallocated_capex_items"]) == 0
-        )
+        # FIN-R2: Reuse exact same bankability & warning gate as deterministic evaluate_scenario!
+        is_bankable, warnings = self._evaluate_bankability(data_source, provenance, base, sc)
         provenance["is_bankable"] = is_bankable
 
         rng = np.random.default_rng(int(seed))
@@ -1075,11 +1122,11 @@ class BudgetService:
         )
         eigvals = np.linalg.eigvalsh(corr_mat)
         if eigvals.min() <= 1e-8:
-            vals, vecs = np.linalg.eigh(corr_mat)
-            vals = np.maximum(vals, 1e-4)
-            corr_mat = (vecs * vals) @ vecs.T
-            d_inv = 1.0 / np.sqrt(np.diag(corr_mat))
-            corr_mat = corr_mat * np.outer(d_inv, d_inv)
+            # FIN-R7: Fail closed on non-PSD correlation matrices rather than silently repairing!
+            raise ValueError(
+                f"INVALID_CORRELATION_MATRIX: Correlation matrix is not positive definite "
+                f"(min eigenvalue={float(eigvals.min()):.4f}). Adjust correlation inputs."
+            )
         chol = np.linalg.cholesky(corr_mat)
         z = rng.standard_normal((n_sim, 4)) @ chol.T
 
