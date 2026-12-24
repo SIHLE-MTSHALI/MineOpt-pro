@@ -16,7 +16,13 @@ from typing import List, Dict, Optional, Any, Tuple
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..services.annotation_service import AnnotationService, get_annotation_service
+from ..services.annotation_service import (
+    AnnotationService,
+    get_annotation_service,
+    resolve_annotation_entity_site,
+)
+from ..services.security import UserContext, assert_site_access, get_current_user
+from ..services.tenant_guard import tenant_bypass
 
 
 router = APIRouter(prefix="/annotations", tags=["Annotations"])
@@ -416,10 +422,12 @@ def link_to_entity(
 ):
     """Link an annotation to an entity."""
     service = get_annotation_service(db)
-    
-    if not service.link_to_entity(annotation_id, request.entity_type, request.entity_id):
-        raise HTTPException(status_code=404, detail="Annotation not found")
-    
+    try:
+        if not service.link_to_entity(annotation_id, request.entity_type, request.entity_id):
+            raise HTTPException(status_code=404, detail="Annotation not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     return {"success": True, "message": "Entity linked"}
 
 
@@ -438,12 +446,22 @@ def unlink_from_entity(annotation_id: str, db: Session = Depends(get_db)):
 def get_entity_annotations(
     entity_type: str,
     entity_id: str,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    """Get all annotations linked to an entity."""
+    """Get all annotations linked to an entity (strictly site-scoped)."""
+    try:
+        with tenant_bypass(db):
+            owner_site = resolve_annotation_entity_site(db, entity_type, entity_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if owner_site is not None:
+        assert_site_access(db, current_user, owner_site)
+    auth_sites = None if current_user.is_admin else current_user.site_access
     service = get_annotation_service(db)
-    annotations = service.get_entity_annotations(entity_type, entity_id)
-    
+    annotations = service.get_entity_annotations(
+        entity_type, entity_id, authorized_sites=auth_sites
+    )
     return [annotation_to_response(a) for a in annotations]
 
 
@@ -451,12 +469,22 @@ def get_entity_annotations(
 def delete_entity_annotations(
     entity_type: str,
     entity_id: str,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    """Delete all annotations linked to an entity."""
+    """Delete all annotations linked to an entity (strictly site-scoped)."""
+    try:
+        with tenant_bypass(db):
+            owner_site = resolve_annotation_entity_site(db, entity_type, entity_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if owner_site is not None:
+        assert_site_access(db, current_user, owner_site)
+    auth_sites = None if current_user.is_admin else current_user.site_access
     service = get_annotation_service(db)
-    count = service.delete_entity_annotations(entity_type, entity_id)
-    
+    count = service.delete_entity_annotations(
+        entity_type, entity_id, authorized_sites=auth_sites
+    )
     return {"success": True, "deleted_count": count}
 
 
@@ -495,11 +523,14 @@ def create_borehole_labels(
     """Create labels for boreholes."""
     service = get_annotation_service(db)
     
-    annotations = service.create_borehole_labels(
-        site_id=request.site_id,
-        boreholes=request.boreholes,
-        layer=request.layer
-    )
+    try:
+        annotations = service.create_borehole_labels(
+            site_id=request.site_id,
+            boreholes=request.boreholes,
+            layer=request.layer
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     
     return {
         "success": True,

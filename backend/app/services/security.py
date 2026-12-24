@@ -621,6 +621,27 @@ def _singularize_id_list_key(key: str) -> str:
     return key
 
 
+_CANDIDATE_ALIAS_KEYS: Dict[str, str] = {
+    "string_id_1": "string_id",
+    "string_id_2": "string_id",
+    "from": "node_id",
+    "to": "node_id",
+    "borehole_id": "collar_id",
+    "default_site_id": "site_id",
+    "horizon_start_period": "period_id",
+    "horizon_end_period": "period_id",
+    "period_available_from": "period_id",
+}
+
+
+def _is_json_media_type(content_type: str) -> bool:
+    """Return True for application/json and any structured +json media type."""
+    media = (content_type or "").split(";", 1)[0].strip().lower()
+    if not media:
+        return False
+    return media == "application/json" or media.endswith("+json") or media.endswith("/json")
+
+
 def _extract_candidate_id_pairs(
     obj: Any, out: List[Tuple[str, str]], parent_key: str = ""
 ) -> None:
@@ -629,7 +650,9 @@ def _extract_candidate_id_pairs(
         for k, v in obj.items():
             if not isinstance(k, str):
                 continue
-            if k.endswith("_id") and isinstance(v, str) and v.strip():
+            if k in _CANDIDATE_ALIAS_KEYS and isinstance(v, str) and v.strip():
+                out.append((_CANDIDATE_ALIAS_KEYS[k], v.strip()))
+            elif k.endswith("_id") and isinstance(v, str) and v.strip():
                 out.append((k, v.strip()))
             elif k.endswith("_ids"):
                 singular = _singularize_id_list_key(k)
@@ -651,8 +674,11 @@ def _extract_candidate_id_pairs(
 
 _SUPPORTED_TENANT_ID_KEYS: Set[str] = {
     "site_id",
+    "default_site_id",
     "version_id",
     "schedule_version_id",
+    "parent_schedule_version_id",
+    "target_version_id",
     "base_version_id",
     "compare_version_id",
     "version_a_id",
@@ -682,6 +708,8 @@ _SUPPORTED_TENANT_ID_KEYS: Set[str] = {
     "carve_into_surface_id",
     "raster_id",
     "string_id",
+    "string_id_1",
+    "string_id_2",
     "boundary_string_id",
     "crest_string_id",
     "toe_string_id",
@@ -692,13 +720,20 @@ _SUPPORTED_TENANT_ID_KEYS: Set[str] = {
     "block_model_id",
     "calendar_id",
     "collar_id",
+    "borehole_id",
+    "interval_id",
     "table_id",
     "wash_table_id",
     "area_id",
     "activity_area_id",
+    "linked_activity_area_id",
     "predecessor_area_id",
     "successor_area_id",
+    "activity_id",
+    "predecessor_activity_id",
+    "successor_activity_id",
     "resource_id",
+    "operating_resource_id",
     "material_type_id",
     "field_id",
     "quality_field_id",
@@ -711,6 +746,7 @@ _SUPPORTED_TENANT_ID_KEYS: Set[str] = {
     "window_id",
     "annotation_id",
     "horizon_id",
+    "parent_horizon_id",
     "demand_id",
     "demand_schedule_id",
     "order_id",
@@ -731,7 +767,12 @@ _SUPPORTED_TENANT_ID_KEYS: Set[str] = {
     "objective_id",
     "spec_id",
     "build_spec_id",
+    "staged_config_id",
+    "pile_state_id",
+    "parcel_id",
     "node_id",
+    "plant_node_id",
+    "reject_destination_node_id",
     "from_node_id",
     "to_node_id",
     "source_node_id",
@@ -749,11 +790,13 @@ def _resolve_candidate_site_ids(
 ) -> Set[str]:
     """Resolve owning site_id(s) for all path/query/body/form resource identifiers."""
     from ..domain import (
+        Activity,
         ActivityArea,
         ArcQualityObjective,
         BlockModelDefinition,
         BlockModelRun,
         BoreholeCollar,
+        BoreholeInterval,
         BuildSpec,
         CADAnnotation,
         CADString,
@@ -771,6 +814,7 @@ def _resolve_candidate_site_ids(
         MaterialType,
         MineBudgetScenario,
         ObjectiveProfile,
+        Parcel,
         Period,
         Personnel,
         PlanningHorizon,
@@ -783,6 +827,7 @@ def _resolve_candidate_site_ids(
         ScheduleRunRequest,
         ScheduleVersion,
         ShiftAssignment,
+        StagedPileState,
         StagedStockpileConfig,
         Surface,
         SurfaceComparison,
@@ -818,6 +863,8 @@ def _resolve_candidate_site_ids(
         "carve_into_surface_id": (Surface, "surface_id"),
         "raster_id": (RasterOverlay, "raster_id"),
         "string_id": (CADString, "string_id"),
+        "string_id_1": (CADString, "string_id"),
+        "string_id_2": (CADString, "string_id"),
         "boundary_string_id": (CADString, "string_id"),
         "crest_string_id": (CADString, "string_id"),
         "toe_string_id": (CADString, "string_id"),
@@ -828,14 +875,21 @@ def _resolve_candidate_site_ids(
         "block_model_id": (BlockModelDefinition, "model_id"),
         "calendar_id": (Calendar, "calendar_id"),
         "collar_id": (BoreholeCollar, "collar_id"),
+        "borehole_id": (BoreholeCollar, "collar_id"),
         "table_id": (WashTable, "wash_table_id"),
         "wash_table_id": (WashTable, "wash_table_id"),
         "area_id": (ActivityArea, "area_id"),
         "activity_area_id": (ActivityArea, "area_id"),
+        "linked_activity_area_id": (ActivityArea, "area_id"),
         "predecessor_area_id": (ActivityArea, "area_id"),
         "successor_area_id": (ActivityArea, "area_id"),
+        "activity_id": (Activity, "activity_id"),
+        "predecessor_activity_id": (Activity, "activity_id"),
+        "successor_activity_id": (Activity, "activity_id"),
         "resource_id": (Resource, "resource_id"),
+        "operating_resource_id": (Resource, "resource_id"),
         "material_type_id": (MaterialType, "material_type_id"),
+        "parcel_id": (Parcel, "parcel_id"),
         "field_id": (QualityField, "quality_field_id"),
         "quality_field_id": (QualityField, "quality_field_id"),
         "unit_id": (EquipmentUnit, "unit_id"),
@@ -847,6 +901,7 @@ def _resolve_candidate_site_ids(
         "window_id": (LeaveAndMaintenanceWindow, "window_id"),
         "annotation_id": (CADAnnotation, "annotation_id"),
         "horizon_id": (PlanningHorizon, "horizon_id"),
+        "parent_horizon_id": (PlanningHorizon, "horizon_id"),
         "demand_id": (DemandSchedule, "demand_id"),
         "demand_schedule_id": (DemandSchedule, "demand_id"),
         "order_id": (CustomerOrder, "order_id"),
@@ -863,6 +918,8 @@ def _resolve_candidate_site_ids(
     version_keys = {
         "version_id",
         "schedule_version_id",
+        "parent_schedule_version_id",
+        "target_version_id",
         "base_version_id",
         "compare_version_id",
         "version_a_id",
@@ -877,6 +934,8 @@ def _resolve_candidate_site_ids(
     }
     node_keys = {
         "node_id",
+        "plant_node_id",
+        "reject_destination_node_id",
         "from_node_id",
         "to_node_id",
         "source_node_id",
@@ -1049,15 +1108,72 @@ def _resolve_candidate_site_ids(
                 _add(row[0])
             continue
 
+        if key == "default_site_id":
+            _add(val)
+            continue
+
+        if key == "interval_id":
+            irow = (
+                db.query(BoreholeCollar.site_id)
+                .join(BoreholeInterval, BoreholeInterval.collar_id == BoreholeCollar.collar_id)
+                .filter(BoreholeInterval.interval_id == val)
+                .first()
+            )
+            if irow:
+                _add(irow[0])
+            continue
+
+        if key == "staged_config_id":
+            scrow = (
+                db.query(FlowNetwork.site_id)
+                .join(FlowNode, FlowNode.network_id == FlowNetwork.network_id)
+                .join(StagedStockpileConfig, StagedStockpileConfig.node_id == FlowNode.node_id)
+                .filter(StagedStockpileConfig.config_id == val)
+                .first()
+            )
+            if scrow:
+                _add(scrow[0])
+            continue
+
+        if key == "pile_state_id":
+            psrow = (
+                db.query(FlowNetwork.site_id)
+                .join(FlowNode, FlowNode.network_id == FlowNetwork.network_id)
+                .join(StagedStockpileConfig, StagedStockpileConfig.node_id == FlowNode.node_id)
+                .join(StagedPileState, StagedPileState.staged_config_id == StagedStockpileConfig.config_id)
+                .filter(StagedPileState.state_id == val)
+                .first()
+            )
+            if psrow:
+                _add(psrow[0])
+            continue
+
         if key in ("entity_id", "linked_entity_id"):
             for ent_model, ent_pk in (
                 (Surface, "surface_id"),
                 (CADString, "string_id"),
                 (BoreholeCollar, "collar_id"),
                 (ActivityArea, "area_id"),
+                (Activity, "activity_id"),
                 (BlockModelDefinition, "model_id"),
                 (RasterOverlay, "raster_id"),
                 (EquipmentUnit, "unit_id"),
+                (Resource, "resource_id"),
+                (ScheduleVersion, "version_id"),
+                (MaterialType, "material_type_id"),
+                (QualityField, "quality_field_id"),
+                (Calendar, "calendar_id"),
+                (PlanningHorizon, "horizon_id"),
+                (PrecedenceRule, "rule_id"),
+                (DemandSchedule, "demand_id"),
+                (CustomerOrder, "order_id"),
+                (WashTable, "wash_table_id"),
+                (Crew, "crew_id"),
+                (Personnel, "personnel_id"),
+                (ShiftAssignment, "assignment_id"),
+                (MineBudgetScenario, "scenario_id"),
+                (FlowNetwork, "network_id"),
+                (Parcel, "parcel_id"),
             ):
                 erow = (
                     db.query(ent_model.site_id)
@@ -1074,6 +1190,21 @@ def _resolve_candidate_site_ids(
             )
             if fnrow:
                 _add(fnrow[0])
+            trow = (
+                db.query(ScheduleVersion.site_id)
+                .join(Task, Task.schedule_version_id == ScheduleVersion.version_id)
+                .filter(Task.task_id == val)
+                .first()
+            )
+            if trow:
+                _add(trow[0])
+            arow = (
+                db.query(CADAnnotation.site_id)
+                .filter(CADAnnotation.linked_entity_id == val)
+                .all()
+            )
+            for row in arow:
+                _add(row[0])
 
     return resolved
 
@@ -1083,7 +1214,10 @@ async def enforce_site_scope(
     current_user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> UserContext:
-    """Central RBAC write-check & tenant site-access guard across business routers."""
+    """Central RBAC write-check, outer tenant check & ORM session tenant binding."""
+    from .tenant_guard import bind_tenant_session, tenant_bypass
+
+    bind_tenant_session(db, current_user)
     if current_user.is_admin:
         return current_user
 
@@ -1105,7 +1239,9 @@ async def enforce_site_scope(
             id_pairs.append((k, v.strip()))
     for k, v in request.query_params.multi_items():
         if isinstance(v, str) and v.strip():
-            if k.endswith("_id"):
+            if k in _CANDIDATE_ALIAS_KEYS:
+                id_pairs.append((_CANDIDATE_ALIAS_KEYS[k], v.strip()))
+            elif k.endswith("_id"):
                 id_pairs.append((k, v.strip()))
             elif k.endswith("_ids"):
                 singular = _singularize_id_list_key(k)
@@ -1113,33 +1249,43 @@ async def enforce_site_scope(
                     if item.strip():
                         id_pairs.append((singular, item.strip()))
 
-    content_type = request.headers.get("content-type", "").lower()
+    content_type = request.headers.get("content-type", "")
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        if "application/json" in content_type:
-            try:
-                raw_body = await request.body()
-                if raw_body:
+        if _is_json_media_type(content_type):
+            raw_body = await request.body()
+            if raw_body and raw_body.strip():
+                try:
                     parsed = json.loads(raw_body)
-                    _extract_candidate_id_pairs(parsed, id_pairs)
-            except Exception:
-                pass
-        elif "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Invalid JSON payload",
+                    ) from exc
+                _extract_candidate_id_pairs(parsed, id_pairs)
+        elif "multipart/form-data" in content_type.lower() or "application/x-www-form-urlencoded" in content_type.lower():
             try:
                 form = await request.form()
                 for k, v in form.multi_items():
                     if not isinstance(v, str) or not v.strip():
                         continue
-                    if k.endswith("_id"):
+                    if k in _CANDIDATE_ALIAS_KEYS:
+                        id_pairs.append((_CANDIDATE_ALIAS_KEYS[k], v.strip()))
+                    elif k.endswith("_id"):
                         id_pairs.append((k, v.strip()))
                     elif k.endswith("_ids"):
                         singular = _singularize_id_list_key(k)
                         for item in v.split(","):
                             if item.strip():
                                 id_pairs.append((singular, item.strip()))
-            except Exception:
-                pass
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid form payload",
+                ) from exc
 
-    for sid in _resolve_candidate_site_ids(db, id_pairs):
+    with tenant_bypass(db):
+        resolved_sites = _resolve_candidate_site_ids(db, id_pairs)
+    for sid in resolved_sites:
         assert_site_access(db, current_user, sid, resource_type="site", resource_id=sid)
 
     return current_user

@@ -207,7 +207,7 @@ def test_raster_path_traversal_and_vsi_blocked(isolated_client, tmp_path, monkey
         json={"file_path": "missing.tif", "output_path": "../escaped.tif"},
         headers=headers,
     )
-    assert r_write.status_code in (400, 404)
+    assert r_write.status_code in (400, 403, 404)
 
 
 def test_report_html_xss_escaped_and_weasyprint_url_fetcher_blocked():

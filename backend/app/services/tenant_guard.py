@@ -1,0 +1,509 @@
+"""Fail-closed model-level SQLAlchemy tenant ownership & FK isolation guard.
+
+Eliminates reliance on fragile request-body field-name allowlists by:
+1. Building a deterministic Table -> Site ownership graph from ``Base.metadata``
+   at startup (every ORM table must be in ``GLOBAL_TABLES`` or resolve to
+   ``sites.site_id`` via direct column or FK hop chain).
+2. Enforcing write/update/delete ownership and dynamic **all-ForeignKey**
+   same-site integrity inside ``Session.before_flush``.
+3. Enforcing read isolation on tenant-scoped ORM ``SELECT`` queries inside
+   ``Session.do_orm_execute`` via SQLAlchemy Core ``with_loader_criteria``.
+
+System/CLI/Alembic sessions without bound tenant context (or explicit
+``tenant_bypass(db)`` blocks) are unaffected.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from contextlib import contextmanager
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
+
+from fastapi import HTTPException, status
+from sqlalchemy import Table, event, select
+from sqlalchemy.orm import Session, with_loader_criteria
+
+from ..database import Base
+
+# Truly global/auth/system tables not scoped to a single tenant site.
+GLOBAL_TABLES: FrozenSet[str] = frozenset(
+    {
+        "alembic_version",
+        "audit_logs",
+        "auth_rate_limit_events",
+        "precedence_templates",
+        "roles",
+        "sites",
+        "transport_time_models",
+        "user_roles",
+        "user_sessions",
+        "user_site_access",
+        "users",
+    }
+)
+
+# Tables where `site_id` is nullable (no site-scoped rows should be written by
+# non-admin users with site_id=None).
+_OPTIONAL_SITE_TABLES: FrozenSet[str] = frozenset()
+
+_TENANT_USER_KEY = "tenant_user"
+_TENANT_SITES_KEY = "authorized_sites"
+_TENANT_BYPASS_KEY = "tenant_bypass_depth"
+
+_GUARD_REGISTERED = False
+
+# Map table_name -> list of (fk_col_name, parent_table_name, parent_pk_col_name)
+# representing the shortest hop chain from table_name to a table with `site_id`.
+_OWNERSHIP_PATHS: Optional[Dict[str, List[Tuple[str, str, str]]]] = None
+_TABLE_TO_MODEL: Optional[Dict[str, Any]] = None
+
+
+def _build_table_to_model() -> Dict[str, Any]:
+    mapping: Dict[str, Any] = {}
+    for mapper in Base.registry.mappers:
+        cls = mapper.class_
+        tbl = getattr(cls, "__table__", None)
+        if tbl is not None:
+            mapping[tbl.name] = cls
+    return mapping
+
+
+def _single_pk_col(table: Table) -> Optional[str]:
+    pks = [c.name for c in table.primary_key.columns]
+    return pks[0] if len(pks) == 1 else None
+
+
+def _compute_ownership_paths() -> Dict[str, List[Tuple[str, str, str]]]:
+    """Compute shortest FK path from each tenant table to a direct ``site_id`` table."""
+    tables = Base.metadata.tables
+    paths: Dict[str, List[Tuple[str, str, str]]] = {}
+
+    # Seed: all non-global tables with a direct `site_id` column.
+    queue: deque[str] = deque()
+    for name, tbl in tables.items():
+        if name in GLOBAL_TABLES:
+            continue
+        if "site_id" in tbl.c:
+            paths[name] = []
+            queue.append(name)
+
+    # Reverse BFS over FK edges preferring NON-NULLABLE FKs so child tables
+    # never resolve ownership through optional/nullable foreign keys (e.g.
+    # FlowNode must resolve via `network_id`, NOT nullable `operating_resource_id`).
+    reverse_edges: Dict[str, List[Tuple[int, str, str, str]]] = {}
+    for name, tbl in tables.items():
+        if name in GLOBAL_TABLES:
+            continue
+        for col in tbl.columns:
+            for fk in col.foreign_keys:
+                parent_tbl = fk.column.table.name
+                parent_col = fk.column.name
+                if parent_tbl in GLOBAL_TABLES:
+                    continue
+                nullable_rank = 1 if col.nullable else 0
+                reverse_edges.setdefault(parent_tbl, []).append(
+                    (nullable_rank, name, col.name, parent_col)
+                )
+
+    for k in reverse_edges:
+        reverse_edges[k].sort(key=lambda item: (item[0], item[1], item[2]))
+
+    # Two-phase BFS: first using ONLY non-nullable FKs, then fill any remaining
+    # unreachable tables with nullable FKs.
+    for max_rank in (0, 1):
+        changed = True
+        while changed:
+            changed = False
+            for parent in list(paths.keys()):
+                for nrank, child, fk_col, parent_col in reverse_edges.get(parent, []):
+                    if nrank > max_rank:
+                        continue
+                    if child not in paths:
+                        paths[child] = [(fk_col, parent, parent_col)] + paths[parent]
+                        changed = True
+            if max_rank == 0:
+                while queue:
+                    parent = queue.popleft()
+                    for nrank, child, fk_col, parent_col in reverse_edges.get(parent, []):
+                        if nrank > 0:
+                            continue
+                        if child not in paths:
+                            paths[child] = [(fk_col, parent, parent_col)] + paths[parent]
+                            queue.append(child)
+
+    return paths
+
+
+def get_ownership_paths() -> Dict[str, List[Tuple[str, str, str]]]:
+    """Return cached table-to-site ownership paths."""
+    global _OWNERSHIP_PATHS
+    if _OWNERSHIP_PATHS is None:
+        _OWNERSHIP_PATHS = _compute_ownership_paths()
+    return _OWNERSHIP_PATHS
+
+
+def get_table_to_model() -> Dict[str, Any]:
+    """Return cached mapping from table name to mapped ORM class."""
+    global _TABLE_TO_MODEL
+    if _TABLE_TO_MODEL is None:
+        _TABLE_TO_MODEL = _build_table_to_model()
+    return _TABLE_TO_MODEL
+
+
+def verify_all_tables_mapped() -> List[str]:
+    """Return list of ORM tables that are neither global nor mapped to ``sites.site_id``."""
+    paths = get_ownership_paths()
+    unmapped = [
+        name
+        for name in sorted(Base.metadata.tables.keys())
+        if name not in GLOBAL_TABLES and name not in paths
+    ]
+    return unmapped
+
+
+def bind_tenant_session(db: Session, user: Any) -> None:
+    """Attach authenticated tenant context to an ORM session."""
+    db.info[_TENANT_USER_KEY] = user
+    if getattr(user, "is_admin", False):
+        db.info[_TENANT_SITES_KEY] = None
+    else:
+        raw_sites = getattr(user, "site_access", None) or ()
+        db.info[_TENANT_SITES_KEY] = frozenset(str(s) for s in raw_sites if s)
+
+
+def unbind_tenant_session(db: Session) -> None:
+    """Remove tenant context from an ORM session."""
+    db.info.pop(_TENANT_USER_KEY, None)
+    db.info.pop(_TENANT_SITES_KEY, None)
+    db.info.pop(_TENANT_BYPASS_KEY, None)
+
+
+@contextmanager
+def tenant_bypass(db: Session) -> Iterator[Session]:
+    """Temporarily bypass session tenant guard for internal ownership lookups."""
+    depth = int(db.info.get(_TENANT_BYPASS_KEY, 0))
+    db.info[_TENANT_BYPASS_KEY] = depth + 1
+    try:
+        yield db
+    finally:
+        if depth <= 0:
+            db.info.pop(_TENANT_BYPASS_KEY, None)
+        else:
+            db.info[_TENANT_BYPASS_KEY] = depth
+
+
+def _is_guarded(session: Session) -> Tuple[bool, Optional[FrozenSet[str]]]:
+    if int(session.info.get(_TENANT_BYPASS_KEY, 0)) > 0:
+        return False, None
+    if _TENANT_SITES_KEY not in session.info:
+        return False, None
+    sites = session.info.get(_TENANT_SITES_KEY)
+    if sites is None:
+        # Admin user — full access.
+        return False, None
+    return True, sites
+
+
+def _lookup_pending_row(
+    session: Session, table_name: str, pk_col: str, pk_val: Any
+) -> Optional[Any]:
+    """Find an in-flight ORM instance matching (table_name, pk_col == pk_val)."""
+    if pk_val is None:
+        return None
+    for obj in session.new:
+        tbl = getattr(obj, "__table__", None)
+        if tbl is not None and tbl.name == table_name:
+            if getattr(obj, pk_col, None) == pk_val:
+                return obj
+    for obj in session.identity_map.values():
+        tbl = getattr(obj, "__table__", None)
+        if tbl is not None and tbl.name == table_name:
+            if getattr(obj, pk_col, None) == pk_val:
+                return obj
+    return None
+
+
+def _resolve_table_row_site(
+    session: Session,
+    table_name: str,
+    pk_col: str,
+    pk_val: Any,
+    visited: Optional[Set[Tuple[str, str, str]]] = None,
+) -> Optional[str]:
+    """Resolve owning ``site_id`` for ``table_name`` row identified by ``pk_col=pk_val``."""
+    if pk_val is None or table_name in GLOBAL_TABLES:
+        return None
+    key = (table_name, pk_col, str(pk_val))
+    if visited is None:
+        visited = set()
+    if key in visited:
+        return None
+    visited.add(key)
+
+    tbl = Base.metadata.tables.get(table_name)
+    if tbl is None or pk_col not in tbl.c:
+        return None
+
+    paths = get_ownership_paths()
+    path = paths.get(table_name)
+    if path is None:
+        return None
+
+    # Fast path: direct `site_id` column on target table.
+    if "site_id" in tbl.c:
+        pending = _lookup_pending_row(session, table_name, pk_col, pk_val)
+        if pending is not None:
+            sid = getattr(pending, "site_id", None)
+            if sid is not None:
+                return str(sid)
+        stmt = select(tbl.c.site_id).where(tbl.c[pk_col] == pk_val).limit(1)
+        row = session.execute(stmt, execution_options={"tenant_bypass": True}).first()
+        return str(row[0]) if row and row[0] is not None else None
+
+    # Indirect path: follow first hop to parent table.
+    fk_col, parent_tbl, parent_col = path[0]
+    pending = _lookup_pending_row(session, table_name, pk_col, pk_val)
+    fk_val: Any = None
+    if pending is not None:
+        fk_val = getattr(pending, fk_col, None)
+        if fk_val is None:
+            # Try relationship attribute if FK scalar not populated yet.
+            for rel in pending.__mapper__.relationships:
+                if rel.target.name == parent_tbl:
+                    rel_obj = getattr(pending, rel.key, None)
+                    if rel_obj is not None:
+                        return _resolve_instance_site(session, rel_obj, visited)
+    if fk_val is None:
+        stmt = select(tbl.c[fk_col]).where(tbl.c[pk_col] == pk_val).limit(1)
+        row = session.execute(stmt, execution_options={"tenant_bypass": True}).first()
+        fk_val = row[0] if row else None
+    if fk_val is None:
+        return None
+    return _resolve_table_row_site(session, parent_tbl, parent_col, fk_val, visited)
+
+
+def _resolve_instance_site(
+    session: Session,
+    obj: Any,
+    visited: Optional[Set[Tuple[str, str, str]]] = None,
+) -> Optional[str]:
+    """Resolve owning ``site_id`` for an ORM instance (pending, dirty, or deleted)."""
+    tbl = getattr(obj, "__table__", None)
+    if tbl is None or tbl.name in GLOBAL_TABLES:
+        return None
+    if "site_id" in tbl.c:
+        sid = getattr(obj, "site_id", None)
+        return str(sid) if sid is not None else None
+
+    paths = get_ownership_paths()
+    path = paths.get(tbl.name)
+    if not path:
+        return None
+
+    fk_col, parent_tbl, parent_col = path[0]
+    fk_val = getattr(obj, fk_col, None)
+    if fk_val is None:
+        # Check in-flight relationship objects before falling back.
+        for rel in obj.__mapper__.relationships:
+            if rel.target.name == parent_tbl:
+                rel_obj = getattr(obj, rel.key, None)
+                if rel_obj is not None:
+                    return _resolve_instance_site(session, rel_obj, visited)
+        return None
+    return _resolve_table_row_site(session, parent_tbl, parent_col, fk_val, visited)
+
+
+def _row_exists_in_pending_or_db(
+    session: Session, table_name: str, pk_col: str, pk_val: Any
+) -> bool:
+    if _lookup_pending_row(session, table_name, pk_col, pk_val) is not None:
+        return True
+    tbl = Base.metadata.tables.get(table_name)
+    if tbl is None or pk_col not in tbl.c:
+        return False
+    stmt = select(tbl.c[pk_col]).where(tbl.c[pk_col] == pk_val).limit(1)
+    return session.execute(stmt, execution_options={"tenant_bypass": True}).first() is not None
+
+
+def _before_flush_tenant_guard(
+    session: Session, _flush_context: Any, _instances: Any
+) -> None:
+    """Enforce object-level site ownership and all-ForeignKey same-site integrity."""
+    guarded, authorized_sites = _is_guarded(session)
+    if not guarded or authorized_sites is None:
+        return
+
+    with tenant_bypass(session):
+        deleted_set = set(session.deleted)
+        touched = list(session.new) + list(session.dirty) + list(session.deleted)
+        paths = get_ownership_paths()
+
+        for obj in touched:
+            tbl = getattr(obj, "__table__", None)
+            if tbl is None or tbl.name in GLOBAL_TABLES:
+                continue
+            if tbl.name not in paths:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Tenant ownership undefined for table '{tbl.name}'",
+                )
+
+            obj_site_id = _resolve_instance_site(session, obj)
+            if obj_site_id is None:
+                if tbl.name in _OPTIONAL_SITE_TABLES:
+                    continue
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Access denied: missing tenant site ownership for '{tbl.name}'",
+                )
+            if obj_site_id not in authorized_sites:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Access denied to site {obj_site_id}",
+                )
+
+            # For inserts and updates, dynamically verify EVERY ForeignKey column.
+            if obj in deleted_set:
+                continue
+
+            for col in tbl.columns:
+                if not col.foreign_keys:
+                    continue
+                val = getattr(obj, col.name, None)
+                if val is None:
+                    continue
+                for fk in col.foreign_keys:
+                    target_tbl = fk.column.table.name
+                    target_col = fk.column.name
+                    if target_tbl == "sites":
+                        if str(val) not in authorized_sites:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail=f"Access denied to site {val}",
+                            )
+                        continue
+                    if target_tbl in GLOBAL_TABLES:
+                        continue
+                    if not _row_exists_in_pending_or_db(session, target_tbl, target_col, val):
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail=f"Referenced {target_tbl} record '{val}' does not exist",
+                        )
+                    target_site_id = _resolve_table_row_site(
+                        session, target_tbl, target_col, val
+                    )
+                    if target_site_id is None or target_site_id not in authorized_sites:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=(
+                                f"Access denied: cross-tenant reference on "
+                                f"{tbl.name}.{col.name}"
+                            ),
+                        )
+                    if target_site_id != obj_site_id:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=(
+                                f"Cross-site reference forbidden on {tbl.name}.{col.name} "
+                                f"(expected site {obj_site_id})"
+                            ),
+                        )
+
+
+def _build_site_filter_expr(
+    table_name: str, model_cls: Any, authorized_sites: FrozenSet[str]
+):
+    """Build concrete SQLAlchemy loader-criteria expression (avoids lambda caching bugs)."""
+    paths = get_ownership_paths()
+    tables = Base.metadata.tables
+    path = paths.get(table_name)
+    if path is None:
+        return None
+    if not path:
+        return model_cls.site_id.in_(authorized_sites)
+
+    first_fk, _, _ = path[0]
+    sub_expr = None
+    for idx in range(len(path) - 1, -1, -1):
+        _fk_col, parent_tbl_name, parent_pk_col = path[idx]
+        p_tbl = tables[parent_tbl_name]
+        if idx == len(path) - 1:
+            sub_expr = select(p_tbl.c[parent_pk_col]).where(
+                p_tbl.c.site_id.in_(authorized_sites)
+            )
+        else:
+            next_fk_col, _, _ = path[idx + 1]
+            sub_expr = select(p_tbl.c[parent_pk_col]).where(
+                p_tbl.c[next_fk_col].in_(sub_expr)
+            )
+    if sub_expr is None:
+        return None
+    return getattr(model_cls, first_fk).in_(sub_expr)
+
+
+def _do_orm_execute_tenant_guard(execute_state: Any) -> None:
+    """Attach tenant-isolation loader criteria to ORM SELECT queries."""
+    if not execute_state.is_select:
+        return
+    if execute_state.execution_options.get("tenant_bypass"):
+        return
+    session = execute_state.session
+    guarded, authorized_sites = _is_guarded(session)
+    if not guarded or authorized_sites is None:
+        return
+
+    # Only apply criteria for mapped entities actually referenced by the query
+    # to avoid bloating unrelated queries with 60+ global criteria objects.
+    model_map = get_table_to_model()
+    paths = get_ownership_paths()
+    target_tables: Set[str] = set()
+    for desc in execute_state.statement.column_descriptions or ():
+        entity = desc.get("entity")
+        tbl = getattr(entity, "__table__", None) if entity is not None else None
+        if tbl is not None:
+            target_tables.add(tbl.name)
+    # Also inspect FROM tables for joins/exists.
+    for from_obj in execute_state.statement.get_final_froms():
+        tname = getattr(from_obj, "name", None)
+        if isinstance(tname, str) and tname in model_map:
+            target_tables.add(tname)
+
+    criteria_opts = []
+    for tname in target_tables:
+        if tname == "sites":
+            site_cls = model_map.get("sites")
+            if site_cls is not None:
+                criteria_opts.append(
+                    with_loader_criteria(
+                        site_cls,
+                        site_cls.site_id.in_(authorized_sites),
+                        include_aliases=True,
+                        track_closure_variables=False,
+                    )
+                )
+            continue
+        if tname in GLOBAL_TABLES or tname not in paths:
+            continue
+        cls = model_map.get(tname)
+        if cls is None:
+            continue
+        expr = _build_site_filter_expr(tname, cls, authorized_sites)
+        if expr is not None:
+            criteria_opts.append(
+                with_loader_criteria(
+                    cls, expr, include_aliases=True, track_closure_variables=False
+                )
+            )
+
+    if criteria_opts:
+        execute_state.statement = execute_state.statement.options(*criteria_opts)
+
+
+def register_tenant_guard() -> None:
+    """Idempotently register SQLAlchemy Session tenant listeners."""
+    global _GUARD_REGISTERED
+    if _GUARD_REGISTERED:
+        return
+    event.listen(Session, "before_flush", _before_flush_tenant_guard)
+    event.listen(Session, "do_orm_execute", _do_orm_execute_tenant_guard)
+    _GUARD_REGISTERED = True

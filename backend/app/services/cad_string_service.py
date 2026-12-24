@@ -221,6 +221,19 @@ class CADStringService:
         if len(vertices) < 2:
             raise ValueError("At least 2 vertices required")
         
+        if surface_id:
+            from ..domain.models_surface import Surface
+
+            surf_row = (
+                self.db.query(Surface.site_id)
+                .filter(Surface.surface_id == surface_id)
+                .first()
+            )
+            if not surf_row:
+                raise ValueError("Target surface not found")
+            if str(surf_row[0]) != str(site_id):
+                raise ValueError("Surface must belong to the same site as the CAD string")
+
         string = CADString(
             string_id=str(uuid.uuid4()),
             site_id=site_id,
@@ -1195,6 +1208,15 @@ class CADStringService:
         tin = surf_svc.load_surface(surface_id)
         if not tin:
             raise ValueError("Target surface not found")
+        from ..domain.models_surface import Surface
+
+        surf_row = (
+            self.db.query(Surface.site_id)
+            .filter(Surface.surface_id == surface_id)
+            .first()
+        )
+        if not surf_row or str(surf_row[0]) != str(string.site_id):
+            raise ValueError("Surface must belong to the same site as the CAD string")
 
         verts = self._get_vertices(string)
         new_verts: List[List[float]] = []
@@ -1303,6 +1325,8 @@ class CADStringService:
         s2 = self.get_string(string_id_2)
         if not s1 or not s2:
             raise ValueError("One or both CAD strings not found")
+        if str(s1.site_id) != str(site_id) or str(s2.site_id) != str(site_id):
+            raise ValueError("Both CAD strings must belong to the target site")
         v1 = self._get_vertices(s1)
         v2 = self._get_vertices(s2)
         if len(v1) < 3 or len(v2) < 3:

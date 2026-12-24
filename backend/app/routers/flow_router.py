@@ -435,6 +435,33 @@ def delete_node(node_id: str, db: Session = Depends(get_db)):
 # =============================================================================
 
 
+def _validate_allowed_material_types(
+    db: Session, network_id: str, allowed_material_types: Optional[List[str]]
+) -> None:
+    """Reject any material_type_id in allowed_material_types belonging to another site."""
+    if not allowed_material_types:
+        return
+    from ..domain.models_material import MaterialType
+
+    net_row = db.query(FlowNetwork.site_id).filter(FlowNetwork.network_id == network_id).first()
+    if not net_row:
+        return
+    site_id = str(net_row[0])
+    for mt in allowed_material_types:
+        if not mt:
+            continue
+        row = (
+            db.query(MaterialType.site_id)
+            .filter(MaterialType.material_type_id == mt)
+            .first()
+        )
+        if row and str(row[0]) != site_id:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Material type '{mt}' does not belong to site '{site_id}'",
+            )
+
+
 @router.post("/networks/{network_id}/arcs")
 def add_arc(network_id: str, arc: FlowArcCreate, db: Session = Depends(get_db)):
     network = (
@@ -442,6 +469,8 @@ def add_arc(network_id: str, arc: FlowArcCreate, db: Session = Depends(get_db)):
     )
     if not network:
         raise HTTPException(status_code=404, detail="Network not found")
+
+    _validate_allowed_material_types(db, network_id, arc.allowed_material_types)
 
     from_node = db.query(FlowNode).filter(FlowNode.node_id == arc.from_node_id).first()
     to_node = db.query(FlowNode).filter(FlowNode.node_id == arc.to_node_id).first()
@@ -497,6 +526,7 @@ def update_arc(arc_id: str, updates: FlowArcUpdate, db: Session = Depends(get_db
     if updates.priority is not None:
         arc.priority = updates.priority
     if updates.allowed_material_types is not None:
+        _validate_allowed_material_types(db, arc.network_id, updates.allowed_material_types)
         arc.allowed_material_types = updates.allowed_material_types
     if updates.cost_per_tonne is not None:
         arc.cost_per_tonne = updates.cost_per_tonne
@@ -657,6 +687,18 @@ def save_network_layout(
         to_id = arc_data.get("to") or arc_data.get("to_node_id")
         backend_from = node_id_map.get(from_id, from_id)
         backend_to = node_id_map.get(to_id, to_id)
+        for nid in (backend_from, backend_to):
+            if nid and nid not in node_id_map.values():
+                node_row = (
+                    db.query(FlowNode.network_id)
+                    .filter(FlowNode.node_id == nid)
+                    .first()
+                )
+                if not node_row or str(node_row[0]) != str(network_id):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Arc endpoint node '{nid}' does not belong to network '{network_id}'",
+                    )
         cap = (
             arc_data.get("capacity_tonnes_per_period")
             or arc_data.get("maxThroughput")

@@ -57,6 +57,9 @@ from .services.observability import (
     set_correlation_id,
 )
 from .services.security import enforce_site_scope, get_current_user, require_role
+from .services.tenant_guard import register_tenant_guard, verify_all_tables_mapped
+
+register_tenant_guard()
 
 _logger = logging.getLogger("mineopt.app")
 
@@ -95,6 +98,11 @@ def _run_database_setup() -> None:
 async def lifespan(_app: FastAPI):
     """Startup and shutdown hooks."""
     _run_database_setup()
+    unmapped = verify_all_tables_mapped()
+    if unmapped:
+        raise RuntimeError(
+            f"ORM tables missing tenant ownership mapping: {unmapped}"
+        )
     yield
 
 

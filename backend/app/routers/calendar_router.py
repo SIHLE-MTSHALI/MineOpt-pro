@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_calendar, models_core
+from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 from typing import List, Optional
 from datetime import datetime, timedelta
 from pydantic import BaseModel, Field
@@ -112,9 +113,17 @@ def generate_calendar(payload: CalendarGenerateRequest, db: Session = Depends(ge
 
 
 @router.get("/calendars")
-def list_calendars(db: Session = Depends(get_db)):
-    """Legacy-compatible endpoint returning all calendars."""
-    return db.query(models_calendar.Calendar).all()
+def list_calendars(
+    site_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """List calendars scoped to authorized sites (optionally filtered by site_id)."""
+    query = db.query(models_calendar.Calendar)
+    query = scope_query_to_user_sites(
+        query, models_calendar.Calendar.site_id, current_user, site_id=site_id, db=db
+    )
+    return query.all()
 
 
 @router.post("/calendars")

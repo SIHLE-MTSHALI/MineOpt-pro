@@ -36,8 +36,15 @@ def get_raster_storage_dir() -> Path:
     return base.resolve()
 
 
-def _resolve_safe_raster_path(raw_path: str, must_exist: bool = True) -> str:
-    """Resolve a user-provided relative raster path inside the jailed storage root."""
+def _resolve_safe_raster_path(
+    raw_path: str,
+    must_exist: bool = True,
+    current_user: Optional[UserContext] = None,
+    db: Optional[Session] = None,
+) -> str:
+    """Resolve a user-provided relative raster path inside the jailed storage root
+    and enforce tenant site ownership on the leading ``<site_id>`` segment.
+    """
     if not raw_path or not isinstance(raw_path, str):
         raise HTTPException(status_code=400, detail="Raster path is required")
 
@@ -53,12 +60,28 @@ def _resolve_safe_raster_path(raw_path: str, must_exist: bool = True) -> str:
     root = get_raster_storage_dir()
     resolved = (root / req_path).resolve()
     try:
-        resolved.relative_to(root)
+        rel = resolved.relative_to(root)
     except ValueError:
         raise HTTPException(status_code=400, detail="Path escapes raster storage root")
 
     if resolved.suffix.lower() not in _ALLOWED_RASTER_EXTS:
         raise HTTPException(status_code=400, detail="Unsupported raster file extension")
+
+    if current_user is not None and not current_user.is_admin:
+        # Must live inside an authorized `<site_id>/...` directory (never root-level).
+        if len(rel.parts) < 2:
+            raise HTTPException(
+                status_code=403,
+                detail="Raster path must be scoped to an authorized site directory",
+            )
+        path_site_id = rel.parts[0]
+        if db is not None:
+            assert_site_access(db, current_user, path_site_id, resource_type="raster", resource_id=cleaned)
+        elif path_site_id not in current_user.site_access:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Access denied to site {path_site_id}",
+            )
 
     if must_exist and not resolved.is_file():
         raise HTTPException(status_code=404, detail="Raster file not found")
@@ -148,9 +171,13 @@ class ECWConvertRequest(BaseModel):
 
 
 @router.get("/metadata", response_model=MetadataResponse)
-def get_metadata(file_path: str = Query(..., description="Relative path inside raster storage")):
+def get_metadata(
+    file_path: str = Query(..., description="Relative path inside raster storage"),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Get metadata from a raster file."""
-    safe_path = _resolve_safe_raster_path(file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     try:
         metadata = service.get_metadata(safe_path)
@@ -174,9 +201,13 @@ def get_metadata(file_path: str = Query(..., description="Relative path inside r
 
 
 @router.get("/check")
-def check_readable(file_path: str = Query(...)):
+def check_readable(
+    file_path: str = Query(...),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Check if a raster file is readable."""
-    safe_path = _resolve_safe_raster_path(file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     is_readable, error = service.is_readable(safe_path)
     return {
@@ -199,9 +230,11 @@ def sample_elevation(
     x: float = Query(...),
     y: float = Query(...),
     band: int = Query(1, ge=1),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """Sample elevation at a specific point."""
-    safe_path = _resolve_safe_raster_path(file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     try:
         elevation = service.sample_elevation(safe_path, x, y, band)
@@ -213,9 +246,13 @@ def sample_elevation(
 
 
 @router.post("/sample-line")
-def sample_along_line(request: SampleLineRequest):
+def sample_along_line(
+    request: SampleLineRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Sample elevations along a line."""
-    safe_path = _resolve_safe_raster_path(request.file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(request.file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     try:
         samples = service.sample_along_line(
@@ -239,9 +276,13 @@ def sample_along_line(request: SampleLineRequest):
 
 
 @router.post("/sample-points")
-def sample_at_points(request: SamplePointsRequest):
+def sample_at_points(
+    request: SamplePointsRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Sample elevations at multiple points."""
-    safe_path = _resolve_safe_raster_path(request.file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(request.file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     try:
         points = [(p[0], p[1]) for p in request.points]
@@ -260,9 +301,13 @@ def sample_at_points(request: SamplePointsRequest):
 
 
 @router.post("/tin", response_model=TINResponse)
-def generate_tin(request: GenerateTINRequest):
+def generate_tin(
+    request: GenerateTINRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Generate TIN from DEM raster."""
-    safe_path = _resolve_safe_raster_path(request.file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(request.file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     try:
         boundary = [(p[0], p[1]) for p in request.boundary] if request.boundary else None
@@ -282,9 +327,13 @@ def generate_tin(request: GenerateTINRequest):
 
 
 @router.post("/tin/full")
-def generate_tin_full(request: GenerateTINRequest):
+def generate_tin_full(
+    request: GenerateTINRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Generate TIN from DEM raster, returning full geometry."""
-    safe_path = _resolve_safe_raster_path(request.file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(request.file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     try:
         boundary = [(p[0], p[1]) for p in request.boundary] if request.boundary else None
@@ -312,9 +361,11 @@ def get_tile(
     tile_y: int,
     file_path: str = Query(...),
     tile_size: int = Query(256, ge=128, le=512),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """Get a map tile at specified TMS coordinates."""
-    safe_path = _resolve_safe_raster_path(file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     try:
         tile = service.generate_tile(safe_path, tile_x, tile_y, zoom, tile_size)
@@ -330,9 +381,11 @@ def get_overview(
     file_path: str = Query(...),
     max_size: int = Query(512, ge=64, le=2048),
     band: int = Query(1, ge=1),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """Get a downsampled overview image of the raster."""
-    safe_path = _resolve_safe_raster_path(file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     try:
         image_bytes = service.generate_overview_image(safe_path, max_size, band)
@@ -344,11 +397,15 @@ def get_overview(
 
 
 @router.post("/hillshade")
-def generate_hillshade(request: HillshadeRequest):
+def generate_hillshade(
+    request: HillshadeRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Generate hillshade from DEM."""
-    safe_in = _resolve_safe_raster_path(request.file_path, must_exist=True)
+    safe_in = _resolve_safe_raster_path(request.file_path, must_exist=True, current_user=current_user, db=db)
     safe_out = (
-        _resolve_safe_raster_path(request.output_path, must_exist=False)
+        _resolve_safe_raster_path(request.output_path, must_exist=False, current_user=current_user, db=db)
         if request.output_path
         else None
     )
@@ -380,9 +437,11 @@ def get_hillshade_preview(
     altitude: float = Query(45.0),
     z_factor: float = Query(1.0),
     max_size: int = Query(512, ge=64, le=2048),
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
     """Get hillshade preview as PNG image."""
-    safe_path = _resolve_safe_raster_path(file_path, must_exist=True)
+    safe_path = _resolve_safe_raster_path(file_path, must_exist=True, current_user=current_user, db=db)
     service = get_raster_service()
     try:
         from PIL import Image
@@ -421,11 +480,15 @@ def ecw_driver_status():
 
 
 @router.post("/convert/ecw-to-geotiff")
-def convert_ecw_to_geotiff(request: ECWConvertRequest):
+def convert_ecw_to_geotiff(
+    request: ECWConvertRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Convert an ECW file to GeoTIFF format inside jailed storage."""
-    safe_in = _resolve_safe_raster_path(request.ecw_path, must_exist=True)
+    safe_in = _resolve_safe_raster_path(request.ecw_path, must_exist=True, current_user=current_user, db=db)
     safe_out = (
-        _resolve_safe_raster_path(request.output_path, must_exist=False)
+        _resolve_safe_raster_path(request.output_path, must_exist=False, current_user=current_user, db=db)
         if request.output_path
         else None
     )
@@ -540,12 +603,17 @@ def list_site_rasters(site_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{raster_id}/image")
-def get_raster_preview_image(raster_id: str, db: Session = Depends(get_db)):
+def get_raster_preview_image(
+    raster_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Serve cached WebGL-ready PNG preview for a site raster overlay."""
     ov = db.query(RasterOverlay).filter(RasterOverlay.raster_id == raster_id).first()
     if not ov or not ov.preview_path:
         raise HTTPException(status_code=404, detail="Raster preview not found")
-    safe_preview = _resolve_safe_raster_path(ov.preview_path, must_exist=True)
+    assert_site_access(db, current_user, ov.site_id, resource_type="raster", resource_id=raster_id)
+    safe_preview = _resolve_safe_raster_path(ov.preview_path, must_exist=True, current_user=current_user, db=db)
     with open(safe_preview, "rb") as fh:
         data = fh.read()
     return Response(
