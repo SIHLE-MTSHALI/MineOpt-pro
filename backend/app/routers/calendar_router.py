@@ -1,11 +1,16 @@
+"""Flexible Multi-Granularity Schedule Calendar REST Router (Wave 4 / v2.16.0)."""
+
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.orm import Session
-from ..database import get_db
-from ..domain import models_calendar, models_core
-from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
-from typing import List, Optional
-from datetime import datetime, timedelta
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from ..database import get_db
+from ..domain import models_calendar, models_core, models_scheduling
+from ..services import calendar_service
+from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 
 router = APIRouter(prefix="/calendar", tags=["Calendar"])
 
@@ -15,101 +20,108 @@ class CalendarCreateRequest(BaseModel):
     site_id: str
     period_type: Optional[str] = "Shift"
     description: Optional[str] = None
+    fiscal_year_start_month: int = Field(1, ge=1, le=12)
+    week_start_day: int = Field(0, ge=0, le=6)
+    timezone: str = "UTC"
+    is_default: bool = False
+
+
+class CalendarUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    fiscal_year_start_month: Optional[int] = Field(None, ge=1, le=12)
+    week_start_day: Optional[int] = Field(None, ge=0, le=6)
+    timezone: Optional[str] = None
+    is_default: Optional[bool] = None
 
 
 class CalendarGenerateRequest(BaseModel):
     site_id: str
     name: str
     start_date: str = Field(..., description="ISO date or datetime string")
-    num_periods: int = Field(14, ge=1, le=730)
-    granularity: str = Field("Shift", description="Shift | Day | Week | Month")
+    num_periods: int = Field(14, ge=1, le=1095)
+    granularity: str = Field(
+        "Shift",
+        description="Shift | Day | Week | Fortnight | Month | Quarter | SemiAnnual | Year | Custom | Hybrid",
+    )
     shift_hours: float = Field(12.0, gt=0.0, le=24.0)
     shifts_per_day: int = Field(2, ge=1, le=4)
     non_working_dates: List[str] = Field(default_factory=list)
+    maintenance_dates: List[str] = Field(default_factory=list)
+    working_days_of_week: Optional[List[int]] = None
+    fiscal_year_start_month: int = Field(1, ge=1, le=12)
+    week_start_day: int = Field(0, ge=0, le=6)
+    timezone: str = "UTC"
+    is_default: bool = False
+    custom_hours: Optional[float] = Field(None, gt=0.0)
+    custom_days: Optional[int] = Field(None, ge=1)
+    custom_months: Optional[int] = Field(None, ge=1)
+    custom_periods: Optional[List[Dict[str, Any]]] = None
+    segments: Optional[List[Dict[str, Any]]] = None
+    description: Optional[str] = None
+
+
+class PeriodCreateRequest(BaseModel):
+    name: str
+    start_datetime: str
+    end_datetime: str
+    is_working_period: bool = True
+    is_maintenance_window: bool = False
+    notes: Optional[str] = None
+
+
+class PeriodUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    start_datetime: Optional[str] = None
+    end_datetime: Optional[str] = None
+    is_working_period: Optional[bool] = None
+    is_maintenance_window: Optional[bool] = None
+    notes: Optional[str] = None
+
+
+class PeriodSplitRequest(BaseModel):
+    target_granularity: str
+    shift_hours: float = Field(12.0, gt=0.0, le=24.0)
+    shifts_per_day: int = Field(2, ge=1, le=4)
+
+
+class PeriodMergeRequest(BaseModel):
+    period_ids: List[str] = Field(..., min_length=2)
+    new_name: Optional[str] = None
 
 
 @router.post("/generate", status_code=201)
 def generate_calendar(payload: CalendarGenerateRequest, db: Session = Depends(get_db)):
-    """Create a calendar and bulk-generate chronological planning periods."""
+    """Create a flexible multi-granularity calendar (Shift/Day/Week/Fortnight/Month/Quarter/Year/Custom/Hybrid)."""
     site = db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first()
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")
-
     try:
-        base_dt = datetime.fromisoformat(payload.start_date.replace("Z", ""))
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid start_date format (expected ISO date)")
-    if base_dt.hour == 0 and base_dt.minute == 0 and payload.granularity.lower() == "shift":
-        base_dt = base_dt.replace(hour=6, minute=0, second=0, microsecond=0)
-
-    cal = models_calendar.Calendar(
-        site_id=payload.site_id,
-        name=payload.name.strip(),
-        period_granularity_type=payload.granularity,
-        default_period_hours=payload.shift_hours
-        if payload.granularity.lower() == "shift"
-        else (24.0 if payload.granularity.lower() == "day" else 168.0),
-    )
-    db.add(cal)
-    db.flush()
-
-    off_dates = {d[:10] for d in payload.non_working_dates}
-    periods = []
-    gran = payload.granularity.lower()
-    cur = base_dt
-    for idx in range(payload.num_periods):
-        if gran == "shift":
-            dur = payload.shift_hours
-            delta = timedelta(hours=dur)
-            shift_num = idx % payload.shifts_per_day
-            day_num = idx // payload.shifts_per_day + 1
-            if payload.shifts_per_day == 2:
-                shift_lbl = "Day" if shift_num == 0 else "Night"
-            else:
-                shift_lbl = f"S{shift_num + 1}"
-            p_name = f"D{day_num} {shift_lbl}"
-        elif gran == "day":
-            dur = 24.0
-            delta = timedelta(days=1)
-            shift_lbl = "Day"
-            p_name = cur.strftime("Day %Y-%m-%d")
-        elif gran == "week":
-            dur = 168.0
-            delta = timedelta(days=7)
-            shift_lbl = "Week"
-            p_name = f"W{idx + 1:02d} ({cur.strftime('%m/%d')})"
-        else:
-            dur = 720.0
-            delta = timedelta(days=30)
-            shift_lbl = "Month"
-            p_name = cur.strftime("%Y-%m")
-
-        p_end = cur + delta
-        day_str = cur.strftime("%Y-%m-%d")
-        periods.append(
-            models_calendar.Period(
-                calendar_id=cal.calendar_id,
-                name=p_name,
-                start_datetime=cur,
-                end_datetime=p_end,
-                duration_hours=dur,
-                group_shift=shift_lbl,
-                group_day=day_str,
-                is_working_period=day_str not in off_dates,
-                sequence=idx + 1,
-            )
+        return calendar_service.generate_flexible_calendar(
+            db=db,
+            site_id=payload.site_id,
+            name=payload.name,
+            start_date=payload.start_date,
+            granularity=payload.granularity,
+            num_periods=payload.num_periods,
+            shift_hours=payload.shift_hours,
+            shifts_per_day=payload.shifts_per_day,
+            non_working_dates=payload.non_working_dates,
+            maintenance_dates=payload.maintenance_dates,
+            working_days_of_week=payload.working_days_of_week,
+            fiscal_year_start_month=payload.fiscal_year_start_month,
+            week_start_day=payload.week_start_day,
+            timezone=payload.timezone,
+            is_default=payload.is_default,
+            custom_hours=payload.custom_hours,
+            custom_days=payload.custom_days,
+            custom_months=payload.custom_months,
+            custom_periods=payload.custom_periods,
+            segments=payload.segments,
+            description=payload.description,
         )
-        cur = p_end
-
-    db.add_all(periods)
-    db.commit()
-    db.refresh(cal)
-    return {
-        "calendar_id": cal.calendar_id,
-        "name": cal.name,
-        "granularity": cal.period_granularity_type,
-        "periods_created": len(periods),
-    }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/calendars")
@@ -123,57 +135,308 @@ def list_calendars(
     query = scope_query_to_user_sites(
         query, models_calendar.Calendar.site_id, current_user, site_id=site_id, db=db
     )
-    return query.all()
+    return query.order_by(
+        models_calendar.Calendar.is_default.desc(),
+        models_calendar.Calendar.created_at.asc(),
+    ).all()
 
 
 @router.post("/calendars")
 def create_calendar(payload: CalendarCreateRequest, db: Session = Depends(get_db)):
-    """Legacy-compatible calendar create endpoint."""
+    """Create an empty calendar container for custom period authoring."""
     site = db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first()
     if not site:
         raise HTTPException(status_code=400, detail="Site not found")
+    if payload.is_default:
+        db.query(models_calendar.Calendar).filter(
+            models_calendar.Calendar.site_id == payload.site_id
+        ).update({"is_default": False}, synchronize_session=False)
 
     calendar = models_calendar.Calendar(
         site_id=payload.site_id,
         name=payload.name,
         description=payload.description,
-        period_granularity_type=payload.period_type or "Shift"
+        period_granularity_type=calendar_service.normalize_granularity(payload.period_type or "Shift"),
+        fiscal_year_start_month=payload.fiscal_year_start_month,
+        week_start_day=payload.week_start_day,
+        timezone=payload.timezone,
+        is_default=payload.is_default,
     )
     db.add(calendar)
     db.commit()
     db.refresh(calendar)
     return calendar
 
+
 @router.get("/site/{site_id}")
 def get_site_calendars(site_id: str, db: Session = Depends(get_db)):
     """Get all calendars associated with a site."""
-    return db.query(models_calendar.Calendar).filter(models_calendar.Calendar.site_id == site_id).all()
+    return (
+        db.query(models_calendar.Calendar)
+        .filter(models_calendar.Calendar.site_id == site_id)
+        .order_by(
+            models_calendar.Calendar.is_default.desc(),
+            models_calendar.Calendar.created_at.asc(),
+        )
+        .all()
+    )
+
+
+@router.get("/site/{site_id}/default")
+def get_site_default_calendar(site_id: str, db: Session = Depends(get_db)):
+    """Return the active default calendar for a site."""
+    cal = calendar_service.get_default_calendar(db, site_id)
+    if not cal:
+        raise HTTPException(status_code=404, detail="No calendars configured for site")
+    return cal
+
+
+@router.put("/{calendar_id}")
+def update_calendar(
+    calendar_id: str,
+    payload: CalendarUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    """Update calendar metadata or mark it as the site's default calendar."""
+    cal = (
+        db.query(models_calendar.Calendar)
+        .filter(models_calendar.Calendar.calendar_id == calendar_id)
+        .first()
+    )
+    if not cal:
+        raise HTTPException(status_code=404, detail="Calendar not found")
+
+    if payload.name is not None:
+        cal.name = payload.name.strip()
+    if payload.description is not None:
+        cal.description = payload.description
+    if payload.fiscal_year_start_month is not None:
+        cal.fiscal_year_start_month = payload.fiscal_year_start_month
+    if payload.week_start_day is not None:
+        cal.week_start_day = payload.week_start_day
+    if payload.timezone is not None:
+        cal.timezone = payload.timezone
+    if payload.is_default is True:
+        return calendar_service.set_default_calendar(db, cal.site_id, calendar_id)
+    if payload.is_default is False:
+        cal.is_default = False
+
+    db.commit()
+    db.refresh(cal)
+    return cal
+
+
+@router.delete("/{calendar_id}")
+def delete_calendar(calendar_id: str, db: Session = Depends(get_db)):
+    """Delete a calendar if none of its periods are referenced by scheduled tasks."""
+    cal = (
+        db.query(models_calendar.Calendar)
+        .filter(models_calendar.Calendar.calendar_id == calendar_id)
+        .first()
+    )
+    if not cal:
+        raise HTTPException(status_code=404, detail="Calendar not found")
+    period_ids = [
+        p.period_id
+        for p in db.query(models_calendar.Period.period_id)
+        .filter(models_calendar.Period.calendar_id == calendar_id)
+        .all()
+    ]
+    if period_ids:
+        in_use = (
+            db.query(models_scheduling.Task.task_id)
+            .filter(models_scheduling.Task.period_id.in_(period_ids))
+            .first()
+        )
+        if in_use:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete calendar referenced by scheduled tasks.",
+            )
+    db.query(models_calendar.Period).filter(
+        models_calendar.Period.calendar_id == calendar_id
+    ).delete(synchronize_session=False)
+    db.delete(cal)
+    db.commit()
+    return {"deleted": True, "calendar_id": calendar_id}
+
 
 @router.get("/{calendar_id}/periods")
 def get_periods(
-    calendar_id: str, 
-    start_date: Optional[datetime] = None, 
+    calendar_id: str,
+    start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     """Get periods for a calendar, optionally filtered by date range."""
-    query = db.query(models_calendar.Period).filter(models_calendar.Period.calendar_id == calendar_id)
-    
+    query = db.query(models_calendar.Period).filter(
+        models_calendar.Period.calendar_id == calendar_id
+    )
     if start_date:
         query = query.filter(models_calendar.Period.end_datetime >= start_date)
     if end_date:
         query = query.filter(models_calendar.Period.start_datetime <= end_date)
-        
     return query.order_by(models_calendar.Period.start_datetime).all()
+
+
+@router.post("/{calendar_id}/periods", status_code=201)
+def add_period(
+    calendar_id: str, payload: PeriodCreateRequest, db: Session = Depends(get_db)
+):
+    """Add a custom period to an existing calendar."""
+    cal = (
+        db.query(models_calendar.Calendar)
+        .filter(models_calendar.Calendar.calendar_id == calendar_id)
+        .first()
+    )
+    if not cal:
+        raise HTTPException(status_code=404, detail="Calendar not found")
+    try:
+        ps = datetime.fromisoformat(payload.start_datetime.replace("Z", ""))
+        pe = datetime.fromisoformat(payload.end_datetime.replace("Z", ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid ISO datetime") from exc
+    if pe <= ps:
+        raise HTTPException(status_code=400, detail="end_datetime must be after start_datetime")
+
+    grp_year, grp_q = calendar_service.fiscal_year_and_quarter(
+        ps, cal.fiscal_year_start_month or 1
+    )
+    iso_y, iso_w, _ = ps.isocalendar()
+    period = models_calendar.Period(
+        calendar_id=calendar_id,
+        name=payload.name.strip(),
+        start_datetime=ps,
+        end_datetime=pe,
+        duration_hours=round((pe - ps).total_seconds() / 3600.0, 4),
+        group_shift="Custom",
+        group_day=ps.strftime("%Y-%m-%d"),
+        group_week=f"{iso_y}-W{iso_w:02d}",
+        group_month=ps.strftime("%Y-%m"),
+        group_quarter=grp_q,
+        group_year=grp_year,
+        period_granularity="Custom",
+        is_working_period=payload.is_working_period,
+        is_maintenance_window=payload.is_maintenance_window,
+        notes=payload.notes,
+    )
+    db.add(period)
+    db.flush()
+    calendar_service._resequence_periods(db, calendar_id)
+    db.commit()
+    db.refresh(period)
+    return period
+
+
+@router.put("/periods/{period_id}")
+def update_period(
+    period_id: str, payload: PeriodUpdateRequest, db: Session = Depends(get_db)
+):
+    """Update period label, bounds, working flag, or maintenance status."""
+    period = (
+        db.query(models_calendar.Period)
+        .filter(models_calendar.Period.period_id == period_id)
+        .first()
+    )
+    if not period:
+        raise HTTPException(status_code=404, detail="Period not found")
+    if payload.name is not None:
+        period.name = payload.name.strip()
+    if payload.start_datetime is not None:
+        period.start_datetime = datetime.fromisoformat(payload.start_datetime.replace("Z", ""))
+    if payload.end_datetime is not None:
+        period.end_datetime = datetime.fromisoformat(payload.end_datetime.replace("Z", ""))
+    if period.end_datetime <= period.start_datetime:
+        raise HTTPException(status_code=400, detail="end_datetime must be after start_datetime")
+    period.duration_hours = round(
+        (period.end_datetime - period.start_datetime).total_seconds() / 3600.0, 4
+    )
+    if payload.is_working_period is not None:
+        period.is_working_period = payload.is_working_period
+    if payload.is_maintenance_window is not None:
+        period.is_maintenance_window = payload.is_maintenance_window
+    if payload.notes is not None:
+        period.notes = payload.notes
+    calendar_service._resequence_periods(db, period.calendar_id)
+    db.commit()
+    db.refresh(period)
+    return period
+
+
+@router.delete("/periods/{period_id}")
+def delete_period(period_id: str, db: Session = Depends(get_db)):
+    """Delete a period if not referenced by scheduled tasks."""
+    period = (
+        db.query(models_calendar.Period)
+        .filter(models_calendar.Period.period_id == period_id)
+        .first()
+    )
+    if not period:
+        raise HTTPException(status_code=404, detail="Period not found")
+    if (
+        db.query(models_scheduling.Task.task_id)
+        .filter(models_scheduling.Task.period_id == period_id)
+        .first()
+    ):
+        raise HTTPException(status_code=409, detail="Period is referenced by scheduled tasks")
+    cal_id = period.calendar_id
+    db.delete(period)
+    db.flush()
+    calendar_service._resequence_periods(db, cal_id)
+    db.commit()
+    return {"deleted": True, "period_id": period_id}
+
+
+@router.post("/{calendar_id}/periods/{period_id}/split")
+def split_calendar_period(
+    calendar_id: str,
+    period_id: str,
+    payload: PeriodSplitRequest,
+    db: Session = Depends(get_db),
+):
+    """Split a coarse period into finer periods (e.g. Year -> Quarters/Months, Month -> Days)."""
+    try:
+        return calendar_service.split_period(
+            db=db,
+            calendar_id=calendar_id,
+            period_id=period_id,
+            target_granularity=payload.target_granularity,
+            shift_hours=payload.shift_hours,
+            shifts_per_day=payload.shifts_per_day,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{calendar_id}/periods/merge")
+def merge_calendar_periods(
+    calendar_id: str,
+    payload: PeriodMergeRequest,
+    db: Session = Depends(get_db),
+):
+    """Merge 2+ contiguous periods into one coarser period."""
+    try:
+        return calendar_service.merge_periods(
+            db=db,
+            calendar_id=calendar_id,
+            period_ids=payload.period_ids,
+            new_name=payload.new_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 @router.get("/{calendar_id}/current-period")
 def get_current_period(calendar_id: str, db: Session = Depends(get_db)):
     """Get the period that officially contains 'now'."""
-    now = datetime.utcnow() # In a real app we'd use site timezone
-    period = db.query(models_calendar.Period).filter(
-        models_calendar.Period.calendar_id == calendar_id,
-        models_calendar.Period.start_datetime <= now,
-        models_calendar.Period.end_datetime > now
-    ).first()
+    now = datetime.utcnow()
+    period = (
+        db.query(models_calendar.Period)
+        .filter(
+            models_calendar.Period.calendar_id == calendar_id,
+            models_calendar.Period.start_datetime <= now,
+            models_calendar.Period.end_datetime > now,
+        )
+        .first()
+    )
     return period
-

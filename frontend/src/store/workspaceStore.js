@@ -58,6 +58,7 @@ export const createSiteScopedDefaults = () => ({
   layers: cloneDefaultLayers(),
   selectedEntity: null, // { type, id, label, data }
   activeScheduleVersionId: null,
+  activeCalendarId: null,
   activePeriodIndex: 0,
   isPlaying: false,
 });
@@ -364,6 +365,7 @@ export const useWorkspaceStore = create((set) => ({
     })),
   clearMeasurePoints: () => set({ measurePoints: [] }),
   setActiveScheduleVersionId: (activeScheduleVersionId) => set({ activeScheduleVersionId }),
+  setActiveCalendarId: (activeCalendarId) => set({ activeCalendarId }),
   setActivePeriodIndex: (activePeriodIndex) => set({ activePeriodIndex }),
   setIsPlaying: (isPlaying) => set({ isPlaying }),
   setPlaybackSpeed: (playbackSpeed) => set({ playbackSpeed }),

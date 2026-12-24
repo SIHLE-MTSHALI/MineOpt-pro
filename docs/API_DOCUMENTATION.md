@@ -1,7 +1,7 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.15.0`.**
-> Total mounted operations: **433** across **36** router tags.
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.16.0`.**
+> Total mounted operations: **441** across **36** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 
 ## Authentication
@@ -154,9 +154,17 @@
 | `GET` | `/calendar/calendars` | JWT + Site Scope | List Calendars |
 | `POST` | `/calendar/calendars` | JWT + Site Scope | Create Calendar |
 | `POST` | `/calendar/generate` | JWT + Site Scope | Generate Calendar |
+| `PUT` | `/calendar/periods/{period_id}` | JWT + Site Scope | Update Period |
+| `DELETE` | `/calendar/periods/{period_id}` | JWT + Site Scope | Delete Period |
 | `GET` | `/calendar/site/{site_id}` | JWT + Site Scope | Get Site Calendars |
+| `GET` | `/calendar/site/{site_id}/default` | JWT + Site Scope | Get Site Default Calendar |
+| `PUT` | `/calendar/{calendar_id}` | JWT + Site Scope | Update Calendar |
+| `DELETE` | `/calendar/{calendar_id}` | JWT + Site Scope | Delete Calendar |
 | `GET` | `/calendar/{calendar_id}/current-period` | JWT + Site Scope | Get Current Period |
 | `GET` | `/calendar/{calendar_id}/periods` | JWT + Site Scope | Get Periods |
+| `POST` | `/calendar/{calendar_id}/periods` | JWT + Site Scope | Add Period |
+| `POST` | `/calendar/{calendar_id}/periods/merge` | JWT + Site Scope | Merge Calendar Periods |
+| `POST` | `/calendar/{calendar_id}/periods/{period_id}/split` | JWT + Site Scope | Split Calendar Period |
 
 ### Configuration
 
