@@ -259,8 +259,8 @@ export const calendarAPI = {
     (await api.delete(`/calendar/${calendarId}`)).data,
   generateCalendar: async (payload) =>
     (await api.post('/calendar/generate', payload)).data,
-  getPeriods: async (calendarId) =>
-    (await api.get(`/calendar/${calendarId}/periods`)).data,
+  getPeriods: async (calendarId, options = {}) =>
+    (await api.get(`/calendar/${calendarId}/periods`, options)).data,
   addPeriod: async (calendarId, payload) =>
     (await api.post(`/calendar/${calendarId}/periods`, payload)).data,
   updatePeriod: async (periodId, payload) =>
