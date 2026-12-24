@@ -6,11 +6,11 @@ import platform
 import sys
 
 from fastapi import APIRouter, Depends
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy import text
 
 from ..database import SessionLocal
-from ..services.observability import get_metrics_snapshot
+from ..services.observability import get_metrics_snapshot, render_prometheus_metrics
 from ..services.security import UserContext, require_role
 
 from ..version import APP_VERSION as _REPO_VERSION
@@ -103,3 +103,12 @@ def detailed_health(_admin: UserContext = Depends(require_role("admin"))):
         "system": system_info,
         "metrics": get_metrics_snapshot(),
     }
+
+
+@router.get("/metrics", response_class=PlainTextResponse)
+def prometheus_metrics(_admin: UserContext = Depends(require_role("admin"))):
+    """Prometheus text-format operational & security metrics (admin only)."""
+    return PlainTextResponse(
+        content=render_prometheus_metrics(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )

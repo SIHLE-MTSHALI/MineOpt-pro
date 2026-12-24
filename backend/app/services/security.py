@@ -349,6 +349,11 @@ def require_role(role: str):
 
     def check_role(user: UserContext = Depends(get_current_user)) -> UserContext:
         if required not in user.roles and not user.is_admin:
+            record_domain_event(
+                "authz_role_denied",
+                details={"required_role": role},
+                metric_name="authz_denied_total",
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Role '{role}' required",
@@ -364,6 +369,11 @@ def require_any_role(*roles: str):
 
     def check_roles(user: UserContext = Depends(get_current_user)) -> UserContext:
         if not user.is_admin and not any(r in allowed for r in user.roles):
+            record_domain_event(
+                "authz_role_denied",
+                details={"required_roles": sorted(allowed)},
+                metric_name="authz_denied_total",
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"One of roles {sorted(allowed)} required",

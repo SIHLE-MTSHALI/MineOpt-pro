@@ -1,7 +1,7 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.20.0`.**
-> Total mounted operations: **441** across **36** router tags.
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.21.0`.**
+> Total mounted operations: **442** across **36** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 
 ## Authentication
@@ -306,6 +306,7 @@
 | `GET` | `/health` | Public | Health Check |
 | `GET` | `/health/` | Public | Health Check |
 | `GET` | `/health/detailed` | Public | Detailed Health |
+| `GET` | `/health/metrics` | Public | Prometheus Metrics |
 | `GET` | `/health/ready` | Public | Readiness Check |
 
 ### Mine Budgeting & Economics

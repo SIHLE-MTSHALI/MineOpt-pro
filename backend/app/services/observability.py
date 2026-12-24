@@ -1,4 +1,4 @@
-"""Structured observability, correlation IDs, redaction, and in-process metrics."""
+"""Structured observability, correlation IDs, redaction, and multi-worker Redis/in-process metrics."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ from contextvars import ContextVar
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
+import time
 from typing import Any, Dict, Optional
 import uuid
 
@@ -16,6 +18,7 @@ logger = logging.getLogger("mineopt.observability")
 correlation_id_var: ContextVar[str] = ContextVar("correlation_id", default="")
 
 _SAFE_CORR_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_PROM_NAME_RE = re.compile(r"[^a-zA-Z0-9_:]")
 _SECRET_KEY_PARTS = (
     "token",
     "password",
@@ -29,6 +32,36 @@ _SESSION_REF_KEYS = {"session_id", "invalidated_session", "refresh_token_jti"}
 
 _METRICS_LOCK = threading.Lock()
 _METRICS: Dict[str, int] = {}
+_REDIS_METRICS_PREFIX = "mineopt:metrics"
+_REDIS_METRICS_CLIENT: Any = None
+_REDIS_METRICS_URL: str = ""
+_REDIS_METRICS_NEXT_RETRY: float = 0.0
+
+
+def _get_metrics_redis() -> Any:
+    """Return Redis client for multi-worker metric aggregation with 30s retry cooldown."""
+    global _REDIS_METRICS_CLIENT, _REDIS_METRICS_URL, _REDIS_METRICS_NEXT_RETRY
+    url = os.environ.get("REDIS_URL", "").strip()
+    if not url:
+        _REDIS_METRICS_CLIENT = None
+        return None
+    now = time.monotonic()
+    if url == _REDIS_METRICS_URL and _REDIS_METRICS_CLIENT is not None:
+        return _REDIS_METRICS_CLIENT
+    if url == _REDIS_METRICS_URL and now < _REDIS_METRICS_NEXT_RETRY:
+        return None
+    _REDIS_METRICS_URL = url
+    try:
+        import redis  # type: ignore[import-untyped]
+
+        client = redis.from_url(url, socket_connect_timeout=0.3, socket_timeout=0.3)
+        client.ping()
+        _REDIS_METRICS_CLIENT = client
+        _REDIS_METRICS_NEXT_RETRY = 0.0
+    except Exception:
+        _REDIS_METRICS_CLIENT = None
+        _REDIS_METRICS_NEXT_RETRY = now + 30.0
+    return _REDIS_METRICS_CLIENT
 
 
 def set_correlation_id(cid: Optional[str] = None) -> str:
@@ -48,21 +81,52 @@ def get_correlation_id() -> str:
 
 
 def increment_metric(name: str, amount: int = 1) -> int:
-    """Thread-safely increment a named operational/security metric counter."""
+    """Thread-safely increment a metric counter (and aggregate in Redis when configured)."""
+    delta = int(amount)
     with _METRICS_LOCK:
-        next_val = _METRICS.get(name, 0) + int(amount)
+        next_val = _METRICS.get(name, 0) + delta
         _METRICS[name] = next_val
-        return next_val
+    r_client = _get_metrics_redis()
+    if r_client is not None:
+        try:
+            return int(r_client.hincrby(_REDIS_METRICS_PREFIX, name, delta))
+        except Exception:
+            pass
+    return next_val
 
 
 def get_metrics_snapshot() -> Dict[str, int]:
-    """Return a point-in-time copy of all registered metric counters."""
+    """Return merged multi-worker Redis snapshot (falling back cleanly to in-process dict)."""
+    r_client = _get_metrics_redis()
+    if r_client is not None:
+        try:
+            raw = r_client.hgetall(_REDIS_METRICS_PREFIX)
+            if raw:
+                return {
+                    (k.decode("utf-8") if isinstance(k, bytes) else str(k)): int(v)
+                    for k, v in raw.items()
+                }
+        except Exception:
+            pass
     with _METRICS_LOCK:
         return dict(_METRICS)
 
 
+def render_prometheus_metrics() -> str:
+    """Render registered operational & security counters in Prometheus text exposition format."""
+    snap = get_metrics_snapshot()
+    lines = [
+        "# HELP mineopt_event_total Aggregated operational and security event counters.",
+        "# TYPE mineopt_event_total counter",
+    ]
+    for name in sorted(snap.keys()):
+        safe_name = _PROM_NAME_RE.sub("_", name)
+        lines.append(f'mineopt_{safe_name} {int(snap[name])}')
+    return "\n".join(lines) + "\n"
+
+
 def reset_metrics() -> None:
-    """Clear all metric counters (intended for unit tests)."""
+    """Clear in-process metric counters (intended for unit tests)."""
     with _METRICS_LOCK:
         _METRICS.clear()
 

@@ -658,6 +658,14 @@ class ShiftSchedulingService:
 
         solved_ok = status_code in (cp_model.OPTIMAL, cp_model.FEASIBLE)
         if not solved_ok:
+            from .observability import record_domain_event
+
+            record_domain_event(
+                "shift_solver_infeasible",
+                site_id=site_id,
+                details={"calendar_id": calendar_id, "status": status_name},
+                metric_name="solver_infeasible_total",
+            )
             # Never wipe existing ShiftAssignment rows or zero ResourcePeriodParameters on failure!
             return {
                 "solved": False,
