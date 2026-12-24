@@ -218,13 +218,13 @@ class StagedStockpileService:
                 reason="Quantity must be positive"
             )
 
-        # Check capacity (reject overflow against max capacity, or target_tonnes if no max is configured)
+        # Check capacity (explicit 0.0 means zero capacity, NOT unlimited — FLOW-08)
         max_capacity = None
-        if build_spec and build_spec.max_capacity_tonnes:
+        if build_spec and build_spec.max_capacity_tonnes is not None:
             max_capacity = build_spec.max_capacity_tonnes
-        elif config.default_pile_capacity_tonnes:
+        elif config.default_pile_capacity_tonnes is not None:
             max_capacity = config.default_pile_capacity_tonnes
-        elif build_spec and build_spec.target_tonnes:
+        elif build_spec and build_spec.target_tonnes is not None:
             max_capacity = build_spec.target_tonnes
 
         if max_capacity is not None:
@@ -243,20 +243,54 @@ class StagedStockpileService:
                     tonnes_accepted=0,
                     reason=f"Exceeds available pile capacity ({available:.2f}t)"
                 )
-        
-        # Blend quality
-        new_quality = quality_service.calculate_incremental_blend(
+
+        # Compute cumulative field assay coverage across prior additions + this addition (FLOW-02)
+        prior_additions = (
+            self.db.query(StagedPileTransaction)
+            .filter(
+                StagedPileTransaction.pile_state_id == building_pile.state_id,
+                StagedPileTransaction.transaction_type == "Addition",
+            )
+            .all()
+        )
+        prior_cov: Dict[str, float] = {}
+        if building_pile.current_tonnes > 0 and prior_additions:
+            import math as _math
+
+            all_tx_fields = set()
+            for tx in prior_additions:
+                if isinstance(tx.quality_vector, dict):
+                    all_tx_fields.update(tx.quality_vector.keys())
+            tot_tx_t = sum(max(0.0, float(tx.tonnes or 0.0)) for tx in prior_additions)
+            if tot_tx_t > 0:
+                for fn in all_tx_fields:
+                    m_t = 0.0
+                    for tx in prior_additions:
+                        qv_tx = tx.quality_vector or {}
+                        raw_v = qv_tx.get(fn)
+                        if (
+                            raw_v is not None
+                            and isinstance(raw_v, (int, float))
+                            and not isinstance(raw_v, bool)
+                            and _math.isfinite(float(raw_v))
+                        ):
+                            m_t += max(0.0, float(tx.tonnes or 0.0))
+                    prior_cov[fn] = min(1.0, m_t / tot_tx_t)
+
+        # Blend quality and propagate coverage
+        new_quality, field_coverage = quality_service.calculate_incremental_blend_with_coverage(
             building_pile.current_quality_vector or {},
             building_pile.current_tonnes,
             quality_vector,
-            quantity_tonnes
+            quantity_tonnes,
+            existing_coverage=prior_cov if prior_cov else None,
         )
-        
+
         # Update pile state
         building_pile.current_tonnes += quantity_tonnes
         building_pile.current_quality_vector = new_quality
         building_pile.updated_at = datetime.utcnow()
-        
+
         # Record transaction
         transaction = StagedPileTransaction(
             transaction_id=str(uuid.uuid4()),
@@ -270,47 +304,58 @@ class StagedStockpileService:
             pile_quality_after=new_quality
         )
         self.db.add(transaction)
-        
-        # Check if target reached & explicit BuildSpec switching_rule is satisfied
-        if build_spec and building_pile.current_tonnes >= build_spec.target_tonnes:
+
+        # Check explicit BuildSpec switching_rule (period_end fires even if below target — FLOW-09)
+        if build_spec:
+            rule = (build_spec.switching_rule or "tonnage_reached").strip().lower()
             quality_ok = True
             if build_spec.quality_targets:
-                chk = quality_service.evaluate_constraints(new_quality, build_spec.quality_targets)
+                chk = quality_service.evaluate_constraints(
+                    new_quality,
+                    build_spec.quality_targets,
+                    field_coverage=field_coverage,
+                )
                 quality_ok = chk.is_compliant
-            rule = (build_spec.switching_rule or "tonnage_reached").strip().lower()
-            if rule == "manual":
-                reason = "Target tonnage reached; awaiting manual BuildSpec completion"
-            elif rule == "period_end":
-                if build_spec.planned_end_period_id and period_id == build_spec.planned_end_period_id:
+            reached_target = building_pile.current_tonnes >= build_spec.target_tonnes
+            if rule == "period_end" and build_spec.planned_end_period_id and period_id == build_spec.planned_end_period_id:
+                if reached_target and quality_ok:
+                    reason = "Target tonnage and planned end period reached"
+                elif reached_target:
+                    reason = "Planned end period reached (off-spec quality warning)"
+                else:
                     reason = (
-                        "Target tonnage and planned end period reached"
+                        f"Planned end period reached under target "
+                        f"({building_pile.current_tonnes:.1f}/{build_spec.target_tonnes:.1f}t warning)"
+                    )
+                self._transition_pile(building_pile, "Full", reason)
+                build_spec.status = "Complete"
+                self._assign_next_build_spec(config)
+            elif reached_target:
+                if rule == "manual":
+                    reason = "Target tonnage reached; awaiting manual BuildSpec completion"
+                elif rule == "period_end":
+                    reason = "Target tonnage reached; awaiting planned end period"
+                elif rule == "quality_met":
+                    if not quality_ok:
+                        reason = "Target tonnage reached; awaiting BuildSpec quality compliance"
+                    else:
+                        reason = "Target tonnage reached and BuildSpec quality met"
+                        self._transition_pile(building_pile, "Full", reason)
+                        build_spec.status = "Complete"
+                        self._assign_next_build_spec(config)
+                elif rule in {"tonnage_reached", "target_tonnes", "tonnage"}:
+                    reason = (
+                        "Target tonnage reached and BuildSpec quality met"
                         if quality_ok
-                        else "Planned end period reached (off-spec quality warning)"
+                        else "Target tonnage reached (off-spec quality warning)"
                     )
                     self._transition_pile(building_pile, "Full", reason)
                     build_spec.status = "Complete"
                     self._assign_next_build_spec(config)
                 else:
-                    reason = "Target tonnage reached; awaiting planned end period"
-            elif rule == "quality_met":
-                if not quality_ok:
-                    reason = "Target tonnage reached; awaiting BuildSpec quality compliance"
-                else:
-                    reason = "Target tonnage reached and BuildSpec quality met"
-                    self._transition_pile(building_pile, "Full", reason)
-                    build_spec.status = "Complete"
-                    self._assign_next_build_spec(config)
-            elif rule in {"tonnage_reached", "target_tonnes", "tonnage"}:
-                reason = (
-                    "Target tonnage reached and BuildSpec quality met"
-                    if quality_ok
-                    else "Target tonnage reached (off-spec quality warning)"
-                )
-                self._transition_pile(building_pile, "Full", reason)
-                build_spec.status = "Complete"
-                self._assign_next_build_spec(config)
+                    reason = f"Unsupported switching_rule '{build_spec.switching_rule}'; pile kept open"
             else:
-                reason = f"Unsupported switching_rule '{build_spec.switching_rule}'; pile kept open"
+                reason = "Material accepted"
         else:
             reason = "Material accepted"
         

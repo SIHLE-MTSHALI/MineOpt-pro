@@ -4,6 +4,17 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.18.0] — 2026-12-24 (Third Deep Audit Wave 6: Material Flow, CHPP, Quality & Stockpile)
+
+### Fixed
+- **Canonical Quality Basis Safety & NaN Rejection (`FLOW-05`, `FLOW-06`, `FLOW-07`, `#153`)**: Hardened `canonical_quality.py` (`is_finite_number`, `resolve_quality_field_value`) to reject `NaN`/`Inf` and conflicting analytical bases (`ADB`/`ARB`/`DB`/`DAF`) without cross-pulling explicit basis requests; updated `quality_service.py` (`calculate_incremental_blend_with_coverage`, finite validation in blends and `evaluate_constraints` so `NaN` fails compliance); exposed `field_coverage` and `partial_fields` on `POST /quality/blend`.
+- **Stockpile Zero Capacity & Staged Stockpile Coverage / Period-End (`FLOW-02`, `FLOW-08`, `FLOW-09`, `#153`)**: Replaced truthiness capacity checks with explicit `is not None` in `stockpile_service.py` and `staged_stockpile_service.py` so explicit `0.0` means zero capacity; propagated cumulative assay `field_coverage` into staged pile `quality_met` evaluation; fired `period_end` switching independently of target tonnage with an under-target warning.
+- **CHPP Bypass Validation & Shared Feed-Quality Adjustment (`FLOW-04`, `FLOW-12`, `#153`)**: Validated finite in-range bypass ash/CV overrides and gated `is_physically_valid` on total ash/energy balance residuals in `chpp_circuit_service.py`; extracted shared `adjust_wash_for_feed_quality` helper used identically by both `chpp_circuit_service.py` and `material_flow_optimizer.py`.
+- **Material Flow MILP Hardening (`FLOW-01`, `FLOW-03`, `FLOW-10`, `FLOW-11`, `S-5`, `#153`)**: Switched `material_flow_optimizer.py` to `parse_strict_bool` (`S-5`) and default calendar lookup via `get_default_calendar`; penalized unmeasured flow even when **all** incoming streams miss a soft quality field (`FLOW-01`); added explicit CHPP reject flow variables (`wp_rej_arc`) routed to reject/dump destinations (`FLOW-03`); excluded unmeasured streams on partial hard rules while preserving `VALIDATION_ERROR` on all-missing hard rules (`FLOW-06`); refused silent `BIG_M` plant capacity unless `allow_unlimited_plant_capacity=True` (`FLOW-10`); itemized and summed all MILP penalty terms (`quality`, `order_shortfall`, `unrouted`, `inventory_holding`) in `total_penalty`, `penalty_breakdown`, and `DecisionExplanation` (`FLOW-11`).
+
+### Testing
+- Added `backend/tests/test_third_audit_wave6_flow_chpp_quality.py` covering `FLOW-01`–`FLOW-12` and `S-5`.
+
 ## [2.17.0] — 2026-12-24 (Third Deep Audit Wave 5: Production Optimizer & Shift Scheduling)
 
 ### Fixed

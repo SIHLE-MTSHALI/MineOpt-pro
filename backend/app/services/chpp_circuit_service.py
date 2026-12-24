@@ -211,6 +211,50 @@ def _washability_at_cutpoint(
     }
 
 
+def adjust_wash_for_feed_quality(
+    yield_frac: float,
+    prod_q: Dict[str, float],
+    rej_q: Dict[str, float],
+    feed_q: Dict[str, float],
+    ref_feed_ash: float,
+) -> tuple[float, Dict[str, float], Dict[str, float]]:
+    """Shared calibrated feed-quality adjustment for CHPP & MILP optimizer (FLOW-12)."""
+    feed_ash = lookup_ash(feed_q)
+    if feed_ash is None or abs(feed_ash - ref_feed_ash) < 1e-6:
+        return float(yield_frac), dict(prod_q), dict(rej_q)
+
+    delta_ash = feed_ash - ref_feed_ash
+    eff_yield = max(0.05, min(0.99, float(yield_frac) - 0.01 * delta_ash))
+    base_prod_ash = lookup_ash(prod_q, default=min(feed_ash, 12.0))
+    eff_prod_ash = max(1.0, min(feed_ash, base_prod_ash + 0.15 * delta_ash))
+    rej_frac = max(1e-6, 1.0 - eff_yield)
+    eff_rej_ash = max(0.0, min(100.0, (feed_ash - eff_yield * eff_prod_ash) / rej_frac))
+
+    prod_q_out = dict(prod_q)
+    rej_q_out = dict(rej_q)
+    updated_ash_p = False
+    for k in list(prod_q_out.keys()):
+        if k.lower().startswith("ash"):
+            prod_q_out[k] = round(eff_prod_ash, 4)
+            updated_ash_p = True
+    if not updated_ash_p:
+        prod_q_out["Ash"] = round(eff_prod_ash, 4)
+    updated_ash_r = False
+    for k in list(rej_q_out.keys()):
+        if k.lower().startswith("ash"):
+            rej_q_out[k] = round(eff_rej_ash, 4)
+            updated_ash_r = True
+    if not updated_ash_r:
+        rej_q_out["Ash"] = round(eff_rej_ash, 4)
+
+    ash_shift = eff_prod_ash - base_prod_ash
+    for k in list(prod_q_out.keys()):
+        if k.lower().startswith("cv"):
+            prod_q_out[k] = round(max(4.0, min(36.0, prod_q_out[k] - 0.30 * ash_shift)), 4)
+
+    return eff_yield, prod_q_out, rej_q_out
+
+
 def simulate_chpp_circuit(
     feed_tonnes: float,
     feed_ash: float = 24.0,
@@ -244,6 +288,16 @@ def simulate_chpp_circuit(
         cut_val = item.get("cutpoint_rd")
         if cut_val is not None and not (1.0 < float(cut_val) < 3.0):
             raise ValueError(f"Stage cutpoint_rd must be in (1.0, 3.0) (got {cut_val})")
+        bp_ash = item.get("bypass_ash_pct")
+        if bp_ash is not None:
+            bp_ash_f = float(bp_ash)
+            if not math.isfinite(bp_ash_f) or not (0.0 <= bp_ash_f <= 100.0):
+                raise ValueError(f"Stage bypass_ash_pct must be finite and in [0, 100] (got {bp_ash})")
+        bp_cv = item.get("bypass_cv_mj_kg")
+        if bp_cv is not None:
+            bp_cv_f = float(bp_cv)
+            if not math.isfinite(bp_cv_f) or not (0.0 <= bp_cv_f <= 40.0):
+                raise ValueError(f"Stage bypass_cv_mj_kg must be finite and in [0, 40] (got {bp_cv})")
         parsed.append(
             CircuitStageInput(
                 stage_name=str(item.get("stage_name") or "Stage"),
@@ -276,6 +330,18 @@ def simulate_chpp_circuit(
     is_physically_valid = True
     feasibility_warnings: List[str] = []
 
+    ref_ash_samples: List[float] = []
+    if wash_rows and len(wash_rows) >= 2:
+        for wr in wash_rows:
+            cy_r = max(0.0, min(1.0, float(wr.get("cumulative_yield", 0.0))))
+            pa_r = lookup_ash(wr.get("product_quality"))
+            ra_r = lookup_ash(wr.get("reject_quality"))
+            if pa_r is not None and ra_r is not None:
+                ref_ash_samples.append(cy_r * pa_r + (1.0 - cy_r) * ra_r)
+    implied_ref_ash = (
+        sum(ref_ash_samples) / len(ref_ash_samples) if ref_ash_samples else feed_ash
+    )
+
     for st in parsed:
         norm_frac = st.feed_fraction / total_frac
         st_feed_ar = feed_tonnes * norm_frac
@@ -303,6 +369,18 @@ def simulate_chpp_circuit(
             p_cv = res["product_cv"]
             r_ash = res["reject_ash"]
             r_cv = res["reject_cv"]
+            if wash_rows and abs(feed_ash - implied_ref_ash) >= 1e-6:
+                y_frac, adj_pq, adj_rq = adjust_wash_for_feed_quality(
+                    y_frac,
+                    {"Ash": p_ash, "CV": p_cv},
+                    {"Ash": r_ash, "CV": r_cv},
+                    {"Ash": feed_ash, "CV": feed_cv},
+                    implied_ref_ash,
+                )
+                p_ash = float(adj_pq.get("Ash", p_ash))
+                p_cv = float(adj_pq.get("CV", p_cv))
+                r_ash = float(adj_rq.get("Ash", r_ash))
+                r_cv = float(adj_rq.get("CV", r_cv))
             st_synthetic = bool(res.get("is_synthetic_fallback"))
             if st_synthetic:
                 any_synthetic_fallback = True
@@ -360,6 +438,19 @@ def simulate_chpp_circuit(
     feed_energy_gj = feed_dry_tonnes * feed_cv
     out_energy_gj = weighted_cv_num + total_rej_energy
     energy_residual_gj = abs(out_energy_gj - feed_energy_gj)
+    # Gate physical validity on total analyte balance (including bypass overrides — FLOW-04)
+    if ash_mass_residual > max(1e-2, 0.005 * feed_ash_mass):
+        is_physically_valid = False
+        feasibility_warnings.append(
+            f"Ash mass balance residual ({ash_mass_residual:.3f} t) exceeds tolerance; "
+            "check bypass or wash table ash values."
+        )
+    if energy_residual_gj > max(1e-1, 0.005 * feed_energy_gj):
+        is_physically_valid = False
+        feasibility_warnings.append(
+            f"Energy balance residual ({energy_residual_gj:.3f} GJ) exceeds tolerance; "
+            "check bypass or wash table CV values."
+        )
 
     payload = {
         "feed_tonnes_ar": round(feed_tonnes, 2),
