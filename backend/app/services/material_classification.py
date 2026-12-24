@@ -71,3 +71,33 @@ def classify_task_is_coal(
             return False, "material_name"
 
     return None, "unclassified"
+
+
+def classify_material_tristate(
+    kpi_tags: Optional[dict],
+    material_type: Any = None,
+) -> str:
+    """Shared tri-state classifier returning ``"coal"``, ``"waste"``, or ``"unknown"`` (FIN-R3 / FIN-R5).
+
+    Accepts either an ORM ``MaterialType`` object or ``None``. Used identically by
+    ``BudgetService`` (Tasks and ActivityAreas) and ``ComplianceReportService`` so
+    valuation and statutory reports never disagree or silently classify unknown material as waste.
+    """
+    mat_cat = None
+    mat_name = None
+    if material_type is not None:
+        mat_cat = (
+            getattr(material_type, "reporting_group", None)
+            or getattr(material_type, "category", None)
+        )
+        mat_name = getattr(material_type, "name", None)
+    is_coal, _src = classify_task_is_coal(
+        kpi_tags=kpi_tags,
+        material_category=mat_cat,
+        material_name=mat_name,
+    )
+    if is_coal is True:
+        return "coal"
+    if is_coal is False:
+        return "waste"
+    return "unknown"

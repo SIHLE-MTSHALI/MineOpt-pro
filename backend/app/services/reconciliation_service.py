@@ -248,7 +248,7 @@ class ReconciliationService:
             if not tonnes_raw:
                 continue
             tonnes = float(tonnes_raw)
-            src = (norm.get("source_type") or norm.get("source") or "weighbridge").lower()
+            src = (norm.get("source_type") or norm.get("source") or "weighbridge").strip().lower()
             if src not in {"survey", "weighbridge", "plant_feed", "lab_assay"}:
                 src = "weighbridge"
 
@@ -349,10 +349,18 @@ class ReconciliationService:
         survey_t = sum(
             float(r.actual_tonnes or 0.0)
             for r in records
-            if r.source_type == "survey" and (r.area_id is not None or r.node_id is None)
+            if is_comparable_mine_survey_record(r)
         )
-        weigh_t = sum(float(r.actual_tonnes or 0.0) for r in records if r.source_type == "weighbridge")
-        plant_t = sum(float(r.actual_tonnes or 0.0) for r in records if r.source_type == "plant_feed")
+        weigh_t = sum(
+            float(r.actual_tonnes or 0.0)
+            for r in records
+            if (r.source_type or "").strip().lower() == "weighbridge"
+        )
+        plant_t = sum(
+            float(r.actual_tonnes or 0.0)
+            for r in records
+            if (r.source_type or "").strip().lower() == "plant_feed"
+        )
 
         mine_actual_t = survey_t if survey_t > 0 else weigh_t
         plant_actual_t = plant_t if plant_t > 0 else weigh_t
@@ -365,7 +373,8 @@ class ReconciliationService:
         actual_by_area: Dict[str, float] = {}
         for r in records:
             qty = float(r.actual_tonnes or 0.0)
-            if r.area_id and r.source_type in {"survey", "weighbridge"}:
+            r_src = (r.source_type or "").strip().lower()
+            if r.area_id and r_src in {"survey", "weighbridge"}:
                 actual_by_area[r.area_id] = actual_by_area.get(r.area_id, 0.0) + qty
             qv = r.actual_quality_vector or {}
             if isinstance(qv, dict):

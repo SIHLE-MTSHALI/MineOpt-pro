@@ -16,7 +16,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Tuple
 import numpy as np
 from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
 from scipy.spatial import cKDTree
@@ -399,6 +399,7 @@ class SeamModelingService:
         waste_density: float = 2.30,
         measured_radius_m: float = 450.0,
         indicated_radius_m: float = 950.0,
+        explicit_overrides: Optional[Collection[str]] = None,
         save_surfaces: bool = True,
     ) -> Dict[str, Any]:
         """
@@ -692,10 +693,17 @@ class SeamModelingService:
             "measured_radius_m": measured_radius_m,
             "indicated_radius_m": indicated_radius_m,
         }
-        mod_factors_source = {
-            k: ("default" if abs(float(v) - float(_DEFAULTS[k])) <= 1e-9 else "user_override")
-            for k, v in mod_factors_dict.items()
-        }
+        if explicit_overrides is not None:
+            ov_set = set(explicit_overrides)
+            mod_factors_source = {
+                k: ("user_override" if k in ov_set else "default")
+                for k in mod_factors_dict
+            }
+        else:
+            mod_factors_source = {
+                k: ("default" if abs(float(v) - float(_DEFAULTS[k])) <= 1e-9 else "user_override")
+                for k, v in mod_factors_dict.items()
+            }
 
         summary = {
             "site_id": site_id,
