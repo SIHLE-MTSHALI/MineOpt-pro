@@ -28,8 +28,14 @@ class OptimizationRequest(BaseModel):
     schedule_version_id: str
     horizon_start_period_id: Optional[str] = None
     horizon_end_period_id: Optional[str] = None
+    calendar_id: Optional[str] = None
+    planning_horizon_id: Optional[str] = None
     objective_profile_id: Optional[str] = None
     time_limit_seconds: Optional[float] = None
+    coal_value_per_tonne: Optional[float] = None
+    waste_value_per_tonne: Optional[float] = None
+    discount_rate_per_period: Optional[float] = None
+    enforce_full_extraction: bool = False
 
 
 class OptimizationResponse(BaseModel):
@@ -44,6 +50,12 @@ class OptimizationResponse(BaseModel):
     total_penalty: float
     diagnostics: List[str]
     explanation_count: int
+    solver_status: Optional[str] = None
+    mass_conservation_verified: bool = False
+    valuation_source: str = "default_fallback"
+    opening_tonnes: float = 0.0
+    unmined_closing_tonnes: float = 0.0
+    solver_objective_value: float = 0.0
 
 
 class RunStatusResponse(BaseModel):
@@ -95,8 +107,14 @@ def run_fast_pass(request: OptimizationRequest, db: Session = Depends(get_db)):
         schedule_version_id=request.schedule_version_id,
         horizon_start_period_id=request.horizon_start_period_id,
         horizon_end_period_id=request.horizon_end_period_id,
+        calendar_id=request.calendar_id,
+        planning_horizon_id=request.planning_horizon_id,
         objective_profile_id=request.objective_profile_id,
         time_limit_seconds=request.time_limit_seconds,
+        coal_value_per_tonne=request.coal_value_per_tonne,
+        waste_value_per_tonne=request.waste_value_per_tonne,
+        discount_rate_per_period=request.discount_rate_per_period,
+        enforce_full_extraction=request.enforce_full_extraction,
     )
     
     engine = ScheduleEngine(db)
@@ -125,7 +143,13 @@ def run_fast_pass(request: OptimizationRequest, db: Session = Depends(get_db)):
         total_benefit=result.total_benefit,
         total_penalty=result.total_penalty,
         diagnostics=result.diagnostics,
-        explanation_count=result.explanation_count
+        explanation_count=result.explanation_count,
+        solver_status=result.solver_status,
+        mass_conservation_verified=result.mass_conservation_verified,
+        valuation_source=result.valuation_source,
+        opening_tonnes=result.opening_tonnes,
+        unmined_closing_tonnes=result.unmined_closing_tonnes,
+        solver_objective_value=result.solver_objective_value,
     )
 
 
@@ -177,8 +201,14 @@ def run_full_pass(
         schedule_version_id=request.schedule_version_id,
         horizon_start_period_id=request.horizon_start_period_id,
         horizon_end_period_id=request.horizon_end_period_id,
+        calendar_id=request.calendar_id,
+        planning_horizon_id=request.planning_horizon_id,
         objective_profile_id=request.objective_profile_id,
         time_limit_seconds=request.time_limit_seconds,
+        coal_value_per_tonne=request.coal_value_per_tonne,
+        waste_value_per_tonne=request.waste_value_per_tonne,
+        discount_rate_per_period=request.discount_rate_per_period,
+        enforce_full_extraction=request.enforce_full_extraction,
     )
     
     engine = ScheduleEngine(db)

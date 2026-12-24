@@ -4,6 +4,17 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.17.0] — 2026-12-24 (Third Deep Audit Wave 5: Production Optimizer & Shift Scheduling)
+
+### Fixed
+- **Production Optimizer Valuation & Discounting (`PROD-01`, `PROD-02`, `PROD-06`, `#152`)**: Removed monetary priority bonus from waste slices so waste is never mined solely for priority points; applied period discount factors consistently to net cashflow `(revenue - cost) * discount`; replaced truthiness fallbacks (`or 100.0`) with explicit `is not None` checks for `chpp_yield_pct`, `target_total_tonnes`, and `min_completion_pct`.
+- **Pinned Precedence, Target Excess & Strict Classification (`PROD-03`, `PROD-04`, `PROD-05`, `PROD-07`, `S-5`, `#152`)**: Added shared `backend/app/services/material_classification.py` (`parse_strict_bool`, `classify_task_is_coal`) so string `"false"` tags classify as waste rather than coal; enforced strict prior-period lags, vertical slice order over pre-pin snapshots, and pinned successor validation including fully-pinned predecessors; accounted for pinned excess/shortfall in both MILP and `PINNED_ONLY` target penalty reporting (`total_penalty` & `mass_conservation_verified`); defaulted `mass_conservation_verified` to `False` on early failure returns.
+- **Schedule Calendar Selection Plumbing (`PROD-08`, `#152`)**: Added `calendar_id` selection through `ProductionScheduleConfig`, `schedule_engine.py`, `optimization_router.py`, and `schedule_router.py` to support flexible multi-granularity calendars end-to-end.
+- **Shift Scheduling Fatigue, Reassignment, Tokens & Fixed Epoch (`SHIFT-01`–`SHIFT-05`, `#152`)**: Classified shift-scale periods individually so long roll-up periods never disable fatigue constraints; scoped contiguous shift burst rules to temporally contiguous runs (gap ≤ 24 h); routed manual `/assignments/{id}/reassign` through shared `validate_assignment_candidate` updating `crew_id` and `planned_productive_hours`; restricted roster patterns to `ALLOWED_SHIFT_TOKENS` fail-closed; added persisted `RosterTemplate.roster_epoch_date` (Alembic migration `f6a0d1e5b4c7`) with fixed `2026-01-01` default epoch preventing cycle phase drift across query windows.
+
+### Testing
+- Added `backend/tests/test_third_audit_wave5_prod_and_shift.py` covering `PROD-01`–`PROD-07` and `SHIFT-01`–`SHIFT-05`, and passed explicit `roster_epoch_date` in Milestone 4 4-panel rotation tests.
+
 ## [2.16.0] — 2026-12-24 (Wave 4: Flexible Multi-Granularity Schedule Calendar)
 
 ### Added

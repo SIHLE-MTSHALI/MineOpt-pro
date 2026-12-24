@@ -29,8 +29,14 @@ class ScheduleRunConfig:
     schedule_version_id: str
     horizon_start_period_id: Optional[str] = None
     horizon_end_period_id: Optional[str] = None
+    calendar_id: Optional[str] = None
+    planning_horizon_id: Optional[str] = None
     objective_profile_id: Optional[str] = None
     time_limit_seconds: Optional[float] = None
+    coal_value_per_tonne: Optional[float] = None
+    waste_value_per_tonne: Optional[float] = None
+    discount_rate_per_period: Optional[float] = None
+    enforce_full_extraction: bool = False
     max_iterations: int = 5
     target_gap_percent: float = 0.01
     use_lp_solver: bool = True
@@ -53,6 +59,12 @@ class ScheduleRunResult:
     total_penalty: float = 0.0
     diagnostics: List[str] = field(default_factory=list)
     explanation_count: int = 0
+    solver_status: Optional[str] = None
+    mass_conservation_verified: bool = False
+    valuation_source: str = "default_fallback"
+    opening_tonnes: float = 0.0
+    unmined_closing_tonnes: float = 0.0
+    solver_objective_value: float = 0.0
     stage_timings: Dict[str, float] = field(default_factory=dict)
 
 
@@ -164,9 +176,19 @@ class ScheduleEngine:
             schedule_version_id=config.schedule_version_id,
             horizon_start_period_id=config.horizon_start_period_id,
             horizon_end_period_id=config.horizon_end_period_id,
+            calendar_id=config.calendar_id,
+            planning_horizon_id=config.planning_horizon_id,
             objective_profile_id=config.objective_profile_id,
             mode=mode,
             time_limit_seconds=config.time_limit_seconds,
+            coal_value_per_tonne=config.coal_value_per_tonne,
+            waste_value_per_tonne=config.waste_value_per_tonne,
+            discount_rate_per_period=(
+                config.discount_rate_per_period
+                if config.discount_rate_per_period is not None
+                else 0.015
+            ),
+            enforce_full_extraction=config.enforce_full_extraction,
         )
         res = production_optimizer.optimize(self.db, opt_cfg)
         elapsed_ms = round((datetime.utcnow() - t0).total_seconds() * 1000.0, 2)
@@ -182,6 +204,12 @@ class ScheduleEngine:
             total_penalty=res.total_penalty,
             diagnostics=res.diagnostics,
             explanation_count=res.explanation_count,
+            solver_status=res.solver_status,
+            mass_conservation_verified=res.mass_conservation_verified,
+            valuation_source=res.valuation_source,
+            opening_tonnes=res.opening_tonnes,
+            unmined_closing_tonnes=res.unmined_closing_tonnes,
+            solver_objective_value=res.solver_objective_value,
             stage_timings={"ortools_milp_ms": elapsed_ms},
         )
 

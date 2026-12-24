@@ -56,6 +56,8 @@ class ProductionScheduleConfig:
     schedule_version_id: str
     horizon_start_period_id: Optional[str] = None
     horizon_end_period_id: Optional[str] = None
+    calendar_id: Optional[str] = None
+    planning_horizon_id: Optional[str] = None
     objective_profile_id: Optional[str] = None
     mode: str = "fast"  # "fast" | "full"
     time_limit_seconds: Optional[float] = None
@@ -84,7 +86,7 @@ class ProductionScheduleResult:
     scheduled_tonnes: float = 0.0
     unmined_closing_tonnes: float = 0.0
     solver_objective_value: float = 0.0
-    mass_conservation_verified: bool = True
+    mass_conservation_verified: bool = False
     valuation_source: str = "default_fallback"
     explanation_count: int = 0
     diagnostics: List[str] = field(default_factory=list)
@@ -384,7 +386,8 @@ class ProductionOptimizer:
                     exp_frac * float(budget_sc.export_price_per_t or 0.0)
                     + (1.0 - exp_frac) * float(budget_sc.domestic_price_per_t or 0.0)
                 )
-                eff_y = max(0.0, min(1.0, float(budget_sc.chpp_yield_pct or 100.0) / 100.0))
+                raw_y = budget_sc.chpp_yield_pct
+                eff_y = max(0.0, min(1.0, (float(raw_y) if raw_y is not None else 100.0) / 100.0))
                 coal_val = blended_p * eff_y - float(budget_sc.chpp_processing_cost_per_t or 0.0)
                 # Waste is a cost, never a positive revenue reward (Re-Audit C-03)
                 waste_val = 0.0
@@ -495,8 +498,11 @@ class ProductionOptimizer:
                 )
             cap[(r_idx, t_idx)] = max(0.0, avail_cap - qty)
 
+            from .material_classification import parse_strict_bool
+
             tags = pt.kpi_tags if isinstance(pt.kpi_tags, dict) else {}
-            tag_is_coal = tags.get("is_coal")
+            raw_tag_is_coal = tags.get("is_coal")
+            parsed_tag_is_coal = parse_strict_bool(raw_tag_is_coal) if raw_tag_is_coal is not None else None
             rem = qty
             cand_indices = list(area_slice_indices[pt.activity_area_id])
             pref_sl = tags.get("slice_index")
@@ -515,7 +521,7 @@ class ProductionOptimizer:
                 take = min(avail_sl, rem)
                 slices[s_i].tonnes = max(0.0, avail_sl - take)
                 rem -= take
-                is_coal_sl = bool(tag_is_coal) if tag_is_coal is not None else slices[s_i].is_coal
+                is_coal_sl = parsed_tag_is_coal if parsed_tag_is_coal is not None else slices[s_i].is_coal
                 if is_coal_sl:
                     pt_coal += take
                 else:
@@ -545,6 +551,22 @@ class ProductionOptimizer:
             pinned_by_period_total[t_idx] += qty
             pinned_by_period_coal[t_idx] += pt_coal
 
+        # Snapshot pre-pin totals & vertical slice ordering BEFORE deleting fully-pinned slices (PROD-03)
+        orig_slice_tonnes: Dict[Tuple[str, int], float] = {
+            (s_it.area_id, s_it.slice_index): float(s_it.tonnes)
+            + sum(q for aid, s_idx_p, _t_p, q in pinned_slice_periods if aid == s_it.area_id and s_idx_p == s_it.slice_index)
+            for s_it in slices
+        }
+        orig_area_slice_order: Dict[str, List[int]] = {}
+        for aid, s_list in area_slice_indices.items():
+            orig_area_slice_order[aid] = [slices[s_i].slice_index for s_i in s_list]
+        orig_area_total: Dict[str, float] = defaultdict(float)
+        for (aid, _si), tot_q in orig_slice_tonnes.items():
+            orig_area_total[aid] += tot_q
+        pinned_by_slice_period: Dict[Tuple[str, int, int], float] = defaultdict(float)
+        for aid, s_idx_p, t_p, q in pinned_slice_periods:
+            pinned_by_slice_period[(aid, s_idx_p, t_p)] += q
+
         if pinned_tasks:
             remaining_slices: List[_SliceItem] = []
             area_slice_indices = defaultdict(list)
@@ -562,6 +584,38 @@ class ProductionOptimizer:
                     DecisionExplanation.schedule_version_id == config.schedule_version_id
                 ).delete(synchronize_session=False)
                 sr_pin = round(pinned_waste_tonnes / pinned_coal_tonnes, 3) if pinned_coal_tonnes > 0 else None
+                # Evaluate HorizonTargets in PINNED_ONLY mode (PROD-04)
+                pin_penalty = 0.0
+                pin_pen_breakdown: List[Dict[str, Any]] = []
+                h_ids_pin = [
+                    config.planning_horizon_id
+                ] if config.planning_horizon_id else [
+                    h.horizon_id for h in db.query(PlanningHorizon).filter(PlanningHorizon.site_id == config.site_id).all()
+                ]
+                pin_targets: Dict[str, HorizonTarget] = {}
+                if h_ids_pin:
+                    for ht in db.query(HorizonTarget).filter(HorizonTarget.horizon_id.in_(h_ids_pin), HorizonTarget.period_id.in_(period_ids)).all():
+                        if ht.period_id:
+                            pin_targets[ht.period_id] = ht
+                for t_idx_p, per_p in enumerate(periods):
+                    ht_p = pin_targets.get(per_p.period_id)
+                    if ht_p is None:
+                        continue
+                    use_total_p = ht_p.target_total_tonnes is not None
+                    t_val_p = ht_p.target_total_tonnes if use_total_p else ht_p.target_ore_tonnes
+                    if t_val_p is None or float(t_val_p) < 0:
+                        continue
+                    actual_p = pinned_by_period_total.get(t_idx_p, 0.0) if use_total_p else pinned_by_period_coal.get(t_idx_p, 0.0)
+                    diff_p = actual_p - float(t_val_p)
+                    if diff_p < -1e-2:
+                        pen_p = round((-diff_p) * shortfall_penalty_rate, 2)
+                        pin_penalty += pen_p
+                        pin_pen_breakdown.append({"objective": f"Shortfall ({per_p.name})", "deviation_tonnes": round(diff_p, 2), "penalty": pen_p})
+                    elif diff_p > 1e-2:
+                        pen_p = round(diff_p * excess_penalty_rate, 2)
+                        pin_penalty += pen_p
+                        pin_pen_breakdown.append({"objective": f"Excess ({per_p.name})", "deviation_tonnes": round(diff_p, 2), "penalty": pen_p})
+                pin_mass_ok = abs(opening_tonnes - pinned_total_tonnes) <= 1e-2
                 msg = (
                     f"Retained {pinned_count} pinned task(s) ({pinned_total_tonnes:,.1f} t total); "
                     "no remaining unscheduled slices."
@@ -574,8 +628,8 @@ class ProductionOptimizer:
                         decision_type="ResourceAssignment",
                         summary_text=msg,
                         binding_constraints=[],
-                        penalty_breakdown=[],
-                        total_penalty=0.0,
+                        penalty_breakdown=pin_pen_breakdown,
+                        total_penalty=round(pin_penalty, 2),
                         sensitivity_notes=f"{pinned_count} pinned tasks preserved.",
                     )
                 )
@@ -588,6 +642,9 @@ class ProductionOptimizer:
                     "coal_tonnes": round(pinned_coal_tonnes, 2),
                     "waste_tonnes": round(pinned_waste_tonnes, 2),
                     "stripping_ratio": sr_pin,
+                    "total_penalty": round(pin_penalty, 2),
+                    "mass_conservation_verified": pin_mass_ok,
+                    "valuation_source": valuation_source,
                     "warnings": [],
                 }
                 db.commit()
@@ -602,7 +659,11 @@ class ProductionOptimizer:
                     waste_tonnes=round(pinned_waste_tonnes, 2),
                     total_cost=round(pinned_cost, 2),
                     total_benefit=round(pinned_benefit, 2),
-                    total_penalty=0.0,
+                    total_penalty=round(pin_penalty, 2),
+                    opening_tonnes=round(opening_tonnes, 2),
+                    unmined_closing_tonnes=round(max(0.0, opening_tonnes - pinned_total_tonnes), 2),
+                    mass_conservation_verified=pin_mass_ok,
+                    valuation_source=valuation_source,
                     explanation_count=1,
                     diagnostics=[msg],
                 )
@@ -631,25 +692,21 @@ class ProductionOptimizer:
             if pr.predecessor_area_id is None or pr.successor_area_id is None
         ]
 
-        # Validate pinned tasks against explicit area-to-area precedence rules (Re-Audit #25)
+        # Validate pinned tasks against BOTH explicit area-to-area precedence rules
+        # AND original vertical slice order (PROD-03).
         if pinned_area_period_qty and prec_rules:
-            area_total_orig: Dict[str, float] = defaultdict(float)
-            for s_item in slices:
-                area_total_orig[s_item.area_id] += s_item.tonnes
-            for (aid, _t_i), q_p in pinned_area_period_qty.items():
-                area_total_orig[aid] += q_p
             for pr in prec_rules:
                 pred_id = pr.predecessor_area_id
                 succ_id = pr.successor_area_id
                 lag = max(0, int(pr.lag_periods or 0))
-                if (pr.rule_type or "").strip().lower() == "finish_start":
+                if (pr.rule_type or "").strip().lower() != "start_start":
                     lag = max(1, lag)
-                min_frac = max(0.01, min(1.0, float(pr.min_completion_pct or 100.0) / 100.0))
+                raw_min_pct = pr.min_completion_pct
+                min_frac = max(0.01, min(1.0, (float(raw_min_pct) if raw_min_pct is not None else 100.0) / 100.0))
                 succ_pin_periods = [t_i for (aid, t_i), q_p in pinned_area_period_qty.items() if aid == succ_id and q_p > 1e-6]
                 if not succ_pin_periods:
                     continue
-                pred_orig_tot = area_total_orig.get(pred_id, 0.0)
-                pred_rem_unpinned = sum(slices[s_i].tonnes for s_i in area_slice_indices.get(pred_id, []))
+                pred_orig_tot = orig_area_total.get(pred_id, 0.0)
                 for t_succ in succ_pin_periods:
                     req_t = t_succ - lag
                     if req_t < 0 and pred_orig_tot > 1e-6:
@@ -669,6 +726,8 @@ class ProductionOptimizer:
                         q_p for (aid, t_i), q_p in pinned_area_period_qty.items()
                         if aid == pred_id and t_i <= req_t
                     )
+                    pred_rem_unpinned = sum(slices[s_i].tonnes for s_i in area_slice_indices.get(pred_id, []))
+                    # If predecessor has NO unpinned material left to finish by req_t, fail immediately.
                     if pred_orig_tot > 1e-6 and pred_rem_unpinned <= 1e-6 and pred_pinned_by_req + 1e-4 < min_frac * pred_orig_tot:
                         return ProductionScheduleResult(
                             success=False,
@@ -684,6 +743,50 @@ class ProductionOptimizer:
                             ],
                         )
 
+        # Also validate pinned successor slices against original vertical slice order (PROD-03).
+        if pinned_by_slice_period:
+            for aid, sl_order in orig_area_slice_order.items():
+                for pos in range(len(sl_order) - 1):
+                    prev_si = sl_order[pos]
+                    next_si = sl_order[pos + 1]
+                    succ_ts = [t_p for (a_p, si_p, t_p), q in pinned_by_slice_period.items() if a_p == aid and si_p == next_si and q > 1e-6]
+                    if not succ_ts:
+                        continue
+                    prev_orig = orig_slice_tonnes.get((aid, prev_si), 0.0)
+                    prev_rem = sum(s.tonnes for s in slices if s.area_id == aid and s.slice_index == prev_si)
+                    for t_succ in succ_ts:
+                        req_t = t_succ - 1
+                        if req_t < 0 and prev_orig > 1e-6:
+                            return ProductionScheduleResult(
+                                success=False,
+                                solver_status="INVALID_PIN",
+                                schedule_version_id=config.schedule_version_id,
+                                opening_tonnes=opening_tonnes,
+                                unmined_closing_tonnes=opening_tonnes,
+                                valuation_source=valuation_source,
+                                diagnostics=[
+                                    f"Pinned task on slice {next_si} of area '{aid}' in period '{periods[t_succ].name}' "
+                                    f"violates vertical precedence (slice {prev_si} cannot finish before period 0)."
+                                ],
+                            )
+                        prev_pin_by_req = sum(
+                            q for (a_p, si_p, t_p), q in pinned_by_slice_period.items()
+                            if a_p == aid and si_p == prev_si and t_p <= req_t
+                        )
+                        if prev_orig > 1e-6 and prev_rem <= 1e-6 and prev_pin_by_req + 1e-4 < prev_orig:
+                            return ProductionScheduleResult(
+                                success=False,
+                                solver_status="INVALID_PIN",
+                                schedule_version_id=config.schedule_version_id,
+                                opening_tonnes=opening_tonnes,
+                                unmined_closing_tonnes=opening_tonnes,
+                                valuation_source=valuation_source,
+                                diagnostics=[
+                                    f"Pinned task on slice {next_si} of area '{aid}' violates vertical precedence: "
+                                    f"predecessor slice {prev_si} completed only {prev_pin_by_req:.1f}t of {prev_orig:.1f}t."
+                                ],
+                            )
+
         # Collect applicable precedence links between populated areas
         vertical_pairs: List[Tuple[int, int]] = []
         for aid, s_list in area_slice_indices.items():
@@ -693,27 +796,49 @@ class ProductionOptimizer:
         valid_prec_rules = [
             pr
             for pr in prec_rules
-            if pr.predecessor_area_id in area_slice_indices
+            if pr.predecessor_area_id in orig_area_total
             and pr.successor_area_id in area_slice_indices
             and pr.predecessor_area_id != pr.successor_area_id
         ]
 
-        horizon_ids = [
-            h.horizon_id
-            for h in db.query(PlanningHorizon)
-            .filter(PlanningHorizon.site_id == config.site_id)
-            .all()
-        ]
+        if config.planning_horizon_id:
+            horizon_ids = [config.planning_horizon_id]
+        else:
+            horizon_ids = [
+                h.horizon_id
+                for h in db.query(PlanningHorizon)
+                .filter(PlanningHorizon.site_id == config.site_id)
+                .all()
+            ]
         target_by_period: Dict[str, HorizonTarget] = {}
         if horizon_ids:
-            for ht in (
+            all_hts = (
                 db.query(HorizonTarget)
                 .filter(
                     HorizonTarget.horizon_id.in_(horizon_ids),
                     HorizonTarget.period_id.in_(period_ids),
                 )
                 .all()
-            ):
+            )
+            seen_per_hz: Dict[str, List[str]] = defaultdict(list)
+            for ht in all_hts:
+                if ht.period_id:
+                    seen_per_hz[ht.period_id].append(ht.horizon_id)
+            overlaps = {pid: hzs for pid, hzs in seen_per_hz.items() if len(set(hzs)) > 1}
+            if overlaps and not config.planning_horizon_id:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="AMBIGUOUS_HORIZON_TARGETS",
+                    schedule_version_id=config.schedule_version_id,
+                    opening_tonnes=opening_tonnes,
+                    unmined_closing_tonnes=opening_tonnes,
+                    valuation_source=valuation_source,
+                    diagnostics=[
+                        f"Overlapping PlanningHorizon targets for period(s) {sorted(overlaps.keys())}; "
+                        "specify planning_horizon_id explicitly."
+                    ],
+                )
+            for ht in all_hts:
                 if ht.period_id:
                     target_by_period[ht.period_id] = ht
 
@@ -812,26 +937,32 @@ class ProductionOptimizer:
                     if (s_next_idx, r_idx, t_idx) in x
                 ]
                 if vars_next_t:
-                    solver.Add(
-                        sum(vars_next_t) <= s_next.tonnes * done_slice_var[(s_prev_idx, t_idx)]
-                    )
+                    # Strict prior-period finish-to-start (no same-period loophole — PROD-03)
+                    if t_idx == 0:
+                        solver.Add(sum(vars_next_t) == 0)
+                    else:
+                        solver.Add(
+                            sum(vars_next_t) <= s_next.tonnes * done_slice_var[(s_prev_idx, t_idx - 1)]
+                        )
 
-        # Constraint D: Explicit PrecedenceRule constraints (area_pred -> area_succ with lag & min_completion_pct)
+        # Constraint D: Explicit PrecedenceRule constraints (includes pinned tonnages & fully-pinned predecessors — PROD-03)
         area_done_var: Dict[Tuple[str, float, int], Any] = {}
         for pr in valid_prec_rules:
             pred_id = pr.predecessor_area_id
             succ_id = pr.successor_area_id
-            min_frac = max(0.01, min(1.0, float(pr.min_completion_pct or 100.0) / 100.0))
+            raw_min_pct = pr.min_completion_pct
+            min_frac = max(0.01, min(1.0, (float(raw_min_pct) if raw_min_pct is not None else 100.0) / 100.0))
             lag = max(0, int(pr.lag_periods or 0))
-            if (pr.rule_type or "").strip().lower() == "finish_start":
+            if (pr.rule_type or "").strip().lower() != "start_start":
                 lag = max(1, lag)
             key_prefix = (pred_id, round(min_frac, 4))
 
             if (key_prefix[0], key_prefix[1], 0) not in area_done_var:
-                pred_slices = area_slice_indices[pred_id]
-                pred_total = sum(slices[s_i].tonnes for s_i in pred_slices)
-                cum_pred = 0.0
+                pred_slices = area_slice_indices.get(pred_id, [])
+                pred_total = orig_area_total.get(pred_id, sum(slices[s_i].tonnes for s_i in pred_slices))
+                cum_pred: Any = 0.0
                 for t_idx in range(num_periods):
+                    cum_pred = cum_pred + pinned_area_period_qty.get((pred_id, t_idx), 0.0)
                     vars_pt = [
                         x[(s_i, r_idx, t_idx)]
                         for s_i in pred_slices
@@ -843,6 +974,16 @@ class ProductionOptimizer:
                     ad_var = solver.BoolVar(f"adone_{pred_id[:8]}_{int(min_frac*100)}_t{t_idx}")
                     area_done_var[(pred_id, round(min_frac, 4), t_idx)] = ad_var
                     solver.Add(cum_pred >= min_frac * pred_total * ad_var)
+
+            # Enforce predecessor completion before BOTH unpinned AND pinned successor tasks.
+            succ_pin_ts = {
+                t_i for (aid, t_i), q_p in pinned_area_period_qty.items()
+                if aid == succ_id and q_p > 1e-6
+            }
+            for t_succ_pin in succ_pin_ts:
+                req_tp = t_succ_pin - lag
+                if req_tp >= 0:
+                    solver.Add(area_done_var[(pred_id, round(min_frac, 4), req_tp)] == 1)
 
             for s_succ_idx in area_slice_indices[succ_id]:
                 s_succ = slices[s_succ_idx]
@@ -863,7 +1004,7 @@ class ProductionOptimizer:
                             <= s_succ.tonnes * area_done_var[(pred_id, round(min_frac, 4), req_t)]
                         )
 
-        # Constraint E: Soft HorizonTarget tonnage tracking
+        # Constraint E: Soft HorizonTarget tonnage tracking INCLUDING pinned excess (PROD-04, PROD-06)
         shortfall_vars: Dict[int, Any] = {}
         excess_vars: Dict[int, Any] = {}
         target_penalties = 0.0
@@ -871,18 +1012,18 @@ class ProductionOptimizer:
             ht = target_by_period.get(period.period_id)
             if ht is None:
                 continue
-            target_val = ht.target_total_tonnes or ht.target_ore_tonnes
-            if target_val is None or target_val <= 0:
+            use_total = ht.target_total_tonnes is not None
+            target_val = ht.target_total_tonnes if use_total else ht.target_ore_tonnes
+            if target_val is None or float(target_val) < 0:
                 continue
             pinned_contrib = (
                 pinned_by_period_total.get(t_idx, 0.0)
-                if ht.target_total_tonnes
+                if use_total
                 else pinned_by_period_coal.get(t_idx, 0.0)
             )
-            rem_target = max(0.0, float(target_val) - pinned_contrib)
             relevant_slices = (
                 [s.idx for s in slices]
-                if ht.target_total_tonnes
+                if use_total
                 else [s.idx for s in slices if s.is_coal]
             )
             vars_t = [
@@ -891,22 +1032,24 @@ class ProductionOptimizer:
                 for r_idx in range(num_res)
                 if (s_i, r_idx, t_idx) in x
             ]
-            sf = solver.NumVar(0.0, rem_target, f"shortfall_t{t_idx}")
+            t_target_f = float(target_val)
+            sf = solver.NumVar(0.0, max(0.0, t_target_f), f"shortfall_t{t_idx}")
             ex = solver.NumVar(0.0, 1e9, f"excess_t{t_idx}")
             shortfall_vars[t_idx] = sf
             excess_vars[t_idx] = ex
-            solver.Add((sum(vars_t) if vars_t else 0.0) + sf - ex == rem_target)
+            solver.Add(pinned_contrib + (sum(vars_t) if vars_t else 0.0) + sf - ex == t_target_f)
             target_penalties = target_penalties + shortfall_penalty_rate * sf + excess_penalty_rate * ex
 
-        # Objective: maximize discounted value - mining cost - target deviation penalties
+        # Objective: maximize discounted net cashflow - target deviation penalties (PROD-01, PROD-02)
         obj = solver.Objective()
         res_cost_by_idx = [float(r.cost_per_tonne or 0.0) for r in mining_resources]
         for (s_idx, r_idx, t_idx), var in x.items():
             s_item = slices[s_idx]
             base_val = coal_val if s_item.is_coal else waste_val
-            priority_bonus = min(max(s_item.priority, 0), 20) * priority_weight
+            # Zero monetary priority bonus on waste! Coal priority is a small tie-breaker only.
+            priority_bonus = (min(max(s_item.priority, 0), 20) * priority_weight) if s_item.is_coal else 0.0
             discount = 1.0 / ((1.0 + max(0.0, discount_rate)) ** t_idx)
-            net_coeff = (base_val + priority_bonus) * discount - res_cost_by_idx[r_idx]
+            net_coeff = (base_val - res_cost_by_idx[r_idx] + priority_bonus) * discount
             obj.SetCoefficient(var, net_coeff)
         for sf in shortfall_vars.values():
             obj.SetCoefficient(sf, -shortfall_penalty_rate)
