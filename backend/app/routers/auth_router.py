@@ -3,11 +3,13 @@
 from datetime import datetime, timezone
 import os
 from typing import Optional
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field
+from sqlalchemy import update as sa_update
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -27,7 +29,57 @@ from ..services.security import (
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 REFRESH_COOKIE_NAME = "mineopt_refresh_token"
-REFRESH_COOKIE_PATH = "/auth"
+# SEC-R1: Default "/" so browsers send the httpOnly cookie through "/api/auth/*"
+# Vite/nginx reverse proxies that strip the "/api" prefix.
+REFRESH_COOKIE_PATH = os.environ.get("REFRESH_COOKIE_PATH", "/")
+
+
+def _normalize_origin(raw: str) -> Optional[str]:
+    try:
+        parsed = urlparse(raw.strip())
+    except Exception:
+        return None
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _verify_cookie_origin(request: Request) -> None:
+    """SEC-R6: Reject cross-site browser Origin/Referer on cookie-authenticated auth routes."""
+    raw_origin = request.headers.get("origin")
+    if not raw_origin:
+        raw_referer = request.headers.get("referer")
+        if not raw_referer:
+            return
+        raw_origin = raw_referer
+    origin = _normalize_origin(raw_origin)
+    if not origin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid request origin",
+        )
+    raw_cors = os.environ.get(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://localhost:5174,http://localhost:3000,http://127.0.0.1:5173",
+    )
+    allowed = {
+        norm
+        for item in raw_cors.split(",")
+        if item.strip() and (norm := _normalize_origin(item)) is not None
+    }
+    req_origin = _normalize_origin(f"{request.url.scheme}://{request.url.netloc}")
+    if req_origin:
+        allowed.add(req_origin)
+    host = request.headers.get("host")
+    if host:
+        host_origin = _normalize_origin(f"{request.url.scheme}://{host}")
+        if host_origin:
+            allowed.add(host_origin)
+    if origin not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-origin cookie request forbidden",
+        )
 
 
 def _set_refresh_cookie(response: Response, token: str) -> None:
@@ -267,6 +319,8 @@ def refresh_token(
     if not raw_refresh:
         return _unauth_clear("Refresh token cookie required")
 
+    _verify_cookie_origin(request)
+
     payload = AuthService.decode_token(raw_refresh, expected_type="refresh")
     if not payload:
         return _unauth_clear("Invalid or expired refresh token")
@@ -274,8 +328,21 @@ def refresh_token(
     session_id = payload.get("session_id")
     jti = payload.get("jti")
     session = session_manager.validate_session(db, session_id)
-    if not session or session.refresh_token_jti != jti:
+    if not session:
         return _unauth_clear("Session expired or refresh token revoked")
+    if not jti or session.refresh_token_jti != jti:
+        # SEC-R3: Replay/reuse of an already-rotated token revokes the session family.
+        session_manager.invalidate_session(db, session.session_id)
+        audit_logger.log_auth_event(
+            db=db,
+            event_type="token_refresh_reuse_detected",
+            username=str(payload.get("sub") or "unknown"),
+            user_id=payload.get("user_id"),
+            success=False,
+            ip_address=ip_address,
+            details={"session_id": session.session_id},
+        )
+        return _unauth_clear("Refresh token reuse detected; session revoked")
 
     user = (
         db.query(models_core.User)
@@ -296,7 +363,33 @@ def refresh_token(
     }
     new_access = AuthService.create_access_token(claims)
     new_refresh, new_jti = AuthService.create_refresh_token(claims)
-    session.refresh_token_jti = new_jti
+    # SEC-R3: Atomic compare-and-swap rotation prevents concurrent refresh races.
+    swap_res = db.execute(
+        sa_update(models_core.UserSession)
+        .where(
+            models_core.UserSession.session_id == session.session_id,
+            models_core.UserSession.refresh_token_jti == jti,
+            models_core.UserSession.revoked_at.is_(None),
+        )
+        .values(
+            refresh_token_jti=new_jti,
+            last_activity_at=datetime.now(timezone.utc),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if swap_res.rowcount != 1:
+        db.rollback()
+        session_manager.invalidate_session(db, session.session_id)
+        audit_logger.log_auth_event(
+            db=db,
+            event_type="token_refresh_reuse_detected",
+            username=user.username,
+            user_id=user.user_id,
+            success=False,
+            ip_address=ip_address,
+            details={"session_id": session.session_id},
+        )
+        return _unauth_clear("Refresh token reuse detected; session revoked")
     db.commit()
 
     audit_logger.log_auth_event(
@@ -337,6 +430,7 @@ def logout(
     if not session_id:
         raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
         if raw_refresh:
+            _verify_cookie_origin(request)
             payload = AuthService.decode_token(raw_refresh, expected_type="refresh")
             if payload:
                 session_id = payload.get("session_id")

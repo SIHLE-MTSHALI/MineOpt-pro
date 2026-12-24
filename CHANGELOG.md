@@ -4,6 +4,20 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.22.0] — 2026-12-24 (Fourth Deep Audit Wave 10: Auth Proxy Cookie Path, Tenant Guard Relationships, Atomic Rotation & Limiter)
+
+### Fixed & Hardened
+- **Refresh Cookie Proxy Path (`SEC-R1`, `#166`)**: Changed `REFRESH_COOKIE_PATH` default from `"/auth"` to `"/"` (env-configurable via `REFRESH_COOKIE_PATH`) in `auth_router.py` so browsers include the httpOnly refresh cookie on `/api/auth/token/refresh` and `/api/auth/logout` requests through Vite/nginx reverse proxies.
+- **Tenant Guard Relationship Inspection (`SEC-R2`, `#166`)**: Extended `tenant_guard.py` `before_flush` to inspect already-loaded ORM relationship targets via `sa_inspect(obj).dict` (without triggering lazy loads) and added an `after_flush` listener inside the same transaction re-verifying all populated scalar FKs after relationship synchronization.
+- **Atomic Refresh Rotation & Reuse Revocation (`SEC-R3`, `#166`)**: Replaced check-then-write JTI rotation with an atomic conditional SQL `UPDATE ... WHERE session_id = :sid AND refresh_token_jti = :old_jti AND revoked_at IS NULL`; replay/reuse revokes the session family, logs `token_refresh_reuse_detected`, clears the cookie, and returns 401.
+- **Annotation Entity Link Validation (`SEC-R4`, `#166`)**: Added `_validate_entity_link` across `create_annotation`, `update_annotation`, and `link_to_entity` rejecting unknown entity types (`422`), paired-field mismatches (`422`), and nonexistent/dangling entity IDs (`404`); stopped `create_borehole_labels` from attaching empty-string links.
+- **SQLite Rate Limiter Lock & Fail-Closed Option (`SEC-R5`, `#166`)**: Removed the silent `BEGIN IMMEDIATE` exception swallow and serialized SQLite DB rate-limiting with a real cross-process OS file lock (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX); fails closed with HTTP `503` when `REQUIRE_DISTRIBUTED_RATE_LIMIT=true`.
+- **Cookie Origin/CSRF Verification (`SEC-R6`, `#166`)**: Added `_verify_cookie_origin` rejecting cross-site `Origin`/`Referer` headers (`403`) on cookie-authenticated `/auth/token/refresh` and `/auth/logout` requests.
+
+### Testing
+- Added `backend/tests/test_fourth_audit_wave10_auth_and_tenant.py` covering `SEC-R1`–`SEC-R6`.
+- Updated `test_wave6_reaudit_security_deps_obs.py` (`Path=/`) and `test_annotation_service.py` (same-site link resolution mock).
+
 ## [2.21.0] — 2026-12-24 (Third Deep Audit Wave 9: CI Provenance, Compose Posture, Multi-Worker Observability & Release Hygiene)
 
 ### Fixed & Hardened

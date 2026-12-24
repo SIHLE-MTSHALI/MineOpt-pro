@@ -3,14 +3,16 @@ Security, RBAC, DB-backed Session Management, and Persistent Audit Logging.
 """
 
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 import uuid
 
 from fastapi import Depends, HTTPException, Request, status
@@ -409,6 +411,67 @@ return current
 """
 
 
+@contextmanager
+def _sqlite_rate_limit_file_lock(lock_path: str) -> Iterator[None]:
+    """Cross-process/thread OS file lock for SQLite rate limiting (SEC-R5)."""
+    parent = os.path.dirname(lock_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fh = None
+    locked = False
+    try:
+        fh = open(lock_path, "a+b")
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
+            locked = True
+    except HTTPException:
+        if fh is not None:
+            fh.close()
+        raise
+    except Exception as exc:
+        if fh is not None:
+            fh.close()
+        logger.error("Failed to acquire SQLite rate-limit lock %s: %s", lock_path, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Rate limiter lock unavailable",
+        ) from exc
+
+    try:
+        yield
+    finally:
+        try:
+            if locked and fh is not None:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+        finally:
+            if fh is not None:
+                fh.close()
+
+
 class AuthRateLimiter:
     """Atomic authentication rate limiter supporting Redis, shared DB, or in-memory fallback."""
 
@@ -489,14 +552,31 @@ class AuthRateLimiter:
 
         if db is not None:
             import hashlib
+            from contextlib import nullcontext
             from sqlalchemy import text
 
             cutoff_dt = datetime.now(timezone.utc) - timedelta(seconds=window_seconds)
             now_dt = datetime.now(timezone.utc)
             now_mono = time.monotonic()
-            with self._lock:
-                bind = db.get_bind()
-                dialect = getattr(getattr(bind, "dialect", None), "name", "")
+            bind = db.get_bind()
+            dialect = getattr(getattr(bind, "dialect", None), "name", "")
+            sqlite_lock_ctx: Any = nullcontext()
+            if dialect == "sqlite":
+                # SEC-R5: Fail closed if distributed limiter is required; otherwise serialize
+                # with a real cross-process OS file lock (no silent exception swallow).
+                if os.environ.get("REQUIRE_DISTRIBUTED_RATE_LIMIT", "false").lower() == "true":
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Distributed rate limiter required but unavailable",
+                    )
+                db_file = getattr(getattr(bind, "url", None), "database", None)
+                if db_file and db_file != ":memory:":
+                    lock_path = f"{db_file}.ratelimit.lock"
+                else:
+                    lock_path = os.path.join(tempfile.gettempdir(), "mineopt_sqlite_rl.lock")
+                sqlite_lock_ctx = _sqlite_rate_limit_file_lock(lock_path)
+
+            with self._lock, sqlite_lock_ctx:
                 if dialect == "postgresql":
                     lock_id = int.from_bytes(
                         hashlib.sha256(f"mineopt:rl:{key}".encode("utf-8")).digest()[:8],
@@ -504,13 +584,6 @@ class AuthRateLimiter:
                         signed=True,
                     )
                     db.execute(text("SELECT pg_advisory_xact_lock(:lid)"), {"lid": lock_id})
-                elif dialect == "sqlite":
-                    # Serialize concurrent writers across processes/threads on SQLite
-                    try:
-                        db.rollback()
-                        db.execute(text("BEGIN IMMEDIATE"))
-                    except Exception:
-                        pass
 
                 # Periodic global pruning prevents unbounded table growth (DEL-01)
                 if now_mono - self._last_global_prune_at >= 60.0:
