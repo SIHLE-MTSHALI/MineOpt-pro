@@ -144,6 +144,7 @@ def test_custom_4panel_roster_and_expired_cert_and_pm_window(db_session):
         shift_duration_hours=12.0,
         changeover_loss_hours=0.5,
         pattern_json=["Day", "Day", "Night", "Night", "Off", "Off", "Off", "Off"],
+        roster_epoch_date=base_day.date(),
     )
     crew_a = Crew(
         crew_id="crew-a",
@@ -461,6 +462,7 @@ def test_shift_scheduling_router_end_to_end(api_client):
             "shift_duration_hours": 12.0,
             "changeover_loss_hours": 0.5,
             "pattern": ["Day", "Day", "Night", "Night", "Off", "Off", "Off", "Off"],
+            "roster_epoch_date": base_day.date().isoformat(),
         },
     )
     assert tpl_resp.status_code == 200

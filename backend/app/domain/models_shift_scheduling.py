@@ -14,6 +14,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -47,6 +48,7 @@ class RosterTemplate(Base):
         default=lambda: ["Day", "Day", "Night", "Night", "Off", "Off", "Off", "Off"],
     )
     is_active = Column(Boolean, default=True)
+    roster_epoch_date = Column(Date, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     site = relationship("Site")

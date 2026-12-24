@@ -49,6 +49,7 @@ class RosterTemplateCreate(BaseModel):
         default_factory=lambda: ["Day", "Day", "Night", "Night", "Off", "Off", "Off", "Off"],
         min_length=1,
     )
+    roster_epoch_date: Optional[str] = None
     is_active: bool = True
 
 
@@ -165,6 +166,20 @@ def list_roster_templates(
 def create_roster_template(
     req: RosterTemplateCreate, db: Session = Depends(get_db)
 ):
+    from datetime import date as _date
+    from ..services.shift_scheduling_service import validate_roster_pattern
+
+    try:
+        validate_roster_pattern(req.pattern)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    epoch_d = None
+    if req.roster_epoch_date:
+        try:
+            epoch_d = _date.fromisoformat(req.roster_epoch_date[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid roster_epoch_date") from exc
+
     tpl = RosterTemplate(
         template_id=str(uuid.uuid4()),
         site_id=req.site_id,
@@ -174,6 +189,7 @@ def create_roster_template(
         shift_duration_hours=req.shift_duration_hours,
         changeover_loss_hours=req.changeover_loss_hours,
         pattern_json=req.pattern,
+        roster_epoch_date=epoch_d,
         is_active=req.is_active,
     )
     db.add(tpl)
@@ -754,8 +770,8 @@ def reassign_shift_assignment(
     req: ReassignAssignmentRequest,
     db: Session = Depends(get_db),
 ):
-    """Reassign a manned shift assignment to another operator, checking conflicts & certification."""
-    from datetime import date
+    """Reassign a manned shift assignment enforcing full-window eligibility, roster, leave & fatigue (SHIFT-03)."""
+    from ..services.shift_scheduling_service import ShiftSchedulingService
 
     assignment = (
         db.query(ShiftAssignment)
@@ -777,53 +793,47 @@ def reassign_shift_assignment(
             status_code=400, detail="Target personnel belongs to a different site"
         )
 
-    double_booked = (
-        db.query(ShiftAssignment)
-        .filter(
-            ShiftAssignment.period_id == assignment.period_id,
-            ShiftAssignment.personnel_id == req.personnel_id,
-            ShiftAssignment.assignment_id != assignment_id,
-        )
-        .first()
-    )
-    if double_booked:
-        raise HTTPException(
-            status_code=409,
-            detail=f"{target.full_name} is already assigned to another unit in this shift period.",
-        )
-
-    warnings: List[str] = []
+    period = db.query(Period).filter(Period.period_id == assignment.period_id).first()
+    if not period:
+        raise HTTPException(status_code=404, detail="Assignment period not found")
     unit = (
         db.query(EquipmentUnit)
         .filter(EquipmentUnit.unit_id == assignment.equipment_unit_id)
         .first()
     )
-    if unit and unit.required_qualification_id:
-        pqs = (
-            db.query(PersonnelQualification)
-            .filter(
-                PersonnelQualification.personnel_id == req.personnel_id,
-                PersonnelQualification.qualification_id == unit.required_qualification_id,
-                PersonnelQualification.is_active.is_(True),
-            )
-            .all()
+
+    svc = ShiftSchedulingService()
+    violations = svc.validate_assignment_candidate(
+        db=db,
+        site_id=assignment.site_id,
+        period=period,
+        unit=unit,
+        person=target,
+        exclude_assignment_id=assignment_id,
+    )
+    if violations:
+        raise HTTPException(
+            status_code=409,
+            detail="; ".join(violations),
         )
-        if not pqs:
-            warnings.append("Operator lacks required equipment certification")
-        else:
-            for pq in pqs:
-                exp_d = pq.expiry_date.date() if hasattr(pq.expiry_date, "date") else pq.expiry_date
-                if exp_d and exp_d < date.today():
-                    warnings.append("Operator certification has expired")
 
     assignment.personnel_id = req.personnel_id
-    if warnings:
-        assignment.conflict_flags = list(set((assignment.conflict_flags or []) + warnings))
+    assignment.crew_id = target.crew_id
+    assignment.status = "Assigned"
+    assignment.conflict_flags = []
+    if unit and period:
+        p_hrs = float(period.duration_hours or ((period.end_datetime - period.start_datetime).total_seconds() / 3600.0))
+        assignment.planned_productive_hours = round(
+            min(float(unit.rated_hours_per_shift or p_hrs), p_hrs),
+            2,
+        )
     db.commit()
     db.refresh(assignment)
     return {
         "assignment_id": assignment.assignment_id,
         "personnel_id": assignment.personnel_id,
+        "crew_id": assignment.crew_id,
         "personnel_name": target.full_name,
-        "warnings": warnings,
+        "planned_productive_hours": assignment.planned_productive_hours,
+        "warnings": [],
     }
