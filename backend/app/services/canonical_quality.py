@@ -15,11 +15,13 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 
 
 ASH_KEYS: Tuple[str, ...] = ("ash", "ash_adb", "ash_arb", "ash_db", "ash_daf")
-CV_KEYS: Tuple[str, ...] = ("cv", "cv_arb", "cv_adb", "cv_db", "cv_daf", "gcv", "gcv_arb", "gcv_adb")
+# FLOW-R6: Separate CV (net/unspecified) from GCV (gross) so they are never silently conflated!
+CV_KEYS: Tuple[str, ...] = ("cv", "cv_arb", "cv_adb", "cv_db", "cv_daf")
+GCV_KEYS: Tuple[str, ...] = ("gcv", "gcv_arb", "gcv_adb", "gcv_db")
 MOISTURE_KEYS: Tuple[str, ...] = ("tm", "tm_arb", "moisture", "total_moisture", "im", "im_adb")
 SULPHUR_KEYS: Tuple[str, ...] = ("sulphur", "sulfur", "ts", "ts_arb", "sulphur_adb", "sulphur_db")
 
-_ANALYTE_GROUPS: Tuple[Tuple[str, ...], ...] = (ASH_KEYS, CV_KEYS, MOISTURE_KEYS, SULPHUR_KEYS)
+_ANALYTE_GROUPS: Tuple[Tuple[str, ...], ...] = (ASH_KEYS, CV_KEYS, GCV_KEYS, MOISTURE_KEYS, SULPHUR_KEYS)
 
 
 def is_finite_number(val: Any) -> bool:
@@ -97,13 +99,27 @@ def resolve_quality_field_value(
     t_base = _base_analyte(t_low)
     lower_map: Dict[str, Any] = {str(k).strip().lower(): v for k, v in quality_vector.items()}
 
-    # 1. Exact key match (case-insensitive)
-    if t_low in lower_map:
+    # 1. Exact key match (case-insensitive) — skip None so alias fallback works (FLOW-R6)!
+    if t_low in lower_map and lower_map[t_low] is not None:
         raw = lower_map[t_low]
-        if raw is None:
-            return None, None
         if not is_finite_number(raw):
             return None, f"non_finite:{target_field}"
+        # Still check for conflicting sibling aliases if target is basis-unqualified!
+        if t_basis is None:
+            exact_val = float(raw)
+            group_keys_chk: Tuple[str, ...] = (t_low,)
+            for grp in _ANALYTE_GROUPS:
+                if t_low in grp or t_base in grp:
+                    group_keys_chk = grp
+                    break
+            for k_low, sib in lower_map.items():
+                if k_low == t_low or sib is None:
+                    continue
+                if k_low in group_keys_chk or _base_analyte(k_low) == t_base:
+                    if not is_finite_number(sib):
+                        return None, f"non_finite:{k_low}"
+                    if abs(float(sib) - exact_val) > 1e-6:
+                        return None, f"conflicting_values:{target_field}:{k_low}"
         return float(raw), None
 
     # 2. If target specifies an explicit basis (e.g. Ash_ADB), do NOT silently pull Ash_ARB!
@@ -135,14 +151,32 @@ def resolve_quality_field_value(
     return next(iter(matches.values()))[1], None
 
 
+def _strict_lookup_group(
+    quality_vector: Optional[Dict[str, Any]],
+    target_field: str,
+    candidate_keys: Tuple[str, ...],
+    default: Optional[float] = None,
+    required_basis: Optional[str] = None,
+) -> Optional[float]:
+    """Route canonical lookup through strict conflict-detecting resolver (FLOW-R6)."""
+    if required_basis:
+        return lookup_canonical_value(
+            quality_vector, candidate_keys, default=default, required_basis=required_basis
+        )
+    val, err = resolve_quality_field_value(quality_vector, target_field)
+    if err is not None:
+        raise ValueError(f"QUALITY_ALIAS_CONFLICT: {err}")
+    return val if val is not None else default
+
+
 def lookup_ash(
     quality_vector: Optional[Dict[str, Any]],
     default: Optional[float] = None,
     required_basis: Optional[str] = None,
 ) -> Optional[float]:
-    """Resolve Ash % across canonical coal basis keys."""
-    return lookup_canonical_value(
-        quality_vector, ASH_KEYS, default=default, required_basis=required_basis
+    """Resolve Ash % across canonical coal basis keys (strict basis/conflict detection)."""
+    return _strict_lookup_group(
+        quality_vector, "Ash", ASH_KEYS, default=default, required_basis=required_basis
     )
 
 
@@ -151,10 +185,23 @@ def lookup_cv(
     default: Optional[float] = None,
     required_basis: Optional[str] = None,
 ) -> Optional[float]:
-    """Resolve Calorific Value (MJ/kg) across canonical coal basis keys."""
-    return lookup_canonical_value(
-        quality_vector, CV_KEYS, default=default, required_basis=required_basis
-    )
+    """Resolve Calorific Value (MJ/kg) across canonical CV basis keys (separate from GCV)."""
+    if not isinstance(quality_vector, dict) or not quality_vector:
+        return default
+    if required_basis:
+        return lookup_canonical_value(
+            quality_vector, CV_KEYS, default=default, required_basis=required_basis
+        )
+    val, err = resolve_quality_field_value(quality_vector, "CV")
+    if err is not None:
+        raise ValueError(f"QUALITY_ALIAS_CONFLICT: {err}")
+    if val is not None:
+        return val
+    # Fall back to GCV only when no CV key exists at all.
+    gval, gerr = resolve_quality_field_value(quality_vector, "GCV")
+    if gerr is not None:
+        raise ValueError(f"QUALITY_ALIAS_CONFLICT: {gerr}")
+    return gval if gval is not None else default
 
 
 def lookup_moisture(
@@ -162,7 +209,7 @@ def lookup_moisture(
     default: Optional[float] = None,
     required_basis: Optional[str] = None,
 ) -> Optional[float]:
-    """Resolve Moisture % across canonical coal basis keys."""
-    return lookup_canonical_value(
-        quality_vector, MOISTURE_KEYS, default=default, required_basis=required_basis
+    """Resolve Moisture % across canonical coal basis keys (strict basis/conflict detection)."""
+    return _strict_lookup_group(
+        quality_vector, "TM", MOISTURE_KEYS, default=default, required_basis=required_basis
     )

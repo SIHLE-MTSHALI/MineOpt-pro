@@ -1349,12 +1349,28 @@ class CADStringService:
         if len(v1) < 3 or len(v2) < 3:
             raise ValueError("Both CAD strings must contain at least 3 vertices")
 
-        p1 = Polygon([(float(v[0]), float(v[1])) for v in v1])
-        p2 = Polygon([(float(v[0]), float(v[1])) for v in v2])
-        if not p1.is_valid:
-            p1 = p1.buffer(0)
-        if not p2.is_valid:
-            p2 = p2.buffer(0)
+        def _poly_with_holes(cad_str: CADString, ext_verts: List[Any]) -> Polygon:
+            hole_rows = (
+                self.db.query(CADString)
+                .filter(
+                    CADString.parent_string_id == cad_str.string_id,
+                    CADString.string_type == "hole",
+                )
+                .all()
+            )
+            hole_rings = []
+            for h_row in hole_rows:
+                hv = self._get_vertices(h_row)
+                if len(hv) >= 3:
+                    hole_rings.append([(float(pt[0]), float(pt[1])) for pt in hv])
+            poly = Polygon([(float(v[0]), float(v[1])) for v in ext_verts], holes=hole_rings)
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            return poly
+
+        # GEO-R4: Subtract linked interior hole rings from parent polygons BEFORE boolean ops!
+        p1 = _poly_with_holes(s1, v1)
+        p2 = _poly_with_holes(s2, v2)
 
         op = (operation or "").lower().strip()
         if op in {"intersection", "intersect"}:
@@ -1460,8 +1476,10 @@ class CADStringService:
             "operation": op_tag,
             "area_ha": total_area_ha,
             "primary_component_area_ha": round(float(res_poly.area) / 10000.0, 3),
+            "primary_area_m2": round(float(res_poly.area), 3),
             "persisted_area_ha": total_area_ha,
             "total_area_ha": total_area_ha,
+            "total_area_m2": round(sum(float(pg.area) for pg in polys), 3),
             "component_count": len(polys),
             "hole_count": len(holes_out),
             "holes": holes_out,

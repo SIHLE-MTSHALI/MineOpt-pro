@@ -244,15 +244,25 @@ class StagedStockpileService:
                     reason=f"Exceeds available pile capacity ({available:.2f}t)"
                 )
 
-        # Compute cumulative field assay coverage across prior additions + this addition (FLOW-02)
-        prior_additions = (
+        # Compute cumulative field assay coverage strictly within the CURRENT build cycle (FLOW-R2)
+        all_txs = (
             self.db.query(StagedPileTransaction)
-            .filter(
-                StagedPileTransaction.pile_state_id == building_pile.state_id,
-                StagedPileTransaction.transaction_type == "Addition",
-            )
+            .filter(StagedPileTransaction.pile_state_id == building_pile.state_id)
+            .order_by(StagedPileTransaction.transaction_time.asc(), StagedPileTransaction.transaction_id.asc())
             .all()
         )
+        last_deplete_idx = -1
+        for i_tx, tx_row in enumerate(all_txs):
+            if (
+                tx_row.transaction_type == "Reclaim"
+                and float(tx_row.pile_tonnes_after or 0.0) <= 1e-6
+            ):
+                last_deplete_idx = i_tx
+        prior_additions = [
+            tx_row
+            for tx_row in all_txs[last_deplete_idx + 1 :]
+            if tx_row.transaction_type == "Addition"
+        ]
         prior_cov: Dict[str, float] = {}
         if building_pile.current_tonnes > 0 and prior_additions:
             import math as _math
@@ -439,11 +449,12 @@ class StagedStockpileService:
         )
         self.db.add(transaction)
         
-        # Check if empty → transition and start new build
+        # Check if empty → transition, flush (autoflush=False!), and start new build (FLOW-R1)
         if depleting_pile.current_tonnes <= 0:
             self._transition_pile(depleting_pile, "Empty", "Pile depleted")
             depleting_pile.current_quality_vector = {}
             depleting_pile.current_build_spec_id = None
+            self.db.flush()
             # Try to assign new build spec
             self._assign_next_build_spec(config)
         

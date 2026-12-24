@@ -375,13 +375,15 @@ class BlockModelService:
                         config.variogram_model
                     )
                 if config.anisotropy is not None and variogram_params is not None:
+                    import math as _math
                     sx_a, sy_a, sz_a = config.anisotropy
-                    variogram_params.anisotropy = (
-                        max(0.05, float(sx_a)),
-                        max(0.05, float(sy_a)),
-                        max(0.05, float(sz_a)),
-                    )
-                    variogram_params.azimuth = float(config.azimuth_deg or 0.0)
+                    if any(not _math.isfinite(float(v)) or float(v) <= 0.05 for v in (sx_a, sy_a, sz_a)):
+                        raise ValueError("anisotropy values must be finite and > 0.05")
+                    variogram_params.anisotropy = (float(sx_a), float(sy_a), float(sz_a))
+                    az_v = float(config.azimuth_deg or 0.0)
+                    if not _math.isfinite(az_v):
+                        raise ValueError("azimuth_deg must be finite")
+                    variogram_params.azimuth = az_v
                 result.variogram_params = variogram_params
             
             # Cross-validation

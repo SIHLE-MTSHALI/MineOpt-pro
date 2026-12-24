@@ -82,7 +82,12 @@ def test_sec2_default_direction_is_down_and_never_above_flat_terrain(w2_db):
     assert res["requested_benches"] == 3
     assert res["benches_projected"] == 1
     assert res["pit_depth_m"] == pytest.approx(10.0, abs=0.1)
-    assert res["excavation_volume_bcm"] == pytest.approx(537.0, abs=0.5)
+    # Exact frustum volume for 10x10 -> 2.72x2.72 x 10m (10/3*(100+7.40+sqrt(740)) = 448.7 m3)
+    w_top = 10.0
+    dx_chk = 10.0 / math.tan(math.radians(70.0))
+    w_bot = w_top - 2.0 * dx_chk
+    expected_frustum = (10.0 / 3.0) * (w_top**2 + w_bot**2 + w_top * w_bot)
+    assert res["excavation_volume_bcm"] == pytest.approx(expected_frustum, abs=0.5)
     audit = res["geometry_audit"]
     assert audit["max_z"] <= 100.0 + 1e-3
     assert audit["vertices_above_terrain"] == 0
@@ -173,9 +178,9 @@ def test_s4_wide_downward_pit_exact_3_bench_berm_frustum_volume(w2_db):
     w2_crest = w2_toe - 2 * berm
     w3_toe = w2_crest - 2 * dx
     oracle_vol = (
-        bh * 0.5 * (w0**2 + w1_toe**2)
-        + bh * 0.5 * (w1_crest**2 + w2_toe**2)
-        + bh * 0.5 * (w2_crest**2 + w3_toe**2)
+        (bh / 3.0) * (w0**2 + w1_toe**2 + math.sqrt((w0**2) * (w1_toe**2)))
+        + (bh / 3.0) * (w1_crest**2 + w2_toe**2 + math.sqrt((w1_crest**2) * (w2_toe**2)))
+        + (bh / 3.0) * (w2_crest**2 + w3_toe**2 + math.sqrt((w2_crest**2) * (w3_toe**2)))
     )
 
     res = pds.project_pit_benches(

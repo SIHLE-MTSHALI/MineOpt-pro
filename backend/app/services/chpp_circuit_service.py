@@ -211,6 +211,9 @@ def _washability_at_cutpoint(
     }
 
 
+DEFAULT_REF_FEED_ASH = 24.0
+
+
 def adjust_wash_for_feed_quality(
     yield_frac: float,
     prod_q: Dict[str, float],
@@ -218,7 +221,7 @@ def adjust_wash_for_feed_quality(
     feed_q: Dict[str, float],
     ref_feed_ash: float,
 ) -> tuple[float, Dict[str, float], Dict[str, float]]:
-    """Shared calibrated feed-quality adjustment for CHPP & MILP optimizer (FLOW-12)."""
+    """Shared calibrated feed-quality adjustment for CHPP & MILP optimizer (FLOW-12, FLOW-R3)."""
     feed_ash = lookup_ash(feed_q)
     if feed_ash is None or abs(feed_ash - ref_feed_ash) < 1e-6:
         return float(yield_frac), dict(prod_q), dict(rej_q)
@@ -247,10 +250,32 @@ def adjust_wash_for_feed_quality(
     if not updated_ash_r:
         rej_q_out["Ash"] = round(eff_rej_ash, 4)
 
+    # FLOW-R3: Adjust BOTH product CV and reject CV so energy balance closes alongside dry ash balance!
     ash_shift = eff_prod_ash - base_prod_ash
+    base_prod_cv = next((float(v) for k, v in prod_q.items() if k.lower().startswith("cv") and v is not None), None)
+    base_rej_cv = next((float(v) for k, v in rej_q.items() if k.lower().startswith("cv") and v is not None), None)
+    feed_cv_raw = next((float(v) for k, v in (feed_q or {}).items() if k.lower().startswith("cv") and v is not None), None)
+
+    eff_prod_cv = None
     for k in list(prod_q_out.keys()):
         if k.lower().startswith("cv"):
-            prod_q_out[k] = round(max(4.0, min(36.0, prod_q_out[k] - 0.30 * ash_shift)), 4)
+            new_p_cv = round(max(4.0, min(36.0, float(prod_q_out[k]) - 0.30 * ash_shift)), 4)
+            prod_q_out[k] = new_p_cv
+            if eff_prod_cv is None:
+                eff_prod_cv = new_p_cv
+
+    ref_feed_cv = feed_cv_raw
+    if ref_feed_cv is None and base_prod_cv is not None and base_rej_cv is not None:
+        ref_feed_cv = float(yield_frac) * base_prod_cv + (1.0 - float(yield_frac)) * base_rej_cv
+    if ref_feed_cv is not None and eff_prod_cv is not None:
+        eff_rej_cv = max(0.0, min(36.0, (ref_feed_cv - eff_yield * eff_prod_cv) / rej_frac))
+        updated_cv_r = False
+        for k in list(rej_q_out.keys()):
+            if k.lower().startswith("cv"):
+                rej_q_out[k] = round(eff_rej_cv, 4)
+                updated_cv_r = True
+        if not updated_cv_r:
+            rej_q_out["CV"] = round(eff_rej_cv, 4)
 
     return eff_yield, prod_q_out, rej_q_out
 
@@ -338,8 +363,9 @@ def simulate_chpp_circuit(
             ra_r = lookup_ash(wr.get("reject_quality"))
             if pa_r is not None and ra_r is not None:
                 ref_ash_samples.append(cy_r * pa_r + (1.0 - cy_r) * ra_r)
+    # FLOW-R7: Unify fallback reference ash (24.0%) with MaterialFlowOptimizer.
     implied_ref_ash = (
-        sum(ref_ash_samples) / len(ref_ash_samples) if ref_ash_samples else feed_ash
+        sum(ref_ash_samples) / len(ref_ash_samples) if ref_ash_samples else DEFAULT_REF_FEED_ASH
     )
 
     for st in parsed:
@@ -468,6 +494,7 @@ def simulate_chpp_circuit(
         "blended_product_moisture_pct": round(blended_moist, 2),
         "dry_mass_balance_error_tonnes": round(mass_balance_error, 6),
         "is_synthetic_fallback": any_synthetic_fallback,
+        "reference_feed_ash_pct": round(implied_ref_ash, 4),
         "is_physically_valid": is_physically_valid,
         "feasibility_warnings": feasibility_warnings,
         "analyte_mass_balance": {
