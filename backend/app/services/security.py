@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -422,7 +423,7 @@ def _sqlite_rate_limit_file_lock(lock_path: str) -> Iterator[None]:
     try:
         fh = open(lock_path, "a+b")
         fh.seek(0)
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             deadline = time.monotonic() + 5.0
@@ -438,7 +439,7 @@ def _sqlite_rate_limit_file_lock(lock_path: str) -> Iterator[None]:
         else:
             import fcntl
 
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             locked = True
     except HTTPException:
         if fh is not None:
@@ -459,14 +460,14 @@ def _sqlite_rate_limit_file_lock(lock_path: str) -> Iterator[None]:
         try:
             if locked and fh is not None:
                 fh.seek(0)
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import msvcrt
 
                     msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
                 else:
                     import fcntl
 
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         finally:
             if fh is not None:
                 fh.close()

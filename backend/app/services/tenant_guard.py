@@ -267,10 +267,11 @@ def _resolve_table_row_site(
     if pending is not None:
         fk_val = getattr(pending, fk_col, None)
         if fk_val is None:
-            # Try relationship attribute if FK scalar not populated yet.
+            # Try already-loaded relationship attribute if FK scalar not populated yet.
+            pending_loaded = sa_inspect(pending).dict
             for rel in pending.__mapper__.relationships:
-                if rel.target.name == parent_tbl:
-                    rel_obj = getattr(pending, rel.key, None)
+                if rel.target.name == parent_tbl and rel.key in pending_loaded:
+                    rel_obj = pending_loaded.get(rel.key)
                     if rel_obj is not None:
                         return _resolve_instance_site(session, rel_obj, visited)
     if fk_val is None:
@@ -303,10 +304,11 @@ def _resolve_instance_site(
     fk_col, parent_tbl, parent_col = path[0]
     fk_val = getattr(obj, fk_col, None)
     if fk_val is None:
-        # Check in-flight relationship objects before falling back.
+        # Check already-loaded in-flight relationship objects (avoid lazy loads).
+        obj_loaded = sa_inspect(obj).dict
         for rel in obj.__mapper__.relationships:
-            if rel.target.name == parent_tbl:
-                rel_obj = getattr(obj, rel.key, None)
+            if rel.target.name == parent_tbl and rel.key in obj_loaded:
+                rel_obj = obj_loaded.get(rel.key)
                 if rel_obj is not None:
                     return _resolve_instance_site(session, rel_obj, visited)
         return None

@@ -207,6 +207,18 @@ def test_sec_r2_tenant_guard_blocks_relationship_assignment_and_post_flush():
     assert exc2.value.status_code == 403
     db.rollback()
 
+    # 2b) Relationship-only assignment on Task -> activity (scalar activity_id=None)
+    bad_task_rel = Task(
+        task_id="w10-bad-task-rel",
+        schedule_version_id="w10-sv-a",
+    )
+    bad_task_rel.activity = act_b
+    db.add(bad_task_rel)
+    with pytest.raises(HTTPException) as exc2b:
+        db.flush()
+    assert exc2b.value.status_code == 403
+    db.rollback()
+
     # 3) Cross-site relationship assignment on Surface.parent_surface (if exists) or
     #    ActivityArea -> source_surface via loaded ORM relation
     if hasattr(ActivityArea, "surface"):
@@ -222,6 +234,7 @@ def test_sec_r2_tenant_guard_blocks_relationship_assignment_and_post_flush():
     check_db = sf()
     assert check_db.query(ActivityArea).filter(ActivityArea.area_id == "w10-bad-area").count() == 0
     assert check_db.query(Task).filter(Task.task_id == "w10-bad-task").count() == 0
+    assert check_db.query(Task).filter(Task.task_id == "w10-bad-task-rel").count() == 0
     check_db.close()
     db.close()
 
