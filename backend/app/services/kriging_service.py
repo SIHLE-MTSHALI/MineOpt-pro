@@ -55,8 +55,8 @@ class VariogramParams:
     nugget: float = 0.0      # Micro-scale variance (C0)
     sill: float = 1.0        # Total variance (C0 + C)
     range: float = 100.0     # Range of influence (a)
-    anisotropy: float = 1.0  # Ratio of major/minor axes
-    azimuth: float = 0.0     # Direction of major axis
+    anisotropy: Any = (1.0, 1.0, 1.0)  # Scalar Z factor or (scale_major, scale_minor, scale_z)
+    azimuth: float = 0.0     # Compass azimuth (deg clockwise from North) of major axis
     r_squared: float = 0.0   # Fit quality
     
     @property
@@ -399,19 +399,31 @@ class KrigingService:
         else:
             v_params = {"sill": sill, "range": v_range, "nugget": nugget}
 
-        aniso = getattr(params, "anisotropy", None)
+        aniso = getattr(params, "anisotropy", (1.0, 1.0, 1.0))
         if isinstance(aniso, (list, tuple)) and len(aniso) >= 3:
-            z_scale = max(0.05, float(aniso[2] or 1.0))
-        elif isinstance(aniso, (int, float)):
-            z_scale = max(0.05, float(aniso or 1.0))
+            sx_sc = max(0.05, float(aniso[0] if aniso[0] is not None else 1.0))
+            sy_sc = max(0.05, float(aniso[1] if aniso[1] is not None else 1.0))
+            sz_sc = max(0.05, float(aniso[2] if aniso[2] is not None else 1.0))
+        elif isinstance(aniso, (int, float)) and not isinstance(aniso, bool):
+            sx_sc, sy_sc, sz_sc = 1.0, 1.0, max(0.05, float(aniso))
         else:
-            z_scale = max(0.05, float(getattr(params, "anisotropy_ratio", 1.0) or 1.0))
+            sx_sc, sy_sc, sz_sc = 1.0, 1.0, 1.0
+        az_rad = math.radians(float(getattr(params, "azimuth", 0.0) or 0.0))
+        sin_az, cos_az = math.sin(az_rad), math.cos(az_rad)
+
+        def _transform_aniso(x_val: float, y_val: float, z_val: float) -> Tuple[float, float, float]:
+            # Rotate XY into major/minor compass frame then scale all 3 axes.
+            u = x_val * sin_az + y_val * cos_az
+            v = x_val * cos_az - y_val * sin_az
+            return (u * sx_sc, v * sy_sc, z_val * sz_sc)
 
         def _fit_and_exec(local_samples: List[SamplePoint], tx: float, ty: float, tz: float) -> Tuple[float, float, str]:
-            lx = np.array([s.x for s in local_samples], dtype=float)
-            ly = np.array([s.y for s in local_samples], dtype=float)
-            lz = np.array([s.z * z_scale for s in local_samples], dtype=float)
+            t_pts = [_transform_aniso(s.x, s.y, s.z) for s in local_samples]
+            lx = np.array([p[0] for p in t_pts], dtype=float)
+            ly = np.array([p[1] for p in t_pts], dtype=float)
+            lz = np.array([p[2] for p in t_pts], dtype=float)
             lv = np.array([s.value for s in local_samples], dtype=float)
+            ttx, tty, ttz = _transform_aniso(tx, ty, tz)
             is_3d = np.ptp(lz) > 1e-6 and OrdinaryKriging3D is not None
             if is_3d:
                 ok3 = OrdinaryKriging3D(
@@ -424,9 +436,9 @@ class KrigingService:
                 )
                 est_val, est_var = ok3.execute(
                     "points",
-                    np.array([tx], dtype=float),
-                    np.array([ty], dtype=float),
-                    np.array([tz * z_scale], dtype=float),
+                    np.array([ttx], dtype=float),
+                    np.array([tty], dtype=float),
+                    np.array([ttz], dtype=float),
                 )
                 return float(est_val[0]), max(0.0, float(est_var[0])), "ordinary_kriging_3d"
             ok2 = OrdinaryKriging(
@@ -439,8 +451,8 @@ class KrigingService:
             )
             est_val, est_var = ok2.execute(
                 "points",
-                np.array([tx], dtype=float),
-                np.array([ty], dtype=float),
+                np.array([ttx], dtype=float),
+                np.array([tty], dtype=float),
             )
             return float(est_val[0]), max(0.0, float(est_var[0])), "ordinary_kriging_2d"
 
@@ -448,12 +460,17 @@ class KrigingService:
         estimates: List[BlockEstimate] = []
 
         if not use_local_search and len(samples) >= min_samples:
-            sx = np.array([s.x for s in samples], dtype=float)
-            sy = np.array([s.y for s in samples], dtype=float)
-            sz = np.array([s.z * z_scale for s in samples], dtype=float)
+            st_pts = [_transform_aniso(s.x, s.y, s.z) for s in samples]
+            sx = np.array([p[0] for p in st_pts], dtype=float)
+            sy = np.array([p[1] for p in st_pts], dtype=float)
+            sz = np.array([p[2] for p in st_pts], dtype=float)
             sv = np.array([s.value for s in samples], dtype=float)
             is_3d = np.ptp(sz) > 1e-6 and OrdinaryKriging3D is not None
             try:
+                t_targets = [_transform_aniso(p[0], p[1], p[2]) for p in target_points]
+                tx_arr = np.array([p[0] for p in t_targets], dtype=float)
+                ty_arr = np.array([p[1] for p in t_targets], dtype=float)
+                tz_arr = np.array([p[2] for p in t_targets], dtype=float)
                 if is_3d:
                     ok_global = OrdinaryKriging3D(
                         sx, sy, sz, sv,
@@ -463,9 +480,6 @@ class KrigingService:
                         verbose=False,
                         enable_plotting=False,
                     )
-                    tx_arr = np.array([p[0] for p in target_points], dtype=float)
-                    ty_arr = np.array([p[1] for p in target_points], dtype=float)
-                    tz_arr = np.array([p[2] * z_scale for p in target_points], dtype=float)
                     vals_out, vars_out = ok_global.execute("points", tx_arr, ty_arr, tz_arr)
                     method_name = "ordinary_kriging_3d"
                 else:
@@ -477,8 +491,6 @@ class KrigingService:
                         verbose=False,
                         enable_plotting=False,
                     )
-                    tx_arr = np.array([p[0] for p in target_points], dtype=float)
-                    ty_arr = np.array([p[1] for p in target_points], dtype=float)
                     vals_out, vars_out = ok_global.execute("points", tx_arr, ty_arr)
                     method_name = "ordinary_kriging_2d"
 
@@ -499,10 +511,11 @@ class KrigingService:
             except Exception:
                 pass
 
-        # Local neighborhood kriging (consistent anisotropy-scaled Z distance — Re-Audit #38)
-        sample_coords = np.array([[s.x, s.y, s.z * z_scale] for s in samples], dtype=float)
+        # Local neighborhood kriging (consistent 3D rotated anisotropy — GEO-05)
+        sample_coords = np.array([_transform_aniso(s.x, s.y, s.z) for s in samples], dtype=float)
         for i, (tx, ty, tz) in enumerate(target_points):
-            dists = np.linalg.norm(sample_coords - np.array([tx, ty, tz * z_scale]), axis=1)
+            t_coord = np.array(_transform_aniso(tx, ty, tz), dtype=float)
+            dists = np.linalg.norm(sample_coords - t_coord, axis=1)
             order = np.argsort(dists)
             if search_radius is not None:
                 order = [idx for idx in order if dists[idx] <= search_radius]
