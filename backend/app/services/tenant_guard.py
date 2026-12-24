@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 
 from fastapi import HTTPException, status
-from sqlalchemy import Table, event, select
+from sqlalchemy import Table, event, inspect as sa_inspect, select
 from sqlalchemy.orm import Session, with_loader_criteria
 
 from ..database import Base
@@ -267,10 +267,11 @@ def _resolve_table_row_site(
     if pending is not None:
         fk_val = getattr(pending, fk_col, None)
         if fk_val is None:
-            # Try relationship attribute if FK scalar not populated yet.
+            # Try already-loaded relationship attribute if FK scalar not populated yet.
+            pending_loaded = sa_inspect(pending).dict
             for rel in pending.__mapper__.relationships:
-                if rel.target.name == parent_tbl:
-                    rel_obj = getattr(pending, rel.key, None)
+                if rel.target.name == parent_tbl and rel.key in pending_loaded:
+                    rel_obj = pending_loaded.get(rel.key)
                     if rel_obj is not None:
                         return _resolve_instance_site(session, rel_obj, visited)
     if fk_val is None:
@@ -303,10 +304,11 @@ def _resolve_instance_site(
     fk_col, parent_tbl, parent_col = path[0]
     fk_val = getattr(obj, fk_col, None)
     if fk_val is None:
-        # Check in-flight relationship objects before falling back.
+        # Check already-loaded in-flight relationship objects (avoid lazy loads).
+        obj_loaded = sa_inspect(obj).dict
         for rel in obj.__mapper__.relationships:
-            if rel.target.name == parent_tbl:
-                rel_obj = getattr(obj, rel.key, None)
+            if rel.target.name == parent_tbl and rel.key in obj_loaded:
+                rel_obj = obj_loaded.get(rel.key)
                 if rel_obj is not None:
                     return _resolve_instance_site(session, rel_obj, visited)
         return None
@@ -325,10 +327,111 @@ def _row_exists_in_pending_or_db(
     return session.execute(stmt, execution_options={"tenant_bypass": True}).first() is not None
 
 
+def _verify_scalar_fks(
+    session: Session,
+    obj: Any,
+    tbl: Table,
+    obj_site_id: str,
+    authorized_sites: FrozenSet[str],
+) -> None:
+    """Dynamically verify EVERY populated ForeignKey column belongs to obj's authorized site."""
+    for col in tbl.columns:
+        if not col.foreign_keys:
+            continue
+        val = getattr(obj, col.name, None)
+        if val is None:
+            continue
+        for fk in col.foreign_keys:
+            target_tbl = fk.column.table.name
+            target_col = fk.column.name
+            if target_tbl == "sites":
+                if str(val) not in authorized_sites or str(val) != obj_site_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Access denied to site {val}",
+                    )
+                continue
+            if target_tbl in GLOBAL_TABLES:
+                continue
+            if not _row_exists_in_pending_or_db(session, target_tbl, target_col, val):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Referenced {target_tbl} record '{val}' does not exist",
+                )
+            target_site_id = _resolve_table_row_site(
+                session, target_tbl, target_col, val
+            )
+            if target_site_id is None or target_site_id not in authorized_sites:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Access denied: cross-tenant reference on "
+                        f"{tbl.name}.{col.name}"
+                    ),
+                )
+            if target_site_id != obj_site_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Cross-site reference forbidden on {tbl.name}.{col.name} "
+                        f"(expected site {obj_site_id})"
+                    ),
+                )
+
+
+def _verify_loaded_relationships(
+    session: Session,
+    obj: Any,
+    tbl: Table,
+    obj_site_id: Optional[str],
+    authorized_sites: FrozenSet[str],
+    paths: Dict[str, List[Tuple[str, str, str]]],
+) -> None:
+    """SEC-R2: Verify already-loaded ORM relationship targets without triggering lazy loads."""
+    state = sa_inspect(obj)
+    loaded = state.dict
+    for rel in state.mapper.relationships:
+        if rel.key not in loaded:
+            continue
+        raw_val = loaded[rel.key]
+        if raw_val is None:
+            continue
+        targets = list(raw_val) if rel.uselist else [raw_val]
+        for rel_obj in targets:
+            if rel_obj is None:
+                continue
+            rel_tbl = getattr(rel_obj, "__table__", None)
+            if rel_tbl is None or rel_tbl.name in GLOBAL_TABLES:
+                continue
+            if rel_tbl.name == "sites":
+                rel_site = getattr(rel_obj, "site_id", None)
+                rel_site_str = str(rel_site) if rel_site is not None else None
+            elif rel_tbl.name in paths:
+                rel_site_str = _resolve_instance_site(session, rel_obj)
+            else:
+                continue
+            if rel_site_str is None or rel_site_str not in authorized_sites:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Access denied: cross-tenant relationship on "
+                        f"{tbl.name}.{rel.key}"
+                    ),
+                )
+            if obj_site_id is not None and rel_site_str != obj_site_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Cross-site relationship forbidden on {tbl.name}.{rel.key} "
+                        f"(expected site {obj_site_id})"
+                    ),
+                )
+
+
 def _before_flush_tenant_guard(
     session: Session, _flush_context: Any, _instances: Any
 ) -> None:
-    """Enforce object-level site ownership and all-ForeignKey same-site integrity."""
+    """Enforce object-level site ownership, loaded relationships, and scalar FK isolation."""
     guarded, authorized_sites = _is_guarded(session)
     if not guarded or authorized_sites is None:
         return
@@ -349,6 +452,12 @@ def _before_flush_tenant_guard(
                 )
 
             obj_site_id = _resolve_instance_site(session, obj)
+            # Check loaded relationships before failing on derived site_id=None so
+            # cross-site relationship assignments always raise cleanly (SEC-R2).
+            if obj not in deleted_set:
+                _verify_loaded_relationships(
+                    session, obj, tbl, obj_site_id, authorized_sites, paths
+                )
             if obj_site_id is None:
                 if tbl.name in _OPTIONAL_SITE_TABLES:
                     continue
@@ -362,52 +471,46 @@ def _before_flush_tenant_guard(
                     detail=f"Access denied to site {obj_site_id}",
                 )
 
-            # For inserts and updates, dynamically verify EVERY ForeignKey column.
             if obj in deleted_set:
                 continue
 
-            for col in tbl.columns:
-                if not col.foreign_keys:
+            _verify_scalar_fks(session, obj, tbl, obj_site_id, authorized_sites)
+
+
+def _after_flush_tenant_guard(session: Session, _flush_context: Any) -> None:
+    """SEC-R2: Re-verify persisted scalar FKs in the same transaction after relationship sync."""
+    guarded, authorized_sites = _is_guarded(session)
+    if not guarded or authorized_sites is None:
+        return
+
+    with tenant_bypass(session):
+        paths = get_ownership_paths()
+        checked = list(session.new) + list(session.dirty)
+        for obj in checked:
+            if obj in session.deleted:
+                continue
+            tbl = getattr(obj, "__table__", None)
+            if tbl is None or tbl.name in GLOBAL_TABLES:
+                continue
+            if tbl.name not in paths:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Tenant ownership undefined for table '{tbl.name}'",
+                )
+            obj_site_id = _resolve_instance_site(session, obj)
+            if obj_site_id is None:
+                if tbl.name in _OPTIONAL_SITE_TABLES:
                     continue
-                val = getattr(obj, col.name, None)
-                if val is None:
-                    continue
-                for fk in col.foreign_keys:
-                    target_tbl = fk.column.table.name
-                    target_col = fk.column.name
-                    if target_tbl == "sites":
-                        if str(val) not in authorized_sites:
-                            raise HTTPException(
-                                status_code=status.HTTP_403_FORBIDDEN,
-                                detail=f"Access denied to site {val}",
-                            )
-                        continue
-                    if target_tbl in GLOBAL_TABLES:
-                        continue
-                    if not _row_exists_in_pending_or_db(session, target_tbl, target_col, val):
-                        raise HTTPException(
-                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            detail=f"Referenced {target_tbl} record '{val}' does not exist",
-                        )
-                    target_site_id = _resolve_table_row_site(
-                        session, target_tbl, target_col, val
-                    )
-                    if target_site_id is None or target_site_id not in authorized_sites:
-                        raise HTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            detail=(
-                                f"Access denied: cross-tenant reference on "
-                                f"{tbl.name}.{col.name}"
-                            ),
-                        )
-                    if target_site_id != obj_site_id:
-                        raise HTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            detail=(
-                                f"Cross-site reference forbidden on {tbl.name}.{col.name} "
-                                f"(expected site {obj_site_id})"
-                            ),
-                        )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Access denied: missing tenant site ownership for '{tbl.name}'",
+                )
+            if obj_site_id not in authorized_sites:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Access denied to site {obj_site_id}",
+                )
+            _verify_scalar_fks(session, obj, tbl, obj_site_id, authorized_sites)
 
 
 def _build_site_filter_expr(
@@ -505,5 +608,6 @@ def register_tenant_guard() -> None:
     if _GUARD_REGISTERED:
         return
     event.listen(Session, "before_flush", _before_flush_tenant_guard)
+    event.listen(Session, "after_flush", _after_flush_tenant_guard)
     event.listen(Session, "do_orm_execute", _do_orm_execute_tenant_guard)
     _GUARD_REGISTERED = True

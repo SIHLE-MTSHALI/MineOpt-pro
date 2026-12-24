@@ -245,17 +245,22 @@ class TestEntityLinking:
     def test_link_to_entity(self, mock_db):
         """Test linking annotation to an entity."""
         from app.services.annotation_service import AnnotationService
-        
+
         mock_annotation = Mock()
+        mock_annotation.site_id = 'site-1'
         mock_db.query.return_value.filter.return_value.first.return_value = mock_annotation
-        
+
         service = AnnotationService(mock_db)
-        result = service.link_to_entity(
-            'annotation-id',
-            entity_type='surface',
-            entity_id='surface-123'
-        )
-        
+        with patch(
+            'app.services.annotation_service.resolve_annotation_entity_site',
+            return_value='site-1',
+        ):
+            result = service.link_to_entity(
+                'annotation-id',
+                entity_type='surface',
+                entity_id='surface-123'
+            )
+
         assert result is True
         assert mock_annotation.linked_entity_type == 'surface'
         assert mock_annotation.linked_entity_id == 'surface-123'

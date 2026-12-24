@@ -187,22 +187,27 @@ def create_annotation(
 ):
     """Create a new annotation."""
     service = get_annotation_service(db)
-    
-    annotation = service.create_annotation(
-        site_id=request.site_id,
-        text=request.text,
-        x=request.x,
-        y=request.y,
-        z=request.z,
-        annotation_type=request.annotation_type,
-        height=request.height,
-        rotation=request.rotation,
-        layer=request.layer,
-        color=request.color,
-        linked_entity_type=request.linked_entity_type,
-        linked_entity_id=request.linked_entity_id
-    )
-    
+
+    try:
+        annotation = service.create_annotation(
+            site_id=request.site_id,
+            text=request.text,
+            x=request.x,
+            y=request.y,
+            z=request.z,
+            annotation_type=request.annotation_type,
+            height=request.height,
+            rotation=request.rotation,
+            layer=request.layer,
+            color=request.color,
+            linked_entity_type=request.linked_entity_type,
+            linked_entity_id=request.linked_entity_id
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     return annotation_to_response(annotation)
 
 
@@ -262,8 +267,13 @@ def update_annotation(
     service = get_annotation_service(db)
     
     updates = {k: v for k, v in request.model_dump().items() if v is not None}
-    annotation = service.update_annotation(annotation_id, **updates)
-    
+    try:
+        annotation = service.update_annotation(annotation_id, **updates)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     if not annotation:
         raise HTTPException(status_code=404, detail="Annotation not found")
     
@@ -425,6 +435,8 @@ def link_to_entity(
     try:
         if not service.link_to_entity(annotation_id, request.entity_type, request.entity_id):
             raise HTTPException(status_code=404, detail="Annotation not found")
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

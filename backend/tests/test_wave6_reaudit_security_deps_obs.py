@@ -214,7 +214,8 @@ def test_53_httponly_refresh_cookie_lifecycle_and_safe_error_handler(w6_env):
     set_cookie = r_tok.headers.get("set-cookie", "")
     assert "mineopt_refresh_token=" in set_cookie
     assert "httponly" in set_cookie.lower()
-    assert "path=/auth" in set_cookie.lower()
+    assert "path=/" in set_cookie.lower()
+    assert "path=/auth" not in set_cookie.lower()
     assert "samesite=lax" in set_cookie.lower()
 
     access_tok = r_tok.json()["access_token"]

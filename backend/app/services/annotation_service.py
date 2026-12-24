@@ -237,6 +237,27 @@ class AnnotationService:
     # CRUD Operations
     # =========================================================================
     
+    def _validate_entity_link(
+        self,
+        site_id: str,
+        entity_type: Optional[str],
+        entity_id: Optional[str],
+    ) -> Optional[str]:
+        """SEC-R4: Validate linked entity type, existence, and same-site ownership."""
+        if entity_type is None and entity_id is None:
+            return None
+        if not entity_type or not entity_id:
+            raise ValueError(
+                "Both linked_entity_type and linked_entity_id must be provided together"
+            )
+        norm = entity_type.strip().lower()
+        owner_site = resolve_annotation_entity_site(self.db, norm, entity_id)
+        if owner_site is None:
+            raise LookupError(f"Linked {norm} '{entity_id}' not found")
+        if str(owner_site) != str(site_id):
+            raise ValueError("Linked entity must belong to the same site as the annotation")
+        return norm
+
     def create_annotation(
         self,
         site_id: str,
@@ -281,8 +302,10 @@ class AnnotationService:
             rotation=rotation,
             layer=layer,
             color=color,
-            linked_entity_type=linked_entity_type,
-            linked_entity_id=linked_entity_id,
+            linked_entity_type=self._validate_entity_link(
+                site_id, linked_entity_type, linked_entity_id
+            ),
+            linked_entity_id=linked_entity_id if linked_entity_type else None,
             created_at=datetime.datetime.utcnow()
         )
         
@@ -352,9 +375,16 @@ class AnnotationService:
         if not annotation:
             return None
         
-        allowed = {'text', 'x', 'y', 'z', 'height', 'rotation', 'layer', 
+        allowed = {'text', 'x', 'y', 'z', 'height', 'rotation', 'layer',
                    'color', 'linked_entity_type', 'linked_entity_id'}
-        
+
+        if 'linked_entity_type' in kwargs or 'linked_entity_id' in kwargs:
+            new_type = kwargs.get('linked_entity_type', annotation.linked_entity_type)
+            new_id = kwargs.get('linked_entity_id', annotation.linked_entity_id)
+            norm_type = self._validate_entity_link(annotation.site_id, new_type, new_id)
+            if norm_type is not None:
+                kwargs['linked_entity_type'] = norm_type
+
         for key, value in kwargs.items():
             if key in allowed:
                 setattr(annotation, key, value)
@@ -665,11 +695,8 @@ class AnnotationService:
         if not annotation:
             return False
 
-        owner_site = resolve_annotation_entity_site(self.db, entity_type, entity_id)
-        if owner_site is not None and str(owner_site) != str(annotation.site_id):
-            raise ValueError("Linked entity must belong to the same site as the annotation")
-
-        annotation.linked_entity_type = (entity_type or "").strip().lower()
+        norm = self._validate_entity_link(annotation.site_id, entity_type, entity_id)
+        annotation.linked_entity_type = norm
         annotation.linked_entity_id = entity_id
         self.db.commit()
 
@@ -824,8 +851,8 @@ class AnnotationService:
                 z=z,
                 annotation_type=AnnotationType.BOREHOLE_ID.value,
                 layer=layer,
-                linked_entity_type="borehole",
-                linked_entity_id=linked_id,
+                linked_entity_type=("borehole" if linked_id else None),
+                linked_entity_id=(linked_id or None),
             )
             annotations.append(annotation)
         
