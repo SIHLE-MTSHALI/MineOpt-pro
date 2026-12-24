@@ -71,6 +71,12 @@ class AsyncJobRequest(BaseModel):
     site_id: str
     schedule_version_id: str
     mode: str = "full"
+    calendar_id: Optional[str] = None
+    planning_horizon_id: Optional[str] = None
+    objective_profile_id: Optional[str] = None
+    coal_value_per_tonne: Optional[float] = None
+    waste_value_per_tonne: Optional[float] = None
+    enforce_full_extraction: bool = False
 
 
 # Legacy endpoint for backwards compatibility
@@ -223,21 +229,45 @@ def run_full_pass(
             "tasks_created": result.tasks_created,
             "flows_created": result.flows_created,
             "total_tonnes": result.total_tonnes,
+            "total_penalty": result.total_penalty,
+            "valuation_source": result.valuation_source,
+            "mass_conservation_verified": result.mass_conservation_verified,
+            "opening_tonnes": result.opening_tonnes,
+            "unmined_closing_tonnes": result.unmined_closing_tonnes,
+            "solver_status": result.solver_status,
             "diagnostics": result.diagnostics,
         },
     )
-    
+
     return {
         "run_id": run_request.request_id,
         "status": "Complete" if result.success else "Failed",
+        "success": result.success,
+        "solver_status": result.solver_status,
         "tasks_created": result.tasks_created,
+        "flows_created": result.flows_created,
         "total_tonnes": result.total_tonnes,
+        "total_cost": result.total_cost,
+        "total_benefit": result.total_benefit,
+        "total_penalty": result.total_penalty,
+        "opening_tonnes": result.opening_tonnes,
+        "unmined_closing_tonnes": result.unmined_closing_tonnes,
+        "mass_conservation_verified": result.mass_conservation_verified,
+        "valuation_source": result.valuation_source,
+        "solver_objective_value": result.solver_objective_value,
+        "explanation_count": result.explanation_count,
         "diagnostics": result.diagnostics,
         "result": {
             "tasks_created": result.tasks_created,
             "flows_created": result.flows_created,
             "total_tonnes": result.total_tonnes,
-            "diagnostics": result.diagnostics
+            "total_penalty": result.total_penalty,
+            "opening_tonnes": result.opening_tonnes,
+            "unmined_closing_tonnes": result.unmined_closing_tonnes,
+            "mass_conservation_verified": result.mass_conservation_verified,
+            "valuation_source": result.valuation_source,
+            "solver_status": result.solver_status,
+            "diagnostics": result.diagnostics,
         }
     }
 
@@ -333,6 +363,12 @@ def submit_optimization_job(request: AsyncJobRequest, db: Session = Depends(get_
         schedule_version_id=request.schedule_version_id,
         mode=request.mode if request.mode in ("fast", "full") else "full",
         session_factory=bound_factory,
+        calendar_id=request.calendar_id,
+        planning_horizon_id=request.planning_horizon_id,
+        objective_profile_id=request.objective_profile_id,
+        coal_value_per_tonne=request.coal_value_per_tonne,
+        waste_value_per_tonne=request.waste_value_per_tonne,
+        enforce_full_extraction=request.enforce_full_extraction,
     )
     return state.to_dict()
 

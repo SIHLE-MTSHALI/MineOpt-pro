@@ -63,6 +63,12 @@ class OptimizationJobManager:
         schedule_version_id: str,
         mode: str = "full",
         session_factory: Callable = SessionLocal,
+        calendar_id: Optional[str] = None,
+        planning_horizon_id: Optional[str] = None,
+        objective_profile_id: Optional[str] = None,
+        coal_value_per_tonne: Optional[float] = None,
+        waste_value_per_tonne: Optional[float] = None,
+        enforce_full_extraction: bool = False,
     ) -> JobState:
         job_id = str(uuid.uuid4())
         state = JobState(
@@ -94,6 +100,12 @@ class OptimizationJobManager:
                         site_id=site_id,
                         schedule_version_id=schedule_version_id,
                         mode=mode,
+                        calendar_id=calendar_id,
+                        planning_horizon_id=planning_horizon_id,
+                        objective_profile_id=objective_profile_id,
+                        coal_value_per_tonne=coal_value_per_tonne,
+                        waste_value_per_tonne=waste_value_per_tonne,
+                        enforce_full_extraction=enforce_full_extraction,
                     ),
                 )
                 with self._lock:
@@ -111,6 +123,11 @@ class OptimizationJobManager:
                             "total_tonnes": res.total_tonnes,
                             "coal_tonnes": res.coal_tonnes,
                             "waste_tonnes": res.waste_tonnes,
+                            "total_penalty": res.total_penalty,
+                            "opening_tonnes": res.opening_tonnes,
+                            "unmined_closing_tonnes": res.unmined_closing_tonnes,
+                            "mass_conservation_verified": res.mass_conservation_verified,
+                            "valuation_source": res.valuation_source,
                         }
                     else:
                         state.status = "failed"

@@ -223,6 +223,38 @@ class ShiftSchedulingService:
         if dup_q.first():
             errors.append(f"{person.full_name} is already assigned to another unit in this shift period.")
 
+        cur_dur_h = float(
+            period.duration_hours
+            if period.duration_hours is not None
+            else ((period.end_datetime - period.start_datetime).total_seconds() / 3600.0)
+        )
+        if not bool(period.is_working_period):
+            errors.append(f"Period '{period.name}' is not a working period.")
+        if bool(period.is_maintenance_window):
+            errors.append(f"Period '{period.name}' is marked as a maintenance window.")
+        if cur_dur_h > 24.0 + 1e-6:
+            errors.append(
+                f"Period '{period.name}' spans {cur_dur_h:.1f}h (>24h shift-scale limit) "
+                "and cannot be assigned as a single shift."
+            )
+
+        if unit is not None:
+            if (unit.status or "").strip().lower() == "maintenance":
+                errors.append(f"Equipment unit '{unit.name}' is in maintenance status.")
+            eq_windows = (
+                db.query(LeaveAndMaintenanceWindow)
+                .filter(
+                    LeaveAndMaintenanceWindow.site_id == site_id,
+                    LeaveAndMaintenanceWindow.target_type == "equipment",
+                    LeaveAndMaintenanceWindow.target_id == unit.unit_id,
+                )
+                .all()
+            )
+            for win in eq_windows:
+                if self.is_window_overlapping(win, period):
+                    errors.append(f"Equipment unit '{unit.name}' has an overlapping maintenance window.")
+                    break
+
         if unit and unit.required_qualification_id:
             pqs = (
                 db.query(PersonnelQualification)
@@ -232,29 +264,35 @@ class ShiftSchedulingService:
                 )
                 .all()
             )
-            if not self.has_valid_qualification(pqs, unit.required_qualification_id, period):
+            # SHIFT-R1: Pass shift start/end datetimes (not Period ORM object!).
+            if not self.has_valid_qualification(
+                pqs,
+                unit.required_qualification_id,
+                period.start_datetime,
+                period.end_datetime,
+            ):
                 errors.append(
                     f"{person.full_name} lacks valid certification for '{unit.name}' across the full shift window."
                 )
 
-        crew = (
-            db.query(Crew)
-            .filter(Crew.crew_id == person.crew_id, Crew.site_id == site_id)
-            .first()
-            if person.crew_id
-            else None
-        )
-        template = (
-            db.query(RosterTemplate)
-            .filter(RosterTemplate.template_id == crew.roster_template_id)
-            .first()
-            if (crew and crew.roster_template_id)
-            else None
-        )
-        anchor = getattr(template, "roster_epoch_date", None) or date(2026, 1, 1)
-        on_duty, reason = self.evaluate_crew_shift(crew, template, period, anchor)
-        if not on_duty:
-            errors.append(f"{person.full_name} is not rostered on duty ({reason}).")
+        # SHIFT-R1: General-pool operators (crew_id=None) are permitted just like solve_roster!
+        if person.crew_id:
+            crew = (
+                db.query(Crew)
+                .filter(Crew.crew_id == person.crew_id, Crew.site_id == site_id)
+                .first()
+            )
+            template = (
+                db.query(RosterTemplate)
+                .filter(RosterTemplate.template_id == crew.roster_template_id)
+                .first()
+                if (crew and crew.roster_template_id)
+                else None
+            )
+            anchor = getattr(template, "roster_epoch_date", None) or date(2026, 1, 1)
+            on_duty, reason = self.evaluate_crew_shift(crew, template, period, anchor)
+            if not on_duty:
+                errors.append(f"{person.full_name} is not rostered on duty ({reason}).")
 
         windows = (
             db.query(LeaveAndMaintenanceWindow)
@@ -270,15 +308,17 @@ class ShiftSchedulingService:
                 errors.append(f"{person.full_name} has an overlapping leave/absence window.")
                 break
 
-        rule = (
-            db.query(FatigueRuleSet)
-            .filter(FatigueRuleSet.site_id == site_id)
-            .order_by(FatigueRuleSet.is_default.desc())
-            .first()
-        )
-        min_rest_h = float(rule.min_rest_hours_between_shifts) if rule else 12.0
-        cur_dur_h = float(period.duration_hours or ((period.end_datetime - period.start_datetime).total_seconds() / 3600.0))
-        if cur_dur_h <= 24.0 + 1e-6 and min_rest_h > 0:
+        # SHIFT-R1: Enforce full fatigue parity with solve_roster (rest, consecutive shifts,
+        # consecutive nights, and rolling 7-day hours cap).
+        (
+            max_consec_shifts,
+            max_consec_nights,
+            min_rest_h,
+            max_weekly_hours,
+            _rs_id,
+        ) = self._resolve_fatigue_rules(db, site_id, None)
+
+        if cur_dur_h <= 24.0 + 1e-6:
             existing_q = (
                 db.query(ShiftAssignment, Period)
                 .join(Period, Period.period_id == ShiftAssignment.period_id)
@@ -290,19 +330,77 @@ class ShiftSchedulingService:
             )
             if exclude_assignment_id:
                 existing_q = existing_q.filter(ShiftAssignment.assignment_id != exclude_assignment_id)
+            shift_periods: List[Period] = [period]
             for _ex_a, ex_p in existing_q.all():
-                ex_dur_h = float(ex_p.duration_hours or ((ex_p.end_datetime - ex_p.start_datetime).total_seconds() / 3600.0))
+                ex_dur_h = float(
+                    ex_p.duration_hours
+                    if ex_p.duration_hours is not None
+                    else ((ex_p.end_datetime - ex_p.start_datetime).total_seconds() / 3600.0)
+                )
                 if ex_dur_h > 24.0 + 1e-6:
                     continue
-                if ex_p.end_datetime <= period.start_datetime:
-                    gap = (period.start_datetime - ex_p.end_datetime).total_seconds() / 3600.0
-                elif period.end_datetime <= ex_p.start_datetime:
-                    gap = (ex_p.start_datetime - period.end_datetime).total_seconds() / 3600.0
+                shift_periods.append(ex_p)
+                if min_rest_h > 0:
+                    if ex_p.end_datetime <= period.start_datetime:
+                        gap = (period.start_datetime - ex_p.end_datetime).total_seconds() / 3600.0
+                    elif period.end_datetime <= ex_p.start_datetime:
+                        gap = (ex_p.start_datetime - period.end_datetime).total_seconds() / 3600.0
+                    else:
+                        gap = 0.0
+                    if gap < min_rest_h - 1e-6:
+                        errors.append(
+                            f"Fatigue rest violation: only {gap:.1f}h rest vs required {min_rest_h:.1f}h."
+                        )
+
+            # Consecutive shifts (contiguous runs & calendar days)
+            shift_periods.sort(key=lambda p: p.start_datetime)
+            consec_run = 1
+            max_run = 1
+            for i in range(1, len(shift_periods)):
+                gap_h = (shift_periods[i].start_datetime - shift_periods[i - 1].end_datetime).total_seconds() / 3600.0
+                if gap_h <= 24.0 + 1e-6:
+                    consec_run += 1
+                    if consec_run > max_run:
+                        max_run = consec_run
                 else:
-                    gap = 0.0
-                if gap < min_rest_h - 1e-6:
+                    consec_run = 1
+            if max_run > max_consec_shifts:
+                errors.append(
+                    f"Fatigue consecutive-shift violation: {max_run} shifts vs max {max_consec_shifts}."
+                )
+
+            # Consecutive night shifts
+            if _normalize_shift_token(period.group_shift) == "night":
+                night_dates = sorted({p.start_datetime.date() for p in shift_periods if _normalize_shift_token(p.group_shift) == "night"})
+                n_run = 1
+                n_max = 1
+                for i in range(1, len(night_dates)):
+                    if (night_dates[i] - night_dates[i - 1]).days <= 1:
+                        n_run += 1
+                        if n_run > n_max:
+                            n_max = n_run
+                    else:
+                        n_run = 1
+                if n_max > max_consec_nights:
                     errors.append(
-                        f"Fatigue rest violation: only {gap:.1f}h rest vs required {min_rest_h:.1f}h."
+                        f"Fatigue consecutive-night violation: {n_max} night shifts vs max {max_consec_nights}."
+                    )
+
+            # Rolling 7-day hours cap
+            for anchor_p in shift_periods:
+                win_start = anchor_p.start_datetime
+                win_hrs = 0.0
+                for q in shift_periods:
+                    delta_s = (q.start_datetime - win_start).total_seconds()
+                    if -1e-6 <= delta_s < 7 * 86400 - 1e-6:
+                        win_hrs += float(
+                            q.duration_hours
+                            if q.duration_hours is not None
+                            else ((q.end_datetime - q.start_datetime).total_seconds() / 3600.0)
+                        )
+                if win_hrs > max_weekly_hours + 1e-6:
+                    errors.append(
+                        f"Fatigue rolling 7-day hours violation: {win_hrs:.1f}h vs max {max_weekly_hours:.1f}h."
                     )
                     break
 
@@ -408,6 +506,46 @@ class ShiftSchedulingService:
         # Fixed default roster epoch prevents cycle phase drift when query start shifts (SHIFT-05).
         anchor_date = date(2026, 1, 1)
         period_hours = [max(0.0, p.calculated_duration_hours) for p in periods]
+        # SHIFT-R2: Never staff periods exceeding 24h (e.g. Monthly/Weekly) as single fatigue-exempt shifts!
+        is_shift_scale = [h <= 24.0 + 1e-6 for h in period_hours]
+        non_shift_working = [
+            periods[i]
+            for i, p in enumerate(periods)
+            if p.is_working_period and not p.is_maintenance_window and not is_shift_scale[i]
+        ]
+        if non_shift_working:
+            roster_warnings.append(
+                f"Skipped {len(non_shift_working)} working period(s) exceeding 24.0h "
+                "(shift rostering requires shift-scale periods <= 24h)."
+            )
+        shift_scale_working_count = sum(
+            1
+            for i, p in enumerate(periods)
+            if p.is_working_period and not p.is_maintenance_window and is_shift_scale[i]
+        )
+        if shift_scale_working_count == 0 and non_shift_working:
+            return {
+                "solved": False,
+                "success": False,
+                "persisted": False,
+                "status": "INVALID_CALENDAR_GRANULARITY",
+                "site_id": site_id,
+                "calendar_id": calendar_id,
+                "fatigue_rule_set_id": resolved_rule_set_id,
+                "error": (
+                    "Selected calendar contains no shift-scale working periods (<= 24.0h). "
+                    "Split periods to Day or Shift granularity before running shift rostering."
+                ),
+                "warnings": roster_warnings,
+                "assignments_created": 0,
+                "manned_unit_shifts": 0,
+                "unmanned_unit_shifts": 0,
+                "maintenance_unit_shifts": 0,
+                "coverage_pct": 0.0,
+                "capacity_updates": 0,
+                "assignments": [],
+                "capacity_rollup": [],
+            }
 
         model = cp_model.CpModel()
         x: Dict[Tuple[int, int, int], cp_model.IntVar] = {}
@@ -427,7 +565,7 @@ class ShiftSchedulingService:
                     )
                 )
                 unit_maint[(u_idx, t_idx)] = is_maint
-                if is_maint or not period.is_working_period:
+                if is_maint or not period.is_working_period or not is_shift_scale[t_idx]:
                     continue
 
                 eligible_p: List[int] = []
@@ -711,6 +849,8 @@ class ShiftSchedulingService:
         for u_idx, unit in enumerate(units):
             for t_idx, period in enumerate(periods):
                 p_dur = period_hours[t_idx]
+                if not is_shift_scale[t_idx]:
+                    continue
                 if unit_maint.get((u_idx, t_idx), False) or not period.is_working_period:
                     maintenance_unit_shifts += 1
                     row_dict = {

@@ -594,27 +594,207 @@ class ProductionOptimizer:
                 area_slice_indices[s_item.area_id].append(s_item.idx)
             slices = remaining_slices
 
+        # 4. Load active PrecedenceRules & HorizonTargets BEFORE PINNED_ONLY return (PROD-R1, PROD-R2, PROD-R4)
+        all_prec_rules: List[PrecedenceRule] = (
+            db.query(PrecedenceRule)
+            .filter(
+                PrecedenceRule.site_id == config.site_id,
+                PrecedenceRule.is_active.is_(True),
+            )
+            .all()
+        )
+        prec_rules = [
+            pr for pr in all_prec_rules
+            if pr.predecessor_area_id is not None and pr.successor_area_id is not None
+        ]
+        unsupported_prec_rules = [
+            pr for pr in all_prec_rules
+            if pr.predecessor_area_id is None or pr.successor_area_id is None
+        ]
+
+        # Validate pinned tasks against BOTH explicit area-to-area precedence rules
+        # AND original vertical slice order (PROD-03, PROD-R1) — even when zero unpinned slices remain!
+        if pinned_area_period_qty and prec_rules:
+            for pr in prec_rules:
+                pred_id = pr.predecessor_area_id
+                succ_id = pr.successor_area_id
+                lag = max(0, int(pr.lag_periods or 0))
+                if (pr.rule_type or "").strip().lower() != "start_start":
+                    lag = max(1, lag)
+                raw_min_pct = pr.min_completion_pct
+                min_frac = max(0.01, min(1.0, (float(raw_min_pct) if raw_min_pct is not None else 100.0) / 100.0))
+                succ_pin_periods = [t_i for (aid, t_i), q_p in pinned_area_period_qty.items() if aid == succ_id and q_p > 1e-6]
+                if not succ_pin_periods:
+                    continue
+                pred_orig_tot = orig_area_total.get(pred_id, 0.0)
+                pred_rem_unpinned = sum(slices[s_i].tonnes for s_i in area_slice_indices.get(pred_id, []))
+                for t_succ in succ_pin_periods:
+                    req_t = t_succ - lag
+                    if req_t < 0 and pred_orig_tot > 1e-6:
+                        return ProductionScheduleResult(
+                            success=False,
+                            solver_status="INVALID_PIN",
+                            schedule_version_id=config.schedule_version_id,
+                            opening_tonnes=opening_tonnes,
+                            unmined_closing_tonnes=opening_tonnes,
+                            valuation_source=valuation_source,
+                            diagnostics=[
+                                f"Pinned task in successor area '{succ_id}' at period '{periods[t_succ].name}' "
+                                f"violates PrecedenceRule '{pr.name}' (lag={lag})."
+                            ],
+                        )
+                    pred_pinned_by_req = sum(
+                        q_p for (aid, t_i), q_p in pinned_area_period_qty.items()
+                        if aid == pred_id and t_i <= req_t
+                    )
+                    pred_pinned_after_req = sum(
+                        q_p for (aid, t_i), q_p in pinned_area_period_qty.items()
+                        if aid == pred_id and t_i > req_t
+                    )
+                    max_possible_by_req = max(0.0, pred_orig_tot - pred_pinned_after_req)
+                    if pred_orig_tot > 1e-6 and (
+                        (pred_rem_unpinned <= 1e-6 and pred_pinned_by_req + 1e-4 < min_frac * pred_orig_tot)
+                        or (max_possible_by_req + 1e-4 < min_frac * pred_orig_tot)
+                    ):
+                        return ProductionScheduleResult(
+                            success=False,
+                            solver_status="INVALID_PIN",
+                            schedule_version_id=config.schedule_version_id,
+                            opening_tonnes=opening_tonnes,
+                            unmined_closing_tonnes=opening_tonnes,
+                            valuation_source=valuation_source,
+                            diagnostics=[
+                                f"Pinned task in successor area '{succ_id}' at period '{periods[t_succ].name}' "
+                                f"violates PrecedenceRule '{pr.name}': predecessor can complete at most "
+                                f"{(pred_pinned_by_req if pred_rem_unpinned <= 1e-6 else max_possible_by_req):.1f}t "
+                                f"of required {min_frac * pred_orig_tot:.1f}t by period end."
+                            ],
+                        )
+
+        # Validate pinned successor slices against original vertical slice order (PROD-03, PROD-R1).
+        if pinned_by_slice_period:
+            for aid, sl_order in orig_area_slice_order.items():
+                for pos in range(len(sl_order) - 1):
+                    prev_si = sl_order[pos]
+                    next_si = sl_order[pos + 1]
+                    succ_ts = [t_p for (a_p, si_p, t_p), q in pinned_by_slice_period.items() if a_p == aid and si_p == next_si and q > 1e-6]
+                    if not succ_ts:
+                        continue
+                    prev_orig = orig_slice_tonnes.get((aid, prev_si), 0.0)
+                    prev_rem = sum(s.tonnes for s in slices if s.area_id == aid and s.slice_index == prev_si)
+                    for t_succ in succ_ts:
+                        req_t = t_succ - 1
+                        if req_t < 0 and prev_orig > 1e-6:
+                            return ProductionScheduleResult(
+                                success=False,
+                                solver_status="INVALID_PIN",
+                                schedule_version_id=config.schedule_version_id,
+                                opening_tonnes=opening_tonnes,
+                                unmined_closing_tonnes=opening_tonnes,
+                                valuation_source=valuation_source,
+                                diagnostics=[
+                                    f"Pinned task on slice {next_si} of area '{aid}' in period '{periods[t_succ].name}' "
+                                    f"violates vertical precedence (slice {prev_si} cannot finish before period 0)."
+                                ],
+                            )
+                        prev_pin_by_req = sum(
+                            q for (a_p, si_p, t_p), q in pinned_by_slice_period.items()
+                            if a_p == aid and si_p == prev_si and t_p <= req_t
+                        )
+                        prev_pin_after_req = sum(
+                            q for (a_p, si_p, t_p), q in pinned_by_slice_period.items()
+                            if a_p == aid and si_p == prev_si and t_p > req_t
+                        )
+                        if prev_orig > 1e-6 and (
+                            (prev_rem <= 1e-6 and prev_pin_by_req + 1e-4 < prev_orig)
+                            or (prev_orig - prev_pin_after_req + 1e-4 < prev_orig)
+                        ):
+                            return ProductionScheduleResult(
+                                success=False,
+                                solver_status="INVALID_PIN",
+                                schedule_version_id=config.schedule_version_id,
+                                opening_tonnes=opening_tonnes,
+                                unmined_closing_tonnes=opening_tonnes,
+                                valuation_source=valuation_source,
+                                diagnostics=[
+                                    f"Pinned task on slice {next_si} of area '{aid}' violates vertical precedence: "
+                                    f"predecessor slice {prev_si} cannot finish {prev_orig:.1f}t before period '{periods[t_succ].name}'."
+                                ],
+                            )
+
+        # PROD-R4: Site-check explicit planning_horizon_id; PROD-R2: check overlap ambiguity BEFORE PINNED_ONLY!
+        if config.planning_horizon_id:
+            hz = (
+                db.query(PlanningHorizon)
+                .filter(
+                    PlanningHorizon.horizon_id == config.planning_horizon_id,
+                    PlanningHorizon.site_id == config.site_id,
+                )
+                .first()
+            )
+            if hz is None:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="INVALID_PLANNING_HORIZON",
+                    schedule_version_id=config.schedule_version_id,
+                    opening_tonnes=opening_tonnes,
+                    unmined_closing_tonnes=opening_tonnes,
+                    valuation_source=valuation_source,
+                    diagnostics=[
+                        f"PlanningHorizon '{config.planning_horizon_id}' not found for site '{config.site_id}'."
+                    ],
+                )
+            horizon_ids = [hz.horizon_id]
+        else:
+            horizon_ids = [
+                h.horizon_id
+                for h in db.query(PlanningHorizon)
+                .filter(PlanningHorizon.site_id == config.site_id)
+                .all()
+            ]
+        target_by_period: Dict[str, HorizonTarget] = {}
+        if horizon_ids:
+            all_hts = (
+                db.query(HorizonTarget)
+                .filter(
+                    HorizonTarget.horizon_id.in_(horizon_ids),
+                    HorizonTarget.period_id.in_(period_ids),
+                )
+                .all()
+            )
+            seen_per_hz: Dict[str, List[str]] = defaultdict(list)
+            for ht in all_hts:
+                if ht.period_id:
+                    seen_per_hz[ht.period_id].append(ht.horizon_id)
+            overlaps = {pid: hzs for pid, hzs in seen_per_hz.items() if len(set(hzs)) > 1}
+            if overlaps and not config.planning_horizon_id:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="AMBIGUOUS_HORIZON_TARGETS",
+                    schedule_version_id=config.schedule_version_id,
+                    opening_tonnes=opening_tonnes,
+                    unmined_closing_tonnes=opening_tonnes,
+                    valuation_source=valuation_source,
+                    diagnostics=[
+                        f"Overlapping PlanningHorizon targets for period(s) {sorted(overlaps.keys())}; "
+                        "specify planning_horizon_id explicitly."
+                    ],
+                )
+            for ht in all_hts:
+                if ht.period_id:
+                    target_by_period[ht.period_id] = ht
+
         if not slices:
             if pinned_tasks:
                 db.query(DecisionExplanation).filter(
                     DecisionExplanation.schedule_version_id == config.schedule_version_id
                 ).delete(synchronize_session=False)
                 sr_pin = round(pinned_waste_tonnes / pinned_coal_tonnes, 3) if pinned_coal_tonnes > 0 else None
-                # Evaluate HorizonTargets in PINNED_ONLY mode (PROD-04)
+                # Evaluate validated HorizonTargets in PINNED_ONLY mode (PROD-04, PROD-R2)
                 pin_penalty = 0.0
                 pin_pen_breakdown: List[Dict[str, Any]] = []
-                h_ids_pin = [
-                    config.planning_horizon_id
-                ] if config.planning_horizon_id else [
-                    h.horizon_id for h in db.query(PlanningHorizon).filter(PlanningHorizon.site_id == config.site_id).all()
-                ]
-                pin_targets: Dict[str, HorizonTarget] = {}
-                if h_ids_pin:
-                    for ht in db.query(HorizonTarget).filter(HorizonTarget.horizon_id.in_(h_ids_pin), HorizonTarget.period_id.in_(period_ids)).all():
-                        if ht.period_id:
-                            pin_targets[ht.period_id] = ht
                 for t_idx_p, per_p in enumerate(periods):
-                    ht_p = pin_targets.get(per_p.period_id)
+                    ht_p = target_by_period.get(per_p.period_id)
                     if ht_p is None:
                         continue
                     use_total_p = ht_p.target_total_tonnes is not None
@@ -690,120 +870,7 @@ class ProductionOptimizer:
                 diagnostics=["No unlocked ActivityArea slices with positive tonnes found."],
             )
 
-        # 4. Load active PrecedenceRules (including surfacing unsupported activity-only rules) and HorizonTargets
-        all_prec_rules: List[PrecedenceRule] = (
-            db.query(PrecedenceRule)
-            .filter(
-                PrecedenceRule.site_id == config.site_id,
-                PrecedenceRule.is_active.is_(True),
-            )
-            .all()
-        )
-        prec_rules = [
-            pr for pr in all_prec_rules
-            if pr.predecessor_area_id is not None and pr.successor_area_id is not None
-        ]
-        unsupported_prec_rules = [
-            pr for pr in all_prec_rules
-            if pr.predecessor_area_id is None or pr.successor_area_id is None
-        ]
-
-        # Validate pinned tasks against BOTH explicit area-to-area precedence rules
-        # AND original vertical slice order (PROD-03).
-        if pinned_area_period_qty and prec_rules:
-            for pr in prec_rules:
-                pred_id = pr.predecessor_area_id
-                succ_id = pr.successor_area_id
-                lag = max(0, int(pr.lag_periods or 0))
-                if (pr.rule_type or "").strip().lower() != "start_start":
-                    lag = max(1, lag)
-                raw_min_pct = pr.min_completion_pct
-                min_frac = max(0.01, min(1.0, (float(raw_min_pct) if raw_min_pct is not None else 100.0) / 100.0))
-                succ_pin_periods = [t_i for (aid, t_i), q_p in pinned_area_period_qty.items() if aid == succ_id and q_p > 1e-6]
-                if not succ_pin_periods:
-                    continue
-                pred_orig_tot = orig_area_total.get(pred_id, 0.0)
-                for t_succ in succ_pin_periods:
-                    req_t = t_succ - lag
-                    if req_t < 0 and pred_orig_tot > 1e-6:
-                        return ProductionScheduleResult(
-                            success=False,
-                            solver_status="INVALID_PIN",
-                            schedule_version_id=config.schedule_version_id,
-                            opening_tonnes=opening_tonnes,
-                            unmined_closing_tonnes=opening_tonnes,
-                            valuation_source=valuation_source,
-                            diagnostics=[
-                                f"Pinned task in successor area '{succ_id}' at period '{periods[t_succ].name}' "
-                                f"violates PrecedenceRule '{pr.name}' (lag={lag})."
-                            ],
-                        )
-                    pred_pinned_by_req = sum(
-                        q_p for (aid, t_i), q_p in pinned_area_period_qty.items()
-                        if aid == pred_id and t_i <= req_t
-                    )
-                    pred_rem_unpinned = sum(slices[s_i].tonnes for s_i in area_slice_indices.get(pred_id, []))
-                    # If predecessor has NO unpinned material left to finish by req_t, fail immediately.
-                    if pred_orig_tot > 1e-6 and pred_rem_unpinned <= 1e-6 and pred_pinned_by_req + 1e-4 < min_frac * pred_orig_tot:
-                        return ProductionScheduleResult(
-                            success=False,
-                            solver_status="INVALID_PIN",
-                            schedule_version_id=config.schedule_version_id,
-                            opening_tonnes=opening_tonnes,
-                            unmined_closing_tonnes=opening_tonnes,
-                            valuation_source=valuation_source,
-                            diagnostics=[
-                                f"Pinned task in successor area '{succ_id}' at period '{periods[t_succ].name}' "
-                                f"violates PrecedenceRule '{pr.name}': predecessor only completed "
-                                f"{pred_pinned_by_req:.1f}t of required {min_frac * pred_orig_tot:.1f}t by period end."
-                            ],
-                        )
-
-        # Also validate pinned successor slices against original vertical slice order (PROD-03).
-        if pinned_by_slice_period:
-            for aid, sl_order in orig_area_slice_order.items():
-                for pos in range(len(sl_order) - 1):
-                    prev_si = sl_order[pos]
-                    next_si = sl_order[pos + 1]
-                    succ_ts = [t_p for (a_p, si_p, t_p), q in pinned_by_slice_period.items() if a_p == aid and si_p == next_si and q > 1e-6]
-                    if not succ_ts:
-                        continue
-                    prev_orig = orig_slice_tonnes.get((aid, prev_si), 0.0)
-                    prev_rem = sum(s.tonnes for s in slices if s.area_id == aid and s.slice_index == prev_si)
-                    for t_succ in succ_ts:
-                        req_t = t_succ - 1
-                        if req_t < 0 and prev_orig > 1e-6:
-                            return ProductionScheduleResult(
-                                success=False,
-                                solver_status="INVALID_PIN",
-                                schedule_version_id=config.schedule_version_id,
-                                opening_tonnes=opening_tonnes,
-                                unmined_closing_tonnes=opening_tonnes,
-                                valuation_source=valuation_source,
-                                diagnostics=[
-                                    f"Pinned task on slice {next_si} of area '{aid}' in period '{periods[t_succ].name}' "
-                                    f"violates vertical precedence (slice {prev_si} cannot finish before period 0)."
-                                ],
-                            )
-                        prev_pin_by_req = sum(
-                            q for (a_p, si_p, t_p), q in pinned_by_slice_period.items()
-                            if a_p == aid and si_p == prev_si and t_p <= req_t
-                        )
-                        if prev_orig > 1e-6 and prev_rem <= 1e-6 and prev_pin_by_req + 1e-4 < prev_orig:
-                            return ProductionScheduleResult(
-                                success=False,
-                                solver_status="INVALID_PIN",
-                                schedule_version_id=config.schedule_version_id,
-                                opening_tonnes=opening_tonnes,
-                                unmined_closing_tonnes=opening_tonnes,
-                                valuation_source=valuation_source,
-                                diagnostics=[
-                                    f"Pinned task on slice {next_si} of area '{aid}' violates vertical precedence: "
-                                    f"predecessor slice {prev_si} completed only {prev_pin_by_req:.1f}t of {prev_orig:.1f}t."
-                                ],
-                            )
-
-        # Collect applicable precedence links between populated areas
+        # Collect applicable precedence links (including fully-pinned successors — PROD-R1!)
         vertical_pairs: List[Tuple[int, int]] = []
         for aid, s_list in area_slice_indices.items():
             for k in range(len(s_list) - 1):
@@ -813,53 +880,12 @@ class ProductionOptimizer:
             pr
             for pr in prec_rules
             if pr.predecessor_area_id in orig_area_total
-            and pr.successor_area_id in area_slice_indices
+            and pr.successor_area_id in orig_area_total
             and pr.predecessor_area_id != pr.successor_area_id
         ]
 
-        if config.planning_horizon_id:
-            horizon_ids = [config.planning_horizon_id]
-        else:
-            horizon_ids = [
-                h.horizon_id
-                for h in db.query(PlanningHorizon)
-                .filter(PlanningHorizon.site_id == config.site_id)
-                .all()
-            ]
-        target_by_period: Dict[str, HorizonTarget] = {}
-        if horizon_ids:
-            all_hts = (
-                db.query(HorizonTarget)
-                .filter(
-                    HorizonTarget.horizon_id.in_(horizon_ids),
-                    HorizonTarget.period_id.in_(period_ids),
-                )
-                .all()
-            )
-            seen_per_hz: Dict[str, List[str]] = defaultdict(list)
-            for ht in all_hts:
-                if ht.period_id:
-                    seen_per_hz[ht.period_id].append(ht.horizon_id)
-            overlaps = {pid: hzs for pid, hzs in seen_per_hz.items() if len(set(hzs)) > 1}
-            if overlaps and not config.planning_horizon_id:
-                return ProductionScheduleResult(
-                    success=False,
-                    solver_status="AMBIGUOUS_HORIZON_TARGETS",
-                    schedule_version_id=config.schedule_version_id,
-                    opening_tonnes=opening_tonnes,
-                    unmined_closing_tonnes=opening_tonnes,
-                    valuation_source=valuation_source,
-                    diagnostics=[
-                        f"Overlapping PlanningHorizon targets for period(s) {sorted(overlaps.keys())}; "
-                        "specify planning_horizon_id explicitly."
-                    ],
-                )
-            for ht in all_hts:
-                if ht.period_id:
-                    target_by_period[ht.period_id] = ht
-
         # 5. Construct OR-Tools MILP
-        has_binaries = bool(vertical_pairs or valid_prec_rules)
+        has_binaries = bool(vertical_pairs or valid_prec_rules or pinned_by_slice_period)
         solver, solver_name = self._create_solver(has_binaries=has_binaries)
         time_limit = config.time_limit_seconds
         if time_limit is None:
@@ -926,13 +952,33 @@ class ProductionOptimizer:
         for (r_idx, t_idx), vars_rt in res_period_vars.items():
             solver.Add(sum(vars_rt) <= cap[(r_idx, t_idx)])
 
-        # Constraint C: Vertical slice sequencing (slice k must finish before slice k+1 starts)
+        # Constraint C: Vertical slice sequencing (including pinned successors against unpinned predecessors!)
         done_slice_var: Dict[Tuple[int, int], Any] = {}
         predecessor_slice_ids = {p for p, _ in vertical_pairs}
+        # Also include any unpinned slice whose immediate vertical successor is pinned.
+        pinned_vert_reqs: List[Tuple[int, int]] = []
+        if pinned_by_slice_period:
+            for aid, sl_order in orig_area_slice_order.items():
+                for pos in range(len(sl_order) - 1):
+                    prev_si = sl_order[pos]
+                    next_si = sl_order[pos + 1]
+                    succ_ts = [t_p for (a_p, si_p, t_p), q in pinned_by_slice_period.items() if a_p == aid and si_p == next_si and q > 1e-6]
+                    if not succ_ts:
+                        continue
+                    for s_i in area_slice_indices.get(aid, []):
+                        if slices[s_i].slice_index == prev_si:
+                            predecessor_slice_ids.add(s_i)
+                            for t_s in succ_ts:
+                                if t_s - 1 >= 0:
+                                    pinned_vert_reqs.append((s_i, t_s - 1))
+
         for s_prev_idx in predecessor_slice_ids:
             s_prev = slices[s_prev_idx]
-            cum_expr = 0.0
+            target_prev = orig_slice_tonnes.get((s_prev.area_id, s_prev.slice_index), s_prev.tonnes)
+            cum_expr: Any = 0.0
             for t_idx in range(num_periods):
+                if pinned_by_slice_period:
+                    cum_expr = cum_expr + pinned_by_slice_period.get((s_prev.area_id, s_prev.slice_index, t_idx), 0.0)
                 vars_t = [
                     x[(s_prev_idx, r_idx, t_idx)]
                     for r_idx in range(num_res)
@@ -942,7 +988,10 @@ class ProductionOptimizer:
                     cum_expr = cum_expr + sum(vars_t)
                 d_var = solver.BoolVar(f"done_s{s_prev_idx}_t{t_idx}")
                 done_slice_var[(s_prev_idx, t_idx)] = d_var
-                solver.Add(cum_expr >= s_prev.tonnes * d_var)
+                solver.Add(cum_expr >= target_prev * d_var)
+
+        for s_prev_idx, req_tp in pinned_vert_reqs:
+            solver.Add(done_slice_var[(s_prev_idx, req_tp)] == 1)
 
         for s_prev_idx, s_next_idx in vertical_pairs:
             s_next = slices[s_next_idx]
@@ -1001,7 +1050,7 @@ class ProductionOptimizer:
                 if req_tp >= 0:
                     solver.Add(area_done_var[(pred_id, round(min_frac, 4), req_tp)] == 1)
 
-            for s_succ_idx in area_slice_indices[succ_id]:
+            for s_succ_idx in area_slice_indices.get(succ_id, []):
                 s_succ = slices[s_succ_idx]
                 for t_idx in range(num_periods):
                     vars_st = [

@@ -55,6 +55,7 @@ export default function ScheduleGanttPanel() {
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
   const [activeJob, setActiveJob] = useState(null);
+  const [lastOptMeta, setLastOptMeta] = useState(null);
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareData, setCompareData] = useState(null);
   const [comparing, setComparing] = useState(false);
@@ -408,6 +409,13 @@ export default function ScheduleGanttPanel() {
       const tasksCreated = res.tasks_created ?? res.result?.tasks_created ?? 0;
       const totalTonnes = res.total_tonnes ?? res.result?.total_tonnes ?? 0;
       const ok = res.success ?? res.status === 'Complete';
+      setLastOptMeta({
+        valuation_source: res.valuation_source ?? res.result?.valuation_source ?? null,
+        mass_conservation_verified: res.mass_conservation_verified ?? res.result?.mass_conservation_verified ?? null,
+        opening_tonnes: res.opening_tonnes ?? res.result?.opening_tonnes ?? null,
+        unmined_closing_tonnes: res.unmined_closing_tonnes ?? res.result?.unmined_closing_tonnes ?? null,
+        total_penalty: res.total_penalty ?? res.result?.total_penalty ?? null,
+      });
       showToast(
         `OR-Tools MILP scheduled ${tasksCreated} tasks (${Math.round(totalTonnes).toLocaleString()} t)`,
         ok ? 'success' : 'warning'
@@ -457,6 +465,15 @@ export default function ScheduleGanttPanel() {
           return;
         }
         setRunning(false);
+        if (cur.result) {
+          setLastOptMeta({
+            valuation_source: cur.result.valuation_source ?? null,
+            mass_conservation_verified: cur.result.mass_conservation_verified ?? null,
+            opening_tonnes: cur.result.opening_tonnes ?? null,
+            unmined_closing_tonnes: cur.result.unmined_closing_tonnes ?? null,
+            total_penalty: cur.result.total_penalty ?? null,
+          });
+        }
         await loadVersionDetails(effectiveVersionId);
         await loadSiteContext(currentSiteId);
         bumpSceneRevision();
@@ -674,6 +691,26 @@ export default function ScheduleGanttPanel() {
           >
             Cancel
           </button>
+        </div>
+      )}
+
+      {lastOptMeta && (lastOptMeta.valuation_source != null || lastOptMeta.mass_conservation_verified != null || lastOptMeta.total_penalty != null) && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--surface-1)] px-3 py-1 text-[10px] text-[var(--text-secondary)]">
+          {lastOptMeta.valuation_source != null && (
+            <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5">
+              Valuation: <strong className="text-[var(--text-primary)]">{lastOptMeta.valuation_source}</strong>
+            </span>
+          )}
+          {lastOptMeta.mass_conservation_verified != null && (
+            <span className={`rounded px-1.5 py-0.5 ${lastOptMeta.mass_conservation_verified ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
+              {lastOptMeta.mass_conservation_verified ? 'Mass Balanced' : 'Unmined Remainder'}
+            </span>
+          )}
+          {lastOptMeta.total_penalty != null && (
+            <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5">
+              Penalty: <strong className="text-[var(--text-primary)]">{Number(lastOptMeta.total_penalty).toLocaleString()}</strong>
+            </span>
+          )}
         </div>
       )}
 
