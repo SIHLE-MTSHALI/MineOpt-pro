@@ -4,6 +4,18 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.24.0] — 2026-12-24 (Fourth Deep Audit Wave 12: Pinned Precedence, Valuation Exposure, Shift Validator & Granularity)
+
+### Fixed
+- **Pinned & Partial-Pin Precedence Validation (`PROD-R1`, `#168`)**: Moved `PrecedenceRule` loading and pinned area/vertical precedence validation above the `PINNED_ONLY` early return; enforced `max_possible_by_req = orig_total - pinned_after_req` for both area-level and vertical slice ordering; kept `valid_prec_rules` active even when the successor area is fully pinned and included pinned successor vertical requirements in Constraint C.
+- **Horizon Ambiguity Guard & Cross-Site Validation (`PROD-R2`, `PROD-R4`, `#168`)**: Moved overlapping `HorizonTarget` ambiguity detection above the `PINNED_ONLY` early return so fully-pinned schedules cannot bypass `AMBIGUOUS_HORIZON_TARGETS`; validated `PlanningHorizon.site_id == config.site_id` (`INVALID_PLANNING_HORIZON`).
+- **Valuation & Mass-Balance Evidence Exposure (`PROD-R3`, `#168`)**: Exposed `valuation_source`, `mass_conservation_verified`, `opening_tonnes`, `unmined_closing_tonnes`, and `total_penalty` in `/optimization/run-full`, async job requests/results (`job_manager.py`), and compact inline badges in `ScheduleGanttPanel.jsx`.
+- **Shift Candidate Validator Parity (`SHIFT-R1`, `#168`)**: Passed `(period.start_datetime, period.end_datetime)` into `has_valid_qualification` (eliminating `AttributeError: 'Period' object has no attribute 'tzinfo'`); added equipment maintenance window checks, non-working/maintenance/>24h checks, general-pool (`crew_id=None`) alignment, and full fatigue parity (min rest, consecutive shifts, consecutive nights, rolling 7-day hours).
+- **Long-Period Shift Staffing Guard (`SHIFT-R2`, `#168`)**: Excluded working periods exceeding `24.0 h` from shift staffing variable creation and returned `INVALID_CALENDAR_GRANULARITY` when no shift-scale working periods remain.
+
+### Testing
+- Added `backend/tests/test_fourth_audit_wave12_prod_and_shift.py` covering `PROD-R1`–`PROD-R4` and `SHIFT-R1`–`SHIFT-R2`.
+
 ## [2.23.0] — 2026-12-24 (Fourth Deep Audit Wave 11: Flexible Calendar Integrity & Cross-Service Selection)
 
 ### Fixed
