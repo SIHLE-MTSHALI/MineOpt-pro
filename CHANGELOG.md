@@ -4,6 +4,18 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.27.0] — 2026-12-24 (Fourth Deep Audit Wave 15: Delivery Hardening, Observability Resilience & UI Abort Isolation)
+
+### Fixed
+- **Semantic CI Lock Verification (`DEL-R1`, `#171`)**: Upgraded `.github/workflows/ci.yml` lockfile check to compile with matching `--python-platform x86_64-unknown-linux-gnu` and assert exact normalized package/version equality (`cur == comp`) with full drift diffs (`only_in_lock`, `only_in_compiled`, `version_mismatches`).
+- **Supply-Chain Action SHA Pinning & Least Privilege (`DEL-R3`, `#171`)**: Pinned every `uses:` action in `.github/workflows/ci.yml` and `.github/workflows/release.yml` to immutable 40-char commit SHAs (`actions/checkout`, `actions/setup-python`, `actions/setup-node`) and declared explicit minimal `permissions: { contents: read }` in CI. Retained the expiry-enforced Pillow `CVE-2026-137940` allowlist (`2027-02-01`) as PyPI latest remains `13.0.0` (`DEL-R2`).
+- **Redis Outage Delta Buffering & Metrics Scraper Auth (`DEL-R4`, `#171`)**: Buffered metric increments during Redis outages in `_PENDING_REDIS_DELTAS`, flushed them on recovery without losing concurrent increments, cleared local/pending/Redis state in `reset_metrics()`, and added constant-time `METRICS_SCRAPE_TOKEN` auth (`X-Metrics-Token` / `Authorization: Bearer`) alongside admin JWT fallback on `GET /health/metrics`.
+- **Budget Panel Per-Operation Abort Isolation (`UI-R2`, `#171`)**: Replaced the shared `abortRef` in `BudgetingPanel.jsx` with dedicated `loadAbortRef`, `mcAbortRef`, `compareAbortRef`, and `forkAbortRef`, aborting prior in-flight calls per operation and aborting all four on site switch/unmount; forwarded `{ signal }` in `handleForkScenario`.
+
+### Testing
+- Added `backend/tests/test_fourth_audit_wave15_delivery_and_obs.py` covering `DEL-R1`, `DEL-R3`, `DEL-R4` (Redis outage buffer/flush + `METRICS_SCRAPE_TOKEN` auth), and `DEL-R5` (ASGI reverse-proxy `/api/...` cookie refresh/logout flow).
+- Added `frontend/src/__tests__/Wave15RealAppResilience.test.jsx` covering real `App`/`ProtectedRoute`/`WorkspaceDock` lazy/error boundaries (`UI-R1`) and `BudgetingPanel` per-operation abort isolation (`UI-R2`).
+
 ## [2.26.0] — 2026-12-24 (Fourth Deep Audit Wave 14: Staged Stockpiles, CHPP Rejects, Frustum Volume, CAD Holes & Kriging)
 
 ### Fixed
