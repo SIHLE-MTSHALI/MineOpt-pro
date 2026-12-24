@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Building2, Calendar, Layers, Plus, Settings2, Trash2, Truck, X } from 'lucide-react';
+import { Building2, Calendar, Layers, Plus, Scissors, Settings2, Star, Trash2, Truck, X } from 'lucide-react';
 import { calendarAPI, configAPI, crsAPI, resourcesAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
@@ -46,6 +46,24 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
   const [calPeriods, setCalPeriods] = useState('14');
   const [calGranularity, setCalGranularity] = useState('Shift');
   const [calHours, setCalHours] = useState('12');
+  const [calShiftsPerDay, setCalShiftsPerDay] = useState('2');
+  const [calFyStartMonth, setCalFyStartMonth] = useState('1');
+  const [calWeekStartDay, setCalWeekStartDay] = useState('0');
+  const [calWorkDays, setCalWorkDays] = useState([0, 1, 2, 3, 4, 5, 6]);
+  const [calCustomUnit, setCalCustomUnit] = useState('days');
+  const [calCustomValue, setCalCustomValue] = useState('10');
+  const [calIsDefault, setCalIsDefault] = useState(false);
+  const [calSegments, setCalSegments] = useState([
+    { granularity: 'Shift', num_periods: 4, shift_hours: 12 },
+    { granularity: 'Week', num_periods: 4 },
+    { granularity: 'Month', num_periods: 6 },
+    { granularity: 'Quarter', num_periods: 4 },
+    { granularity: 'Year', num_periods: 5 },
+  ]);
+  const [expandedCalId, setExpandedCalId] = useState(null);
+  const [calPeriodRows, setCalPeriodRows] = useState([]);
+  const [selectedPeriodIds, setSelectedPeriodIds] = useState([]);
+  const [splitTarget, setSplitTarget] = useState('Quarter');
 
   const [fleets, setFleets] = useState([]);
   const [fleetName, setFleetName] = useState('');
@@ -143,26 +161,138 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
     }
   };
 
+  const loadCalPeriods = async (calendarId) => {
+    try {
+      const rows = await calendarAPI.getPeriods(calendarId);
+      setCalPeriodRows(Array.isArray(rows) ? rows : []);
+      setSelectedPeriodIds([]);
+    } catch {
+      setCalPeriodRows([]);
+    }
+  };
+
   const handleGenerateCalendar = async (e) => {
     e.preventDefault();
     if (!currentSiteId || !calName.trim()) return;
     setBusy(true);
     try {
-      const res = await calendarAPI.generateCalendar({
+      const payload = {
         site_id: currentSiteId,
         name: calName.trim(),
         start_date: calStart,
         num_periods: Number(calPeriods) || 14,
         granularity: calGranularity,
         shift_hours: Number(calHours) || 12,
-      });
+        shifts_per_day: Number(calShiftsPerDay) || 2,
+        fiscal_year_start_month: Number(calFyStartMonth) || 1,
+        week_start_day: Number(calWeekStartDay) || 0,
+        working_days_of_week: calWorkDays,
+        is_default: calIsDefault,
+      };
+      if (calGranularity === 'Custom') {
+        const val = Number(calCustomValue) || 1;
+        if (calCustomUnit === 'hours') payload.custom_hours = val;
+        else if (calCustomUnit === 'months') payload.custom_months = Math.max(1, Math.round(val));
+        else payload.custom_days = Math.max(1, Math.round(val));
+      } else if (calGranularity === 'Hybrid') {
+        payload.segments = calSegments.map((s) => ({
+          granularity: s.granularity,
+          num_periods: Math.max(1, Number(s.num_periods) || 1),
+          shift_hours: Number(s.shift_hours) || 12,
+        }));
+      }
+      const res = await calendarAPI.generateCalendar(payload);
       await loadRefs(currentSiteId);
+      setExpandedCalId(res.calendar_id);
+      await loadCalPeriods(res.calendar_id);
       bumpSceneRevision();
-      showToast(`Generated ${res.periods_created} ${calGranularity} periods`, 'success');
+      showToast(`Generated ${res.periods_created} ${calGranularity} periods (${res.total_duration_hours}h)`, 'success');
     } catch (err) {
       showToast(err?.response?.data?.detail || 'Calendar generation failed', 'error');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const applyCalendarPreset = (preset) => {
+    if (preset === 'shifts14') {
+      setCalName('Short-Term 14d Shifts');
+      setCalGranularity('Shift');
+      setCalPeriods('28');
+      setCalHours('12');
+      setCalShiftsPerDay('2');
+    } else if (preset === 'monthly12') {
+      setCalName('12-Month Budget Calendar');
+      setCalGranularity('Month');
+      setCalPeriods('12');
+    } else if (preset === 'quarterly5y') {
+      setCalName('5-Year Quarterly Plan');
+      setCalGranularity('Quarter');
+      setCalPeriods('20');
+    } else if (preset === 'hybridLom') {
+      setCalName('10Y LOM Hybrid Calendar');
+      setCalGranularity('Hybrid');
+      setCalSegments([
+        { granularity: 'Shift', num_periods: 4, shift_hours: 12 },
+        { granularity: 'Week', num_periods: 4 },
+        { granularity: 'Month', num_periods: 11 },
+        { granularity: 'Quarter', num_periods: 12 },
+        { granularity: 'Year', num_periods: 6 },
+      ]);
+    }
+  };
+
+  const handleSetDefaultCalendar = async (calendarId) => {
+    try {
+      await calendarAPI.updateCalendar(calendarId, { is_default: true });
+      await loadRefs(currentSiteId);
+      showToast('Default calendar updated', 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to set default calendar', 'error');
+    }
+  };
+
+  const handleDeleteCalendar = async (calendarId) => {
+    try {
+      await calendarAPI.deleteCalendar(calendarId);
+      if (expandedCalId === calendarId) {
+        setExpandedCalId(null);
+        setCalPeriodRows([]);
+      }
+      await loadRefs(currentSiteId);
+      showToast('Calendar deleted', 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Cannot delete calendar', 'error');
+    }
+  };
+
+  const handleTogglePeriodFlag = async (period, field) => {
+    try {
+      await calendarAPI.updatePeriod(period.period_id, { [field]: !period[field] });
+      await loadCalPeriods(period.calendar_id);
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to update period', 'error');
+    }
+  };
+
+  const handleSplitPeriod = async (calendarId, periodId) => {
+    try {
+      await calendarAPI.splitPeriod(calendarId, periodId, { target_granularity: splitTarget });
+      await loadCalPeriods(calendarId);
+      showToast(`Split period into ${splitTarget}`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Split failed', 'error');
+    }
+  };
+
+  const handleMergeSelected = async (calendarId) => {
+    if (selectedPeriodIds.length < 2) return;
+    try {
+      await calendarAPI.mergePeriods(calendarId, { period_ids: selectedPeriodIds });
+      await loadCalPeriods(calendarId);
+      showToast('Merged selected periods', 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Merge failed', 'error');
     }
   };
 
@@ -450,71 +580,228 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
 
           {tab === 'calendars' && (
             <div className="space-y-3">
-              <form onSubmit={handleGenerateCalendar} className="flex flex-wrap items-end gap-2">
-                <label className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">Calendar Name</span>
-                  <input
-                    required
-                    value={calName}
-                    onChange={(e) => setCalName(e.target.value)}
-                    className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">Start Date</span>
-                  <input
-                    type="date"
-                    value={calStart}
-                    onChange={(e) => setCalStart(e.target.value)}
-                    className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">Granularity</span>
-                  <select
-                    value={calGranularity}
-                    onChange={(e) => setCalGranularity(e.target.value)}
-                    className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
-                  >
-                    <option value="Shift">Shift (12h)</option>
-                    <option value="Day">Day (24h)</option>
-                    <option value="Week">Week</option>
-                    <option value="Month">Month</option>
-                  </select>
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">Periods</span>
-                  <input
-                    type="number"
-                    value={calPeriods}
-                    onChange={(e) => setCalPeriods(e.target.value)}
-                    className="w-20 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1 tabular-nums"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">Shift Hrs</span>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={calHours}
-                    onChange={(e) => setCalHours(e.target.value)}
-                    className="w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1 tabular-nums"
-                  />
-                </label>
-                <button
-                  type="submit"
-                  disabled={!currentSiteId || busy}
-                  className="inline-flex items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 py-1.5 font-medium text-white"
-                >
-                  <Plus className="h-3.5 w-3.5" /> Generate Periods
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-[var(--text-muted)] mr-1">Presets:</span>
+                <button type="button" onClick={() => applyCalendarPreset('shifts14')} className="rounded border border-[var(--border-hairline)] px-2 py-0.5 hover:bg-[var(--surface-1)]">14d Shifts</button>
+                <button type="button" onClick={() => applyCalendarPreset('monthly12')} className="rounded border border-[var(--border-hairline)] px-2 py-0.5 hover:bg-[var(--surface-1)]">12M Monthly</button>
+                <button type="button" onClick={() => applyCalendarPreset('quarterly5y')} className="rounded border border-[var(--border-hairline)] px-2 py-0.5 hover:bg-[var(--surface-1)]">5Y Quarterly</button>
+                <button type="button" onClick={() => applyCalendarPreset('hybridLom')} className="rounded border border-[var(--border-hairline)] px-2 py-0.5 hover:bg-[var(--surface-1)]">10Y LOM Hybrid</button>
+              </div>
+              <form onSubmit={handleGenerateCalendar} className="space-y-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/50 p-2.5">
+                <div className="flex flex-wrap items-end gap-2">
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Calendar Name</span>
+                    <input required value={calName} onChange={(e) => setCalName(e.target.value)} className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Start Date</span>
+                    <input type="date" value={calStart} onChange={(e) => setCalStart(e.target.value)} className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Granularity</span>
+                    <select value={calGranularity} onChange={(e) => setCalGranularity(e.target.value)} className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1">
+                      <option value="Shift">Shift</option>
+                      <option value="Day">Daily</option>
+                      <option value="Week">Weekly</option>
+                      <option value="Fortnight">Fortnightly (14d)</option>
+                      <option value="Month">Monthly (Exact)</option>
+                      <option value="Quarter">Quarterly</option>
+                      <option value="SemiAnnual">Semi-Annual</option>
+                      <option value="Year">Yearly</option>
+                      <option value="Custom">Custom Interval</option>
+                      <option value="Hybrid">Hybrid Multi-Res</option>
+                    </select>
+                  </label>
+                  {calGranularity !== 'Hybrid' && (
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-[var(--text-secondary)]">Periods</span>
+                      <input type="number" min={1} max={1095} value={calPeriods} onChange={(e) => setCalPeriods(e.target.value)} className="w-20 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1 tabular-nums" />
+                    </label>
+                  )}
+                  {calGranularity === 'Shift' && (
+                    <>
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-[var(--text-secondary)]">Shift Hrs</span>
+                        <input type="number" step="0.5" value={calHours} onChange={(e) => setCalHours(e.target.value)} className="w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1 tabular-nums" />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-[var(--text-secondary)]">Shifts/Day</span>
+                        <select value={calShiftsPerDay} onChange={(e) => setCalShiftsPerDay(e.target.value)} className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1">
+                          <option value="1">1</option>
+                          <option value="2">2</option>
+                          <option value="3">3</option>
+                          <option value="4">4</option>
+                        </select>
+                      </label>
+                    </>
+                  )}
+                  {calGranularity === 'Custom' && (
+                    <div className="flex items-end gap-1">
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-[var(--text-secondary)]">Every</span>
+                        <input type="number" min={1} value={calCustomValue} onChange={(e) => setCalCustomValue(e.target.value)} className="w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1 tabular-nums" />
+                      </label>
+                      <select value={calCustomUnit} onChange={(e) => setCalCustomUnit(e.target.value)} className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1">
+                        <option value="hours">Hours</option>
+                        <option value="days">Days</option>
+                        <option value="months">Months</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                  <label className="flex items-center gap-1">
+                    <span className="text-[var(--text-secondary)]">FY Start Month:</span>
+                    <select value={calFyStartMonth} onChange={(e) => setCalFyStartMonth(e.target.value)} className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 py-0.5">
+                      {['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'].map((m, idx) => (
+                        <option key={m} value={String(idx + 1)}>{m}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1">
+                    <span className="text-[var(--text-secondary)]">Week Start:</span>
+                    <select value={calWeekStartDay} onChange={(e) => setCalWeekStartDay(e.target.value)} className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 py-0.5">
+                      {['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((d, idx) => (
+                        <option key={d} value={String(idx)}>{d}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <span className="text-[var(--text-secondary)]">Working:</span>
+                    {['M','T','W','T','F','S','S'].map((d, idx) => {
+                      const active = calWorkDays.includes(idx);
+                      return (
+                        <button
+                          key={`${d}-${idx}`}
+                          type="button"
+                          onClick={() => setCalWorkDays((prev) => prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx].sort())}
+                          className={`h-5 w-5 rounded text-[10px] font-medium ${active ? 'bg-[var(--accent-primary)] text-white' : 'border border-[var(--border-hairline)] text-[var(--text-muted)]'}`}
+                        >
+                          {d}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <label className="flex items-center gap-1 cursor-pointer">
+                    <input type="checkbox" checked={calIsDefault} onChange={(e) => setCalIsDefault(e.target.checked)} />
+                    <span>Set as default</span>
+                  </label>
+                </div>
+                {calGranularity === 'Hybrid' && (
+                  <div className="space-y-1.5 rounded border border-dashed border-[var(--border-hairline)] p-2">
+                    <div className="flex items-center justify-between text-[11px] font-medium">
+                      <span>Hybrid Multi-Resolution Segments</span>
+                      <button type="button" onClick={() => setCalSegments((prev) => [...prev, { granularity: 'Year', num_periods: 1 }])} className="text-[var(--accent-primary)] hover:underline">+ Add Segment</button>
+                    </div>
+                    {calSegments.map((seg, idx) => (
+                      <div key={idx} className="flex items-center gap-2 text-[11px]">
+                        <select
+                          value={seg.granularity}
+                          onChange={(e) => setCalSegments((prev) => prev.map((s, i) => i === idx ? { ...s, granularity: e.target.value } : s))}
+                          className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 py-0.5"
+                        >
+                          {['Shift','Day','Week','Fortnight','Month','Quarter','SemiAnnual','Year'].map((g) => (
+                            <option key={g} value={g}>{g}</option>
+                          ))}
+                        </select>
+                        <span>×</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={seg.num_periods}
+                          onChange={(e) => setCalSegments((prev) => prev.map((s, i) => i === idx ? { ...s, num_periods: Number(e.target.value) } : s))}
+                          className="w-16 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 py-0.5 tabular-nums"
+                        />
+                        {calSegments.length > 1 && (
+                          <button type="button" onClick={() => setCalSegments((prev) => prev.filter((_, i) => i !== idx))} className="text-red-400 hover:text-red-300">
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <button type="submit" disabled={!currentSiteId || busy} className="inline-flex items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 py-1.5 font-medium text-white">
+                  <Plus className="h-3.5 w-3.5" /> Generate Calendar
                 </button>
               </form>
               <div className="rounded border border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)]">
-                {calendars.map((c) => (
-                  <div key={c.calendar_id} className="px-3 py-1.5">
-                    <strong>{c.name}</strong> · {c.period_granularity_type} ({c.default_period_hours}h)
-                  </div>
-                ))}
+                {calendars.map((c) => {
+                  const isExp = expandedCalId === c.calendar_id;
+                  return (
+                    <div key={c.calendar_id} className="px-3 py-1.5 text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isExp) {
+                              setExpandedCalId(null);
+                            } else {
+                              setExpandedCalId(c.calendar_id);
+                              loadCalPeriods(c.calendar_id);
+                            }
+                          }}
+                          className="text-left hover:underline"
+                        >
+                          <strong>{c.name}</strong> · {c.period_granularity_type} ({c.default_period_hours}h avg)
+                          {c.is_default && <span className="ml-1.5 rounded bg-[var(--accent-primary)]/20 px-1.5 py-0.5 text-[10px] text-[var(--accent-primary)]">Default</span>}
+                        </button>
+                        <div className="flex items-center gap-1">
+                          {!c.is_default && (
+                            <button type="button" title="Set Default" onClick={() => handleSetDefaultCalendar(c.calendar_id)} className="rounded p-1 hover:bg-[var(--surface-1)]">
+                              <Star className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                            </button>
+                          )}
+                          <button type="button" title="Delete Calendar" onClick={() => handleDeleteCalendar(c.calendar_id)} className="rounded p-1 text-red-400 hover:bg-[var(--surface-1)]">
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      {isExp && (
+                        <div className="mt-2 space-y-1.5 border-t border-[var(--border-hairline)] pt-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[var(--text-muted)]">{calPeriodRows.length} periods</span>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[var(--text-muted)]">Split to:</span>
+                              <select value={splitTarget} onChange={(e) => setSplitTarget(e.target.value)} className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 py-0.5">
+                                {['Shift','Day','Week','Month','Quarter'].map((g) => <option key={g} value={g}>{g}</option>)}
+                              </select>
+                              <button type="button" disabled={selectedPeriodIds.length < 2} onClick={() => handleMergeSelected(c.calendar_id)} className="rounded border border-[var(--border-hairline)] px-2 py-0.5 disabled:opacity-40">
+                                Merge ({selectedPeriodIds.length})
+                              </button>
+                            </div>
+                          </div>
+                          <div className="max-h-40 overflow-y-auto divide-y divide-[var(--border-hairline)] rounded border border-[var(--border-hairline)]">
+                            {calPeriodRows.slice(0, 120).map((p) => (
+                              <div key={p.period_id} className="flex items-center justify-between gap-2 px-2 py-1 text-[10px]">
+                                <label className="flex items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedPeriodIds.includes(p.period_id)}
+                                    onChange={(e) => setSelectedPeriodIds((prev) => e.target.checked ? [...prev, p.period_id] : prev.filter((id) => id !== p.period_id))}
+                                  />
+                                  <span className="font-medium">{p.name}</span>
+                                  <span className="text-[var(--text-muted)]">{p.duration_hours}h · {p.group_quarter || ''}</span>
+                                </label>
+                                <div className="flex items-center gap-1">
+                                  <button type="button" onClick={() => handleTogglePeriodFlag(p, 'is_working_period')} className={`rounded px-1.5 py-0.5 ${p.is_working_period ? 'bg-emerald-500/20 text-emerald-300' : 'bg-zinc-500/20 text-zinc-400'}`}>
+                                    {p.is_working_period ? 'Work' : 'Off'}
+                                  </button>
+                                  <button type="button" onClick={() => handleTogglePeriodFlag(p, 'is_maintenance_window')} className={`rounded px-1.5 py-0.5 ${p.is_maintenance_window ? 'bg-amber-500/20 text-amber-300' : 'bg-zinc-500/10 text-[var(--text-muted)]'}`}>
+                                    Maint
+                                  </button>
+                                  <button type="button" title="Split period" onClick={() => handleSplitPeriod(c.calendar_id, p.period_id)} className="rounded p-0.5 hover:bg-[var(--surface-1)]">
+                                    <Scissors className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
                 {calendars.length === 0 && (
                   <div className="p-3 text-[var(--text-muted)]">No calendars generated yet.</div>
                 )}

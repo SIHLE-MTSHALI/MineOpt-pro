@@ -4,6 +4,17 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.16.0] — 2026-12-24 (Wave 4: Flexible Multi-Granularity Schedule Calendar)
+
+### Added
+- **Multi-Granularity Calendar Schema & Migration (`#151`)**: Extended `Calendar` (`is_default`, `fiscal_year_start_month`, `week_start_day`, `timezone`, `calendar_config`) and `Period` (`group_quarter`, `group_year`, `period_granularity`) via linear Alembic migration `e5f9c0d4a3b6`.
+- **Exact Calendar Arithmetic & Hybrid Engine (`calendar_service.py`, `#151`)**: Implemented true calendar math (`calendar.monthrange`) supporting `Shift`, `Day`, `Week`, `Fortnight`, `Month` (exact 28/29/30/31d leap-year aware), `Quarter` (fiscal year offset), `SemiAnnual`, `Year` (365/366d), `Custom` intervals or explicit periods, and contiguous `Hybrid` multi-resolution segments with zero gaps/overlaps.
+- **Full Calendar CRUD, Default, Split & Merge API (`calendar_router.py`, `#151`)**: Added `GET /calendar/site/{site_id}/default`, `PUT /calendar/{calendar_id}`, `DELETE /calendar/{calendar_id}` (409 when referenced by tasks), `POST /calendar/{calendar_id}/periods`, `PUT`/`DELETE /calendar/periods/{period_id}`, `POST /calendar/{calendar_id}/periods/{period_id}/split`, and `POST /calendar/{calendar_id}/periods/merge`.
+- **Flexible Calendar Builder UI (`ProjectSetupModal.jsx`, `workspaceStore.js`, `api.js`, `#151`)**: Added one-click presets (*14d Shifts*, *12M Monthly*, *5Y Quarterly*, *10Y LOM Hybrid*), fiscal year start month, week start day, working-day pills, interactive Hybrid segment builder, default star toggle, delete, and expandable Period Editor with inline Work/Maint toggles, Split, and Merge. Added `activeCalendarId` to `SITE_SCOPED_RESET_KEYS`.
+
+### Testing
+- Added `backend/tests/test_wave4_flexible_calendar.py` covering exact monthly/leap-year durations, fiscal quarters, semi-annual, yearly, fortnight, contiguous Hybrid multi-resolution, Split/Merge conservation, and atomic default switching.
+
 ## [2.15.0] — 2026-12-24 (Third Deep Audit Wave 3: Pit Optimizer, Block Model, Kriging & Linked CAD Holes)
 
 ### Fixed

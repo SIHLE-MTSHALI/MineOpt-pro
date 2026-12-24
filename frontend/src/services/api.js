@@ -249,12 +249,28 @@ export const settingsAPI = {
 export const calendarAPI = {
   getCalendars: async (siteId = null) =>
     (await api.get('/calendar/calendars', { params: siteId ? { site_id: siteId } : {} })).data,
+  getDefault: async (siteId) =>
+    (await api.get(`/calendar/site/${siteId}/default`)).data,
   createCalendar: async (payload) =>
     (await api.post('/calendar/calendars', payload)).data,
+  updateCalendar: async (calendarId, payload) =>
+    (await api.put(`/calendar/${calendarId}`, payload)).data,
+  deleteCalendar: async (calendarId) =>
+    (await api.delete(`/calendar/${calendarId}`)).data,
   generateCalendar: async (payload) =>
     (await api.post('/calendar/generate', payload)).data,
   getPeriods: async (calendarId) =>
     (await api.get(`/calendar/${calendarId}/periods`)).data,
+  addPeriod: async (calendarId, payload) =>
+    (await api.post(`/calendar/${calendarId}/periods`, payload)).data,
+  updatePeriod: async (periodId, payload) =>
+    (await api.put(`/calendar/periods/${periodId}`, payload)).data,
+  deletePeriod: async (periodId) =>
+    (await api.delete(`/calendar/periods/${periodId}`)).data,
+  splitPeriod: async (calendarId, periodId, payload) =>
+    (await api.post(`/calendar/${calendarId}/periods/${periodId}/split`, payload)).data,
+  mergePeriods: async (calendarId, payload) =>
+    (await api.post(`/calendar/${calendarId}/periods/merge`, payload)).data,
 };
 
 export const resourcesAPI = {

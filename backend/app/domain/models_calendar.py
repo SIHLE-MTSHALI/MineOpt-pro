@@ -8,7 +8,7 @@ The calendar system provides the temporal backbone for scheduling:
 Periods support grouping for reporting (by shift, day, week, month).
 """
 
-from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, Boolean, Float, Text
+from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, Boolean, Float, Text, JSON
 from sqlalchemy.orm import relationship
 import uuid
 from datetime import datetime
@@ -30,13 +30,18 @@ class Calendar(Base):
     description = Column(String, nullable=True)
     
     # Period configuration
-    # Shift: 12-hour shifts
-    # Day: 24-hour days
-    # Custom: Variable length periods
+    # Shift, Day, Week, Fortnight, Month, Quarter, SemiAnnual, Year, Custom, Hybrid
     period_granularity_type = Column(String, default="Shift")
-    
+
     # Default period duration (hours) for this calendar
     default_period_hours = Column(Float, default=12.0)
+
+    # Flexible calendar metadata (Wave 4 / v2.16.0)
+    is_default = Column(Boolean, default=False, nullable=False)
+    fiscal_year_start_month = Column(Integer, default=1, nullable=False)
+    week_start_day = Column(Integer, default=0, nullable=False)
+    timezone = Column(String, default="UTC", nullable=False)
+    calendar_config = Column(JSON, nullable=True)
     
     # Audit
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -75,6 +80,9 @@ class Period(Base):
     group_day = Column(String, nullable=True)  # "2026-01-01" (date string)
     group_week = Column(String, nullable=True)  # "2026-W01" (ISO week)
     group_month = Column(String, nullable=True)  # "2026-01" (YYYY-MM)
+    group_quarter = Column(String, nullable=True)  # "2026-Q1" or "FY2027-Q1"
+    group_year = Column(String, nullable=True)  # "2026" or "FY2027"
+    period_granularity = Column(String, nullable=True)  # Shift | Day | Week | ... | Custom
     
     # Working status
     is_working_period = Column(Boolean, default=True)
