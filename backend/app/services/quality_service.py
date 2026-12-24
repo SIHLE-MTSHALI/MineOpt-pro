@@ -422,11 +422,21 @@ class QualityService:
         
         for field_name in all_fields:
             rule = field_rules.get(field_name, 'WeightedAverage')
-            measured_tonnes = sum(
-                s.get('quantity_tonnes', 0)
-                for s in sources
-                if field_name in s.get('quality_vector', {}) and s.get('quality_vector', {}).get(field_name) is not None and s.get('quantity_tonnes', 0) > 0
-            )
+            bad_nonfinite = False
+            measured_tonnes = 0.0
+            for s in sources:
+                qv = s.get('quality_vector', {})
+                tonnes = float(s.get('quantity_tonnes', 0) or 0)
+                if field_name in qv and qv.get(field_name) is not None and tonnes > 0:
+                    val_raw = qv.get(field_name)
+                    if isinstance(val_raw, (int, float)) and not isinstance(val_raw, bool) and math.isfinite(float(val_raw)):
+                        measured_tonnes += tonnes
+                    else:
+                        bad_nonfinite = True
+            if bad_nonfinite:
+                warnings.append(
+                    f"Non-finite value detected for '{field_name}'; excluded from blend calculation."
+                )
             cov = (measured_tonnes / total_tonnes) if total_tonnes > 0 else 0.0
             field_coverage[field_name] = round(cov, 4)
             if total_tonnes > 0 and cov < 1.0 - 1e-6:
@@ -440,33 +450,47 @@ class QualityService:
                 weight_total = 0.0
                 for src in sources:
                     qv = src.get('quality_vector', {})
-                    tonnes = src.get('quantity_tonnes', 0)
-                    if field_name in qv and qv[field_name] is not None and tonnes > 0:
-                        weighted_sum += qv[field_name] * tonnes
-                        weight_total += tonnes
-                result[field_name] = round(weighted_sum / weight_total, 4) if weight_total > 0 else 0.0
+                    tonnes = float(src.get('quantity_tonnes', 0) or 0)
+                    raw = qv.get(field_name)
+                    if field_name in qv and raw is not None and tonnes > 0:
+                        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                            weighted_sum += float(raw) * tonnes
+                            weight_total += tonnes
+                if weight_total > 0:
+                    result[field_name] = round(weighted_sum / weight_total, 4)
                 
             elif rule == 'Sum':
                 result[field_name] = sum(
-                    s.get('quality_vector', {}).get(field_name, 0)
+                    float(s.get('quality_vector', {}).get(field_name, 0))
                     for s in sources
+                    if isinstance(s.get('quality_vector', {}).get(field_name), (int, float))
+                    and not isinstance(s.get('quality_vector', {}).get(field_name), bool)
+                    and math.isfinite(float(s.get('quality_vector', {}).get(field_name)))
                 )
                 
             elif rule == 'Min':
                 values = [
-                    s.get('quality_vector', {}).get(field_name)
+                    float(s.get('quality_vector', {}).get(field_name))
                     for s in sources
                     if field_name in s.get('quality_vector', {})
+                    and isinstance(s.get('quality_vector', {}).get(field_name), (int, float))
+                    and not isinstance(s.get('quality_vector', {}).get(field_name), bool)
+                    and math.isfinite(float(s.get('quality_vector', {}).get(field_name)))
                 ]
-                result[field_name] = min(values) if values else 0.0
+                if values:
+                    result[field_name] = min(values)
                 
             elif rule == 'Max':
                 values = [
-                    s.get('quality_vector', {}).get(field_name)
+                    float(s.get('quality_vector', {}).get(field_name))
                     for s in sources
                     if field_name in s.get('quality_vector', {})
+                    and isinstance(s.get('quality_vector', {}).get(field_name), (int, float))
+                    and not isinstance(s.get('quality_vector', {}).get(field_name), bool)
+                    and math.isfinite(float(s.get('quality_vector', {}).get(field_name)))
                 ]
-                result[field_name] = max(values) if values else 0.0
+                if values:
+                    result[field_name] = max(values)
                 
             else:
                 # Default to weighted average
@@ -474,11 +498,14 @@ class QualityService:
                 weight_total = 0.0
                 for src in sources:
                     qv = src.get('quality_vector', {})
-                    tonnes = src.get('quantity_tonnes', 0)
-                    if field_name in qv and qv[field_name] is not None and tonnes > 0:
-                        weighted_sum += qv[field_name] * tonnes
-                        weight_total += tonnes
-                result[field_name] = round(weighted_sum / weight_total, 4) if weight_total > 0 else 0.0
+                    tonnes = float(src.get('quantity_tonnes', 0) or 0)
+                    raw = qv.get(field_name)
+                    if field_name in qv and raw is not None and tonnes > 0:
+                        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                            weighted_sum += float(raw) * tonnes
+                            weight_total += tonnes
+                if weight_total > 0:
+                    result[field_name] = round(weighted_sum / weight_total, 4)
         
         return BlendQualityResult(
             quality_vector=result,
@@ -533,6 +560,52 @@ class QualityService:
         }
     
     @staticmethod
+    def calculate_incremental_blend_with_coverage(
+        existing_quality: Dict[str, float],
+        existing_tonnes: float,
+        additional_quality: Dict[str, float],
+        additional_tonnes: float,
+        existing_coverage: Optional[Dict[str, float]] = None,
+    ) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """Incremental blend returning `(blended_quality, field_coverage)` (FLOW-02, FLOW-05, FLOW-07)."""
+        existing_quality = existing_quality or {}
+        additional_quality = additional_quality or {}
+        total_t = max(0.0, float(existing_tonnes or 0.0)) + max(0.0, float(additional_tonnes or 0.0))
+        if total_t <= 0.0:
+            return {}, {}
+
+        all_fields = set(existing_quality.keys()) | set(additional_quality.keys())
+        if existing_coverage:
+            all_fields.update(existing_coverage.keys())
+
+        result: Dict[str, float] = {}
+        coverage: Dict[str, float] = {}
+        for field in all_fields:
+            weighted_sum = 0.0
+            measured_weight = 0.0
+
+            ex_t = max(0.0, float(existing_tonnes or 0.0))
+            ex_val = existing_quality.get(field)
+            if ex_t > 0 and isinstance(ex_val, (int, float)) and not isinstance(ex_val, bool) and math.isfinite(float(ex_val)):
+                ex_cov = 1.0
+                if existing_coverage is not None and field in existing_coverage:
+                    ex_cov = max(0.0, min(1.0, float(existing_coverage[field])))
+                eff_ex_t = ex_t * ex_cov
+                weighted_sum += float(ex_val) * eff_ex_t
+                measured_weight += eff_ex_t
+
+            add_t = max(0.0, float(additional_tonnes or 0.0))
+            add_val = additional_quality.get(field)
+            if add_t > 0 and isinstance(add_val, (int, float)) and not isinstance(add_val, bool) and math.isfinite(float(add_val)):
+                weighted_sum += float(add_val) * add_t
+                measured_weight += add_t
+
+            if measured_weight > 0:
+                result[field] = round(weighted_sum / measured_weight, 4)
+            coverage[field] = round(min(1.0, measured_weight / total_t), 4)
+        return result, coverage
+
+    @staticmethod
     def calculate_incremental_blend(
         existing_quality: Dict[str, float],
         existing_tonnes: float,
@@ -541,27 +614,12 @@ class QualityService:
     ) -> Dict[str, float]:
         """
         Calculate resulting quality when adding material to existing inventory.
-        Uses complete-case weighting per analyte (never substitutes 0.0 for missing values).
+        Uses complete-case finite weighting per analyte (never substitutes 0.0 for missing values).
         """
-        if existing_tonnes <= 0:
-            return existing_quality.copy() if additional_tonnes <= 0 else additional_quality.copy()
-        if additional_tonnes <= 0:
-            return existing_quality.copy()
-
-        result = {}
-        all_fields = set(existing_quality.keys()) | set(additional_quality.keys())
-        for field in all_fields:
-            weighted_sum = 0.0
-            weight_total = 0.0
-            if field in existing_quality and existing_quality[field] is not None:
-                weighted_sum += float(existing_quality[field]) * existing_tonnes
-                weight_total += existing_tonnes
-            if field in additional_quality and additional_quality[field] is not None:
-                weighted_sum += float(additional_quality[field]) * additional_tonnes
-                weight_total += additional_tonnes
-            if weight_total > 0:
-                result[field] = round(weighted_sum / weight_total, 4)
-        return result
+        blended, _ = QualityService.calculate_incremental_blend_with_coverage(
+            existing_quality, existing_tonnes, additional_quality, additional_tonnes
+        )
+        return blended
     
     # -------------------------------------------------------------------------
     # Constraint Evaluation
@@ -626,6 +684,14 @@ class QualityService:
                 continue
 
             actual = quality_vector[field_name]
+            if not isinstance(actual, (int, float)) or isinstance(actual, bool) or not math.isfinite(float(actual)):
+                checks_unknown += 1
+                missing_fields.append(field_name)
+                violations.append(f"{field_name}: non-finite measurement ({actual!r})")
+                if is_hard:
+                    hard_violated = True
+                continue
+            actual = float(actual)
             constraint_type = constraint.get('type') or constraint.get('objective_type', 'Range')
             penalty_weight = constraint.get('penalty_weight', 1.0)
             penalty_type = constraint.get('penalty_type', 'Linear')

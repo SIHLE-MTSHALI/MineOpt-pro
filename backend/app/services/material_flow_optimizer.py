@@ -32,7 +32,9 @@ from ..domain.models_schedule_results import (
 )
 from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_wash_table import WashPlantOperatingPoint, WashTable
-from .canonical_quality import lookup_ash, lookup_cv
+from .canonical_quality import lookup_ash, lookup_cv, resolve_quality_field_value
+from .chpp_circuit_service import adjust_wash_for_feed_quality
+from .material_classification import parse_strict_bool
 from .wash_plant_service import WashPlantService
 
 
@@ -48,8 +50,10 @@ class MaterialFlowConfig:
     site_id: str
     schedule_version_id: str
     network_id: Optional[str] = None
+    calendar_id: Optional[str] = None
     mode: str = "schedule_locked"  # "schedule_locked" | "co_optimized"
     tromp_ep: float = 0.04
+    allow_unlimited_plant_capacity: bool = False
     rd_candidates: List[float] = field(
         default_factory=lambda: [1.35, 1.45, 1.55, 1.65, 1.75]
     )
@@ -61,11 +65,13 @@ def _norm_type(t: Optional[str]) -> str:
 
 
 def _normalize_quality(q: Optional[Dict[str, Any]]) -> Dict[str, float]:
+    import math as _math
+
     out: Dict[str, float] = {}
     if not isinstance(q, dict):
         return out
     for k, v in q.items():
-        if isinstance(v, (int, float)):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(float(v)):
             out[str(k)] = float(v)
     return out
 
@@ -111,10 +117,19 @@ class MaterialFlowOptimizer:
                 "diagnostics": ["Flow network must contain nodes and enabled arcs."],
             }
 
-        cal_ids = [
-            c.calendar_id
-            for c in db.query(Calendar).filter(Calendar.site_id == cfg.site_id).all()
-        ]
+        if cfg.calendar_id:
+            cal_ids = [cfg.calendar_id]
+        else:
+            from .calendar_service import get_default_calendar
+
+            default_cal = get_default_calendar(db, cfg.site_id)
+            if default_cal is not None:
+                cal_ids = [default_cal.calendar_id]
+            else:
+                cal_ids = [
+                    c.calendar_id
+                    for c in db.query(Calendar).filter(Calendar.site_id == cfg.site_id).all()
+                ]
         periods: List[Period] = (
             db.query(Period)
             .filter(Period.calendar_id.in_(cal_ids))
@@ -192,11 +207,13 @@ class MaterialFlowOptimizer:
 
             is_coal = None
             if isinstance(t.kpi_tags, dict) and "is_coal" in t.kpi_tags:
-                is_coal = bool(t.kpi_tags["is_coal"])
-            elif t.material_type_id and t.material_type_id in mat_by_id:
+                parsed_coal = parse_strict_bool(t.kpi_tags["is_coal"])
+                if parsed_coal is not None:
+                    is_coal = parsed_coal
+            if is_coal is None and t.material_type_id and t.material_type_id in mat_by_id:
                 cat = (mat_by_id[t.material_type_id].category or "").lower()
                 is_coal = "waste" not in cat and "overburden" not in cat
-            else:
+            elif is_coal is None:
                 is_coal = True
 
             if not is_coal:
@@ -261,41 +278,10 @@ class MaterialFlowOptimizer:
         def _adjust_cut_option_for_feed(
             opt: _CutOption, feed_q: Dict[str, float], ref_feed_ash: float
         ) -> Tuple[float, Dict[str, float], Dict[str, float]]:
-            """Adjust wash yield & product/reject quality for actual stream feed ash (Re-Audit #17)."""
-            feed_ash = lookup_ash(feed_q)
-            if feed_ash is None or abs(feed_ash - ref_feed_ash) < 1e-6:
-                return opt.yield_frac, dict(opt.prod_q), dict(opt.rej_q)
-
-            delta_ash = feed_ash - ref_feed_ash
-            eff_yield = max(0.05, min(0.99, opt.yield_frac - 0.01 * delta_ash))
-            base_prod_ash = lookup_ash(opt.prod_q, default=min(feed_ash, 12.0))
-            eff_prod_ash = max(1.0, min(feed_ash, base_prod_ash + 0.15 * delta_ash))
-            rej_frac = max(1e-6, 1.0 - eff_yield)
-            eff_rej_ash = max(0.0, min(100.0, (feed_ash - eff_yield * eff_prod_ash) / rej_frac))
-
-            prod_q_out = dict(opt.prod_q)
-            rej_q_out = dict(opt.rej_q)
-            updated_ash_p = False
-            for k in list(prod_q_out.keys()):
-                if k.lower().startswith("ash"):
-                    prod_q_out[k] = round(eff_prod_ash, 4)
-                    updated_ash_p = True
-            if not updated_ash_p:
-                prod_q_out["Ash"] = round(eff_prod_ash, 4)
-            updated_ash_r = False
-            for k in list(rej_q_out.keys()):
-                if k.lower().startswith("ash"):
-                    rej_q_out[k] = round(eff_rej_ash, 4)
-                    updated_ash_r = True
-            if not updated_ash_r:
-                rej_q_out["Ash"] = round(eff_rej_ash, 4)
-
-            ash_shift = eff_prod_ash - base_prod_ash
-            for k in list(prod_q_out.keys()):
-                if k.lower().startswith("cv"):
-                    prod_q_out[k] = round(max(4.0, min(36.0, prod_q_out[k] - 0.30 * ash_shift)), 4)
-
-            return eff_yield, prod_q_out, rej_q_out
+            """Delegate feed-quality adjustment to shared CHPP model (FLOW-12)."""
+            return adjust_wash_for_feed_quality(
+                opt.yield_frac, opt.prod_q, opt.rej_q, feed_q, ref_feed_ash
+            )
 
         wp_options: Dict[str, List[_CutOption]] = {}
         wp_ref_ash: Dict[str, float] = {}
@@ -459,6 +445,7 @@ class MaterialFlowOptimizer:
         wp_feed: Dict[Tuple[str, int, int], Any] = {}
         wp_select: Dict[Tuple[str, int, int], Any] = {}
         wp_prod_arc: Dict[Tuple[int, str, int], Any] = {}  # (ws_idx, arc_id, t) -> washed product flow
+        wp_rej_arc: Dict[Tuple[str, str, int], Any] = {}   # (wp_id, arc_id, t) -> reject flow (FLOW-03)
         wp_rej: Dict[Tuple[str, int], Any] = {}
 
         ws_by_wp_opt: Dict[Tuple[str, int], List[int]] = defaultdict(list)
@@ -477,6 +464,11 @@ class MaterialFlowOptimizer:
                 if a.to_node_id != rej_dest
                 and _norm_type(node_by_id[a.to_node_id].node_type) not in DUMP_TYPES
             ]
+            rej_out_arcs = [
+                a for a in out_arcs
+                if a.to_node_id == rej_dest
+                or _norm_type(node_by_id[a.to_node_id].node_type) in DUMP_TYPES
+            ]
             for t in range(num_periods):
                 period = periods[t]
                 # Respect calendar working flag, maintenance window, and exact duration hours (Re-Audit #22)
@@ -487,11 +479,26 @@ class MaterialFlowOptimizer:
                         f"WashPlant '{wp.name}' unavailable during period '{period.name}' (maintenance/non-working)."
                     )
                 else:
-                    wp_cap = BIG_M
-                    if wpc and wpc.feed_capacity_tph:
-                        wp_cap = float(wpc.feed_capacity_tph) * raw_hrs
-                    elif wp.capacity_tonnes:
-                        wp_cap = float(wp.capacity_tonnes)
+                    if wpc is not None and wpc.feed_capacity_tph is not None:
+                        wp_cap = max(0.0, float(wpc.feed_capacity_tph)) * raw_hrs
+                    elif wp.capacity_tonnes is not None:
+                        wp_cap = max(0.0, float(wp.capacity_tonnes))
+                    elif cfg.allow_unlimited_plant_capacity:
+                        wp_cap = BIG_M
+                        solver_diagnostics.append(
+                            f"WARNING: WashPlant '{wp.name}' running with explicit allow_unlimited_plant_capacity=True."
+                        )
+                    else:
+                        return {
+                            "success": False,
+                            "solver_status": "VALIDATION_ERROR",
+                            "schedule_version_id": cfg.schedule_version_id,
+                            "network_id": network.network_id,
+                            "diagnostics": [
+                                f"WashPlant '{wp.name}' has no feed_capacity_tph or node capacity_tonnes configured "
+                                "(set capacity or pass allow_unlimited_plant_capacity=True)."
+                            ],
+                        }
 
                 sel_vars = []
                 rej_terms = []
@@ -533,6 +540,19 @@ class MaterialFlowOptimizer:
                 rv = solver.NumVar(0.0, wp_cap, f"wprej_{wp.node_id[:6]}_t{t}")
                 wp_rej[(wp.node_id, t)] = rv
                 solver.Add(rv == (sum(rej_terms) if rej_terms else 0.0))
+                if rej_out_arcs:
+                    rej_arc_vars = []
+                    for ra in rej_out_arcs:
+                        rav = solver.NumVar(0.0, wp_cap, f"wpreja_{wp.node_id[:5]}_{ra.arc_id[:5]}_t{t}")
+                        wp_rej_arc[(wp.node_id, ra.arc_id, t)] = rav
+                        rej_arc_vars.append(rav)
+                    solver.Add(sum(rej_arc_vars) == rv)
+                elif rej_dest and rej_dest in node_by_id:
+                    # Synthetic conservation arc tracking for configured reject destination (FLOW-03)
+                    rej_arc_id = f"rej::{wp.node_id}->{rej_dest}"
+                    rav = solver.NumVar(0.0, wp_cap, f"wprejd_{wp.node_id[:5]}_t{t}")
+                    wp_rej_arc[(wp.node_id, rej_arc_id, t)] = rav
+                    solver.Add(rav == rv)
 
                 # Per-raw-stream plant feed conservation: incoming raw stream == sum over cutpoints k
                 for s_i, rst in enumerate(raw_streams):
@@ -642,6 +662,8 @@ class MaterialFlowOptimizer:
                         for ws_idx in washed_meta
                         if (ws_idx, a.arc_id, t) in wp_prod_arc
                     )
+                    if (a.from_node_id, a.arc_id, t) in wp_rej_arc:
+                        terms.append(wp_rej_arc[(a.from_node_id, a.arc_id, t)])
                 if terms:
                     solver.Add(sum(terms) <= cap_a)
 
@@ -687,49 +709,56 @@ class MaterialFlowOptimizer:
                         continue
                     pw = max(1.0, float(obj_rule.penalty_weight or 50.0))
 
-                    # Strict exact canonical key lookup (case-insensitive only — no substring matching)
+                    # Unified canonical basis-safe & finite lookup (FLOW-06, FLOW-07)
                     def _lookup_q(qdict: Dict[str, float], target_name: str = fname) -> Optional[float]:
-                        if target_name in qdict:
-                            return qdict[target_name]
-                        low = target_name.lower()
-                        for kk, vv in qdict.items():
-                            if kk.lower() == low:
-                                return vv
-                        return None
+                        val, err = resolve_quality_field_value(qdict, target_name)
+                        if err is not None:
+                            return None
+                        return val
 
-                    missing_stream_count = sum(1 for _, qd in in_components if _lookup_q(qd) is None)
-                    if missing_stream_count == len(in_components):
-                        msg = (
-                            f"Sink '{sink.name}' period '{periods[t].name}' rule requires canonical quality "
-                            f"field '{fname}', which is missing from all incoming streams."
-                        )
-                        if obj_rule.hard_constraint:
-                            return {
-                                "success": False,
-                                "solver_status": "VALIDATION_ERROR",
-                                "schedule_version_id": cfg.schedule_version_id,
-                                "network_id": network.network_id,
-                                "diagnostics": [msg],
-                            }
-                        solver_diagnostics.append(f"WARNING: {msg}")
-                        continue
+                    def _lookup_q_err(qdict: Dict[str, float], target_name: str = fname) -> Optional[str]:
+                        _, err = resolve_quality_field_value(qdict, target_name)
+                        return err
+
+                    missing_terms = [var for var, qd in in_components if _lookup_q(qd) is None]
+                    missing_stream_count = len(missing_terms)
+                    conflict_errs = [e for _, qd in in_components if (e := _lookup_q_err(qd)) is not None]
+                    if conflict_errs and obj_rule.hard_constraint:
+                        return {
+                            "success": False,
+                            "solver_status": "VALIDATION_ERROR",
+                            "schedule_version_id": cfg.schedule_version_id,
+                            "network_id": network.network_id,
+                            "diagnostics": [
+                                f"Sink '{sink.name}' period '{periods[t].name}' rule '{fname}' "
+                                f"has invalid/conflicting analyte data: {conflict_errs[0]}"
+                            ],
+                        }
                     if missing_stream_count > 0:
                         msg = (
                             f"Sink '{sink.name}' period '{periods[t].name}' field '{fname}' missing on "
                             f"{missing_stream_count}/{len(in_components)} incoming stream components."
                         )
                         if obj_rule.hard_constraint:
-                            return {
-                                "success": False,
-                                "solver_status": "VALIDATION_ERROR",
-                                "schedule_version_id": cfg.schedule_version_id,
-                                "network_id": network.network_id,
-                                "diagnostics": [msg],
-                            }
-                        solver_diagnostics.append(f"WARNING: {msg}")
-                        # Penalize unmeasured flow so missing assays cannot satisfy soft quality specs for free (Re-Audit #21)
-                        missing_terms = [var for var, qd in in_components if _lookup_q(qd) is None]
-                        if missing_terms:
+                            if missing_stream_count == len(in_components):
+                                return {
+                                    "success": False,
+                                    "solver_status": "VALIDATION_ERROR",
+                                    "schedule_version_id": cfg.schedule_version_id,
+                                    "network_id": network.network_id,
+                                    "diagnostics": [
+                                        f"Sink '{sink.name}' period '{periods[t].name}' rule requires canonical quality "
+                                        f"field '{fname}', which is missing from all incoming streams."
+                                    ],
+                                }
+                            # Forbid missing-quality streams from flowing into hard-constrained sink
+                            # (allows valid solve using assayed streams instead of false failure — FLOW-06).
+                            for mvar in missing_terms:
+                                solver.Add(mvar == 0.0)
+                            solver_diagnostics.append(f"INFO: {msg} Excluded unmeasured streams from hard rule.")
+                        else:
+                            # ALWAYS penalize unmeasured flow on soft rules — including all-missing! (FLOW-01)
+                            solver_diagnostics.append(f"WARNING: {msg}")
                             sl_miss = solver.NumVar(0.0, BIG_M, f"qmiss_{sink.node_id[:5]}_{fname}_{t}")
                             solver.Add(sl_miss == sum(missing_terms))
                             quality_slacks.append((pw, sl_miss, f"{sink.name} {fname} unmeasured @ {periods[t].name}"))
@@ -922,12 +951,86 @@ class MaterialFlowOptimizer:
                 DecisionExplanation.rule_name.in_(["CHPP_CUTPOINT", "MATERIAL_FLOW", "FLOW_BLENDING"]),
             ).delete(synchronize_session=False)
 
-        # Persist aggregated FlowResult rows per (arc, period)
         flows_out: List[Dict[str, Any]] = []
         total_product_tonnes = 0.0
         total_reject_tonnes = 0.0
         total_waste_tonnes = sum(waste_by_period.values())
         total_unrouted_tonnes = sum(float(v.solution_value()) for v in unrouted.values())
+
+        # Persist aggregated FlowResult rows per (arc, period) — including CHPP reject flows (FLOW-03)
+        reject_to_node_period: Dict[Tuple[str, int], float] = defaultdict(float)
+        for t, period in enumerate(periods):
+            for wp in plant_nodes:
+                wpc = wp_configs.get(wp.node_id)
+                rej_dest = wpc.reject_destination_node_id if wpc else None
+                rej_candidates = [
+                    ra for ra in arcs_from.get(wp.node_id, [])
+                    if ra.to_node_id == rej_dest or _norm_type(node_by_id[ra.to_node_id].node_type) in DUMP_TYPES
+                ]
+                for ra in rej_candidates:
+                    rkey = (wp.node_id, ra.arc_id, t)
+                    if rkey in wp_rej_arc:
+                        rqty = float(wp_rej_arc[rkey].solution_value())
+                        if rqty > 1e-4:
+                            fr_r = FlowResult(
+                                flow_result_id=str(uuid.uuid4()),
+                                schedule_version_id=cfg.schedule_version_id,
+                                period_id=period.period_id,
+                                from_node_id=wp.node_id,
+                                to_node_id=ra.to_node_id,
+                                arc_id=ra.arc_id,
+                                tonnes=round(rqty, 4),
+                                quality_vector={},
+                                cost=round(rqty * float(ra.cost_per_tonne or 0.0), 2),
+                                benefit=0.0,
+                                penalty_cost=0.0,
+                            )
+                            db.add(fr_r)
+                            flows_out.append(
+                                {
+                                    "flow_result_id": fr_r.flow_result_id,
+                                    "period_id": period.period_id,
+                                    "from_node_id": wp.node_id,
+                                    "to_node_id": ra.to_node_id,
+                                    "arc_id": ra.arc_id,
+                                    "stream_type": "reject",
+                                    "tonnes": fr_r.tonnes,
+                                    "quality_vector": {},
+                                }
+                            )
+                            reject_to_node_period[(ra.to_node_id, t)] += rqty
+                if rej_dest and rej_dest in node_by_id:
+                    syn_key = (wp.node_id, f"rej::{wp.node_id}->{rej_dest}", t)
+                    if syn_key in wp_rej_arc:
+                        rqty = float(wp_rej_arc[syn_key].solution_value())
+                        if rqty > 1e-4:
+                            fr_r = FlowResult(
+                                flow_result_id=str(uuid.uuid4()),
+                                schedule_version_id=cfg.schedule_version_id,
+                                period_id=period.period_id,
+                                from_node_id=wp.node_id,
+                                to_node_id=rej_dest,
+                                arc_id=None,
+                                tonnes=round(rqty, 4),
+                                quality_vector={},
+                                cost=0.0,
+                                benefit=0.0,
+                                penalty_cost=0.0,
+                            )
+                            db.add(fr_r)
+                            flows_out.append(
+                                {
+                                    "flow_result_id": fr_r.flow_result_id,
+                                    "period_id": period.period_id,
+                                    "from_node_id": wp.node_id,
+                                    "to_node_id": rej_dest,
+                                    "arc_id": None,
+                                    "stream_type": "reject",
+                                    "tonnes": fr_r.tonnes,
+                                    "quality_vector": {},
+                                }
+                            )
+                            reject_to_node_period[(rej_dest, t)] += rqty
 
         for t, period in enumerate(periods):
             for a in arcs:
@@ -1254,13 +1357,29 @@ class MaterialFlowOptimizer:
                 }
             )
 
-        quality_penalty_total = sum(pw * sv.solution_value() for pw, sv, _ in quality_slacks)
-        total_penalty = round(quality_penalty_total + order_penalty_total, 2)
+        quality_penalty_total = round(sum(pw * sv.solution_value() for pw, sv, _ in quality_slacks), 2)
+        unrouted_penalty_total = round(total_unrouted_tonnes * unrouted_penalty, 2)
+        holding_penalty_total = round(sum(0.05 * float(v.solution_value()) for v in inv.values()), 2)
+        # Include ALL MILP penalty terms in total_penalty and DecisionExplanation (FLOW-11)
+        total_penalty = round(
+            quality_penalty_total + order_penalty_total + unrouted_penalty_total + holding_penalty_total,
+            2,
+        )
+        penalty_breakdown = {
+            "quality_penalty": quality_penalty_total,
+            "order_shortfall_penalty": round(order_penalty_total, 2),
+            "unrouted_penalty": unrouted_penalty_total,
+            "inventory_holding_penalty": holding_penalty_total,
+            "total_penalty": total_penalty,
+        }
 
         summary_msg = (
             f"Material Flow MILP ({status_name}, mode={cfg.mode}): "
             f"{total_product_tonnes:,.1f}t product, {total_reject_tonnes:,.1f}t CHPP reject, "
-            f"closing stockpile {total_closing_stockpile_tonnes:,.1f}t, mass balance error {mass_err:.6f}t."
+            f"closing stockpile {total_closing_stockpile_tonnes:,.1f}t, mass balance error {mass_err:.6f}t, "
+            f"total_penalty=${total_penalty:,.2f} "
+            f"(q={quality_penalty_total:,.2f}, ord={order_penalty_total:,.2f}, "
+            f"unr={unrouted_penalty_total:,.2f}, hold={holding_penalty_total:,.2f})."
         )
         db.add(
             DecisionExplanation(
@@ -1270,6 +1389,7 @@ class MaterialFlowOptimizer:
                 decision_type="Blend",
                 summary_text=summary_msg,
                 binding_constraints=slack_violations,
+                penalty_breakdown=[penalty_breakdown],
                 total_penalty=total_penalty,
             )
         )
@@ -1282,6 +1402,11 @@ class MaterialFlowOptimizer:
             "stockpile_mixing_mode": "SegregatedStreamLP",
             "solver_objective_value": solver_objective_value,
             "total_penalty": total_penalty,
+            "penalty_breakdown": penalty_breakdown,
+            "reject_destination_tonnes": {
+                f"{nid}@{periods[ti].period_id}": round(qty, 4)
+                for (nid, ti), qty in reject_to_node_period.items()
+            },
             "schedule_version_id": cfg.schedule_version_id,
             "network_id": network.network_id,
             "total_mined_coal_tonnes": round(total_mined_coal, 2),

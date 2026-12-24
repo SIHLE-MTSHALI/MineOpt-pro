@@ -99,9 +99,13 @@ class StockpileService:
                 inventory_method="Aggregate"
             )
         
-        capacity = config.max_capacity_tonnes or node.capacity_tonnes
+        capacity = (
+            config.max_capacity_tonnes
+            if config.max_capacity_tonnes is not None
+            else node.capacity_tonnes
+        )
         current = config.current_inventory_tonnes or 0.0
-        utilization = (current / capacity * 100) if capacity and capacity > 0 else 0.0
+        utilization = (current / capacity * 100) if (capacity is not None and capacity > 0) else 0.0
         
         # Count parcels if parcel-tracked
         parcel_count = 0
@@ -173,11 +177,15 @@ class StockpileService:
         if quantity_tonnes <= 0:
             return False, "Quantity must be positive", {}
 
-        # Check capacity (use config limit, falling back to FlowNode capacity)
+        # Check capacity (explicit 0.0 means zero capacity, NOT unlimited — FLOW-08)
         current = config.current_inventory_tonnes or 0.0
-        capacity = config.max_capacity_tonnes or node.capacity_tonnes
-        
-        if capacity and (current + quantity_tonnes) > capacity:
+        capacity = (
+            config.max_capacity_tonnes
+            if config.max_capacity_tonnes is not None
+            else node.capacity_tonnes
+        )
+
+        if capacity is not None and (current + quantity_tonnes) > capacity + 1e-6:
             overflow = (current + quantity_tonnes) - capacity
             return False, f"Capacity exceeded by {overflow:.0f}t", {}
         
@@ -665,14 +673,14 @@ class StockpileService:
         if not state:
             return False, 0.0
         
-        if not state.capacity_tonnes:
-            # No capacity limit
+        if state.capacity_tonnes is None:
+            # No capacity limit configured
             return True, float('inf')
-        
-        available = state.capacity_tonnes - state.current_tonnes
-        can_accept = additional_tonnes <= available
-        
-        return can_accept, max(0, available)
+
+        available = max(0.0, state.capacity_tonnes - state.current_tonnes)
+        can_accept = additional_tonnes <= available + 1e-6
+
+        return can_accept, available
     
     def get_utilization(self, node_id: str) -> float:
         """Get current capacity utilization percentage."""

@@ -271,7 +271,9 @@ def calculate_blend(request: BlendRequest, db: Session = Depends(get_db)):
         "quality_vector": result.quality_vector,
         "total_tonnes": result.total_tonnes,
         "source_count": result.source_count,
-        "warnings": result.warnings
+        "warnings": result.warnings,
+        "field_coverage": result.field_coverage,
+        "partial_fields": result.partial_fields,
     }
 
 
