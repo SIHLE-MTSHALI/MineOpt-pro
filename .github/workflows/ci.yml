@@ -23,7 +23,7 @@ jobs:
           sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev shared-mime-info
           python -m pip install --upgrade pip
           pip install --require-hashes -r requirements.lock
-          pip install ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1 uv==0.6.14
+          pip install ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1 uv==0.14.0
       - name: Verify hash-locked requirements semantically match requirements.txt
         run: |
           uv pip compile requirements.txt --python-version 3.12 --generate-hashes --output-file /tmp/ci_compiled.lock

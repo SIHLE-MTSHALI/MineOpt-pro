@@ -43,7 +43,7 @@ def test_sec08_ci_release_compose_and_version_hygiene():
     assert "ruff==" in ci_text
     assert "mypy==" in ci_text
     assert "pip-audit==" in ci_text
-    assert "uv==" in ci_text
+    assert "uv==0.14.0" in ci_text
     assert "uv pip compile" in ci_text
 
     rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
