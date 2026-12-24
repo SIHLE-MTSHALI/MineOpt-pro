@@ -14,7 +14,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from ..database import get_db
 from ..domain import models_core
-from ..services.security import UserContext, get_current_user
+from ..services.security import UserContext, assert_site_access, get_current_user
 
 router = APIRouter(prefix="/settings", tags=["Settings"])
 
@@ -119,7 +119,10 @@ def update_user_preferences(
         raise HTTPException(status_code=404, detail="Authenticated user record not found")
 
     merged = dict(user.preferences or {}) if isinstance(user.preferences, dict) else {}
-    for key, value in updates.model_dump(exclude_unset=True).items():
+    updates_dict = updates.model_dump(exclude_unset=True)
+    if updates_dict.get("default_site_id"):
+        assert_site_access(db, current_user, updates_dict["default_site_id"])
+    for key, value in updates_dict.items():
         if value is not None:
             merged[key] = value
     user.preferences = merged

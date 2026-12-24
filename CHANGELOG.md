@@ -4,6 +4,18 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.13.0] — 2026-12-24 (Third Deep Audit Wave 1: Model-Level Tenant Isolation & Security Core)
+
+### Fixed & Hardened
+- **Fail-Closed Model-Level Tenant Guard (`SEC-04`, `#148`)**: Added `backend/app/services/tenant_guard.py` with a startup-introspected Table-to-Site ownership graph across all ORM tables (preferring non-nullable FK chains), `verify_all_tables_mapped()` asserted in FastAPI lifespan, `Session.before_flush` write/update/delete ownership and dynamic **all-ForeignKey** same-site integrity checks (closing all 22 previously unmapped ORM FKs including `parent_horizon_id`, `activity_id`, `operating_resource_id`, `predecessor_activity_id`, `successor_activity_id`), and `Session.do_orm_execute` read-isolation loader criteria.
+- **JSON Content-Type Suffix Bypass (`SEC-01`, `#148`)**: Replaced literal `"application/json"` substring matching in `enforce_site_scope` with `_is_json_media_type()` handling `application/json`, `application/*+json`, and `*/json` media types (case-insensitive, parameter-stripped) and failing closed with HTTP 400/422 on malformed JSON.
+- **CAD String Alias Isolation (`SEC-02`, `#148`)**: Mapped `string_id_1`/`string_id_2` in `security.py` and enforced same-site ownership on `intersections`, `boolean`, `merge`, `create_string`, and `drape_string_to_surface`.
+- **Annotation Entity Route Allowlist (`SEC-03`, `#148`)**: Added `ALLOWED_ANNOTATION_ENTITY_TYPES` allowlist and `resolve_annotation_entity_site()` covering `resource` and all site-owned entities, site-scoped `GET`/`DELETE /annotations/entity/{type}/{id}`, and validated `POST /annotations/batch/boreholes` (`S-3`).
+- **Sibling Cross-Tenant Bypasses (`S-1`, `S-2`, `S-3`, `#148`)**: Enforced `<site_id>/...` path ownership across all 12 path-based endpoints (plus image preview and `output_path`) in `raster_router.py`, validated `from`/`to` layout node IDs and `allowed_material_types` in `flow_router.py`, validated `default_site_id` in `settings_router.py`, and site-scoped `GET /calendar/calendars`.
+
+### Testing
+- Added `backend/tests/test_third_audit_wave1_tenant_isolation.py` covering `SEC-01`–`SEC-04`, `S-1`–`S-3`, ownership graph completeness, and direct `before_flush` FK enforcement.
+
 ## [2.12.0] — 2026-12-23 (Wave 6 Re-Audit: Security, Hash-Locked Py3.12 Deps, Observability & Static Typing CI)
 
 ### Fixed & Hardened

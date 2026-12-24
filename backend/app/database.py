@@ -72,4 +72,7 @@ def get_db():
     try:
         yield db
     finally:
+        db.info.pop("tenant_user", None)
+        db.info.pop("authorized_sites", None)
+        db.info.pop("tenant_bypass_depth", None)
         db.close()

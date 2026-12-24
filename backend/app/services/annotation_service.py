@@ -23,6 +23,83 @@ from sqlalchemy.orm import Session
 
 from ..domain.models_surface import CADAnnotation
 
+# Authoritative allowlist mapping annotation `linked_entity_type` -> (model_name, pk_col)
+ALLOWED_ANNOTATION_ENTITY_TYPES: Dict[str, Tuple[str, str]] = {
+    "surface": ("Surface", "surface_id"),
+    "string": ("CADString", "string_id"),
+    "borehole": ("BoreholeCollar", "collar_id"),
+    "activity_area": ("ActivityArea", "area_id"),
+    "activity": ("Activity", "activity_id"),
+    "block_model": ("BlockModelDefinition", "model_id"),
+    "raster": ("RasterOverlay", "raster_id"),
+    "equipment_unit": ("EquipmentUnit", "unit_id"),
+    "resource": ("Resource", "resource_id"),
+    "flow_node": ("FlowNode", "node_id"),
+    "flow_network": ("FlowNetwork", "network_id"),
+    "schedule_version": ("ScheduleVersion", "version_id"),
+    "task": ("Task", "task_id"),
+    "material_type": ("MaterialType", "material_type_id"),
+    "quality_field": ("QualityField", "quality_field_id"),
+    "calendar": ("Calendar", "calendar_id"),
+    "planning_horizon": ("PlanningHorizon", "horizon_id"),
+    "precedence_rule": ("PrecedenceRule", "rule_id"),
+    "demand_schedule": ("DemandSchedule", "demand_id"),
+    "customer_order": ("CustomerOrder", "order_id"),
+    "wash_table": ("WashTable", "wash_table_id"),
+    "crew": ("Crew", "crew_id"),
+    "personnel": ("Personnel", "personnel_id"),
+    "shift_assignment": ("ShiftAssignment", "assignment_id"),
+    "budget_scenario": ("MineBudgetScenario", "scenario_id"),
+    "parcel": ("Parcel", "parcel_id"),
+}
+
+
+def resolve_annotation_entity_site(
+    db: Session, entity_type: str, entity_id: str
+) -> Optional[str]:
+    """Validate `entity_type` against allowlist and return owning `site_id` if found."""
+    norm = (entity_type or "").strip().lower()
+    if norm not in ALLOWED_ANNOTATION_ENTITY_TYPES:
+        raise ValueError(
+            f"Unsupported annotation entity_type '{entity_type}'. "
+            f"Allowed: {sorted(ALLOWED_ANNOTATION_ENTITY_TYPES.keys())}"
+        )
+    if not entity_id:
+        return None
+    from .. import domain
+
+    model_name, pk_col = ALLOWED_ANNOTATION_ENTITY_TYPES[norm]
+    model = getattr(domain, model_name)
+    def _row_site(row: Any) -> Optional[str]:
+        if row is None:
+            return None
+        try:
+            val = row[0]
+        except TypeError:
+            return None
+        return str(val) if val is not None else None
+
+    if hasattr(model, "site_id"):
+        row = db.query(model.site_id).filter(getattr(model, pk_col) == entity_id).first()
+        return _row_site(row)
+    if model_name == "FlowNode":
+        row = (
+            db.query(domain.FlowNetwork.site_id)
+            .join(domain.FlowNode, domain.FlowNode.network_id == domain.FlowNetwork.network_id)
+            .filter(domain.FlowNode.node_id == entity_id)
+            .first()
+        )
+        return _row_site(row)
+    if model_name == "Task":
+        row = (
+            db.query(domain.ScheduleVersion.site_id)
+            .join(domain.Task, domain.Task.schedule_version_id == domain.ScheduleVersion.version_id)
+            .filter(domain.Task.task_id == entity_id)
+            .first()
+        )
+        return _row_site(row)
+    return None
+
 
 # =============================================================================
 # Enums and Data Classes
@@ -300,14 +377,21 @@ class AnnotationService:
     def delete_entity_annotations(
         self,
         entity_type: str,
-        entity_id: str
+        entity_id: str,
+        authorized_sites: Optional[Any] = None,
     ) -> int:
-        """Delete all annotations linked to a specific entity."""
-        count = self.db.query(CADAnnotation).filter(
+        """Delete all annotations linked to a specific entity (site-scoped)."""
+        norm = (entity_type or "").strip().lower()
+        if norm not in ALLOWED_ANNOTATION_ENTITY_TYPES:
+            raise ValueError(f"Unsupported annotation entity_type '{entity_type}'")
+        query = self.db.query(CADAnnotation).filter(
             CADAnnotation.linked_entity_type == entity_type,
-            CADAnnotation.linked_entity_id == entity_id
-        ).delete()
-        
+            CADAnnotation.linked_entity_id == entity_id,
+        )
+        if authorized_sites is not None:
+            query = query.filter(CADAnnotation.site_id.in_(list(authorized_sites)))
+        count = query.delete(synchronize_session=False)
+
         self.db.commit()
         self.logger.info(f"Deleted {count} annotations for {entity_type}:{entity_id}")
         return count
@@ -580,11 +664,15 @@ class AnnotationService:
         annotation = self.get_annotation(annotation_id)
         if not annotation:
             return False
-        
-        annotation.linked_entity_type = entity_type
+
+        owner_site = resolve_annotation_entity_site(self.db, entity_type, entity_id)
+        if owner_site is not None and str(owner_site) != str(annotation.site_id):
+            raise ValueError("Linked entity must belong to the same site as the annotation")
+
+        annotation.linked_entity_type = (entity_type or "").strip().lower()
         annotation.linked_entity_id = entity_id
         self.db.commit()
-        
+
         return True
     
     def unlink_from_entity(self, annotation_id: str) -> bool:
@@ -602,13 +690,20 @@ class AnnotationService:
     def get_entity_annotations(
         self,
         entity_type: str,
-        entity_id: str
+        entity_id: str,
+        authorized_sites: Optional[Any] = None,
     ) -> List[CADAnnotation]:
-        """Get all annotations linked to a specific entity."""
-        rows = self.db.query(CADAnnotation).filter(
+        """Get all annotations linked to a specific entity (site-scoped)."""
+        norm = (entity_type or "").strip().lower()
+        if norm not in ALLOWED_ANNOTATION_ENTITY_TYPES:
+            raise ValueError(f"Unsupported annotation entity_type '{entity_type}'")
+        query = self.db.query(CADAnnotation).filter(
             CADAnnotation.linked_entity_type == entity_type,
-            CADAnnotation.linked_entity_id == entity_id
-        ).all()
+            CADAnnotation.linked_entity_id == entity_id,
+        )
+        if authorized_sites is not None:
+            query = query.filter(CADAnnotation.site_id.in_(list(authorized_sites)))
+        rows = query.all()
         if isinstance(rows, list):
             return rows
         try:
@@ -702,12 +797,25 @@ class AnnotationService:
         """
         annotations = []
         
+        from ..domain.models_borehole import BoreholeCollar
+
         for bh in boreholes:
             hole_id = bh.get("hole_id", bh.get("id", ""))
+            linked_id = bh.get("borehole_id", bh.get("id", ""))
+            if linked_id:
+                collar_row = (
+                    self.db.query(BoreholeCollar.site_id)
+                    .filter(BoreholeCollar.collar_id == linked_id)
+                    .first()
+                )
+                if collar_row and str(collar_row[0]) != str(site_id):
+                    raise ValueError(
+                        f"Borehole '{linked_id}' does not belong to site '{site_id}'"
+                    )
             x = bh.get("x", bh.get("easting", 0))
             y = bh.get("y", bh.get("northing", 0))
             z = bh.get("z", bh.get("elevation", 0))
-            
+
             annotation = self.create_annotation(
                 site_id=site_id,
                 text=hole_id,
@@ -717,7 +825,7 @@ class AnnotationService:
                 annotation_type=AnnotationType.BOREHOLE_ID.value,
                 layer=layer,
                 linked_entity_type="borehole",
-                linked_entity_id=bh.get("borehole_id", bh.get("id", ""))
+                linked_entity_id=linked_id,
             )
             annotations.append(annotation)
         
