@@ -4,6 +4,16 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.19.0] — 2026-12-24 (Third Deep Audit Wave 7: Budget, Valuation, Reconciliation & Compliance)
+
+### Fixed
+- **Single-Calendar Elapsed-Time Discounting & Bankability (`FIN-01`, `FIN-02`, `FIN-06`, `FIN-10`, `#154`)**: Scoped `budget_service.py` strictly to one calendar (schedule tasks' calendar or site default via `get_default_calendar`) and discounted cashflows in both deterministic DCF and Monte Carlo using true elapsed years `(period.start_datetime - t0) / 365.25d`; required positive `ShiftAssignment` hours across **every** active production period for `labor_modeled` bankability; tracked unresolvable/unclassified task material separately as `unknown_material_tonnes` marking valuations non-bankable rather than defaulting to zero-revenue waste at 2.30 density; partitioned `compare_scenarios` into `bankable_scenarios` and `non_bankable_scenarios` so synthetic valuations never outrank bankable schedules.
+- **Lognormal Monte Carlo, Breakeven Royalty & Shared Actuals Basis (`FIN-03`, `FIN-04`, `FIN-05`, `#154`)**: Switched Monte Carlo price/opex/CAPEX multipliers to positive mean-preserving lognormal factors with explicit `clip_counts` disclosure; added shared `is_comparable_mine_survey_record` helper in `reconciliation_service.py` excluding stockpile/rehandle nodes from mine survey actuals and comparing `plant_feed` actuals strictly against coal tonnes; fixed `breakeven_price` royalty double-counting (`non_royalty_cost_per_saleable_t / (1 - royalty_rate)`) and surfaced `all_in_lifecycle_cost_per_saleable_t`.
+- **Compliance Strict Booleans, Provenance & QA/QC Split (`FIN-07`, `FIN-08`, `FIN-09`, `#154`)**: Switched `compliance_report_service.py` to shared `parse_strict_bool`; persisted per-factor `modifying_factors_source` (`default` vs `user_override`) in `seam_modeling_service.py` and flagged unoverridden defaults as `default_unverified`; split collar presence from assay QA/QC fields (`Partial` when collars exist without configured assay quality fields).
+
+### Testing
+- Added `backend/tests/test_third_audit_wave7_budget_and_compliance.py` covering `FIN-01`–`FIN-10`; aligned `test_wave4_reaudit_budget_and_compliance.py` oracles to exact elapsed-time discounting.
+
 ## [2.18.0] — 2026-12-24 (Third Deep Audit Wave 6: Material Flow, CHPP, Quality & Stockpile)
 
 ### Fixed

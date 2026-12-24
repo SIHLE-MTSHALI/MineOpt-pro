@@ -89,6 +89,14 @@ def _idw_elevation(points: List[List[float]], x: float, y: float) -> Optional[fl
     return (num / den) if den > 0 else None
 
 
+def is_comparable_mine_survey_record(rec: ActualProductionRecord) -> bool:
+    """Shared basis helper (FIN-04): exclude stockpile/rehandle node entries from mine survey actuals."""
+    src = (getattr(rec, "source_type", None) or "").strip().lower()
+    if src != "survey":
+        return False
+    return getattr(rec, "area_id", None) is not None or getattr(rec, "node_id", None) is None
+
+
 class ReconciliationService:
     def __init__(self, db: Session):
         self.db = db
