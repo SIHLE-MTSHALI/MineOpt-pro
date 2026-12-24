@@ -6,6 +6,7 @@ import {
   getAccessToken,
   setAccessToken,
 } from '../services/api';
+import { useWorkspaceStore } from '../store/workspaceStore';
 
 const AuthContext = createContext(null);
 
@@ -18,6 +19,7 @@ export function AuthProvider({ children }) {
   const clearSession = useCallback(() => {
     clearAccessToken();
     clearCache();
+    useWorkspaceStore.getState().clearSavedViewsSession?.();
     setToken(null);
     setUser(null);
   }, []);
@@ -66,6 +68,7 @@ export function AuthProvider({ children }) {
 
     try {
       const me = await authAPI.getCurrentUser();
+      useWorkspaceStore.getState().setSavedViewsUser?.(me?.user_id || me?.username || 'anon');
       setUser(me);
       setToken(activeToken);
       setAuthError(null);
@@ -106,6 +109,7 @@ export function AuthProvider({ children }) {
     setToken(data.access_token);
     setAuthError(null);
     const me = await authAPI.getCurrentUser();
+    useWorkspaceStore.getState().setSavedViewsUser?.(me?.user_id || me?.username || 'anon');
     setUser(me);
     return me;
   }, []);
@@ -125,6 +129,7 @@ export function AuthProvider({ children }) {
       clearSession();
     } finally {
       clearAccessToken();
+      useWorkspaceStore.getState().clearSavedViewsSession?.();
       setAuthError(null);
       setToken(null);
       setUser(null);

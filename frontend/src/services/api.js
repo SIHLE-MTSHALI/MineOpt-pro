@@ -78,7 +78,7 @@ api.interceptors.response.use(
     const url = config.url || '';
 
     const isAuthCredentialRoute =
-      url.includes('/auth/token') || url.includes('/auth/register');
+      url.includes('/auth/token') || url.includes('/auth/register') || url.includes('/auth/logout');
 
     if (status === 401 && !isAuthCredentialRoute && !config._authRetried) {
       config._authRetried = true;
@@ -826,25 +826,26 @@ export const adminAPI = {
 export const budgetAPI = {
   listScenarios: async (siteId, config = {}) =>
     (await api.get(`/budget/site/${siteId}/scenarios`, config)).data,
-  createScenario: async (siteId, payload) =>
-    (await api.post(`/budget/site/${siteId}/scenarios`, payload)).data,
-  updateScenario: async (scenarioId, payload) =>
-    (await api.put(`/budget/scenarios/${scenarioId}`, payload)).data,
-  deleteScenario: async (scenarioId) =>
-    (await api.delete(`/budget/scenarios/${scenarioId}`)).data,
+  createScenario: async (siteId, payload, config = {}) =>
+    (await api.post(`/budget/site/${siteId}/scenarios`, payload, config)).data,
+  updateScenario: async (scenarioId, payload, config = {}) =>
+    (await api.put(`/budget/scenarios/${scenarioId}`, payload, config)).data,
+  deleteScenario: async (scenarioId, config = {}) =>
+    (await api.delete(`/budget/scenarios/${scenarioId}`, config)).data,
   evaluate: async (scenarioId, config = {}) =>
     (await api.post(`/budget/scenarios/${scenarioId}/evaluate`, null, config)).data,
-  exportReport: async (scenarioId, format = 'csv') =>
+  exportReport: async (scenarioId, format = 'csv', config = {}) =>
     (
       await api.get(`/budget/scenarios/${scenarioId}/export`, {
         params: { format },
         responseType: 'text',
+        ...config,
       })
     ).data,
-  runMonteCarlo: async (scenarioId, payload = { iterations: 1000 }) =>
-    (await api.post(`/budget/scenarios/${scenarioId}/monte-carlo`, payload, { timeout: 60000 })).data,
-  compareScenarios: async (siteId) =>
-    (await api.post(`/budget/site/${siteId}/compare`)).data,
+  runMonteCarlo: async (scenarioId, payload = { iterations: 1000 }, config = {}) =>
+    (await api.post(`/budget/scenarios/${scenarioId}/monte-carlo`, payload, { timeout: 60000, ...config })).data,
+  compareScenarios: async (siteId, config = {}) =>
+    (await api.post(`/budget/site/${siteId}/compare`, null, config)).data,
 };
 
 export const csvExportAPI = {

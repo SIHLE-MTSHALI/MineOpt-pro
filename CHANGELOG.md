@@ -4,6 +4,18 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.20.0] — 2026-12-24 (Third Deep Audit Wave 8: Auth Cookies, Atomic Rate Limiter, Raster Staging & Frontend Hardening)
+
+### Fixed & Hardened
+- **Cookie-Only Refresh & Expired-Access Logout (`SEC-05`, `#155`)**: Removed `refresh_token` from `/auth/token` and `/auth/token/refresh` JSON responses and removed the JSON-body refresh fallback; cleared the httpOnly cookie on refresh failures (via `JSONResponse` so `Set-Cookie` is preserved); enabled `/auth/logout` to revoke sessions and clear the cookie using either an access token or the refresh cookie (even when the access token is expired); skipped the 401→refresh retry loop on `/auth/logout` in `frontend/src/services/api.js`.
+- **Atomic Multi-Worker Rate Limiter & Redis Retry Cooldown (`SEC-06`, `DEL-01`, `#155`)**: Added a 30 s retry cooldown in `_get_redis` instead of permanently caching connection failures; serialized DB fallback via `pg_advisory_xact_lock` on PostgreSQL and `BEGIN IMMEDIATE` on SQLite; added periodic global pruning of expired `auth_rate_limit_events`.
+- **Staging-First Raster Validation & Unified Limits (`SEC-07`, `#155`)**: Enforced allowlisted extensions and unified `50,000,000` pixel / `16,384` px / `16`-band limits across raster uploads; staged and validated files with `rasterio` in a temporary directory before moving into site storage (guaranteeing cleanup on error). Verified PyPI Pillow `13.0.0` remains the latest release (`CVE-2026-137940` expiry-bounded allowlist retained until `2027-02-01`).
+- **Frontend Security, Abort & Resilience (`UI-01`–`UI-04`, `#155`)**: Switched `Viewport3DPanel.jsx` aerial raster fallback from `localStorage.getItem('token')` to `getAccessToken()` + `credentials: 'include'`; namespaced saved camera views by `${userId}` in `workspaceStore.js` (purging legacy global key and clearing on logout); forwarded `AbortSignal` across all `budgetAPI` endpoints and `BudgetingPanel.jsx` actions.
+
+### Testing
+- Added `backend/tests/test_third_audit_wave8_auth_limiter_raster.py` (`SEC-05`, concurrent DB fallback `SEC-06`/`DEL-01`, staging cleanup `SEC-07`) and updated `test_milestone1_foundation.py` for cookie-only refresh.
+- Added `frontend/src/__tests__/Wave8SecurityAndAbort.test.jsx` covering cross-user saved-view isolation (`UI-02`), `budgetAPI` `AbortSignal` forwarding (`UI-03`), and runtime `React.lazy`/`Suspense` + `ErrorBoundary` checks (`UI-04`).
+
 ## [2.19.0] — 2026-12-24 (Third Deep Audit Wave 7: Budget, Valuation, Reconciliation & Compliance)
 
 ### Fixed

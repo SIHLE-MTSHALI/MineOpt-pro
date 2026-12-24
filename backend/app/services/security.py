@@ -407,27 +407,38 @@ class AuthRateLimiter:
         self._events: Dict[str, deque] = defaultdict(deque)
         self._redis_client: Any = None
         self._redis_url_checked: str = ""
+        self._redis_next_retry_at: float = 0.0
+        self._last_global_prune_at: float = 0.0
 
     def reset(self) -> None:
         with self._lock:
             self._events.clear()
+            self._redis_next_retry_at = 0.0
 
     def _disabled(self) -> bool:
         return os.environ.get("DISABLE_AUTH_RATE_LIMIT", "false").lower() == "true"
 
     def _get_redis(self) -> Any:
+        """Return active Redis client, retrying failed connections after a 30s cooldown (SEC-06)."""
         url = os.environ.get("REDIS_URL", "").strip()
         if not url:
+            self._redis_client = None
             return None
-        if url != self._redis_url_checked:
-            self._redis_url_checked = url
-            try:
-                import redis  # type: ignore[import-untyped]
-                client = redis.from_url(url, socket_connect_timeout=0.5, socket_timeout=0.5)
-                client.ping()
-                self._redis_client = client
-            except Exception:
-                self._redis_client = None
+        now = time.monotonic()
+        if url == self._redis_url_checked and self._redis_client is not None:
+            return self._redis_client
+        if url == self._redis_url_checked and now < self._redis_next_retry_at:
+            return None
+        self._redis_url_checked = url
+        try:
+            import redis  # type: ignore[import-untyped]
+            client = redis.from_url(url, socket_connect_timeout=0.5, socket_timeout=0.5)
+            client.ping()
+            self._redis_client = client
+            self._redis_next_retry_at = 0.0
+        except Exception:
+            self._redis_client = None
+            self._redis_next_retry_at = now + 30.0
         return self._redis_client
 
     def _raise_429(self, key: str) -> None:
@@ -448,7 +459,7 @@ class AuthRateLimiter:
         window_seconds: int,
         db: Optional[Session] = None,
     ) -> None:
-        """Atomically verify limit and record an attempt (multi-worker safe via Redis or DB)."""
+        """Atomically verify limit and record an attempt (multi-worker safe via Redis or DB lock — SEC-06/DEL-01)."""
         if self._disabled():
             return
 
@@ -462,12 +473,45 @@ class AuthRateLimiter:
             except HTTPException:
                 raise
             except Exception:
+                self._redis_client = None
+                self._redis_next_retry_at = time.monotonic() + 30.0
                 logger.warning("Redis rate limiter unavailable; falling back to DB/memory.")
 
         if db is not None:
+            import hashlib
+            from sqlalchemy import text
+
             cutoff_dt = datetime.now(timezone.utc) - timedelta(seconds=window_seconds)
             now_dt = datetime.now(timezone.utc)
+            now_mono = time.monotonic()
             with self._lock:
+                bind = db.get_bind()
+                dialect = getattr(getattr(bind, "dialect", None), "name", "")
+                if dialect == "postgresql":
+                    lock_id = int.from_bytes(
+                        hashlib.sha256(f"mineopt:rl:{key}".encode("utf-8")).digest()[:8],
+                        "big",
+                        signed=True,
+                    )
+                    db.execute(text("SELECT pg_advisory_xact_lock(:lid)"), {"lid": lock_id})
+                elif dialect == "sqlite":
+                    # Serialize concurrent writers across processes/threads on SQLite
+                    try:
+                        db.rollback()
+                        db.execute(text("BEGIN IMMEDIATE"))
+                    except Exception:
+                        pass
+
+                # Periodic global pruning prevents unbounded table growth (DEL-01)
+                if now_mono - self._last_global_prune_at >= 60.0:
+                    global_cutoff = now_dt - timedelta(hours=1)
+                    (
+                        db.query(models_core.AuthRateLimitEvent)
+                        .filter(models_core.AuthRateLimitEvent.created_at < global_cutoff)
+                        .delete(synchronize_session=False)
+                    )
+                    self._last_global_prune_at = now_mono
+
                 (
                     db.query(models_core.AuthRateLimitEvent)
                     .filter(

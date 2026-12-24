@@ -708,8 +708,9 @@ function AerialRasterFallbackMesh({ raster, origin, terrainZ, opacity, onHover, 
   useEffect(() => {
     let active = true;
     let objUrl = null;
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = getAccessToken();
     fetch(rasterAPI.imageUrl(raster.raster_id), {
+      credentials: 'include',
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
       .then((res) => (res.ok ? res.blob() : null))

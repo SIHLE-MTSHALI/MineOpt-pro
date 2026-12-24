@@ -139,7 +139,7 @@ def test_bcrypt_jwt_and_forged_token_rejection(isolated_client):
     )
     assert forged_resp.status_code == 401
 
-    # Real login -> valid access & refresh tokens
+    # Real login -> access token in JSON, refresh token EXCLUSIVELY in httpOnly cookie (SEC-05)
     login = client.post(
         "/auth/token",
         data={"username": "geologist1", "password": "VeryStrongPassword!99"},
@@ -147,7 +147,9 @@ def test_bcrypt_jwt_and_forged_token_rejection(isolated_client):
     assert login.status_code == 200
     body = login.json()
     access_token = body["access_token"]
-    refresh_token = body["refresh_token"]
+    assert "refresh_token" not in body
+    old_refresh_cookie = login.cookies.get("mineopt_refresh_token")
+    assert old_refresh_cookie
     assert not access_token.startswith("mock-token.")
 
     me = client.get("/auth/users/me", headers={"Authorization": f"Bearer {access_token}"})
@@ -164,14 +166,19 @@ def test_bcrypt_jwt_and_forged_token_rejection(isolated_client):
         == 403
     )
 
-    # Refresh rotates token; old refresh token cannot be reused
-    ref = client.post("/auth/token/refresh", json={"refresh_token": refresh_token})
+    # Refresh rotates cookie; old refresh cookie cannot be reused and JSON body refresh is ignored
+    ref = client.post("/auth/token/refresh")
     assert ref.status_code == 200
-    new_access = ref.json()["access_token"]
-    replay = client.post("/auth/token/refresh", json={"refresh_token": refresh_token})
+    ref_body = ref.json()
+    assert "refresh_token" not in ref_body
+    new_access = ref_body["access_token"]
+    # Attempt replay using the old cookie value directly
+    replay = client.post(
+        "/auth/token/refresh",
+        headers={"Cookie": f"mineopt_refresh_token={old_refresh_cookie}"},
+    )
     assert replay.status_code == 401
-
-    # Logout revokes session so access token immediately stops working
+    # Attempt logout with expired/missing access token using active cookie (SEC-05)
     out = client.post("/auth/logout", headers={"Authorization": f"Bearer {new_access}"})
     assert out.status_code == 200
     after_logout = client.get(
