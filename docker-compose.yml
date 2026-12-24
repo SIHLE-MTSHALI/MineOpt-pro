@@ -4,7 +4,7 @@ services:
     container_name: mineopt-db
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-mineopt}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mineopt_secret}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in environment or .env}
       POSTGRES_DB: ${POSTGRES_DB:-mineopt_pro}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -39,10 +39,11 @@ services:
       dockerfile: Dockerfile
     container_name: mineopt-backend
     environment:
-      ENVIRONMENT: ${ENVIRONMENT:-development}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-mineopt}:${POSTGRES_PASSWORD:-mineopt_secret}@postgres:5432/${POSTGRES_DB:-mineopt_pro}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      ALLOW_PUBLIC_REGISTRATION: "false"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-mineopt}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in environment or .env}@postgres:5432/${POSTGRES_DB:-mineopt_pro}
       REDIS_URL: redis://redis:6379/0
-      SECRET_KEY: ${SECRET_KEY:-}
+      SECRET_KEY: ${SECRET_KEY:?Set strong SECRET_KEY in environment or .env}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
       RASTER_STORAGE_DIR: /app/storage/rasters
     volumes:

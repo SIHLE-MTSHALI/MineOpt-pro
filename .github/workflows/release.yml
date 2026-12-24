@@ -12,12 +12,16 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   github-release:
     name: Create or Update GitHub Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      checks: read
+      actions: read
     steps:
       - name: Checkout repository with explicit tag ref and full history
         uses: actions/checkout@v4
@@ -46,6 +50,27 @@ jobs:
           git fetch origin main:refs/remotes/origin/main
           if ! git merge-base --is-ancestor "refs/tags/$TAG" refs/remotes/origin/main; then
             echo "Tag $TAG is not an ancestor of origin/main — refusing to publish release." >&2
+            exit 1
+          fi
+          TARGET_SHA="$(git rev-list -n 1 "refs/tags/$TAG")"
+          echo "Verifying green CI checks for commit $TARGET_SHA..."
+          CI_STATUS="missing"
+          for attempt in $(seq 1 24); do
+            CI_STATUS="$(gh api "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '
+              [.check_runs[] | select(.name == "backend" or .name == "frontend")] as $req |
+              if ($req | length) < 2 then "missing"
+              elif any($req[]; .status != "completed") then "pending"
+              elif all($req[]; .conclusion == "success") then "ok"
+              else "failed" end
+            ')"
+            if [[ "$CI_STATUS" == "ok" || "$CI_STATUS" == "failed" ]]; then
+              break
+            fi
+            echo "Attempt $attempt/24: CI status=$CI_STATUS — waiting 15s..."
+            sleep 15
+          done
+          if [[ "$CI_STATUS" != "ok" ]]; then
+            echo "Required CI check runs (backend, frontend) are not green for $TARGET_SHA (status=$CI_STATUS)." >&2
             exit 1
           fi
           VERSION="${TAG#v}"

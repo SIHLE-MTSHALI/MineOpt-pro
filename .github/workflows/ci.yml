@@ -23,23 +23,51 @@ jobs:
           sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev shared-mime-info
           python -m pip install --upgrade pip
           pip install --require-hashes -r requirements.lock
-          pip install ruff mypy pip-audit
-      - name: Verify hash-locked requirements cover requirements.txt
+          pip install ruff==0.17.8 mypy==2.5.0 pip-audit==2.10.1 uv==0.6.14
+      - name: Verify hash-locked requirements semantically match requirements.txt
         run: |
-          python -c "
-          import re, pathlib
-          req_lines = [l.strip() for l in pathlib.Path('requirements.txt').read_text(encoding='utf-8').splitlines() if l.strip() and not l.strip().startswith('#')]
-          lock_text = pathlib.Path('requirements.lock').read_text(encoding='utf-8')
-          assert '--hash=sha256:' in lock_text, 'requirements.lock missing SHA-256 hashes'
-          lock_low = lock_text.lower()
+          uv pip compile requirements.txt --python-version 3.12 --generate-hashes --output-file /tmp/ci_compiled.lock
+          python - <<'PY'
+          import pathlib
+          from packaging.requirements import Requirement
+
+          def pkg_map(text):
+              out = {}
+              for line in text.splitlines():
+                  s = line.strip()
+                  if not s or s.startswith("#") or s.startswith("--"):
+                      continue
+                  if "==" in s:
+                      name, rest = s.split("==", 1)
+                      name = name.strip().lower().replace("_", "-")
+                      ver = rest.split(";", 1)[0].split("\\", 1)[0].split()[0].strip()
+                      if name and ver:
+                          out[name] = ver
+              return out
+
+          cur_lock = pathlib.Path("requirements.lock").read_text(encoding="utf-8")
+          assert "--hash=sha256:" in cur_lock, "requirements.lock missing SHA-256 hashes"
+          cur = pkg_map(cur_lock)
+          req_lines = [
+              l.strip()
+              for l in pathlib.Path("requirements.txt").read_text(encoding="utf-8").splitlines()
+              if l.strip() and not l.strip().startswith("#")
+          ]
           missing = []
+          spec_mismatch = []
           for line in req_lines:
-              pkg = re.split(r'[<>=!~\[]', line, maxsplit=1)[0].strip().lower()
-              if f'{pkg}==' not in lock_low and f'{pkg.replace(\"_\", \"-\")}==' not in lock_low and f'{pkg.replace(\"-\", \"_\")}==' not in lock_low:
-                  missing.append(pkg)
-          assert not missing, f'Direct requirements missing from requirements.lock: {missing}'
-          print(f'Lockfile OK: {len(req_lines)} direct requirements covered with SHA-256 hashes')
-          "
+              req = Requirement(line)
+              norm = req.name.lower().replace("_", "-")
+              if norm not in cur:
+                  missing.append(norm)
+                  continue
+              if not req.specifier.contains(cur[norm], prereleases=True):
+                  spec_mismatch.append(f"{norm}: locked {cur[norm]} does not satisfy {req.specifier}")
+          assert not missing, f"Direct requirements missing from requirements.lock: {missing}"
+          assert not spec_mismatch, f"Lockfile specifier mismatches: {spec_mismatch}"
+          comp = pkg_map(pathlib.Path("/tmp/ci_compiled.lock").read_text(encoding="utf-8"))
+          print(f"Lockfile OK: {len(cur)} locked packages ({len(comp)} compiled); {len(req_lines)} direct requirements satisfy specifiers with SHA-256 hashes")
+          PY
       - name: Run Ruff fatal bug check (undefined names, syntax errors)
         run: ruff check --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706 app
       - name: Run scoped mypy static type check on critical security and solver services

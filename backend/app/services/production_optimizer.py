@@ -1070,6 +1070,14 @@ class ProductionOptimizer:
         solved_ok = status_code in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE)
 
         if not solved_ok:
+            from .observability import record_domain_event
+
+            record_domain_event(
+                "production_solver_infeasible",
+                site_id=config.site_id,
+                details={"schedule_version_id": config.schedule_version_id, "status": status_name},
+                metric_name="solver_infeasible_total",
+            )
             return ProductionScheduleResult(
                 success=False,
                 solver_status=f"{solver_name}:{status_name}",

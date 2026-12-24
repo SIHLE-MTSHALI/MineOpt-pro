@@ -926,6 +926,14 @@ class MaterialFlowOptimizer:
         }
         status_name = status_map.get(status_code, "OTHER")
         if status_code not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+            from .observability import record_domain_event
+
+            record_domain_event(
+                "material_flow_solver_infeasible",
+                site_id=cfg.site_id,
+                details={"schedule_version_id": cfg.schedule_version_id, "status": status_name},
+                metric_name="solver_infeasible_total",
+            )
             return {
                 "success": False,
                 "solver_status": status_name,

@@ -4,6 +4,17 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.21.0] — 2026-12-24 (Third Deep Audit Wave 9: CI Provenance, Compose Posture, Multi-Worker Observability & Release Hygiene)
+
+### Fixed & Hardened
+- **CI Lockfile & Release Provenance (`SEC-08`, `#156`)**: Pinned `ruff==0.17.8`, `mypy==2.5.0`, `pip-audit==2.10.1`, and `uv==0.6.14` in `.github/workflows/ci.yml` and added semantic `uv pip compile` lock verification; restricted `.github/workflows/release.yml` workflow-level permissions to `contents: read` (job-level `contents: write`, `checks: read`) and added a gate requiring green `backend` and `frontend` CI check runs on the tagged commit before publishing.
+- **Base Docker Compose Hardening (`SEC-08`, `#156`)**: Removed hardcoded default database password from `docker-compose.yml` (enforcing `${POSTGRES_PASSWORD:?...}` and `${SECRET_KEY:?...}`), defaulted `ENVIRONMENT` to `production`, and explicitly set `ALLOW_PUBLIC_REGISTRATION: "false"`.
+- **Multi-Worker Observability & Prometheus Endpoint (`SEC-08`, `#156`)**: Added Redis-backed multi-worker counter aggregation (with graceful in-process fallback and 30 s retry cooldown) in `observability.py`; added admin-gated Prometheus text-format `GET /health/metrics`; instrumented missing `solver_infeasible_total` events in `production_optimizer.py`, `material_flow_optimizer.py`, and `shift_scheduling_service.py`.
+- **Version Hygiene (`#156`)**: Synchronized `frontend/package.json` version with `VERSION` (`2.21.0`) and regenerated `docs/API_DOCUMENTATION.md`.
+
+### Testing
+- Added `backend/tests/test_third_audit_wave9_observability_and_hygiene.py` covering CI/release/compose hardening, Redis-fallback Prometheus metrics, admin gating on `/health/metrics`, and `frontend/package.json` version parity.
+
 ## [2.20.0] — 2026-12-24 (Third Deep Audit Wave 8: Auth Cookies, Atomic Rate Limiter, Raster Staging & Frontend Hardening)
 
 ### Fixed & Hardened
