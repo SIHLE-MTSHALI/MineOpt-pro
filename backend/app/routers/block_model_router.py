@@ -60,6 +60,10 @@ class EstimateGradesRequest(BaseModel):
     search_radius: Optional[float] = None
     idw_power: float = 2.0
     run_cross_validation: bool = True
+    seam_domain: Optional[str] = None
+    composite_length_m: Optional[float] = None
+    anisotropy: Optional[List[float]] = None
+    azimuth_deg: float = 0.0
 
 
 class BlockModelSummary(BaseModel):
@@ -255,6 +259,19 @@ def estimate_grades(
         "linear": VariogramModel.LINEAR
     }
     
+    aniso_tuple = None
+    if request.anisotropy is not None:
+        if len(request.anisotropy) != 3 or any(float(x) <= 0.05 for x in request.anisotropy):
+            raise HTTPException(
+                status_code=422,
+                detail="anisotropy must be a 3-element list [sx, sy, sz] with values > 0.05",
+            )
+        aniso_tuple = (
+            float(request.anisotropy[0]),
+            float(request.anisotropy[1]),
+            float(request.anisotropy[2]),
+        )
+
     config = EstimationConfig(
         quality_field=request.quality_field,
         method=request.method,
@@ -264,7 +281,11 @@ def estimate_grades(
         min_samples=request.min_samples,
         search_radius=request.search_radius,
         idw_power=request.idw_power,
-        run_cross_validation=request.run_cross_validation
+        run_cross_validation=request.run_cross_validation,
+        seam_domain=request.seam_domain,
+        composite_length_m=request.composite_length_m,
+        anisotropy=aniso_tuple,
+        azimuth_deg=request.azimuth_deg,
     )
     
     result = service.estimate_grades(model_id, request.collar_ids, config)

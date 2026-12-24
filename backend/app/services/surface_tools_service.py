@@ -389,9 +389,11 @@ class SurfaceToolsService:
                             if len(rc) == 3:
                                 cdt_tris.append((tuple(rc[0][:2]), tuple(rc[1][:2]), tuple(rc[2][:2])))
                     if cdt_tris:
-                        return cdt_tris
-                except Exception:
-                    pass
+                        cdt_area = sum(0.5 * abs(_cross(t[0], t[1], t[2])) for t in cdt_tris)
+                        if abs(cdt_area - opg.area) <= max(1e-4, opg.area * 1e-2):
+                            return cdt_tris
+                except Exception as exc:
+                    self.logger.warning("Constrained Delaunay triangulation fallback failed: %s", exc)
                 # Final safe fallback: keep only filtered Delaunay triangles strictly inside opg
                 try:
                     from scipy.spatial import Delaunay
@@ -408,9 +410,19 @@ class SurfaceToolsService:
                             if opg.covers(_ShapelyPoint(cx, cy)):
                                 dl_tris.append((a, b, c))
                         if dl_tris:
-                            return dl_tris
-                except Exception:
-                    pass
+                            dl_area = sum(0.5 * abs(_cross(t[0], t[1], t[2])) for t in dl_tris)
+                            if abs(dl_area - opg.area) <= max(1e-4, opg.area * 1e-2):
+                                return dl_tris
+                except Exception as exc:
+                    self.logger.warning("SciPy Delaunay triangulation fallback failed: %s", exc)
+                self.logger.error(
+                    "Polygon triangulation failed area conservation: got %.4f vs expected %.4f",
+                    area_sum,
+                    opg.area,
+                )
+                raise ValueError(
+                    f"Polygon triangulation failed area conservation ({area_sum:.4f} vs {opg.area:.4f})."
+                )
             return tris_out
 
         for tri in surface.triangles:

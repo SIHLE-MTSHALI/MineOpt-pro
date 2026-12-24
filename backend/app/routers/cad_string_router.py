@@ -113,6 +113,7 @@ class StringResponse(BaseModel):
     vertex_count: int
     is_closed: bool
     surface_id: Optional[str]
+    parent_string_id: Optional[str] = None
     elevation: Optional[float]
     color: Optional[str]
     line_weight: float
@@ -156,6 +157,7 @@ def string_to_response(string) -> StringResponse:
         vertex_count=len(string.vertices),
         is_closed=string.is_closed,
         surface_id=string.surface_id,
+        parent_string_id=getattr(string, "parent_string_id", None),
         elevation=string.elevation,
         color=string.color,
         line_weight=string.line_weight,
@@ -233,7 +235,14 @@ def boolean_strings(request: BooleanStringsRequest, db: Session = Depends(get_db
         return {
             "operation": res["operation"],
             "area_ha": res["area_ha"],
+            "primary_component_area_ha": res["primary_component_area_ha"],
+            "persisted_area_ha": res["persisted_area_ha"],
+            "total_area_ha": res["total_area_ha"],
+            "component_count": res["component_count"],
+            "hole_count": res["hole_count"],
             "string": string_to_response(res["string"]),
+            "strings": [string_to_response(s) for s in res["strings"]],
+            "hole_strings": [string_to_response(h) for h in res["hole_strings"]],
         }
     except (ValueError, ImportError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

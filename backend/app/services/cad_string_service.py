@@ -197,7 +197,8 @@ class CADStringService:
         color: str = None,
         line_weight: float = 1.0,
         elevation: float = None,
-        surface_id: str = None
+        surface_id: str = None,
+        parent_string_id: str = None,
     ) -> CADString:
         """
         Create a new CAD string.
@@ -244,6 +245,7 @@ class CADStringService:
             vertex_data=[list(v) for v in vertices],
             is_closed=is_closed,
             surface_id=surface_id,
+            parent_string_id=parent_string_id,
             elevation=elevation,
             color=color,
             line_weight=line_weight,
@@ -949,13 +951,28 @@ class CADStringService:
         return geom.length_3d
     
     def calculate_area(self, string_id: str) -> Optional[float]:
-        """Calculate area of closed polygon."""
+        """Calculate net area of closed polygon (subtracting linked interior hole rings)."""
         string = self.get_string(string_id)
         if not string or not string.is_closed:
             return None
-        
+
         geom = StringGeometry(vertices=self._get_vertices(string), is_closed=True)
-        return geom.area
+        outer_area = float(geom.area)
+        if getattr(string, "string_type", None) == "hole":
+            return outer_area
+        holes = (
+            self.db.query(CADString)
+            .filter(
+                CADString.parent_string_id == string.string_id,
+                CADString.string_type == "hole",
+            )
+            .all()
+        )
+        hole_area = sum(
+            float(StringGeometry(vertices=self._get_vertices(h), is_closed=True).area)
+            for h in holes
+        )
+        return max(0.0, outer_area - hole_area)
     
     def calculate_gradient(self, string_id: str) -> Optional[GradientInfo]:
         """
@@ -1408,18 +1425,17 @@ class CADStringService:
             ]
             p_mean_z = sum(v[2] for v in p_verts) / max(1, len(p_verts))
             comp_name = name if idx == 0 else f"{name}_part{idx + 1}"
-            created_strings.append(
-                self.create_string(
-                    site_id=site_id,
-                    name=comp_name,
-                    vertices=p_verts,
-                    string_type=s1.string_type,
-                    is_closed=True,
-                    layer=base_layer,
-                    color=base_color,
-                    elevation=round(p_mean_z, 2),
-                )
+            comp_str = self.create_string(
+                site_id=site_id,
+                name=comp_name,
+                vertices=p_verts,
+                string_type=s1.string_type,
+                is_closed=True,
+                layer=base_layer,
+                color=base_color,
+                elevation=round(p_mean_z, 2),
             )
+            created_strings.append(comp_str)
             for h_idx, ring in enumerate(pg.interiors):
                 h_verts = [
                     (round(float(x), 3), round(float(y), 3), round(_interp_z(float(x), float(y)), 3))
@@ -1436,12 +1452,14 @@ class CADStringService:
                         layer=f"{base_layer}_HOLES",
                         color="#94a3b8",
                         elevation=round(h_mean_z, 2),
+                        parent_string_id=comp_str.string_id,
                     )
                 )
 
         return {
             "operation": op_tag,
-            "area_ha": round(float(res_poly.area) / 10000.0, 3),
+            "area_ha": total_area_ha,
+            "primary_component_area_ha": round(float(res_poly.area) / 10000.0, 3),
             "persisted_area_ha": total_area_ha,
             "total_area_ha": total_area_ha,
             "component_count": len(polys),

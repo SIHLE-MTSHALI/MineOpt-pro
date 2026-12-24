@@ -4,6 +4,19 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.15.0] — 2026-12-24 (Third Deep Audit Wave 3: Pit Optimizer, Block Model, Kriging & Linked CAD Holes)
+
+### Fixed
+- **Pit Optimizer Waste Duration, Schedule & Validation (`GEO-01`, `#150`)**: Replaced either/or coal/waste duration with shared total-material throughput (`coal_t + waste_bcm * 2.30`) in both best-case and worst-case NPV loops (`capacity_basis: "total_material_mtpa"`), replaced 65/35 interpolation with a feasible bench-lag pushback schedule bounded in `[worst_case_npv, best_case_npv]`, and rejected empty/non-finite/out-of-range `revenue_factors` upfront.
+- **Block Model NaN Cutoff & Stale Primary Grade (`GEO-02`, `GEO-03`, `S-6`, `#150`)**: Cloned `quality_vector` before reassignment for reliable SQLAlchemy dirty tracking, refreshed `primary_value` on re-estimation and cleared it to `None` when unestimated/non-finite, and enforced strict finite evaluation on requested `cutoff_field` (no rescue by unrelated finite quality fields).
+- **Gap-Flushing & 3D Trace Compositing (`GEO-04`, `#150`)**: Flushed compositing buckets on depth gaps and seam changes, and interpolated true 3D `(x, y, z)` sub-segment midpoints from `Borehole3DTrace` / collar `(azimuth, dip)`.
+- **3D Rotated Anisotropy API (`GEO-05`, `#150`)**: Added typed `(sx, sy, sz)` anisotropy and compass `azimuth_deg` (plus `seam_domain` & `composite_length_m`) across `VariogramParams`, `EstimationConfig`, `EstimateGradesRequest`, and unified `_transform_aniso` across 3D/2D kriging and local neighborhood search.
+- **Linked CAD Holes & Net Area (`GEO-06`, `#150`)**: Added `StringType.HOLE` and nullable `parent_string_id` self-FK on `CADString` (Alembic migration `d4e8b9c3f2a5`), linked boolean holes to their exterior parents, subtracted linked holes in `calculate_area()`, unified `area_ha == total_area_ha`, and returned full multi-component/hole payloads from `POST /strings/boolean`.
+- **Triangulation Fallback Errors (`surface_tools_service.py`, `#150`)**: Logged CDT/Delaunay fallback exceptions instead of swallowing them silently and raised `ValueError` when no strategy conserves polygon area.
+
+### Testing
+- Added `backend/tests/test_third_audit_wave3_geology_pit_cad.py` covering `GEO-01`–`GEO-06`.
+
 ## [2.14.0] — 2026-12-24 (Third Deep Audit Wave 2: Bench-Above-Terrain Fix & Haul Ramp Overhaul)
 
 ### Fixed

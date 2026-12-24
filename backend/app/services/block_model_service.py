@@ -81,6 +81,9 @@ class EstimationConfig:
     # Geological domain & compositing (Re-Audit #34)
     seam_domain: Optional[str] = None
     composite_length_m: Optional[float] = None
+    # Typed 3D anisotropy (GEO-05)
+    anisotropy: Optional[Tuple[float, float, float]] = None
+    azimuth_deg: float = 0.0
 
 
 @dataclass 
@@ -371,6 +374,14 @@ class BlockModelService:
                         experimental, 
                         config.variogram_model
                     )
+                if config.anisotropy is not None and variogram_params is not None:
+                    sx_a, sy_a, sz_a = config.anisotropy
+                    variogram_params.anisotropy = (
+                        max(0.05, float(sx_a)),
+                        max(0.05, float(sy_a)),
+                        max(0.05, float(sz_a)),
+                    )
+                    variogram_params.azimuth = float(config.azimuth_deg or 0.0)
                 result.variogram_params = variogram_params
             
             # Cross-validation
@@ -425,8 +436,7 @@ class BlockModelService:
                     and not isinstance(est_val, bool)
                     and _math.isfinite(float(est_val))
                 )
-                if block.quality_vector is None:
-                    block.quality_vector = {}
+                qv = dict(block.quality_vector) if isinstance(block.quality_vector, dict) else {}
 
                 if is_finite:
                     fval = float(est_val)
@@ -435,8 +445,9 @@ class BlockModelService:
                         if isinstance(est_var, (int, float)) and not isinstance(est_var, bool) and _math.isfinite(float(est_var))
                         else None
                     )
-                    block.quality_vector[config.quality_field] = fval
-                    if block.primary_field is None:
+                    qv[config.quality_field] = fval
+                    block.quality_vector = qv
+                    if block.primary_field is None or block.primary_field == config.quality_field:
                         block.primary_field = config.quality_field
                         block.primary_value = fval
                     block.estimation_method = estimate.estimation_method
@@ -444,7 +455,10 @@ class BlockModelService:
                     block.num_samples = estimate.num_samples
                     values.append(fval)
                 else:
-                    block.quality_vector.pop(config.quality_field, None)
+                    qv.pop(config.quality_field, None)
+                    block.quality_vector = qv
+                    if block.primary_field == config.quality_field:
+                        block.primary_value = None
                     block.estimation_method = "unestimated"
                     block.estimation_variance = None
                     block.num_samples = 0
@@ -517,8 +531,72 @@ class BlockModelService:
             query = query.filter(BoreholeInterval.seam_name == seam_domain)
         intervals = query.all()
 
+        from ..domain.models_borehole import Borehole3DTrace
+
         collar_cache: Dict[str, Optional[BoreholeCollar]] = {}
-        raw_by_hole: Dict[str, List[Tuple[float, float, float, float, float, float]]] = {}
+        trace_cache: Dict[str, List[Any]] = {}
+
+        def _get_collar(cid: str) -> Optional[BoreholeCollar]:
+            if cid not in collar_cache:
+                collar_cache[cid] = (
+                    self.db.query(BoreholeCollar)
+                    .filter(BoreholeCollar.collar_id == cid)
+                    .first()
+                )
+            return collar_cache[cid]
+
+        def _interp_hole_xyz(cid: str, depth_m: float) -> Optional[Tuple[float, float, float]]:
+            if cid not in trace_cache:
+                trace_cache[cid] = (
+                    self.db.query(Borehole3DTrace)
+                    .filter(Borehole3DTrace.collar_id == cid)
+                    .order_by(Borehole3DTrace.depth.asc())
+                    .all()
+                )
+            pts = trace_cache[cid]
+            if pts:
+                if depth_m <= float(pts[0].depth):
+                    return (float(pts[0].easting), float(pts[0].northing), float(pts[0].elevation))
+                for idx_t in range(len(pts) - 1):
+                    p0, p1 = pts[idx_t], pts[idx_t + 1]
+                    d0, d1 = float(p0.depth), float(p1.depth)
+                    if d0 <= depth_m <= d1 and d1 > d0:
+                        f = (depth_m - d0) / (d1 - d0)
+                        return (
+                            float(p0.easting) + f * (float(p1.easting) - float(p0.easting)),
+                            float(p0.northing) + f * (float(p1.northing) - float(p0.northing)),
+                            float(p0.elevation) + f * (float(p1.elevation) - float(p0.elevation)),
+                        )
+                # Extrapolate past last trace point along collar inclination/azimuth (or last tangent).
+                last = pts[-1]
+                dd = depth_m - float(last.depth)
+                if len(pts) >= 2:
+                    prev = pts[-2]
+                    span = float(last.depth) - float(prev.depth)
+                    if span > 1e-6:
+                        ux = (float(last.easting) - float(prev.easting)) / span
+                        uy = (float(last.northing) - float(prev.northing)) / span
+                        uz = (float(last.elevation) - float(prev.elevation)) / span
+                        return (
+                            float(last.easting) + ux * dd,
+                            float(last.northing) + uy * dd,
+                            float(last.elevation) + uz * dd,
+                        )
+                return (float(last.easting), float(last.northing), float(last.elevation) - dd)
+
+            collar = _get_collar(cid)
+            if not collar:
+                return None
+            dip_val = float(collar.dip) if getattr(collar, "dip", None) is not None else -90.0
+            az_val = float(collar.azimuth) if getattr(collar, "azimuth", None) is not None else 0.0
+            incl = math.radians(90.0 + dip_val)
+            az_r = math.radians(az_val)
+            x = float(collar.easting) + depth_m * math.sin(incl) * math.sin(az_r)
+            y = float(collar.northing) + depth_m * math.sin(incl) * math.cos(az_r)
+            z = float(collar.elevation) - depth_m * math.cos(incl)
+            return (x, y, z)
+
+        raw_by_hole: Dict[str, List[Tuple[float, float, Optional[str], float, float, float, float]]] = {}
 
         for interval in intervals:
             if not interval.quality_vector or quality_field not in interval.quality_vector:
@@ -526,37 +604,35 @@ class BlockModelService:
             raw_v = interval.quality_vector[quality_field]
             if not isinstance(raw_v, (int, float)) or not math.isfinite(float(raw_v)):
                 continue
-            length = float(interval.to_depth) - float(interval.from_depth)
+            from_d = float(interval.from_depth)
+            to_d = float(interval.to_depth)
+            length = to_d - from_d
             if length <= 0:
                 continue
 
             if interval.calc_easting is not None and interval.calc_northing is not None and interval.calc_elevation is not None:
                 x, y, z = float(interval.calc_easting), float(interval.calc_northing), float(interval.calc_elevation)
             else:
-                if interval.collar_id not in collar_cache:
-                    collar_cache[interval.collar_id] = self.db.query(BoreholeCollar).filter(
-                        BoreholeCollar.collar_id == interval.collar_id
-                    ).first()
-                collar = collar_cache[interval.collar_id]
-                if not collar:
+                xyz = _interp_hole_xyz(interval.collar_id, (from_d + to_d) * 0.5)
+                if xyz is None:
                     continue
-                x, y = float(collar.easting), float(collar.northing)
-                mid_depth = (float(interval.from_depth) + float(interval.to_depth)) / 2.0
-                z = float(collar.elevation) - mid_depth
+                x, y, z = xyz
 
             if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
                 continue
             raw_by_hole.setdefault(interval.collar_id, []).append(
-                (float(interval.from_depth), length, x, y, z, float(raw_v))
+                (from_d, to_d, getattr(interval, "seam_name", None), x, y, z, float(raw_v))
             )
 
         for hole_id, recs in raw_by_hole.items():
             recs.sort(key=lambda r: r[0])
             if composite_length_m and composite_length_m > 0:
-                # True interval splitting with residual carryover (Re-Audit #34)
+                # True interval splitting with gap/domain flushing & 3D sub-segment XYZ (GEO-04)
                 comp_len = float(composite_length_m)
                 bucket: List[Tuple[float, float, float, float, float]] = []
                 acc_l = 0.0
+                prev_to: Optional[float] = None
+                prev_seam: Optional[str] = None
 
                 def _flush_bucket(bkt: List[Tuple[float, float, float, float, float]]) -> None:
                     wsum = sum(b[0] for b in bkt)
@@ -569,15 +645,27 @@ class BlockModelService:
                             hole_id=hole_id,
                         ))
 
-                for _from_d, l_m, x, y, z, v in recs:
-                    rem_l = float(l_m)
-                    z_top = z + 0.5 * rem_l
+                for from_d, to_d, s_name, x, y, z, v in recs:
+                    if bucket and (
+                        (prev_to is not None and from_d > prev_to + 1e-6)
+                        or (seam_domain is None and s_name != prev_seam)
+                    ):
+                        _flush_bucket(bucket)
+                        bucket.clear()
+                        acc_l = 0.0
+
+                    rem_l = to_d - from_d
                     cur_offset = 0.0
                     while rem_l > 1e-9:
                         need = comp_len - acc_l
                         take = min(rem_l, need)
-                        seg_mid_z = z_top - (cur_offset + 0.5 * take)
-                        bucket.append((take, x, y, seg_mid_z, v))
+                        seg_mid_d = from_d + cur_offset + 0.5 * take
+                        seg_xyz = _interp_hole_xyz(hole_id, seg_mid_d)
+                        if seg_xyz is not None and all(math.isfinite(c) for c in seg_xyz):
+                            sx, sy, sz = seg_xyz
+                        else:
+                            sx, sy, sz = x, y, z
+                        bucket.append((take, sx, sy, sz, v))
                         acc_l += take
                         cur_offset += take
                         rem_l -= take
@@ -585,10 +673,12 @@ class BlockModelService:
                             _flush_bucket(bucket)
                             bucket.clear()
                             acc_l = 0.0
+                    prev_to = to_d
+                    prev_seam = s_name
                 if bucket:
                     _flush_bucket(bucket)
             else:
-                for _, _, x, y, z, v in recs:
+                for _, _, _, x, y, z, v in recs:
                     samples.append(SamplePoint(x=x, y=y, z=z, value=v, hole_id=hole_id))
 
         return samples
@@ -1122,22 +1212,33 @@ class BlockModelService:
 
         for b in blocks:
             raw_val = None
-            if cutoff_field and isinstance(b.quality_vector, dict) and cutoff_field in b.quality_vector:
-                raw_val = b.quality_vector[cutoff_field]
-            elif b.primary_value is not None:
-                raw_val = b.primary_value
-            val = _finite_num(raw_val)
+            if cutoff_field:
+                if isinstance(b.quality_vector, dict) and cutoff_field in b.quality_vector:
+                    raw_val = b.quality_vector[cutoff_field]
+                elif b.primary_field == cutoff_field:
+                    raw_val = b.primary_value
+                val = _finite_num(raw_val)
+                # Strict GEO-02: NEVER let unrelated finite quality fields qualify a block
+                # whose requested cutoff_field is missing or NaN!
+                if val is None:
+                    unestimated_blocks_excluded += 1
+                    continue
+            else:
+                if b.estimation_method == "unestimated":
+                    unestimated_blocks_excluded += 1
+                    continue
+                if b.primary_field and isinstance(b.quality_vector, dict) and b.primary_field in b.quality_vector:
+                    raw_val = b.quality_vector[b.primary_field]
+                else:
+                    raw_val = b.primary_value
+                val = _finite_num(raw_val)
+                if val is None:
+                    unestimated_blocks_excluded += 1
+                    continue
 
-            has_finite_q = isinstance(b.quality_vector, dict) and any(
-                _finite_num(qv) is not None for qv in b.quality_vector.values()
-            )
-            if val is None and not has_finite_q:
-                unestimated_blocks_excluded += 1
+            if min_cutoff is not None and val < min_cutoff:
                 continue
-
-            if min_cutoff is not None and (val is None or val < min_cutoff):
-                continue
-            if max_cutoff is not None and (val is None or val > max_cutoff):
+            if max_cutoff is not None and val > max_cutoff:
                 continue
             estimated_block_count += 1
 

@@ -497,6 +497,21 @@ class PitOptimizerService:
         if not (math.isfinite(float(bench_height_m)) and float(bench_height_m) > 0.0):
             raise ValueError(f"bench_height_m must be positive, got {bench_height_m}")
 
+        if revenue_factors is not None:
+            if not revenue_factors:
+                raise ValueError("revenue_factors must not be empty when explicitly provided.")
+            validated_rfs: List[float] = []
+            for r in revenue_factors:
+                if isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(float(r)):
+                    raise ValueError(f"Invalid non-finite revenue factor: {r!r}")
+                rf_f = float(r)
+                if rf_f < 0.15 or rf_f > 2.5:
+                    raise ValueError(f"Revenue factor {rf_f} out of valid range [0.15, 2.5].")
+                validated_rfs.append(round(rf_f, 2))
+            rfs = sorted(set(validated_rfs))
+        else:
+            rfs = list(DEFAULT_REVENUE_FACTORS)
+
         grid = self._build_3d_block_grid(site_id, bench_height_m=bench_height_m)
         xs, ys = grid["xs"], grid["ys"]
         dx, dy = grid["dx"], grid["dy"]
@@ -510,10 +525,6 @@ class PitOptimizerService:
         topo = grid["topo"]
         is_aggregated = bool(grid.get("is_aggregated", False))
         aggregation_info = grid.get("aggregation_info", {})
-
-        rfs = sorted(set(round(float(r), 2) for r in (revenue_factors or DEFAULT_REVENUE_FACTORS) if 0.15 <= r <= 2.5))
-        if not rfs:
-            rfs = DEFAULT_REVENUE_FACTORS
 
         node_of = np.full((nz, ny, nx), -1, dtype=int)
         coords: List[Tuple[int, int, int]] = []
@@ -645,7 +656,8 @@ class PitOptimizerService:
                 inc_c = float(np.sum(coal_t[inc_m]))
                 inc_w = float(np.sum(waste_bcm[inc_m]))
                 inc_cf = self._mask_base_cf(inc_m, coords, node_of, coal_t, waste_bcm, cv_acc, y_frac, eff_price, c_cost, p_cost, w_cost)
-                dur = max(0.05, inc_c / cap_t_yr) if inc_c > 0 else max(0.05, (inc_w * waste_density_t_bcm) / cap_t_yr)
+                total_mat_t = inc_c + inc_w * waste_density_t_bcm
+                dur = max(0.05, total_mat_t / cap_t_yr)
                 mid_t = t_yr + 0.5 * dur
                 best_npv += inc_cf / ((1.0 + r_disc) ** mid_t) if r_disc > 0 else inc_cf
                 t_yr += dur
@@ -662,14 +674,54 @@ class PitOptimizerService:
                 b_c = float(np.sum(coal_t[bench_m]))
                 b_w = float(np.sum(waste_bcm[bench_m]))
                 b_cf = self._mask_base_cf(bench_m, coords, node_of, coal_t, waste_bcm, cv_acc, y_frac, eff_price, c_cost, p_cost, w_cost)
-                dur = max(0.05, b_c / cap_t_yr) if b_c > 0 else max(0.05, (b_w * waste_density_t_bcm) / cap_t_yr)
+                total_mat_t = b_c + b_w * waste_density_t_bcm
+                dur = max(0.05, total_mat_t / cap_t_yr)
                 worst_npv += b_cf / ((1.0 + r_disc) ** (t_yr_w + 0.5 * dur)) if r_disc > 0 else b_cf
                 t_yr_w += dur
 
+            # Specified-case: physically feasible bench-lag pushback schedule
+            # (pushback j mines bench k after pushback j-1 completes bench k+1)
+            t_yr_sp = 0.0
+            spec_npv = 0.0
+            pb_masks: List[np.ndarray] = []
+            prev_pb = np.zeros((nz, ny, nx), dtype=bool)
+            for j in range(idx_s + 1):
+                cur_pb = shell_masks[j]
+                inc_pb = cur_pb & (~prev_pb)
+                prev_pb = cur_pb
+                if np.any(inc_pb):
+                    pb_masks.append(inc_pb)
+            if len(pb_masks) <= 1:
+                spec_npv = best_npv
+                t_yr_sp = t_yr
+            else:
+                bench_lag = 1
+                # Wave scheduling: at diagonal step s = j + k (pushback j advances 1 bench
+                # behind pushback j-1 with lag=bench_lag)
+                max_step = (len(pb_masks) - 1) * (1 + bench_lag) + (nz - 1)
+                for step in range(max_step + 1):
+                    step_m = np.zeros((nz, ny, nx), dtype=bool)
+                    for j, pbm in enumerate(pb_masks):
+                        k = step - j * (1 + bench_lag)
+                        if 0 <= k < nz:
+                            step_m[k] |= pbm[k]
+                    if not np.any(step_m):
+                        continue
+                    s_c = float(np.sum(coal_t[step_m]))
+                    s_w = float(np.sum(waste_bcm[step_m]))
+                    s_cf = self._mask_base_cf(step_m, coords, node_of, coal_t, waste_bcm, cv_acc, y_frac, eff_price, c_cost, p_cost, w_cost)
+                    dur_s = max(0.05, (s_c + s_w * waste_density_t_bcm) / cap_t_yr)
+                    spec_npv += s_cf / ((1.0 + r_disc) ** (t_yr_sp + 0.5 * dur_s)) if r_disc > 0 else s_cf
+                    t_yr_sp += dur_s
+                # Clamp numerical drift to exact [worst, best] feasibility envelope.
+                lo_npv = min(worst_npv, best_npv)
+                hi_npv = max(worst_npv, best_npv)
+                spec_npv = min(hi_npv, max(lo_npv, spec_npv))
+
             sh["best_case_npv"] = round(best_npv, 2)
             sh["worst_case_npv"] = round(worst_npv, 2)
-            sh["specified_case_npv"] = round(0.65 * best_npv + 0.35 * worst_npv, 2)
-            sh["specified_case_methodology"] = "weighted_midpoint_65_best_35_worst_non_scheduled"
+            sh["specified_case_npv"] = round(spec_npv, 2)
+            sh["specified_case_methodology"] = "bench_lag_pushback_schedule"
             sh["mine_life_years"] = round(t_yr, 1)
 
         opt_shell = max(shells, key=lambda s: s["specified_case_npv"])
@@ -685,10 +737,10 @@ class PitOptimizerService:
             "aggregation_info": aggregation_info,
             "coal_conservation_verified": bool(aggregation_info.get("coal_conservation_verified", True)),
             "nested_shells_verified": nested_shells_verified,
-            "capacity_basis": "rom_coal_mtpa",
-            "specified_case_methodology": "weighted_midpoint_65_best_35_worst_non_scheduled",
+            "capacity_basis": "total_material_mtpa",
+            "specified_case_methodology": "bench_lag_pushback_schedule",
             "slope_validation": {"all_shells_valid": all_slopes_valid},
-            "npv_weighting": {"best_case_weight": 0.65, "worst_case_weight": 0.35},
+            "npv_weighting": {"best_case_weight": None, "worst_case_weight": None, "bench_lag": 1},
             "capacity_assumption_mtpa": round(cap_t_yr / 1_000_000.0, 2),
             "grid_dimensions": {"nx": nx, "ny": ny, "nz": nz, "total_blocks": len(coords), "bench_height_m": round(bh, 1)},
             "parameters": {

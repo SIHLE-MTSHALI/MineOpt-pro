@@ -52,6 +52,7 @@ class StringType(str, Enum):
     
     # Administrative strings
     BOUNDARY = "boundary"                   # Lease/permit limits
+    HOLE = "hole"                           # Interior ring linked to parent exterior string
     CUSTOM = "custom"                       # User-defined
 
 
@@ -192,6 +193,8 @@ class CADString(Base):
     
     # Associated surface (if any)
     surface_id = Column(String, ForeignKey("surfaces.surface_id"), nullable=True)
+    # Parent exterior string (populated for interior hole rings — GEO-06)
+    parent_string_id = Column(String, ForeignKey("cad_strings.string_id", ondelete="CASCADE"), nullable=True)
     elevation = Column(Float, nullable=True)  # For contours
     
     # Display properties
