@@ -178,6 +178,7 @@ class PitDesignService:
         surface_type: str,
         cap_base: bool = False,
         cap_floor_ring: bool = False,
+        subdivide_max_segments: Optional[int] = None,
     ) -> TINSurface:
         """Stitch concentric closed 3D bench/lift rings into a corner-preserving TIN (H-05)."""
         if len(rings_3d) < 2:
@@ -194,7 +195,25 @@ class PitDesignService:
         # identical vertex count; otherwise merge exact arc-length corner fractions across rings.
         counts = {len(r) for r in norm_rings}
         if len(counts) == 1:
-            aligned_rings = norm_rings
+            if subdivide_max_segments and len(norm_rings[0]) < subdivide_max_segments:
+                n_orig = len(norm_rings[0])
+                n_sub = max(2, int(math.ceil(subdivide_max_segments / n_orig)))
+                aligned_rings = []
+                for r in norm_rings:
+                    sub_r: List[Tuple[float, float, float]] = []
+                    for idx_v in range(n_orig):
+                        p0 = r[idx_v]
+                        p1 = r[(idx_v + 1) % n_orig]
+                        for s_i in range(n_sub):
+                            t = s_i / float(n_sub)
+                            sub_r.append((
+                                p0[0] + t * (p1[0] - p0[0]),
+                                p0[1] + t * (p1[1] - p0[1]),
+                                p0[2] + t * (p1[2] - p0[2]),
+                            ))
+                    aligned_rings.append(sub_r)
+            else:
+                aligned_rings = norm_rings
         else:
             raw_fracs: List[float] = []
             for r in norm_rings:
@@ -826,13 +845,23 @@ class PitDesignService:
                 )
 
         # H-05: Never cap the top/crest ring on downward excavation shells!
+        # For upward pushbacks, ring 0 is the floor/toe (not a top lid).
         tin = self._stitch_rings_to_tin(
             rings_3d,
             name=f"{name_prefix}_PitShell_{actual_benches_projected}B",
             surface_type=SurfaceType.PIT_DESIGN.value,
-            cap_base=False,
+            cap_base=(dir_norm == "up"),
             cap_floor_ring=(dir_norm == "down"),
+            subdivide_max_segments=32 if clip_tin is not None else None,
         )
+
+        # Clamp any subdivided interior edge vertices strictly onto/below terrain so
+        # no subdivided edge midpoint can float above a concave/funnel terrain (H-05).
+        if clip_tin is not None:
+            for idx_v, v in enumerate(tin.vertices):
+                tz = surf_svc.query_elevation(clip_tin, v.x, v.y)
+                if tz is not None and v.z > float(tz):
+                    tin.vertices[idx_v] = Point3D(x=v.x, y=v.y, z=float(tz))
 
         # Triangle-level terrain footprint clip & geometry audit.
         triangles_dropped_outside = 0
