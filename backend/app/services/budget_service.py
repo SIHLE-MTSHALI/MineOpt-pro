@@ -95,13 +95,14 @@ def _build_capex_and_depreciation_schedules(
     capex_items: Optional[List[Dict[str, Any]]],
     max_cal_idx: int,
     periods_per_year: float,
-) -> Tuple[Dict[int, float], Dict[int, float], List[Dict[str, Any]], float, int]:
-    """Validate CAPEX schedule, compute straight-line depreciation, and flag out-of-horizon items."""
+) -> Tuple[Dict[int, float], Dict[int, float], List[Dict[str, Any]], float, int, float]:
+    """Validate CAPEX schedule, compute straight-line depreciation, and track tail basis beyond horizon (FIN-F03)."""
     default_life = max(1, int(round(max(1.0, float(periods_per_year)) * 5.0)))
     base_capex_by_idx: Dict[int, float] = {}
     base_depr_by_idx: Dict[int, float] = {}
     unallocated_items: List[Dict[str, Any]] = []
     unallocated_total = 0.0
+    undepreciated_beyond_horizon = 0.0
 
     for row in capex_items or []:
         item_name = str(row.get("item") or "Unnamed CAPEX")
@@ -153,24 +154,39 @@ def _build_capex_and_depreciation_schedules(
 
         base_capex_by_idx[p_idx] = base_capex_by_idx.get(p_idx, 0.0) + amt
         annual_depr = amt / float(life)
-        for t in range(p_idx, min(max_cal_idx + 1, p_idx + life)):
+        end_excl = min(max_cal_idx + 1, p_idx + life)
+        for t in range(p_idx, end_excl):
             base_depr_by_idx[t] = base_depr_by_idx.get(t, 0.0) + annual_depr
+        if p_idx + life > max_cal_idx + 1:
+            rem_periods = (p_idx + life) - (max_cal_idx + 1)
+            undepreciated_beyond_horizon += annual_depr * rem_periods
 
-    return base_capex_by_idx, base_depr_by_idx, unallocated_items, unallocated_total, default_life
+    return (
+        base_capex_by_idx,
+        base_depr_by_idx,
+        unallocated_items,
+        unallocated_total,
+        default_life,
+        undepreciated_beyond_horizon,
+    )
 
 
-def _compute_irr(
+def _compute_irr_detailed(
     cashflows: List[float],
     periods_per_year: float = 4.0,
     elapsed_years: Optional[List[float]] = None,
-) -> Optional[float]:
-    """Compute annualized IRR / dated XIRR (%) via robust bracketed bisection (FIN-R1)."""
+) -> Tuple[Optional[float], str]:
+    """Compute annualized IRR / dated XIRR (%) and explicit convergence status (FIN-F04)."""
     if not cashflows or len(cashflows) < 2:
-        return None
+        return None, "no_sign_change"
     has_pos = any(c > 0 for c in cashflows)
     has_neg = any(c < 0 for c in cashflows)
     if not (has_pos and has_neg):
-        return None
+        return None, "no_sign_change"
+
+    cf_scale = max(1.0, sum(abs(c) for c in cashflows))
+    tol = max(1e-6, 1e-9 * cf_scale)
+    grid = [-0.9999, -0.99, -0.95, -0.90, -0.75, -0.5, -0.2, 0.0, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0]
 
     use_dated = (
         elapsed_years is not None
@@ -183,68 +199,85 @@ def _compute_irr(
         t0 = float(elapsed_years[0])
         exps = [max(0.0, float(t) - t0) for t in elapsed_years]
 
-        def xnpv_at(r_annual: float) -> float:
+        def npv_fn(r_rate: float) -> float:
             total = 0.0
+            base = 1.0 + r_rate
+            if base <= 1e-12:
+                return math.copysign(float("inf"), cashflows[-1])
             for cf, t_yr in zip(cashflows, exps):
-                base = 1.0 + r_annual
-                if base <= 1e-12:
-                    return float("inf")
-                total += cf / (base ** t_yr)
+                try:
+                    total += cf / (base ** t_yr)
+                except OverflowError:
+                    return math.copysign(float("inf"), cf)
+            return total
+    else:
+        def npv_fn(r_rate: float) -> float:
+            total = 0.0
+            base = 1.0 + r_rate
+            if base <= 1e-12:
+                return math.copysign(float("inf"), cashflows[-1])
+            for idx, cf in enumerate(cashflows):
+                try:
+                    total += cf / (base ** idx)
+                except OverflowError:
+                    return math.copysign(float("inf"), cf)
             return total
 
-        lo, hi = -0.90, 10.0
-        f_lo, f_hi = xnpv_at(lo), xnpv_at(hi)
-        if f_lo * f_hi > 0:
-            return None
-        for _ in range(80):
-            mid = 0.5 * (lo + hi)
-            f_mid = xnpv_at(mid)
-            if abs(f_mid) < 1e-4:
-                lo = hi = mid
-                break
-            if f_lo * f_mid <= 0:
-                hi = mid
-                f_hi = f_mid
-            else:
-                lo = mid
-                f_lo = f_mid
-        annual = 0.5 * (lo + hi) * 100.0
-        if not math.isfinite(annual):
-            return None
-        return round(annual, 2)
+    # Scan multi-segment bracket grid to detect exact roots (incl. deep negative like -95%)
+    sign_changes: List[Tuple[float, float, float, float]] = []
+    vals = [npv_fn(g) for g in grid]
+    for i in range(len(grid) - 1):
+        fa, fb = vals[i], vals[i + 1]
+        if math.isfinite(fa) and abs(fa) <= tol:
+            r_hit = grid[i]
+            annual_hit = (
+                r_hit * 100.0
+                if use_dated
+                else (((1.0 + r_hit) ** max(1.0, float(periods_per_year)) - 1.0) * 100.0)
+            )
+            if math.isfinite(annual_hit):
+                return round(annual_hit, 2), "converged"
+        if math.isfinite(fa) and math.isfinite(fb) and fa * fb < 0:
+            sign_changes.append((grid[i], grid[i + 1], fa, fb))
 
-    def npv_at(r_period: float) -> float:
-        total = 0.0
-        for idx, cf in enumerate(cashflows):
-            denom = (1.0 + r_period) ** idx
-            if denom <= 1e-12:
-                return float("inf")
-            total += cf / denom
-        return total
+    if not sign_changes:
+        return None, "no_root_in_bracket"
 
-    lo, hi = -0.75, 4.0
-    f_lo, f_hi = npv_at(lo), npv_at(hi)
-    if f_lo * f_hi > 0:
-        return None
-
-    for _ in range(60):
+    lo, hi, f_lo, _f_hi = sign_changes[0]
+    for _ in range(100):
         mid = 0.5 * (lo + hi)
-        f_mid = npv_at(mid)
-        if abs(f_mid) < 1e-3:
+        f_mid = npv_fn(mid)
+        if not math.isfinite(f_mid):
+            break
+        if abs(f_mid) <= tol or abs(hi - lo) <= 1e-10:
             lo = hi = mid
             break
         if f_lo * f_mid <= 0:
             hi = mid
-            f_hi = f_mid
         else:
             lo = mid
             f_lo = f_mid
 
-    r_per = 0.5 * (lo + hi)
-    annual = ((1.0 + r_per) ** max(1.0, float(periods_per_year)) - 1.0) * 100.0
+    r_root = 0.5 * (lo + hi)
+    annual = (
+        r_root * 100.0
+        if use_dated
+        else (((1.0 + r_root) ** max(1.0, float(periods_per_year)) - 1.0) * 100.0)
+    )
     if not math.isfinite(annual):
-        return None
-    return round(annual, 2)
+        return None, "no_root_in_bracket"
+    status = "multiple_roots" if len(sign_changes) > 1 else "converged"
+    return round(annual, 2), status
+
+
+def _compute_irr(
+    cashflows: List[float],
+    periods_per_year: float = 4.0,
+    elapsed_years: Optional[List[float]] = None,
+) -> Optional[float]:
+    """Compute annualized IRR / dated XIRR (%) via robust multi-bracket bisection (FIN-F04)."""
+    val, _status = _compute_irr_detailed(cashflows, periods_per_year=periods_per_year, elapsed_years=elapsed_years)
+    return val
 
 
 class BudgetService:
@@ -690,9 +723,14 @@ class BudgetService:
         royalty_rate = float(sc.royalty_pct) / 100.0
 
         max_cal_idx = max((int(b.get("calendar_period_index", i)) for i, b in enumerate(buckets)), default=0)
-        base_capex_by_idx, base_depr_by_idx, unallocated_capex_items, unallocated_capex_total, default_life = (
-            _build_capex_and_depreciation_schedules(sc.capex_items, max_cal_idx, ppy)
-        )
+        (
+            base_capex_by_idx,
+            base_depr_by_idx,
+            unallocated_capex_items,
+            unallocated_capex_total,
+            default_life,
+            undepreciated_beyond_horizon,
+        ) = _build_capex_and_depreciation_schedules(sc.capex_items, max_cal_idx, ppy)
 
         period_rows: List[Dict[str, Any]] = []
         raw_periods: List[Dict[str, Any]] = []
@@ -835,7 +873,7 @@ class BudgetService:
                     "tonnage_variance_pct": var_pct,
                 })
 
-        irr_pct = _compute_irr(
+        irr_pct, irr_status = _compute_irr_detailed(
             fcf_series,
             periods_per_year=ppy,
             elapsed_years=elapsed_yrs_series if len(elapsed_yrs_series) == len(fcf_series) else None,
@@ -863,6 +901,8 @@ class BudgetService:
                 "lom_opex": round(tot_opex, 2),
                 "lom_capex": round(tot_capex, 2),
                 "lom_depreciation": round(tot_depr, 2),
+                "undepreciated_basis_beyond_horizon": round(undepreciated_beyond_horizon * capex_mult, 2),
+                "depreciation_horizon_convention": "truncated_at_horizon_end",
                 "excluded_out_of_horizon_capex": round(unallocated_capex_total * capex_mult, 2),
                 "lom_ebitda": round(tot_ebitda, 2),
                 "ebitda_margin_pct": round((tot_ebitda / max(1.0, tot_rev)) * 100.0, 2) if tot_rev > 0 else 0.0,
@@ -873,6 +913,7 @@ class BudgetService:
                 "lom_free_cashflow": round(tot_fcf, 2),
                 "npv": round(tot_npv, 2),
                 "irr_pct": irr_pct,
+                "irr_status": irr_status,
                 "payback_period": payback_period or "Beyond Horizon",
                 "aisc_per_saleable_t": round(aisc, 2),
                 "all_in_lifecycle_cost_per_saleable_t": round(aisc, 2),
@@ -895,6 +936,7 @@ class BudgetService:
             "periods": period_rows,
             "unallocated_capex_items": unallocated_capex_items,
             "unallocated_capex_total": unallocated_capex_total,
+            "undepreciated_basis_beyond_horizon": round(undepreciated_beyond_horizon * capex_mult, 2),
             "_raw_periods": raw_periods,
             "_base_capex_by_idx": base_capex_by_idx,
             "_base_depr_by_idx": base_depr_by_idx,
@@ -950,6 +992,12 @@ class BudgetService:
                 f"OUT_OF_HORIZON_CAPEX: '{item['item']}' at period_index={item['period_index']} "
                 f"({item['amount']:,.2f}) exceeds evaluated horizon max period_index={item['horizon_max_period_index']} "
                 "and is excluded from cashflow/NPV."
+            )
+        undep_tail = float(base.get("undepreciated_basis_beyond_horizon") or 0.0)
+        if undep_tail > 1e-2:
+            warnings.append(
+                f"DEPRECIATION_HORIZON_TAIL: {undep_tail:,.2f} of remaining CAPEX basis extends beyond "
+                "the evaluated horizon (truncated_at_horizon_end; terminal tax shield not recognized)."
             )
         is_bankable = (
             data_source == "schedule_tasks"

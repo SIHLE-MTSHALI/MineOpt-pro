@@ -4,6 +4,17 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.32.0] — 2026-12-25 (Fifth Deep Audit Wave 20: Like-for-Like Reconciliation, Per-Factor Provenance & Financial Tail/IRR Hardening)
+
+### Fixed
+- **Like-for-Like Reconciliation & Site Scoping (`H-09`, `#181`)**: Site-scoped `schedule_version_id` in `ReconciliationService.compute_kpis` (returning `404` for foreign/missing versions, never leaking another site's version name); restricted actuals/quality/spatial compliance to the evaluated schedule horizon (reporting `excluded_out_of_horizon_records`/`tonnes` + warnings); computed quality & spatial comparison strictly from the single comparable mine-actual source (`survey` or `weighbridge`); removed silent weighbridge substitution for missing `plant_feed` (`f2_mine_to_plant = None` + warning); returned `spatial_compliance_pct = None` when `areas_compared == 0` instead of fabricating `100.0%`.
+- **Canonical Per-Factor Modifying-Factor Provenance (`FIN-F02`, `#181`)**: Included `dilution_ash`, `waste_density`, and `bow_depth_m` in `seam_modeling_service.py` defaults/source tracking and emitted canonical `modifying_factors_provenance` (`{factor: {value, source}}`); propagated actual `dilution_ash`/`dilution_density`/`waste_density` and per-factor provenance badges into `compliance_report_service.py`; removed dead `has_verified_mod_override`; replaced `or 'N/A'`/`or '—'` with explicit `is not None` checks so numeric `0.0` renders faithfully.
+- **Depreciation Horizon Tail Disclosure (`FIN-F03`, `#181`)**: Computed and disclosed `undepreciated_basis_beyond_horizon` and `depreciation_horizon_convention: "truncated_at_horizon_end"` inside `budget_service.py` with a `DEPRECIATION_HORIZON_TAIL` warning whenever asset life exceeds the evaluated horizon.
+- **Multi-Bracket IRR / Dated XIRR & Explicit Status (`FIN-F04`, `#181`)**: Added `_compute_irr_detailed` scanning `[-0.9999, ..., 50.0]` with scaled tolerance and signed asymptote handling, accurately converging on deep negative returns (e.g. `-100 -> +5` = `-95%`) and exposing `irr_status` (`converged | no_sign_change | multiple_roots | no_root_in_bracket`).
+
+### Testing
+- Added `backend/tests/test_fifth_audit_wave20_reconciliation_and_finance.py` covering `H-09`, `FIN-F02`, `FIN-F03`, and `FIN-F04`.
+
 ## [2.31.0] — 2026-12-25 (Fifth Deep Audit Wave 19: Open-Pit TIN Integrity, Crest Carve, Shell Materialization, Prismoidal Volume & Kriging Parity)
 
 ### Fixed

@@ -21,6 +21,7 @@ import uuid
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
+from ..domain.models_calendar import Period
 from ..domain.models_core import AuditLog, Site
 from ..domain.models_flow import FlowNetwork, FlowNode, StockpileConfig
 from ..domain.models_reconciliation import ActualProductionRecord, ReconciliationSnapshot
@@ -129,7 +130,17 @@ class ReconciliationService:
             .filter(ActivityArea.site_id == site_id, ActivityArea.is_locked.is_(False))
             .all()
         )
-        rdate = record_date or datetime.now(timezone.utc).replace(tzinfo=None)
+        if record_date is not None:
+            rdate = record_date
+        elif period_id:
+            per = self.db.query(Period).filter(Period.period_id == period_id).first()
+            rdate = (
+                per.start_datetime
+                if per is not None and per.start_datetime is not None
+                else datetime.now(timezone.utc).replace(tzinfo=None)
+            )
+        else:
+            rdate = datetime.now(timezone.utc).replace(tzinfo=None)
         total_depleted = 0.0
         blocks_updated: List[Dict[str, Any]] = []
 
@@ -301,14 +312,24 @@ class ReconciliationService:
         site_id: str,
         schedule_version_id: Optional[str] = None,
         save_snapshot: bool = False,
+        start_date: Optional[datetime] = None,
+        end_date: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         sv = None
         if schedule_version_id:
             sv = (
                 self.db.query(ScheduleVersion)
-                .filter(ScheduleVersion.version_id == schedule_version_id)
+                .filter(
+                    ScheduleVersion.version_id == schedule_version_id,
+                    ScheduleVersion.site_id == site_id,
+                )
                 .first()
             )
+            if sv is None:
+                raise ValueError(
+                    f"SCHEDULE_VERSION_NOT_FOUND: schedule_version_id '{schedule_version_id}' "
+                    f"not found for site '{site_id}'"
+                )
         if not sv:
             sv = (
                 self.db.query(ScheduleVersion)
@@ -323,9 +344,25 @@ class ReconciliationService:
         planned_cv_num = 0.0
         planned_cv_den = 0.0
         planned_by_area: Dict[str, float] = {}
+        horizon_start: Optional[datetime] = start_date
+        horizon_end: Optional[datetime] = end_date
+        warnings: List[str] = []
 
         if sv:
             tasks = self.db.query(Task).filter(Task.schedule_version_id == sv.version_id).all()
+            period_ids = [t.period_id for t in tasks if t.period_id]
+            if period_ids and (horizon_start is None or horizon_end is None):
+                periods = (
+                    self.db.query(Period)
+                    .filter(Period.period_id.in_(period_ids))
+                    .all()
+                )
+                starts = [p.start_datetime for p in periods if p.start_datetime is not None]
+                ends = [p.end_datetime for p in periods if p.end_datetime is not None]
+                if horizon_start is None and starts:
+                    horizon_start = min(starts)
+                if horizon_end is None and ends:
+                    horizon_end = max(ends)
             for t in tasks:
                 qty = float(t.planned_quantity or 0.0)
                 planned_tonnes += qty
@@ -340,30 +377,71 @@ class ReconciliationService:
                         planned_cv_num += qty * float(qv["CV"])
                         planned_cv_den += qty
 
-        records = (
+        all_records = (
             self.db.query(ActualProductionRecord)
             .filter(ActualProductionRecord.site_id == site_id)
             .order_by(ActualProductionRecord.record_date.desc())
             .all()
         )
-        survey_t = sum(
-            float(r.actual_tonnes or 0.0)
-            for r in records
-            if is_comparable_mine_survey_record(r)
-        )
-        weigh_t = sum(
-            float(r.actual_tonnes or 0.0)
-            for r in records
-            if (r.source_type or "").strip().lower() == "weighbridge"
-        )
-        plant_t = sum(
-            float(r.actual_tonnes or 0.0)
-            for r in records
-            if (r.source_type or "").strip().lower() == "plant_feed"
-        )
 
-        mine_actual_t = survey_t if survey_t > 0 else weigh_t
-        plant_actual_t = plant_t if plant_t > 0 else weigh_t
+        def _naive_utc(d: Optional[datetime]) -> Optional[datetime]:
+            if d is None:
+                return None
+            if d.tzinfo is not None:
+                return d.astimezone(timezone.utc).replace(tzinfo=None)
+            return d
+
+        hs = _naive_utc(horizon_start)
+        he = _naive_utc(horizon_end)
+        records: List[ActualProductionRecord] = []
+        excluded_out_of_horizon_records = 0
+        excluded_out_of_horizon_tonnes = 0.0
+        for r in all_records:
+            rd = _naive_utc(r.record_date)
+            in_window = True
+            if hs is not None and rd is not None and rd < hs:
+                in_window = False
+            if he is not None and rd is not None and rd >= he:
+                # Allow records stamped exactly at horizon_end only if date-only equality matches start
+                in_window = False
+            if in_window:
+                records.append(r)
+            else:
+                excluded_out_of_horizon_records += 1
+                excluded_out_of_horizon_tonnes += float(r.actual_tonnes or 0.0)
+
+        if excluded_out_of_horizon_records > 0:
+            warnings.append(
+                f"EXCLUDED_OUT_OF_HORIZON_ACTUALS: {excluded_out_of_horizon_records} record(s) "
+                f"({excluded_out_of_horizon_tonnes:,.1f} t) fall outside the evaluated schedule horizon "
+                f"and were excluded from F1/F2/F3 and quality reconciliation."
+            )
+
+        survey_records = [r for r in records if is_comparable_mine_survey_record(r)]
+        weigh_records = [r for r in records if (r.source_type or "").strip().lower() == "weighbridge"]
+        plant_records = [r for r in records if (r.source_type or "").strip().lower() == "plant_feed"]
+
+        survey_t = sum(float(r.actual_tonnes or 0.0) for r in survey_records)
+        weigh_t = sum(float(r.actual_tonnes or 0.0) for r in weigh_records)
+        plant_t = sum(float(r.actual_tonnes or 0.0) for r in plant_records)
+
+        # H-09: Use ONE comparable source for mine actual tonnage, quality, and spatial comparison.
+        if survey_t > 0:
+            mine_source = "survey"
+            mine_source_records = survey_records
+            mine_actual_t = survey_t
+        else:
+            mine_source = "weighbridge" if weigh_t > 0 else "none"
+            mine_source_records = weigh_records
+            mine_actual_t = weigh_t
+
+        # H-09: NEVER silently substitute weighbridge data for missing plant_feed!
+        plant_actual_t = plant_t
+        if mine_actual_t > 0 and plant_actual_t <= 0:
+            warnings.append(
+                "MISSING_PLANT_FEED_ACTUALS: No plant_feed actual records found in horizon; "
+                "F2 (Mine-to-Plant) and F3 (Model-to-Plant) cannot be calculated."
+            )
 
         f1 = round(mine_actual_t / planned_tonnes, 4) if planned_tonnes > 0 and mine_actual_t > 0 else None
         f2 = round(plant_actual_t / mine_actual_t, 4) if mine_actual_t > 0 and plant_actual_t > 0 else None
@@ -371,10 +449,9 @@ class ReconciliationService:
 
         actual_ash_num = actual_ash_den = actual_cv_num = actual_cv_den = 0.0
         actual_by_area: Dict[str, float] = {}
-        for r in records:
+        for r in mine_source_records:
             qty = float(r.actual_tonnes or 0.0)
-            r_src = (r.source_type or "").strip().lower()
-            if r.area_id and r_src in {"survey", "weighbridge"}:
+            if r.area_id:
                 actual_by_area[r.area_id] = actual_by_area.get(r.area_id, 0.0) + qty
             qv = r.actual_quality_vector or {}
             if isinstance(qv, dict):
@@ -385,7 +462,7 @@ class ReconciliationService:
                     actual_cv_num += qty * float(qv["CV"])
                     actual_cv_den += qty
 
-        # Spatial compliance (% of compared blocks within +/-15% of plan)
+        # Spatial compliance (% of compared blocks within +/-15% of plan); NEVER fabricate 100% when compared==0!
         compared = 0
         compliant = 0
         for aid, act_q in actual_by_area.items():
@@ -394,7 +471,7 @@ class ReconciliationService:
                 compared += 1
                 if abs(act_q - plan_q) / plan_q <= 0.15:
                     compliant += 1
-        spatial_comp = round((compliant / compared) * 100.0, 1) if compared > 0 else (100.0 if mine_actual_t > 0 else None)
+        spatial_comp = round((compliant / compared) * 100.0, 1) if compared > 0 else None
 
         p_ash = round(planned_ash_num / planned_ash_den, 2) if planned_ash_den > 0 else None
         a_ash = round(actual_ash_num / actual_ash_den, 2) if actual_ash_den > 0 else None
@@ -414,7 +491,15 @@ class ReconciliationService:
                     f2_mine_to_plant=f2,
                     f3_model_to_plant=f3,
                     spatial_compliance_pct=spatial_comp,
-                    summary={"planned_ash": p_ash, "actual_ash": a_ash, "planned_cv": p_cv, "actual_cv": a_cv},
+                    summary={
+                        "planned_ash": p_ash,
+                        "actual_ash": a_ash,
+                        "planned_cv": p_cv,
+                        "actual_cv": a_cv,
+                        "mine_actual_source": mine_source,
+                        "areas_compared": compared,
+                        "excluded_out_of_horizon_records": excluded_out_of_horizon_records,
+                    },
                 )
             )
             self.db.commit()
@@ -423,6 +508,9 @@ class ReconciliationService:
             "site_id": site_id,
             "schedule_version_id": sv.version_id if sv else None,
             "schedule_version_name": sv.name if sv else None,
+            "horizon_start": hs.isoformat() if hs else None,
+            "horizon_end": he.isoformat() if he else None,
+            "mine_actual_source": mine_source,
             "planned_tonnes": round(planned_tonnes, 2),
             "survey_tonnes": round(survey_t, 2),
             "weighbridge_tonnes": round(weigh_t, 2),
@@ -432,7 +520,12 @@ class ReconciliationService:
             "f2_mine_to_plant": f2,
             "f3_model_to_plant": f3,
             "spatial_compliance_pct": spatial_comp,
+            "areas_compared": compared,
+            "excluded_out_of_horizon_records": excluded_out_of_horizon_records,
+            "excluded_out_of_horizon_tonnes": round(excluded_out_of_horizon_tonnes, 2),
+            "warnings": warnings,
             "quality_comparison": {
+                "source": mine_source,
                 "planned_ash_pct": p_ash,
                 "actual_ash_pct": a_ash,
                 "ash_variance_pct": round(a_ash - p_ash, 2) if (a_ash is not None and p_ash is not None) else None,

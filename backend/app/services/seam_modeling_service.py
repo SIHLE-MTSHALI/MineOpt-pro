@@ -679,6 +679,9 @@ class SeamModelingService:
             "floor_dilution_m": 0.05,
             "coal_density": 1.38,
             "dilution_density": 2.35,
+            "dilution_ash": 75.0,
+            "waste_density": 2.30,
+            "bow_depth_m": 4.0,
             "measured_radius_m": 450.0,
             "indicated_radius_m": 950.0,
         }
@@ -690,6 +693,9 @@ class SeamModelingService:
             "floor_dilution_m": floor_dilution_m,
             "coal_density": coal_density,
             "dilution_density": dilution_density,
+            "dilution_ash": dilution_ash,
+            "waste_density": waste_density,
+            "bow_depth_m": float(bow_depth_m),
             "measured_radius_m": measured_radius_m,
             "indicated_radius_m": indicated_radius_m,
         }
@@ -704,6 +710,10 @@ class SeamModelingService:
                 k: ("default" if abs(float(v) - float(_DEFAULTS[k])) <= 1e-9 else "user_override")
                 for k, v in mod_factors_dict.items()
             }
+        mod_factors_provenance = {
+            k: {"value": v, "source": mod_factors_source[k]}
+            for k, v in mod_factors_dict.items()
+        }
 
         summary = {
             "site_id": site_id,
@@ -715,6 +725,7 @@ class SeamModelingService:
             "bow_depth_m": float(bow_depth_m),
             "modifying_factors": mod_factors_dict,
             "modifying_factors_source": mod_factors_source,
+            "modifying_factors_provenance": mod_factors_provenance,
             "totals": {
                 "insitu_tonnes": round(sum(s["insitu_tonnes"] for s in seam_results), 1),
                 "mining_loss_tonnes": round(sum(s["mining_loss_tonnes"] for s in seam_results), 1),
