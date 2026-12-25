@@ -695,7 +695,7 @@ function TinSurfaceMesh({
       </mesh>
       {edgesGeom && !wireframe && (
         <lineSegments geometry={edgesGeom}>
-          <lineBasicMaterial color="#bae6fd" transparent opacity={0.78} />
+          <lineBasicMaterial color="#bae6fd" transparent opacity={0.78} clippingPlanes={clippingPlanes} />
         </lineSegments>
       )}
     </group>
@@ -1949,8 +1949,11 @@ export default function Viewport3DPanel() {
     try {
       const benchCount = Math.max(1, Number(numBenches) || 1);
       const perBenchHeight = Math.max(
-        0.5,
+        1.0,
         Math.min(50, Math.abs(Number(topRL) - Number(bottomRL)) / benchCount)
+      );
+      const terrainSurf = (activeSceneData.surfaces || []).find(
+        (s) => String(s.surface_type || '').toLowerCase() === 'terrain'
       );
       const res = await pitDesignAPI.projectPit({
         site_id: currentSiteId,
@@ -1959,8 +1962,8 @@ export default function Viewport3DPanel() {
         bench_height_m: perBenchHeight,
         batter_angle_deg: Number(batterDeg),
         berm_width_m: Number(bermWidth),
-        projection_direction: 'up_from_toe',
-        clip_to_topography: true,
+        direction: 'up',
+        clip_to_surface_id: terrainSurf?.surface_id || null,
       });
       bumpSceneRevision();
       showToast(`Projected ${res.benches_projected}-bench pit shell (${res.triangle_count} tris)`, 'success');

@@ -602,18 +602,24 @@ class PitOptimizerService:
             crest_verts: List[List[float]] = []
             footprint_ha = 0.0
             base_z = float(grid["bench_bots"][-1])
+            top_z = float(grid["bench_tops"][0])
+            shell_num_benches = 1
             if boxes:
                 uni = unary_union(boxes)
                 footprint_ha = round(float(uni.area) / 10000.0, 2)
                 main_poly = max(uni.geoms, key=lambda g: g.area) if hasattr(uni, "geoms") else uni
                 simp = main_poly.simplify(max(dx, dy) * 0.35, preserve_topology=True)
-                deep_k = int(np.max(np.where(mask)[0]))
+                mined_ks = np.where(mask)[0]
+                shallow_k = int(np.min(mined_ks))
+                deep_k = int(np.max(mined_ks))
                 base_z = round(float(grid["bench_bots"][deep_k]), 2)
+                top_z = round(float(grid["bench_tops"][shallow_k]), 2)
+                shell_num_benches = max(1, int(deep_k - shallow_k + 1))
                 for vx, vy in list(simp.exterior.coords)[:-1]:
                     # Clamp vertex RL cleanly to modeled surface top
                     ix_c = min(nx - 1, max(0, int(np.argmin(np.abs(xs - vx)))))
                     iy_c = min(ny - 1, max(0, int(np.argmin(np.abs(ys - vy)))))
-                    tz = float(topo[iy_c, ix_c]) if np.isfinite(topo[iy_c, ix_c]) else base_z + bh * 2.0
+                    tz = float(topo[iy_c, ix_c]) if np.isfinite(topo[iy_c, ix_c]) else base_z + bh * shell_num_benches
                     crest_verts.append([round(float(vx), 2), round(float(vy), 2), round(tz, 2)])
 
             shells.append({
@@ -622,6 +628,9 @@ class PitOptimizerService:
                 "block_count": int(np.sum(mask)),
                 "footprint_ha": footprint_ha,
                 "base_rl": base_z,
+                "top_rl": top_z,
+                "bench_height_m": round(bh, 2),
+                "num_benches": shell_num_benches,
                 "coal_tonnes": round(tot_c, 1),
                 "saleable_tonnes": round(tot_sale, 1),
                 "waste_bcm": round(tot_w, 1),
@@ -740,7 +749,14 @@ class PitOptimizerService:
             sh["best_case_mine_life_years"] = round(t_yr, 2)
             sh["specified_case_mine_life_years"] = round(t_yr_sp, 2)
 
-        opt_shell = max(shells, key=lambda s: s["specified_case_npv"])
+        # GEO-R3: Rank shells on robust unclamped basis so a clamped infeasible raw schedule cannot win!
+        unclamped_shells = [s for s in shells if not s.get("specified_case_clamped")]
+        if unclamped_shells:
+            opt_shell = max(unclamped_shells, key=lambda s: s["specified_case_npv"])
+            selection_basis = "unclamped_specified_case_npv"
+        else:
+            opt_shell = max(shells, key=lambda s: s["worst_case_npv"])
+            selection_basis = "worst_case_npv_all_clamped"
         algo_label = (
             "Aggregated 3D Maximum-Closure (Volume-Conserving Super-Cells)"
             if is_aggregated
@@ -755,6 +771,8 @@ class PitOptimizerService:
             "nested_shells_verified": nested_shells_verified,
             "capacity_basis": "total_material_mtpa",
             "specified_case_methodology": "bench_lag_pushback_schedule",
+            "selection_basis": selection_basis,
+            "selected_from_clamped_npv": bool(opt_shell.get("specified_case_clamped", False)),
             "slope_validation": {"all_shells_valid": all_slopes_valid},
             "npv_weighting": {"best_case_weight": None, "worst_case_weight": None, "bench_lag": 1},
             "capacity_assumption_mtpa": round(cap_t_yr / 1_000_000.0, 2),
@@ -767,6 +785,7 @@ class PitOptimizerService:
                 "chpp_yield_pct": chpp_yield_pct,
                 "royalty_pct": royalty_pct,
                 "overall_slope_angle_deg": overall_slope_angle_deg,
+                "bench_height_m": round(bh, 2),
                 "discount_rate_pct": discount_rate_pct,
                 "annual_capacity_mtpa": annual_capacity_mtpa,
             },
@@ -810,29 +829,62 @@ class PitOptimizerService:
         berm_width_m: float = 8.0,
         ramp_width_m: float = 24.0,
         three_phase_pushbacks: bool = False,
+        num_benches: Optional[int] = None,
+        base_rl: Optional[float] = None,
+        top_surface_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Materialize an optimized RF crest boundary into persistent 3D benches, TIN surface & optional pushbacks."""
+        """Materialize an optimized RF crest boundary preserving solved depth/bench count (H-07)."""
         if len(crest_vertices) < 3:
             raise ValueError("Optimized pit shell polygon requires at least 3 vertices")
+        if bench_height_m <= 0:
+            raise ValueError("bench_height_m must be positive")
+
+        if num_benches is not None:
+            resolved_benches = int(num_benches)
+            if resolved_benches < 1 or resolved_benches > 40:
+                raise ValueError("num_benches must be between 1 and 40")
+        elif base_rl is not None:
+            crest_zs = [float(v[2]) for v in crest_vertices if len(v) >= 3]
+            if not crest_zs:
+                raise ValueError("crest_vertices must include Z elevations when base_rl is provided")
+            crest_top = max(crest_zs)
+            depth = crest_top - float(base_rl)
+            if depth <= 0:
+                raise ValueError(f"base_rl ({base_rl}) must be below crest elevation ({crest_top})")
+            resolved_benches = max(1, min(40, int(round(depth / float(bench_height_m)))))
+        else:
+            raise ValueError(
+                "num_benches or base_rl is required to materialize an optimized shell faithfully (H-07)"
+            )
 
         pds = PitDesignService(self.db)
-        topo_surf = (
-            self.db.query(Surface)
-            .filter(Surface.site_id == site_id, Surface.surface_type == SurfaceType.TERRAIN.value)
-            .order_by(Surface.created_at.asc())
-            .first()
-        )
+        if top_surface_id:
+            topo_surf = (
+                self.db.query(Surface)
+                .filter(Surface.site_id == site_id, Surface.surface_id == top_surface_id)
+                .first()
+            )
+            if topo_surf is None:
+                raise ValueError(f"Terrain surface '{top_surface_id}' not found for site '{site_id}'")
+        else:
+            topo_surf = (
+                self.db.query(Surface)
+                .filter(Surface.site_id == site_id, Surface.surface_type == SurfaceType.TERRAIN.value)
+                .order_by(Surface.created_at.desc())
+                .first()
+            )
         pit_res = pds.project_pit_benches(
             site_id=site_id,
             base_vertices=crest_vertices,
             direction="down",
-            num_benches=3,
+            num_benches=resolved_benches,
             bench_height_m=bench_height_m,
             batter_angle_deg=batter_angle_deg,
             berm_width_m=berm_width_m,
             ramp_width_m=ramp_width_m,
             name_prefix=f"OptPit_RF{int(round(rf * 100))}",
             clip_to_surface_id=topo_surf.surface_id if topo_surf else None,
+            carve_into_surface_id=topo_surf.surface_id if topo_surf else None,
         )
 
         pb_res = None
@@ -852,6 +904,9 @@ class PitOptimizerService:
         return {
             "site_id": site_id,
             "rf": rf,
+            "num_benches": resolved_benches,
+            "bench_height_m": bench_height_m,
+            "base_rl": base_rl,
             "pit_shell": pit_res,
             "pushbacks": pb_res,
         }

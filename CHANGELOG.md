@@ -4,6 +4,19 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.31.0] — 2026-12-25 (Fifth Deep Audit Wave 19: Open-Pit TIN Integrity, Crest Carve, Shell Materialization, Prismoidal Volume & Kriging Parity)
+
+### Fixed
+- **Corner-Preserving Open-Pit TIN & No Top Lid (`H-05`, `#180`)**: Updated `PitDesignService._stitch_rings_to_tin` to align ring start indices, preserve exact polygon breakpoint corners (direct 1:1 pairing or merged arc-length corner fractions), and omit top/crest lid caps on downward excavation shells (`cap_base=False, cap_floor_ring=True`).
+- **Crest-Ring Terrain Carve (`H-06`, `#180`)**: Updated `project_pit_benches` to carve using the daylight crest ring (`rings_3d[0]` for `down`, `rings_3d[-1]` for `up`) instead of always `rings_3d[-1]`; updated `carve_pit_into_surface` to preserve exact crest corners, remove interior/boundary terrain duplicates, and drop bridging chords crossing the opening.
+- **Prismoidal Volume & Pre-Clamp Ramp Clearance (`GEO-R1`, `GEO-R8`, `#180`)**: Replaced the conical frustum approximation with exact mid-section prismoidal integration `(dh/6) * (A0 + 4*Amid + A1)`, matching analytical rectangular volumes to machine precision; evaluated ramp `terrain_clearance_compliant` against pre-clamp terrain overhang instead of post-clamp tautology.
+- **Optimizer Shell Materialization Contract & Unclamped Ranking (`H-07`, `GEO-R3`, `#180`)**: Added `base_rl`, `top_rl`, `bench_height_m`, and `num_benches` to each optimizer shell; ranked `opt_shell` on unclamped robust NPV (`selection_basis` / `selected_from_clamped_npv`); required `num_benches` or `base_rl` in `materialize_pit_shell` (never hardcoding `num_benches=3`), defaulted terrain lookup to newest surface, carved the pit automatically, and updated `MineDesignPanel.jsx` to send `bench_height_m` and forward solved shell depth.
+- **Canonical Pit Request Schema & Viewport Clipping (`GEO-LEGACY`, `#180`)**: Set `extra="forbid"` on `ProjectPitRequest`/`MaterializeShellRequest` so legacy keys return `422` instead of silently falling back; updated `Viewport3DPanel.jsx` to send `direction: 'up'`, `clip_to_surface_id`, `Math.max(1.0, ...)`, and `clippingPlanes` on surface edges.
+- **CAD Area Aggregate Fields & Kriging Anisotropy Parity (`GEO-R5`, `GEO-R6`, `GEO-R7`, `#180`)**: Returned `primary_area_m2`, `total_area_m2`, `area_ha`, `total_area_ha`, `hole_count`, and `holes` on `GET /cad-strings/{id}/area` (`404` when missing); unified anisotropy/azimuth validation & transforms across PyKrige and no-PyKrige fallback paths, corrected `idw_fallback` labeling when `used_count == 0`, and removed dead unreachable code.
+
+### Testing
+- Added `backend/tests/test_fifth_audit_wave19_geology_and_pits.py` with independent mathematical oracles covering `H-05`, `H-06`, `H-07`, `GEO-R1`, `GEO-R3`, `GEO-R5`, `GEO-R6`, `GEO-R7`, `GEO-R8`, and `GEO-LEGACY`.
+
 ## [2.30.0] — 2026-12-25 (Fifth Deep Audit Wave 18: Reject-Stream Quality Constraints, Persisted Stockpile Coverage & Canonical Quality)
 
 ### Fixed
