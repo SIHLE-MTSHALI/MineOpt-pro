@@ -33,6 +33,9 @@ class HeterogeneousMergeError(ValueError):
     """Raised when merging periods with conflicting working/maintenance flags without explicit opt-in."""
 
 
+MAX_GENERATED_PERIODS = 1095
+
+
 def validate_timezone(tz_name: Optional[str]) -> str:
     """Validate IANA timezone identifier (CAL-05)."""
     name = (tz_name or "UTC").strip() or "UTC"
@@ -43,14 +46,124 @@ def validate_timezone(tz_name: Optional[str]) -> str:
     return name
 
 
+def _is_nonexistent_local_time(dt_naive: datetime, tz: ZoneInfo) -> bool:
+    """Return True if a naive wall-clock time falls in a DST spring-forward gap."""
+    aware = dt_naive.replace(tzinfo=tz)
+    round_trip = aware.astimezone(_dt_tz.utc).astimezone(tz).replace(tzinfo=None)
+    return round_trip != dt_naive
+
+
+def normalize_calendar_datetime(raw_value: Any, tz_name: Optional[str] = "UTC") -> datetime:
+    """Strictly parse and normalize an ISO date/datetime to naive local wall time in ``tz_name``.
+
+    - Accepts ISO strings with ``Z`` or explicit UTC offsets, converting them cleanly into ``tz_name``.
+    - Rejects spring-forward nonexistent wall times in ``tz_name`` (CAL-F07 / CAL-F08 / CAL-F12).
+    """
+    tz = ZoneInfo(validate_timezone(tz_name))
+    if isinstance(raw_value, datetime):
+        parsed = raw_value
+    else:
+        txt = str(raw_value or "").strip()
+        if not txt:
+            raise ValueError("INVALID_DATETIME: empty datetime string")
+        if txt.endswith("Z") or txt.endswith("z"):
+            txt = txt[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(txt)
+
+    if parsed.tzinfo is not None:
+        local_dt = parsed.astimezone(tz).replace(tzinfo=None)
+    else:
+        if _is_nonexistent_local_time(parsed, tz):
+            raise ValueError(
+                f"NONEXISTENT_DST_LOCAL_TIME: '{parsed.isoformat()}' does not exist in timezone '{tz.key}'"
+            )
+        local_dt = parsed
+    return local_dt
+
+
 def elapsed_hours(start_dt: datetime, end_dt: datetime, tz_name: Optional[str] = "UTC") -> float:
     """Compute true UTC elapsed hours between wall-clock datetimes in ``tz_name`` (DST-aware, CAL-05)."""
     tz = ZoneInfo(validate_timezone(tz_name))
+    if start_dt.tzinfo is None and _is_nonexistent_local_time(start_dt, tz):
+        raise ValueError(
+            f"NONEXISTENT_DST_LOCAL_TIME: '{start_dt.isoformat()}' does not exist in timezone '{tz.key}'"
+        )
+    if end_dt.tzinfo is None and _is_nonexistent_local_time(end_dt, tz):
+        raise ValueError(
+            f"NONEXISTENT_DST_LOCAL_TIME: '{end_dt.isoformat()}' does not exist in timezone '{tz.key}'"
+        )
     s_aware = start_dt.replace(tzinfo=tz) if start_dt.tzinfo is None else start_dt
     e_aware = end_dt.replace(tzinfo=tz) if end_dt.tzinfo is None else end_dt
     s_utc = s_aware.astimezone(_dt_tz.utc)
     e_utc = e_aware.astimezone(_dt_tz.utc)
     return round((e_utc - s_utc).total_seconds() / 3600.0, 4)
+
+
+def _compute_interval_flags(
+    p_start: datetime,
+    p_end: datetime,
+    gran: Optional[str],
+    work_dow: set[int],
+    off_dates: set[str],
+    maint_dates: set[str],
+) -> Tuple[bool, bool]:
+    """Compute (is_working_period, is_maintenance_window) over the full [p_start, p_end) interval."""
+    last_moment = p_end - timedelta(microseconds=1) if p_end > p_start else p_start
+    d_cur = p_start.date()
+    d_end = last_moment.date()
+    has_maint = False
+    has_work = False
+    # Cap iteration defensively on huge multi-decade custom periods
+    steps = 0
+    while d_cur <= d_end and steps < 4000:
+        ds = d_cur.strftime("%Y-%m-%d")
+        day_maint = ds in maint_dates
+        if day_maint:
+            has_maint = True
+        if not day_maint and ds not in off_dates and d_cur.weekday() in work_dow:
+            has_work = True
+        d_cur += timedelta(days=1)
+        steps += 1
+    if gran in ("Shift", "Day"):
+        return (False, True) if has_maint else (has_work, False)
+    return has_work, has_maint
+
+
+def recompute_calendar_periods(db: Session, cal: models_calendar.Calendar) -> int:
+    """Recompute derived duration_hours and group labels for all periods after calendar setting changes."""
+    tz_name = validate_timezone(cal.timezone or "UTC")
+    wsd = int(cal.week_start_day or 0)
+    fy_start = int(cal.fiscal_year_start_month or 1)
+    periods = (
+        db.query(models_calendar.Period)
+        .filter(models_calendar.Period.calendar_id == cal.calendar_id)
+        .order_by(models_calendar.Period.start_datetime.asc())
+        .all()
+    )
+    for p in periods:
+        dur = elapsed_hours(p.start_datetime, p.end_datetime, tz_name)
+        if dur <= 0:
+            raise ValueError(
+                f"INVALID_PERIOD_DURATION: period '{p.name}' has non-positive duration ({dur}h) in '{tz_name}'"
+            )
+        p.duration_hours = dur
+        grp_year, grp_q = fiscal_year_and_quarter(p.start_datetime, fy_start)
+        p.group_day = p.start_datetime.strftime("%Y-%m-%d")
+        p.group_week = week_bucket_label(p.start_datetime, week_start_day=wsd)
+        p.group_month = p.start_datetime.strftime("%Y-%m")
+        p.group_quarter = grp_q
+        p.group_year = grp_year
+
+    cfg = dict(cal.calendar_config) if isinstance(cal.calendar_config, dict) else {}
+    cfg["fiscal_year_start_month"] = fy_start
+    cfg["week_start_day"] = wsd
+    cfg["timezone"] = tz_name
+    cal.calendar_config = cfg
+    if periods:
+        cal.default_period_hours = round(
+            sum(p.duration_hours or 0.0 for p in periods) / len(periods), 2
+        )
+    return len(periods)
 
 
 def week_bucket_label(dt: datetime, week_start_day: int = 0) -> str:
@@ -385,10 +498,7 @@ def generate_flexible_calendar(
         raise ValueError("week_start_day must be between 0 (Mon) and 6 (Sun)")
     tz_name = validate_timezone(timezone)
 
-    try:
-        base_dt = datetime.fromisoformat(start_date.replace("Z", ""))
-    except ValueError as exc:
-        raise ValueError("Invalid start_date format (expected ISO date or datetime)") from exc
+    base_dt = normalize_calendar_datetime(start_date, tz_name)
 
     if base_dt.hour == 0 and base_dt.minute == 0 and gran == "Shift":
         base_dt = base_dt.replace(hour=6, minute=0, second=0, microsecond=0)
@@ -465,14 +575,20 @@ def generate_flexible_calendar(
         if p_end <= p_start:
             raise ValueError(f"Period '{p_name}' end_datetime must be after start_datetime")
         dur_h = elapsed_hours(p_start, p_end, tz_name)
-        day_str = p_start.strftime("%Y-%m-%d")
-        is_maint = bool(maint_override) if maint_override is not None else (day_str in maint_dates)
+        if dur_h <= 0:
+            raise ValueError(f"Period '{p_name}' has non-positive DST duration ({dur_h}h)")
+        calc_work, calc_maint = _compute_interval_flags(
+            p_start, p_end, grps.get("period_granularity"), work_dow, off_dates, maint_dates
+        )
+        is_maint = bool(maint_override) if maint_override is not None else calc_maint
         if working_override is not None:
             is_work = bool(working_override)
-        elif grps.get("period_granularity") in ("Shift", "Day"):
-            is_work = (day_str not in off_dates) and (p_start.weekday() in work_dow) and (not is_maint)
+            if is_work and is_maint:
+                raise ValueError(
+                    f"Period '{p_name}' cannot simultaneously have is_working_period=True and is_maintenance_window=True"
+                )
         else:
-            is_work = (day_str not in off_dates) and (not is_maint)
+            is_work = calc_work
 
         periods.append(
             models_calendar.Period(
@@ -495,11 +611,21 @@ def generate_flexible_calendar(
         )
         seq += 1
 
-    if gran == "Custom" and custom_periods:
-        prev_end: Optional[datetime] = None
+    if gran == "Custom" and custom_periods is not None:
+        if not custom_periods:
+            raise ValueError("Custom calendar with 'custom_periods' requires at least one period.")
+        if len(custom_periods) > MAX_GENERATED_PERIODS:
+            raise ValueError(f"Cannot generate more than {MAX_GENERATED_PERIODS} custom periods.")
+        parsed_custom: List[Tuple[datetime, datetime, Dict[str, Any]]] = []
         for idx, cp in enumerate(custom_periods):
-            ps = datetime.fromisoformat(str(cp["start_datetime"]).replace("Z", ""))
-            pe = datetime.fromisoformat(str(cp["end_datetime"]).replace("Z", ""))
+            if "start_datetime" not in cp or "end_datetime" not in cp:
+                raise ValueError(f"Custom period #{idx + 1} missing start_datetime or end_datetime.")
+            ps = normalize_calendar_datetime(cp["start_datetime"], tz_name)
+            pe = normalize_calendar_datetime(cp["end_datetime"], tz_name)
+            parsed_custom.append((ps, pe, cp))
+        parsed_custom.sort(key=lambda item: item[0])
+        prev_end: Optional[datetime] = None
+        for idx, (ps, pe, cp) in enumerate(parsed_custom):
             if prev_end is not None and ps < prev_end:
                 raise ValueError(f"Custom period #{idx + 1} overlaps the previous period.")
             p_name, _lbl, grps = _period_labels(
@@ -517,6 +643,7 @@ def generate_flexible_calendar(
     elif gran == "Hybrid":
         if not segments:
             raise ValueError("Hybrid granularity requires at least one segment in 'segments'.")
+        total_hybrid = 0
         for seg_idx, seg in enumerate(segments):
             s_gran = normalize_granularity(str(seg.get("granularity", "Month")))
             if s_gran == "Hybrid":
@@ -524,6 +651,9 @@ def generate_flexible_calendar(
             s_count = int(seg.get("num_periods", 1))
             if s_count < 1:
                 raise ValueError(f"Hybrid segment #{seg_idx + 1} num_periods must be >= 1.")
+            total_hybrid += s_count
+            if total_hybrid > MAX_GENERATED_PERIODS:
+                raise ValueError(f"Hybrid segments exceed maximum of {MAX_GENERATED_PERIODS} periods.")
             s_hrs = float(seg.get("shift_hours", shift_hours))
             s_spd = int(seg.get("shifts_per_day", shifts_per_day))
             s_ch = seg.get("custom_hours")
@@ -602,6 +732,8 @@ def split_period(
     sub_gran = normalize_granularity(target_granularity)
     if sub_gran in ("Hybrid", "Custom"):
         raise ValueError(f"Cannot split period into '{sub_gran}'.")
+    if sub_gran == "Shift" and float(shift_hours) < 0.5:
+        raise ValueError("shift_hours must be >= 0.5 when splitting into Shift periods.")
 
     # CAL-02: Preflight ALL referencing tables before deleting target period.
     assert_periods_unused(db, [target.period_id])
@@ -624,6 +756,8 @@ def split_period(
     new_periods: List[models_calendar.Period] = []
     idx = 0
     while cur < end:
+        if len(new_periods) >= MAX_GENERATED_PERIODS:
+            raise ValueError(f"Split would exceed maximum of {MAX_GENERATED_PERIODS} child periods.")
         candidate_next = _advance_from_origin(origin, sub_gran, idx + 1, shift_hours=shift_hours)
         nxt = min(end, candidate_next)
         if nxt <= cur:
@@ -632,15 +766,11 @@ def split_period(
             cur, sub_gran, idx, shifts_per_day, cal.fiscal_year_start_month or 1,
             week_start_day=wsd,
         )
-        # CAL-03: Recompute child working/maintenance flags from calendar template + parent override.
-        day_str = cur.strftime("%Y-%m-%d")
-        child_maint = bool(target.is_maintenance_window) or (day_str in maint_dates)
-        if child_maint or not bool(target.is_working_period):
-            child_work = False
-        elif sub_gran in ("Shift", "Day"):
-            child_work = (day_str not in off_dates) and (cur.weekday() in work_dow)
-        else:
-            child_work = day_str not in off_dates
+        # CAL-F04: Always recompute child working/maintenance flags independently across child interval
+        # rather than inheriting a coarse parent's False flag.
+        child_work, child_maint = _compute_interval_flags(
+            cur, nxt, sub_gran, work_dow, off_dates, maint_dates
+        )
 
         new_periods.append(
             models_calendar.Period(
@@ -687,18 +817,19 @@ def merge_periods(
     allow_heterogeneous: bool = False,
 ) -> models_calendar.Period:
     """Merge 2+ strictly contiguous periods into a single coarser period and re-sequence."""
-    if len(period_ids) < 2:
-        raise ValueError("Select at least 2 contiguous periods to merge.")
+    unique_ids = list(dict.fromkeys(period_ids))
+    if len(unique_ids) < 2:
+        raise ValueError("Select at least 2 distinct contiguous periods to merge.")
     rows = (
         db.query(models_calendar.Period)
         .filter(
             models_calendar.Period.calendar_id == calendar_id,
-            models_calendar.Period.period_id.in_(list(period_ids)),
+            models_calendar.Period.period_id.in_(unique_ids),
         )
         .order_by(models_calendar.Period.start_datetime.asc())
         .all()
     )
-    if len(rows) != len(set(period_ids)):
+    if len(rows) != len(unique_ids):
         raise ValueError("One or more period IDs not found in calendar.")
 
     # CAL-02: Preflight ALL referencing tables before deleting merged periods.
@@ -714,13 +845,13 @@ def merge_periods(
                 f"(detected {abs(diff):.3f}s {kind} between '{rows[i].name}' and '{rows[i + 1].name}')."
             )
 
-    # CAL-03: Refuse merging heterogeneous working/maintenance flags unless explicitly requested.
+    # CAL-F05: Never destroy working/maintenance flags via any()/all() merges.
     work_flags = {bool(r.is_working_period) for r in rows}
     maint_flags = {bool(r.is_maintenance_window) for r in rows}
-    if (len(work_flags) > 1 or len(maint_flags) > 1) and not allow_heterogeneous:
+    if len(work_flags) > 1 or len(maint_flags) > 1:
         raise HeterogeneousMergeError(
-            "Cannot merge periods with differing is_working_period or is_maintenance_window flags "
-            "unless allow_heterogeneous=True is explicitly provided."
+            "HETEROGENEOUS_MERGE_FORBIDDEN: Cannot merge periods with differing is_working_period or "
+            "is_maintenance_window flags because merging collapses interval semantics."
         )
 
     m_start = rows[0].start_datetime
@@ -754,8 +885,8 @@ def merge_periods(
         group_quarter=grp_q,
         group_year=grp_year,
         period_granularity="Custom",
-        is_working_period=any(bool(r.is_working_period) for r in rows) if allow_heterogeneous else bool(rows[0].is_working_period),
-        is_maintenance_window=all(bool(r.is_maintenance_window) for r in rows) if allow_heterogeneous else bool(rows[0].is_maintenance_window),
+        is_working_period=bool(rows[0].is_working_period),
+        is_maintenance_window=bool(rows[0].is_maintenance_window),
     )
     for r in rows:
         db.delete(r)

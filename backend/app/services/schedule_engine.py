@@ -83,10 +83,10 @@ class ScheduleEngine:
         if self.progress_callback:
             self.progress_callback({"stage": stage, "progress_pct": progress_pct})
 
-    def _resolve_horizon_bounds(self, config: ScheduleRunConfig) -> tuple[Optional[str], Optional[str]]:
-        if config.horizon_start_period_id and config.horizon_end_period_id:
-            return config.horizon_start_period_id, config.horizon_end_period_id
-
+    def validate_calendar_and_horizon(
+        self, config: ScheduleRunConfig
+    ) -> tuple[str, str]:
+        """Validate site calendar, non-empty periods, and explicit horizon bounds BEFORE persisting (H-01, CAL-F02)."""
         from .calendar_service import get_default_calendar
 
         if config.calendar_id:
@@ -98,10 +98,17 @@ class ScheduleEngine:
                 )
                 .first()
             )
+            if selected_cal is None:
+                raise ValueError(
+                    f"INVALID_CALENDAR: Calendar '{config.calendar_id}' not found for site '{config.site_id}'."
+                )
         else:
             selected_cal = get_default_calendar(self.db, config.site_id)
-        if selected_cal is None:
-            return config.horizon_start_period_id, config.horizon_end_period_id
+            if selected_cal is None:
+                raise ValueError(
+                    f"NO_CALENDAR: No calendar configured for site '{config.site_id}'."
+                )
+
         periods = (
             self.db.query(Period)
             .filter(Period.calendar_id == selected_cal.calendar_id)
@@ -109,10 +116,43 @@ class ScheduleEngine:
             .all()
         )
         if not periods:
-            return config.horizon_start_period_id, config.horizon_end_period_id
-        start_id = config.horizon_start_period_id or periods[0].period_id
-        end_id = config.horizon_end_period_id or periods[-1].period_id
+            raise ValueError(
+                f"NO_PERIODS: Calendar '{selected_cal.name}' contains no scheduling periods."
+            )
+
+        period_by_id = {p.period_id: p for p in periods}
+        if config.horizon_start_period_id:
+            if config.horizon_start_period_id not in period_by_id:
+                raise ValueError(
+                    f"INVALID_HORIZON_BOUND: Start period '{config.horizon_start_period_id}' "
+                    f"does not belong to calendar '{selected_cal.name}'."
+                )
+            start_dt = period_by_id[config.horizon_start_period_id].start_datetime
+            start_id = config.horizon_start_period_id
+        else:
+            start_dt = periods[0].start_datetime
+            start_id = periods[0].period_id
+
+        if config.horizon_end_period_id:
+            if config.horizon_end_period_id not in period_by_id:
+                raise ValueError(
+                    f"INVALID_HORIZON_BOUND: End period '{config.horizon_end_period_id}' "
+                    f"does not belong to calendar '{selected_cal.name}'."
+                )
+            end_dt = period_by_id[config.horizon_end_period_id].start_datetime
+            end_id = config.horizon_end_period_id
+        else:
+            end_dt = periods[-1].start_datetime
+            end_id = periods[-1].period_id
+
+        if start_dt > end_dt:
+            raise ValueError(
+                "INVALID_HORIZON_BOUND: horizon_start_period_id must be on or before horizon_end_period_id."
+            )
         return start_id, end_id
+
+    def _resolve_horizon_bounds(self, config: ScheduleRunConfig) -> tuple[Optional[str], Optional[str]]:
+        return self.validate_calendar_and_horizon(config)
 
     def create_run_request(
         self,
@@ -120,15 +160,15 @@ class ScheduleEngine:
         schedule_type: str = "FullPass",
         initiated_by: str = "system",
     ) -> ScheduleRunRequest:
-        """Persist a new ScheduleRunRequest row using real ORM column names."""
-        start_id, end_id = self._resolve_horizon_bounds(config)
+        """Persist a new ScheduleRunRequest row after validating calendar & horizon bounds (H-01)."""
+        start_id, end_id = self.validate_calendar_and_horizon(config)
         req = ScheduleRunRequest(
             request_id=str(uuid.uuid4()),
             site_id=config.site_id,
             schedule_type=schedule_type,
             target_version_id=config.schedule_version_id,
-            horizon_start_period=start_id or "",
-            horizon_end_period=end_id or "",
+            horizon_start_period=start_id,
+            horizon_end_period=end_id,
             objective_profile_id=config.objective_profile_id,
             run_initiated_by=initiated_by,
             status="Running",

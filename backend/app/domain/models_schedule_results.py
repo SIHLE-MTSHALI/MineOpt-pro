@@ -39,9 +39,9 @@ class ScheduleRunRequest(Base):
     # Target schedule version (created or updated by this run)
     target_version_id = Column(String, ForeignKey("schedule_versions.version_id"), nullable=True)
     
-    # Horizon definition
-    horizon_start_period = Column(String, ForeignKey("periods.period_id"), nullable=False)
-    horizon_end_period = Column(String, ForeignKey("periods.period_id"), nullable=False)
+    # Horizon definition (nullable so failed preflight audit rows never write "")
+    horizon_start_period = Column(String, ForeignKey("periods.period_id"), nullable=True)
+    horizon_end_period = Column(String, ForeignKey("periods.period_id"), nullable=True)
     
     # Objective profile (defines weights and priorities)
     objective_profile_id = Column(String, nullable=True)

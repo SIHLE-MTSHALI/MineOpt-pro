@@ -1,7 +1,8 @@
 """Flexible Multi-Granularity Schedule Calendar REST Router (Wave 4 / v2.16.0)."""
 
-from datetime import datetime
+from datetime import datetime, timezone as _dt_tz
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -82,7 +83,7 @@ class PeriodUpdateRequest(BaseModel):
 
 class PeriodSplitRequest(BaseModel):
     target_granularity: str
-    shift_hours: float = Field(12.0, gt=0.0, le=24.0)
+    shift_hours: float = Field(12.0, ge=0.5, le=24.0)
     shifts_per_day: int = Field(2, ge=1, le=4)
 
 
@@ -159,6 +160,14 @@ def create_calendar(payload: CalendarCreateRequest, db: Session = Depends(get_db
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    existing_default = (
+        db.query(models_calendar.Calendar)
+        .filter(
+            models_calendar.Calendar.site_id == payload.site_id,
+            models_calendar.Calendar.is_default == True,  # noqa: E712
+        )
+        .first()
+    )
     calendar = models_calendar.Calendar(
         site_id=payload.site_id,
         name=payload.name,
@@ -167,7 +176,7 @@ def create_calendar(payload: CalendarCreateRequest, db: Session = Depends(get_db
         fiscal_year_start_month=payload.fiscal_year_start_month,
         week_start_day=payload.week_start_day,
         timezone=tz_name,
-        is_default=payload.is_default,
+        is_default=bool(payload.is_default or existing_default is None),
     )
     db.add(calendar)
     db.commit()
@@ -217,15 +226,27 @@ def update_calendar(
         cal.name = payload.name.strip()
     if payload.description is not None:
         cal.description = payload.description
-    if payload.fiscal_year_start_month is not None:
+    settings_changed = False
+    if payload.fiscal_year_start_month is not None and payload.fiscal_year_start_month != cal.fiscal_year_start_month:
         cal.fiscal_year_start_month = payload.fiscal_year_start_month
-    if payload.week_start_day is not None:
+        settings_changed = True
+    if payload.week_start_day is not None and payload.week_start_day != cal.week_start_day:
         cal.week_start_day = payload.week_start_day
+        settings_changed = True
     if payload.timezone is not None:
         try:
-            cal.timezone = calendar_service.validate_timezone(payload.timezone)
+            new_tz = calendar_service.validate_timezone(payload.timezone)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if new_tz != cal.timezone:
+            cal.timezone = new_tz
+            settings_changed = True
+    if settings_changed:
+        try:
+            calendar_service.recompute_calendar_periods(db, cal)
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if payload.is_default is True:
         return calendar_service.set_default_calendar(db, cal.site_id, calendar_id)
     if payload.is_default is False:
@@ -284,9 +305,9 @@ def get_periods(
         models_calendar.Period.calendar_id == calendar_id
     )
     if start_date:
-        query = query.filter(models_calendar.Period.end_datetime >= start_date)
+        query = query.filter(models_calendar.Period.end_datetime > start_date)
     if end_date:
-        query = query.filter(models_calendar.Period.start_datetime <= end_date)
+        query = query.filter(models_calendar.Period.start_datetime < end_date)
     return query.order_by(models_calendar.Period.start_datetime).all()
 
 
@@ -302,19 +323,30 @@ def add_period(
     )
     if not cal:
         raise HTTPException(status_code=404, detail="Calendar not found")
+    if payload.is_working_period and payload.is_maintenance_window:
+        raise HTTPException(
+            status_code=422,
+            detail="Period cannot simultaneously have is_working_period=True and is_maintenance_window=True",
+        )
+    tz_name = calendar_service.validate_timezone(cal.timezone or "UTC")
     try:
-        ps = datetime.fromisoformat(payload.start_datetime.replace("Z", ""))
-        pe = datetime.fromisoformat(payload.end_datetime.replace("Z", ""))
+        ps = calendar_service.normalize_calendar_datetime(payload.start_datetime, tz_name)
+        pe = calendar_service.normalize_calendar_datetime(payload.end_datetime, tz_name)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Invalid ISO datetime") from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if pe <= ps:
-        raise HTTPException(status_code=400, detail="end_datetime must be after start_datetime")
+        raise HTTPException(status_code=422, detail="end_datetime must be after start_datetime")
+    try:
+        dur_h = calendar_service.elapsed_hours(ps, pe, tz_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if dur_h <= 0:
+        raise HTTPException(status_code=422, detail=f"Period has non-positive DST duration ({dur_h}h)")
     try:
         calendar_service.assert_no_overlap(db, calendar_id, ps, pe)
     except calendar_service.PeriodOverlapError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    tz_name = calendar_service.validate_timezone(cal.timezone or "UTC")
     grp_year, grp_q = calendar_service.fiscal_year_and_quarter(
         ps, cal.fiscal_year_start_month or 1
     )
@@ -323,7 +355,7 @@ def add_period(
         name=payload.name.strip(),
         start_datetime=ps,
         end_datetime=pe,
-        duration_hours=calendar_service.elapsed_hours(ps, pe, tz_name),
+        duration_hours=dur_h,
         group_shift="Custom",
         group_day=ps.strftime("%Y-%m-%d"),
         group_week=calendar_service.week_bucket_label(ps, week_start_day=cal.week_start_day or 0),
@@ -360,20 +392,43 @@ def update_period(
         .filter(models_calendar.Calendar.calendar_id == period.calendar_id)
         .first()
     )
+    tz_name = calendar_service.validate_timezone(cal.timezone if cal else "UTC")
     if payload.name is not None:
         period.name = payload.name.strip()
-    new_start = (
-        datetime.fromisoformat(payload.start_datetime.replace("Z", ""))
-        if payload.start_datetime is not None
-        else period.start_datetime
-    )
-    new_end = (
-        datetime.fromisoformat(payload.end_datetime.replace("Z", ""))
-        if payload.end_datetime is not None
-        else period.end_datetime
-    )
+    try:
+        new_start = (
+            calendar_service.normalize_calendar_datetime(payload.start_datetime, tz_name)
+            if payload.start_datetime is not None
+            else period.start_datetime
+        )
+        new_end = (
+            calendar_service.normalize_calendar_datetime(payload.end_datetime, tz_name)
+            if payload.end_datetime is not None
+            else period.end_datetime
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if new_end <= new_start:
-        raise HTTPException(status_code=400, detail="end_datetime must be after start_datetime")
+        raise HTTPException(status_code=422, detail="end_datetime must be after start_datetime")
+    bounds_changed = new_start != period.start_datetime or new_end != period.end_datetime
+    if bounds_changed:
+        try:
+            calendar_service.assert_periods_unused(db, [period.period_id])
+        except calendar_service.PeriodInUseError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    new_work = payload.is_working_period if payload.is_working_period is not None else bool(period.is_working_period)
+    new_maint = payload.is_maintenance_window if payload.is_maintenance_window is not None else bool(period.is_maintenance_window)
+    if new_work and new_maint:
+        raise HTTPException(
+            status_code=422,
+            detail="Period cannot simultaneously have is_working_period=True and is_maintenance_window=True",
+        )
+    try:
+        dur_h = calendar_service.elapsed_hours(new_start, new_end, tz_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if dur_h <= 0:
+        raise HTTPException(status_code=422, detail=f"Period has non-positive DST duration ({dur_h}h)")
     try:
         calendar_service.assert_no_overlap(
             db, period.calendar_id, new_start, new_end, exclude_period_id=period.period_id
@@ -382,8 +437,7 @@ def update_period(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     period.start_datetime = new_start
     period.end_datetime = new_end
-    tz_name = calendar_service.validate_timezone(cal.timezone if cal else "UTC")
-    period.duration_hours = calendar_service.elapsed_hours(new_start, new_end, tz_name)
+    period.duration_hours = dur_h
     if cal:
         grp_year, grp_q = calendar_service.fiscal_year_and_quarter(
             new_start, cal.fiscal_year_start_month or 1
@@ -393,10 +447,8 @@ def update_period(
         period.group_month = new_start.strftime("%Y-%m")
         period.group_quarter = grp_q
         period.group_year = grp_year
-    if payload.is_working_period is not None:
-        period.is_working_period = payload.is_working_period
-    if payload.is_maintenance_window is not None:
-        period.is_maintenance_window = payload.is_maintenance_window
+    period.is_working_period = new_work
+    period.is_maintenance_window = new_maint
     if payload.notes is not None:
         period.notes = payload.notes
     calendar_service._resequence_periods(db, period.calendar_id)
@@ -499,8 +551,16 @@ def merge_calendar_periods(
 
 @router.get("/{calendar_id}/current-period")
 def get_current_period(calendar_id: str, db: Session = Depends(get_db)):
-    """Get the period that officially contains 'now'."""
-    now = datetime.utcnow()
+    """Get the period that officially contains 'now' in the calendar's local timezone."""
+    cal = (
+        db.query(models_calendar.Calendar)
+        .filter(models_calendar.Calendar.calendar_id == calendar_id)
+        .first()
+    )
+    if not cal:
+        raise HTTPException(status_code=404, detail="Calendar not found")
+    tz = ZoneInfo(calendar_service.validate_timezone(cal.timezone or "UTC"))
+    now = datetime.now(_dt_tz.utc).astimezone(tz).replace(tzinfo=None)
     period = (
         db.query(models_calendar.Period)
         .filter(

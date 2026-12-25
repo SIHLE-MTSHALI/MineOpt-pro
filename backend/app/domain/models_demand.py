@@ -22,7 +22,7 @@ class DemandSchedule(Base):
     site_id = Column(String, ForeignKey("sites.site_id"), nullable=False)
     product_id = Column(String, nullable=False)
     product_name = Column(String, nullable=False)
-    period_id = Column(String, nullable=True)  # null = applies to all periods
+    period_id = Column(String, ForeignKey("periods.period_id"), nullable=True)  # null = applies to all periods
     target_tonnes = Column(Float, default=0)
     min_tonnes = Column(Float, default=0)
     max_tonnes = Column(Float, nullable=True)
@@ -62,8 +62,8 @@ class DemandFulfillment(Base):
     __tablename__ = "demand_fulfillments"
 
     fulfillment_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    schedule_version_id = Column(String, nullable=False)
-    period_id = Column(String, nullable=False)
+    schedule_version_id = Column(String, ForeignKey("schedule_versions.version_id"), nullable=False)
+    period_id = Column(String, ForeignKey("periods.period_id"), nullable=False)
     product_id = Column(String, nullable=False)
     demand_id = Column(String, ForeignKey("demand_schedules.demand_id"), nullable=True)
     order_id = Column(String, ForeignKey("customer_orders.order_id"), nullable=True)
