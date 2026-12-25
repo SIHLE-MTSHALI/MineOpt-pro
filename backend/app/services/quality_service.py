@@ -519,7 +519,9 @@ class QualityService:
     def check_spec_compliance(
         self,
         quality_vector: Dict[str, float],
-        specs: List[Dict]
+        specs: List[Dict],
+        field_coverage: Optional[Dict[str, float]] = None,
+        allow_unassessed: bool = False,
     ) -> Dict[str, object]:
         """
         Legacy compatibility wrapper used by older tests/callers.
@@ -549,7 +551,12 @@ class QualityService:
                 continue
             constraints.append(constraint)
 
-        result = self.evaluate_constraints(quality_vector, constraints)
+        result = self.evaluate_constraints(
+            quality_vector,
+            constraints,
+            field_coverage=field_coverage,
+            allow_unassessed=allow_unassessed,
+        )
         return {
             "compliant": result.is_compliant,
             "violations": result.violations,
@@ -557,6 +564,8 @@ class QualityService:
             "total_penalty": result.total_penalty,
             "compliance_percent": result.compliance_percent,
             "hard_constraint_violated": result.hard_constraint_violated,
+            "status": result.status,
+            "missing_fields": result.missing_fields,
         }
     
     @staticmethod
@@ -627,10 +636,11 @@ class QualityService:
     
     @staticmethod
     def evaluate_constraints(
-        quality_vector: Dict[str, float],
+        quality_vector: Dict[str, Optional[float]],
         constraints: List[Dict],  # List of constraint definitions
         tolerance: float = 0.0,
         field_coverage: Optional[Dict[str, float]] = None,
+        allow_unassessed: bool = False,
     ) -> ConstraintCheckResult:
         """
         Evaluate quality against a set of constraints.
@@ -657,6 +667,9 @@ class QualityService:
         checks_failed = 0
         total_checks = 0
         
+        from .canonical_quality import is_finite_number, resolve_quality_field_value
+
+        tol_val = float(tolerance) if is_finite_number(tolerance) and float(tolerance) >= 0.0 else 0.0
         for constraint in constraints:
             field_name = constraint.get('field') or constraint.get('quality_field_id')
             if not field_name:
@@ -665,7 +678,15 @@ class QualityService:
             total_checks += 1
             is_hard = constraint.get('hard_constraint', False)
 
-            if field_name not in quality_vector or quality_vector[field_name] is None:
+            resolved_val, res_err = resolve_quality_field_value(quality_vector, field_name)
+            if res_err is not None:
+                checks_unknown += 1
+                missing_fields.append(field_name)
+                violations.append(f"{field_name}: invalid/conflicting analyte ({res_err})")
+                if is_hard:
+                    hard_violated = True
+                continue
+            if resolved_val is None:
                 checks_unknown += 1
                 missing_fields.append(field_name)
                 violations.append(f"{field_name}: missing measurement (unknown)")
@@ -673,25 +694,38 @@ class QualityService:
                     hard_violated = True
                 continue
 
-            if field_coverage is not None and field_name in field_coverage and field_coverage[field_name] < 1.0 - 1e-6:
+            # FLOW-R5: Validate finite [0, 1] coverage; reject NaN/Inf/out-of-range; support mandatory mode.
+            cov_key = field_name if (field_coverage and field_name in field_coverage) else (
+                next((k for k in (field_coverage or {}) if k.strip().lower() == field_name.strip().lower()), None)
+            )
+            if field_coverage is not None and cov_key is not None:
+                raw_cov = field_coverage[cov_key]
+                if not is_finite_number(raw_cov) or not (0.0 <= float(raw_cov) <= 1.0):
+                    checks_unknown += 1
+                    missing_fields.append(field_name)
+                    violations.append(f"{field_name}: invalid field_coverage ({raw_cov!r})")
+                    if is_hard:
+                        hard_violated = True
+                    continue
+                if float(raw_cov) < 1.0 - 1e-6:
+                    checks_unknown += 1
+                    missing_fields.append(field_name)
+                    violations.append(
+                        f"{field_name}: partial_assay_coverage ({float(raw_cov) * 100.0:.1f}% measured; cannot confirm compliance)"
+                    )
+                    if is_hard:
+                        hard_violated = True
+                    continue
+            elif not allow_unassessed:
                 checks_unknown += 1
                 missing_fields.append(field_name)
-                violations.append(
-                    f"{field_name}: partial_assay_coverage ({field_coverage[field_name] * 100.0:.1f}% measured; cannot confirm compliance)"
-                )
+                violations.append(f"{field_name}: unassessed_coverage (field_coverage missing)")
                 if is_hard:
                     hard_violated = True
                 continue
 
-            actual = quality_vector[field_name]
-            if not isinstance(actual, (int, float)) or isinstance(actual, bool) or not math.isfinite(float(actual)):
-                checks_unknown += 1
-                missing_fields.append(field_name)
-                violations.append(f"{field_name}: non-finite measurement ({actual!r})")
-                if is_hard:
-                    hard_violated = True
-                continue
-            actual = float(actual)
+            actual = float(resolved_val)
+            tolerance = tol_val
             constraint_type = constraint.get('type') or constraint.get('objective_type', 'Range')
             penalty_weight = constraint.get('penalty_weight', 1.0)
             penalty_type = constraint.get('penalty_type', 'Linear')

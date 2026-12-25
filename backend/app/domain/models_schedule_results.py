@@ -157,6 +157,8 @@ class InventoryBalance(Base):
     opening_quality_vector = Column(JSON, default=dict)
     additions_quality_vector = Column(JSON, nullable=True)  # Weighted avg of additions
     closing_quality_vector = Column(JSON, default=dict)
+    additions_quality_coverage = Column(JSON, nullable=True)
+    closing_quality_coverage = Column(JSON, nullable=True)
     
     # Capacity utilization
     capacity_tonnes = Column(Float, nullable=True)

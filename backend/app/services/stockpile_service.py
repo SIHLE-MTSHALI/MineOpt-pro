@@ -12,7 +12,7 @@ Comprehensive stockpile management providing:
 from typing import Any, List, Dict, Tuple, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import uuid
 
@@ -46,6 +46,7 @@ class StockpileState:
     utilization_percent: float
     parcel_count: int
     inventory_method: str
+    quality_coverage: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -121,7 +122,8 @@ class StockpileService:
             capacity_tonnes=capacity,
             utilization_percent=round(utilization, 1),
             parcel_count=parcel_count,
-            inventory_method=config.inventory_method or "Aggregate"
+            inventory_method=config.inventory_method or "Aggregate",
+            quality_coverage=dict(config.current_quality_coverage or {}),
         )
     
     # -------------------------------------------------------------------------
@@ -161,6 +163,8 @@ class StockpileService:
         
         if not node:
             return False, "Stockpile not found", {}
+        if (node.node_type or "").strip().lower().replace("_", "") not in {"stockpile", "stagedstockpile", "rom"}:
+            return False, f"Node '{node.name}' (type={node.node_type}) is not a stockpile node", {}
         
         config = node.stockpile_config
         if not config:
@@ -172,10 +176,6 @@ class StockpileService:
             )
             self.db.add(config)
             self.db.flush()
-        
-        # Validate positive deposit quantity
-        if quantity_tonnes <= 0:
-            return False, "Quantity must be positive", {}
 
         # Check capacity (explicit 0.0 means zero capacity, NOT unlimited — FLOW-08)
         current = config.current_inventory_tonnes or 0.0
@@ -189,17 +189,24 @@ class StockpileService:
             overflow = (current + quantity_tonnes) - capacity
             return False, f"Capacity exceeded by {overflow:.0f}t", {}
         
-        # Calculate new blended quality with explicit coverage tracking (FLOW-R5)
-        new_quality, _field_cov = quality_service.calculate_incremental_blend_with_coverage(
+        # Calculate new blended quality with PERSISTED coverage tracking (H-04, FLOW-R5)
+        existing_cov = dict(config.current_quality_coverage) if isinstance(config.current_quality_coverage, dict) else None
+        if current > 0.0 and existing_cov is None:
+            existing_cov = {}
+        new_quality, field_cov = quality_service.calculate_incremental_blend_with_coverage(
             config.current_grade_vector or {},
             current,
             quality_vector,
             quantity_tonnes,
+            existing_coverage=existing_cov,
         )
         
         # Update state
         config.current_inventory_tonnes = current + quantity_tonnes
         config.current_grade_vector = new_quality
+        config.current_quality_coverage = field_cov
+        flag_modified(config, "current_grade_vector")
+        flag_modified(config, "current_quality_coverage")
         
         # Create parcel if tracked
         if create_parcel or config.inventory_method == "ParcelTracked":
@@ -247,7 +254,8 @@ class StockpileService:
         return True, "Material deposited", {
             "node_id": node_id,
             "current_tonnes": config.current_inventory_tonnes,
-            "current_quality": config.current_grade_vector
+            "current_quality": config.current_grade_vector,
+            "quality_coverage": config.current_quality_coverage or {},
         }
     
     # -------------------------------------------------------------------------
@@ -337,10 +345,15 @@ class StockpileService:
         reclaimed_quality = current_quality.copy()
         
         remaining = current - quantity
+        if remaining <= 1e-9:
+            remaining = 0.0
+            config.current_grade_vector = {}
+            config.current_quality_coverage = {}
+            flag_modified(config, "current_grade_vector")
+            flag_modified(config, "current_quality_coverage")
         
         # Update config
         config.current_inventory_tonnes = remaining
-        # Quality stays the same for aggregate stockpiles
         
         return ReclaimResult(
             reclaimed_tonnes=quantity,

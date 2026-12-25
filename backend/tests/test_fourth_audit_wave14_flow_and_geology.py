@@ -164,10 +164,10 @@ def test_flow_r6_canonical_quality_conflict_and_none_handling():
     # Exact "Ash" with conflicting sibling alias also raises
     with pytest.raises(ValueError, match="QUALITY_ALIAS_CONFLICT"):
         lookup_ash({"Ash": 20.0, "Ash_ADB": 10.0})
-    # Separate GCV vs CV: resolve_quality_field_value("CV") does NOT conflate GCV
+    # Separate GCV vs CV: neither resolve_quality_field_value("CV") nor lookup_cv conflate GCV (FLOW-R6)
     val_cv, err_cv = resolve_quality_field_value({"CV_ARB": 20.0, "GCV": 25.0}, "CV")
     assert err_cv is None and val_cv == pytest.approx(20.0)
-    assert lookup_cv({"GCV": 25.0}) == pytest.approx(25.0)
+    assert lookup_cv({"GCV": 25.0}) is None
 
 
 def test_geo_r1_r8_exact_frustum_volume_and_pre_clamp_ramp_audit():

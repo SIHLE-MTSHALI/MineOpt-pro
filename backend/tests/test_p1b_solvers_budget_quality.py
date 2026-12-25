@@ -213,7 +213,7 @@ def test_o03_o05_o06_material_flow_strict_lookup_orders_and_chpp(db_session):
     db.add(Task(
         task_id="ft-1", schedule_version_id="fv-1", period_id=periods[0].period_id,
         planned_quantity=1000.0, material_type_id="mf-coal",
-        expected_quality_vector={"Ash_ADB": 14.0, "CV_ARB": 24.0},
+        expected_quality_vector={"Ash_ADB": 14.0, "CV_ARB": 26.0},
         kpi_tags={"is_coal": True},
     ))
     # Hard constraint referencing Ash_ARB must FAIL CLOSED (must NOT conflate with Ash_ADB)
@@ -314,6 +314,7 @@ def test_o08_o13_o14_quality_compliance_basis_and_simulator():
             {"field": "CV_ARB", "type": "Min", "value": 22.0, "hard_constraint": True},
             {"field": "Ash_ADB", "type": "Max", "value": 15.0, "hard_constraint": True},
         ],
+        allow_unassessed=True,
     )
     assert res.is_compliant is False
     assert res.hard_constraint_violated is True

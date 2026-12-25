@@ -56,7 +56,7 @@ class TestQualityService:
             {"field": "Ash", "min_value": None, "max_value": 14.0},
         ]
         
-        result = service.check_spec_compliance(quality, specs)
+        result = service.check_spec_compliance(quality, specs, allow_unassessed=True)
         
         assert result["compliant"] == True
         assert len(result["violations"]) == 0
@@ -73,7 +73,7 @@ class TestQualityService:
             {"field": "Ash", "min_value": None, "max_value": 14.0},
         ]
         
-        result = service.check_spec_compliance(quality, specs)
+        result = service.check_spec_compliance(quality, specs, allow_unassessed=True)
         
         assert result["compliant"] == False
         assert len(result["violations"]) == 2

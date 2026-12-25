@@ -13,6 +13,7 @@ import uuid
 
 from ortools.linear_solver import pywraplp
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from ..domain.models_calendar import Calendar, Period
 from ..domain.models_demand import CustomerOrder
@@ -33,7 +34,7 @@ from ..domain.models_schedule_results import (
 from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_wash_table import WashPlantOperatingPoint, WashTable
 from .canonical_quality import lookup_ash, lookup_cv, resolve_quality_field_value
-from .chpp_circuit_service import adjust_wash_for_feed_quality
+from .chpp_circuit_service import DEFAULT_REF_FEED_ASH, adjust_wash_for_feed_quality_checked
 from .material_classification import parse_strict_bool
 from .wash_plant_service import WashPlantService
 
@@ -286,8 +287,18 @@ class MaterialFlowOptimizer:
                 )
             )
 
+        # Load prior balances for this version so re-runs are idempotent with StockpileConfig sync (H-03)
+        prev_balances_by_node: Dict[str, List[InventoryBalance]] = defaultdict(list)
+        for pb in (
+            db.query(InventoryBalance)
+            .filter(InventoryBalance.schedule_version_id == cfg.schedule_version_id)
+            .all()
+        ):
+            prev_balances_by_node[pb.node_id].append(pb)
+
         # Add stockpile opening inventories at period 0 as tracked streams
         sp_configs: Dict[str, StockpileConfig] = {}
+        sp_baseline_open: Dict[str, Tuple[float, Dict[str, float], Dict[str, float]]] = {}
         opening_total_tonnes = 0.0
         for sp in stockpile_nodes:
             sc = sp.stockpile_config
@@ -300,6 +311,27 @@ class MaterialFlowOptimizer:
             if sc is not None:
                 sp_configs[sp.node_id] = sc
                 open_t = max(0.0, float(sc.current_inventory_tonnes or 0.0))
+                open_q = _normalize_quality(sc.current_grade_vector)
+                open_cov = {
+                    str(k): max(0.0, min(1.0, float(v)))
+                    for k, v in (sc.current_quality_coverage or {}).items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                }
+                prev_node_bals = prev_balances_by_node.get(sp.node_id, [])
+                if prev_node_bals:
+                    prev_sorted = sorted(
+                        prev_node_bals,
+                        key=lambda b: period_idx_by_id.get(b.period_id, 10**9),
+                    )
+                    prev_first, prev_last = prev_sorted[0], prev_sorted[-1]
+                    prev_close_val = max(0.0, float(prev_last.closing_tonnes or 0.0))
+                    if abs(open_t - prev_close_val) <= 1e-2:
+                        # No intervening reclaim/dump since this version last synced StockpileConfig:
+                        # restore period-0 opening baseline so repeated optimizes are idempotent.
+                        open_t = max(0.0, float(prev_first.opening_tonnes or 0.0))
+                        open_q = _normalize_quality(prev_first.opening_quality_vector)
+                        open_cov = {k: 1.0 for k in open_q} if open_t > 1e-6 else {}
+                sp_baseline_open[sp.node_id] = (open_t, open_q, open_cov)
                 if open_t > 1e-6:
                     opening_total_tonnes += open_t
                     streams.append(
@@ -308,7 +340,7 @@ class MaterialFlowOptimizer:
                             source_node_id=sp.node_id,
                             period_idx=0,
                             tonnes=open_t,
-                            quality=_normalize_quality(sc.current_grade_vector),
+                            quality=open_q,
                             material_type_id=None,
                         )
                     )
@@ -324,9 +356,9 @@ class MaterialFlowOptimizer:
 
         def _adjust_cut_option_for_feed(
             opt: _CutOption, feed_q: Dict[str, float], ref_feed_ash: float
-        ) -> Tuple[float, Dict[str, float], Dict[str, float]]:
-            """Delegate feed-quality adjustment to shared CHPP model (FLOW-12)."""
-            return adjust_wash_for_feed_quality(
+        ) -> Tuple[float, Dict[str, float], Dict[str, float], bool, List[str]]:
+            """Delegate feed-quality adjustment & physical validity checks to shared CHPP model (FLOW-R3)."""
+            return adjust_wash_for_feed_quality_checked(
                 opt.yield_frac, opt.prod_q, opt.rej_q, feed_q, ref_feed_ash
             )
 
@@ -373,17 +405,17 @@ class MaterialFlowOptimizer:
                     _CutOption(
                         rd=float(wpc.default_rd_cutpoint or 1.50) if wpc and wpc.default_rd_cutpoint else 1.50,
                         yield_frac=max(0.0, min(1.0, 0.80 * y_adj)),
-                        prod_q={"Ash": 10.0, "Ash_ADB": 10.0, "CV": 27.0, "CV_ARB": 27.0},
-                        rej_q={"Ash": 55.0, "Ash_ADB": 55.0, "CV": 6.0, "CV_ARB": 6.0},
+                        prod_q={"Ash": 10.0, "CV": 27.0},
+                        rej_q={"Ash": 55.0, "CV": 6.0},
                         is_synthetic=True,
                     )
                 )
-                ref_ash_samples.append(0.80 * 10.0 + 0.20 * 55.0)
+                ref_ash_samples.append(DEFAULT_REF_FEED_ASH)
             wp_options[wp.node_id] = opts
             wp_ref_ash[wp.node_id] = (
                 round(sum(ref_ash_samples) / len(ref_ash_samples), 4)
                 if ref_ash_samples
-                else 24.0
+                else DEFAULT_REF_FEED_ASH
             )
 
         # Load arc quality objectives + customer orders
@@ -426,16 +458,21 @@ class MaterialFlowOptimizer:
             yield_frac: float
             rej_q: Dict[str, float]
             is_synthetic: bool
+            is_valid: bool = True
+            violations: List[str] = field(default_factory=list)
 
         raw_streams = list(streams)
         n_raw = len(raw_streams)
         washed_meta: Dict[int, _WashedMeta] = {}
+        invalid_washed_logged: set[Tuple[str, int, str]] = set()
         for wp in plant_nodes:
             opts = wp_options[wp.node_id]
             ref_ash = wp_ref_ash[wp.node_id]
             for k, opt in enumerate(opts):
                 for s_i, rst in enumerate(raw_streams):
-                    eff_y, eff_pq, eff_rq = _adjust_cut_option_for_feed(opt, rst.quality, ref_ash)
+                    eff_y, eff_pq, eff_rq, is_ok, viols = _adjust_cut_option_for_feed(
+                        opt, rst.quality, ref_ash
+                    )
                     ws_idx = len(streams)
                     streams.append(
                         _Stream(
@@ -454,7 +491,17 @@ class MaterialFlowOptimizer:
                         yield_frac=eff_y,
                         rej_q=eff_rq,
                         is_synthetic=opt.is_synthetic,
+                        is_valid=is_ok,
+                        violations=viols,
                     )
+                    if not is_ok:
+                        log_key = (wp.node_id, k, viols[0] if viols else "invalid")
+                        if log_key not in invalid_washed_logged:
+                            invalid_washed_logged.add(log_key)
+                            solver_diagnostics.append(
+                                f"CHPP_INVALID_OPERATING_POINT: WashPlant '{wp.name}' RD={opt.rd:.2f} "
+                                f"excluded for stream '{rst.stream_id}': {'; '.join(viols)}"
+                            )
 
         # Variables
         # 1. Unified stream flow on arcs NOT exiting a WashPlant: f[s_idx, arc_id, t]
@@ -492,7 +539,8 @@ class MaterialFlowOptimizer:
         wp_feed: Dict[Tuple[str, int, int], Any] = {}
         wp_select: Dict[Tuple[str, int, int], Any] = {}
         wp_prod_arc: Dict[Tuple[int, str, int], Any] = {}  # (ws_idx, arc_id, t) -> washed product flow
-        wp_rej_arc: Dict[Tuple[str, str, int], Any] = {}   # (wp_id, arc_id, t) -> reject flow (FLOW-03)
+        wp_rej_stream_arc: Dict[Tuple[int, str, int], Any] = {}  # (ws_idx, arc_id_or_syn, t) -> per-stream reject flow (H-03)
+        wp_rej_arc: Dict[Tuple[str, str, int], Any] = {}   # (wp_id, arc_id, t) -> aggregate reject flow (FLOW-03)
         wp_rej: Dict[Tuple[str, int], Any] = {}
 
         ws_by_wp_opt: Dict[Tuple[str, int], List[int]] = defaultdict(list)
@@ -547,8 +595,13 @@ class MaterialFlowOptimizer:
                             ],
                         }
 
+                rej_arc_ids = [ra.arc_id for ra in rej_out_arcs]
+                if not rej_arc_ids and rej_dest and rej_dest in node_by_id:
+                    rej_arc_ids = [f"rej::{wp.node_id}->{rej_dest}"]
+
                 sel_vars = []
                 rej_terms = []
+                rej_stream_by_arc: Dict[str, List[Any]] = defaultdict(list)
                 for k in range(len(opts)):
                     fv = solver.NumVar(0.0, wp_cap, f"wpf_{wp.node_id[:6]}_k{k}_t{t}")
                     sv = solver.BoolVar(f"wpsel_{wp.node_id[:6]}_k{k}_t{t}")
@@ -566,6 +619,9 @@ class MaterialFlowOptimizer:
                         sfv = solver.NumVar(0.0, wp_cap, f"wpsf_{ws_idx}_t{t}")
                         wp_stream_feed[(ws_idx, t)] = sfv
                         k_feed_terms.append(sfv)
+                        if not meta.is_valid:
+                            # FLOW-R3: Exclude physically invalid cutpoint options (clamped/non-conserving CV or Ash)
+                            solver.Add(sfv == 0.0)
                         rej_terms.append((1.0 - meta.yield_frac) * sfv)
 
                         prod_arcs_terms = []
@@ -578,6 +634,15 @@ class MaterialFlowOptimizer:
                         else:
                             # Cannot wash if no product exit arc exists
                             solver.Add(sfv == 0.0)
+
+                        if rej_arc_ids:
+                            rs_terms = []
+                            for r_arc_id in rej_arc_ids:
+                                rsv = solver.NumVar(0.0, wp_cap, f"wprs_{ws_idx}_{r_arc_id[:6]}_t{t}")
+                                wp_rej_stream_arc[(ws_idx, r_arc_id, t)] = rsv
+                                rs_terms.append(rsv)
+                                rej_stream_by_arc[r_arc_id].append(rsv)
+                            solver.Add(sum(rs_terms) == (1.0 - meta.yield_frac) * sfv)
 
                     solver.Add(fv == (sum(k_feed_terms) if k_feed_terms else 0.0))
 
@@ -593,12 +658,16 @@ class MaterialFlowOptimizer:
                         rav = solver.NumVar(0.0, wp_cap, f"wpreja_{wp.node_id[:5]}_{ra.arc_id[:5]}_t{t}")
                         wp_rej_arc[(wp.node_id, ra.arc_id, t)] = rav
                         rej_arc_vars.append(rav)
+                        r_parts = rej_stream_by_arc.get(ra.arc_id, [])
+                        solver.Add(rav == (sum(r_parts) if r_parts else 0.0))
                     solver.Add(sum(rej_arc_vars) == rv)
                 elif rej_dest and rej_dest in node_by_id:
                     # Synthetic conservation arc tracking for configured reject destination (FLOW-03)
                     rej_arc_id = f"rej::{wp.node_id}->{rej_dest}"
                     rav = solver.NumVar(0.0, wp_cap, f"wprejd_{wp.node_id[:5]}_t{t}")
                     wp_rej_arc[(wp.node_id, rej_arc_id, t)] = rav
+                    r_parts = rej_stream_by_arc.get(rej_arc_id, [])
+                    solver.Add(rav == (sum(r_parts) if r_parts else 0.0))
                     solver.Add(rav == rv)
 
                 # Per-raw-stream plant feed conservation: incoming raw stream == sum over cutpoints k
@@ -733,10 +802,15 @@ class MaterialFlowOptimizer:
                 if terms:
                     solver.Add(sum(terms) <= cap_a)
 
-        # True linear destination blending constraints from ArcQualityObjectives
+        # True linear destination blending constraints from ArcQualityObjectives (H-03: all target nodes, incl. non-sink!)
         quality_slacks: List[Tuple[float, Any, str]] = []
+        target_nodes_with_objs = [
+            n
+            for n in nodes
+            if any(arc_objectives.get(a.arc_id) for a in arcs_to.get(n.node_id, []))
+        ]
         for t in range(num_periods):
-            for sink in sink_nodes:
+            for sink in target_nodes_with_objs:
                 in_arcs_sink = arcs_to.get(sink.node_id, [])
                 if not in_arcs_sink:
                     continue
@@ -749,6 +823,7 @@ class MaterialFlowOptimizer:
                     continue
 
                 # Build list of (var, quality_dict) entering this sink in period t
+                # H-03: Include BOTH washed product AND wash-plant reject stream components
                 in_components: List[Tuple[Any, Dict[str, float]]] = []
                 for a in in_arcs_sink:
                     from_ntype = _norm_type(node_by_id[a.from_node_id].node_type)
@@ -759,6 +834,8 @@ class MaterialFlowOptimizer:
                             key = (ws_idx, a.arc_id, t)
                             if key in wp_prod_arc:
                                 in_components.append((wp_prod_arc[key], ws_st.quality))
+                            if key in wp_rej_stream_arc:
+                                in_components.append((wp_rej_stream_arc[key], washed_meta[ws_idx].rej_q))
                     else:
                         for s_i, st in enumerate(streams):
                             key = (s_i, a.arc_id, t)
@@ -860,6 +937,28 @@ class MaterialFlowOptimizer:
                                 sl_min = solver.NumVar(0.0, BIG_M * 100.0, f"qmin_{sink.node_id[:5]}_{fname}_{t}")
                                 solver.Add(sum(terms) <= sl_min)
                                 quality_slacks.append((pw, sl_min, f"{sink.name} {fname} >= {qmin} @ {periods[t].name}"))
+
+                    if (obj_rule.objective_type or "").strip().lower() == "target" and obj_rule.target_value is not None:
+                        qtgt = float(obj_rule.target_value)
+                        tol = float(obj_rule.tolerance or 0.0)
+                        hi_terms = []
+                        lo_terms = []
+                        for var, qd in in_components:
+                            qv = _lookup_q(qd)
+                            if qv is not None:
+                                hi_terms.append((qv - (qtgt + tol)) * var)
+                                lo_terms.append(((qtgt - tol) - qv) * var)
+                        if hi_terms:
+                            if obj_rule.hard_constraint:
+                                solver.Add(sum(hi_terms) <= 0.0)
+                                solver.Add(sum(lo_terms) <= 0.0)
+                            else:
+                                sl_hi = solver.NumVar(0.0, BIG_M * 100.0, f"qtgthi_{sink.node_id[:5]}_{fname}_{t}")
+                                sl_lo = solver.NumVar(0.0, BIG_M * 100.0, f"qtgtlo_{sink.node_id[:5]}_{fname}_{t}")
+                                solver.Add(sum(hi_terms) <= sl_hi)
+                                solver.Add(sum(lo_terms) <= sl_lo)
+                                quality_slacks.append((pw, sl_hi, f"{sink.name} {fname} <= target {qtgt} @ {periods[t].name}"))
+                                quality_slacks.append((pw, sl_lo, f"{sink.name} {fname} >= target {qtgt} @ {periods[t].name}"))
 
         # CustomerOrder demand fulfillment constraints — explicit non-overlapping allocation (Re-Audit C-04, #16)
         order_tracking: List[Tuple[CustomerOrder, Any, Any, float]] = []
@@ -964,6 +1063,14 @@ class MaterialFlowOptimizer:
             cost = float(arc.cost_per_tonne or 0.0)
             obj.SetCoefficient(var, ben - cost)
 
+        for (wp_id, arc_id, t), var in wp_rej_arc.items():
+            arc = arc_by_id.get(arc_id)
+            if arc is None:
+                continue
+            cost = float(arc.cost_per_tonne or 0.0)
+            if cost != 0.0:
+                obj.SetCoefficient(var, -cost)
+
         # Inventory holding tiny negative tie-breaker so material moves promptly unless blending benefits
         for var in inv.values():
             obj.SetCoefficient(var, -0.05)
@@ -1031,7 +1138,20 @@ class MaterialFlowOptimizer:
         total_waste_tonnes = sum(waste_by_period.values())
         total_unrouted_tonnes = sum(float(v.solution_value()) for v in unrouted.values())
 
-        # Persist aggregated FlowResult rows per (arc, period) — including CHPP reject flows (FLOW-03)
+        # Persist aggregated FlowResult rows per (arc, period) — including CHPP reject flows & quality (H-03 / FLOW-03)
+        def _weighted_reject_quality(r_arc_id: str, t_idx: int) -> Dict[str, float]:
+            q_num: Dict[str, float] = defaultdict(float)
+            q_w: Dict[str, float] = defaultdict(float)
+            for ws_idx, meta in washed_meta.items():
+                rsk = (ws_idx, r_arc_id, t_idx)
+                if rsk in wp_rej_stream_arc:
+                    rv = float(wp_rej_stream_arc[rsk].solution_value())
+                    if rv > 1e-4:
+                        for qk, qv in meta.rej_q.items():
+                            q_num[qk] += rv * qv
+                            q_w[qk] += rv
+            return {k: round(q_num[k] / q_w[k], 4) for k in q_num if q_w[k] > 1e-6}
+
         reject_to_node_period: Dict[Tuple[str, int], float] = defaultdict(float)
         for t, period in enumerate(periods):
             for wp in plant_nodes:
@@ -1046,6 +1166,7 @@ class MaterialFlowOptimizer:
                     if rkey in wp_rej_arc:
                         rqty = float(wp_rej_arc[rkey].solution_value())
                         if rqty > 1e-4:
+                            rej_qvec = _weighted_reject_quality(ra.arc_id, t)
                             fr_r = FlowResult(
                                 flow_result_id=str(uuid.uuid4()),
                                 schedule_version_id=cfg.schedule_version_id,
@@ -1054,7 +1175,7 @@ class MaterialFlowOptimizer:
                                 to_node_id=ra.to_node_id,
                                 arc_id=ra.arc_id,
                                 tonnes=round(rqty, 4),
-                                quality_vector={},
+                                quality_vector=rej_qvec,
                                 cost=round(rqty * float(ra.cost_per_tonne or 0.0), 2),
                                 benefit=0.0,
                                 penalty_cost=0.0,
@@ -1069,15 +1190,17 @@ class MaterialFlowOptimizer:
                                     "arc_id": ra.arc_id,
                                     "stream_type": "reject",
                                     "tonnes": fr_r.tonnes,
-                                    "quality_vector": {},
+                                    "quality_vector": rej_qvec,
                                 }
                             )
                             reject_to_node_period[(ra.to_node_id, t)] += rqty
                 if rej_dest and rej_dest in node_by_id:
-                    syn_key = (wp.node_id, f"rej::{wp.node_id}->{rej_dest}", t)
+                    syn_arc_id = f"rej::{wp.node_id}->{rej_dest}"
+                    syn_key = (wp.node_id, syn_arc_id, t)
                     if syn_key in wp_rej_arc:
                         rqty = float(wp_rej_arc[syn_key].solution_value())
                         if rqty > 1e-4:
+                            rej_qvec = _weighted_reject_quality(syn_arc_id, t)
                             fr_r = FlowResult(
                                 flow_result_id=str(uuid.uuid4()),
                                 schedule_version_id=cfg.schedule_version_id,
@@ -1086,7 +1209,7 @@ class MaterialFlowOptimizer:
                                 to_node_id=rej_dest,
                                 arc_id=None,
                                 tonnes=round(rqty, 4),
-                                quality_vector={},
+                                quality_vector=rej_qvec,
                                 cost=0.0,
                                 benefit=0.0,
                                 penalty_cost=0.0,
@@ -1101,7 +1224,7 @@ class MaterialFlowOptimizer:
                                     "arc_id": None,
                                     "stream_type": "reject",
                                     "tonnes": fr_r.tonnes,
-                                    "quality_vector": {},
+                                    "quality_vector": rej_qvec,
                                 }
                             )
                             reject_to_node_period[(rej_dest, t)] += rqty
@@ -1267,10 +1390,11 @@ class MaterialFlowOptimizer:
                         }
                     )
 
-        # Persist Stockpile InventoryBalance rows across periods
+        # Persist Stockpile InventoryBalance rows across periods & idempotently sync StockpileConfig (H-03 / H-04)
         balances_out: List[Dict[str, Any]] = []
         total_closing_stockpile_tonnes = 0.0
         total_reject_in_stockpiles = 0.0
+        final_stockpile_snapshots: Dict[str, Tuple[float, Dict[str, float], Dict[str, float]]] = {}
         for sp in stockpile_nodes:
             sc = sp_configs.get(sp.node_id)
             cap_sp = (
@@ -1278,17 +1402,31 @@ class MaterialFlowOptimizer:
                 if sc and sc.max_capacity_tonnes is not None
                 else sp.capacity_tonnes
             )
-            prev_close = float(sc.current_inventory_tonnes or 0.0) if sc else 0.0
-            prev_q = _normalize_quality(sc.current_grade_vector) if sc else {}
+            base_open_t, base_open_q, base_open_cov = sp_baseline_open.get(
+                sp.node_id,
+                (
+                    float(sc.current_inventory_tonnes or 0.0) if sc else 0.0,
+                    _normalize_quality(sc.current_grade_vector) if sc else {},
+                    {},
+                ),
+            )
+            prev_close = base_open_t
+            prev_q = base_open_q
+            prev_cov = base_open_cov
             cum_rej_close_t = 0.0
+            cum_rej_q_num: Dict[str, float] = defaultdict(float)
+            cum_rej_q_w: Dict[str, float] = defaultdict(float)
 
             for t, period in enumerate(periods):
                 add_t = 0.0
                 rec_t = 0.0
                 close_t = 0.0
                 add_q_num: Dict[str, float] = defaultdict(float)
+                add_q_w: Dict[str, float] = defaultdict(float)
                 rec_q_num: Dict[str, float] = defaultdict(float)
+                rec_q_w: Dict[str, float] = defaultdict(float)
                 close_q_num: Dict[str, float] = defaultdict(float)
+                close_q_w: Dict[str, float] = defaultdict(float)
 
                 for s_i, st in enumerate(streams):
                     if t < st.period_idx:
@@ -1301,12 +1439,14 @@ class MaterialFlowOptimizer:
                                 add_t += a_val
                                 for qk, qv in st.quality.items():
                                     add_q_num[qk] += a_val * qv
+                                    add_q_w[qk] += a_val
                         if key in wp_prod_arc:
                             a_val = float(wp_prod_arc[key].solution_value())
                             if a_val > 1e-4:
                                 add_t += a_val
                                 for qk, qv in st.quality.items():
                                     add_q_num[qk] += a_val * qv
+                                    add_q_w[qk] += a_val
                     for a in arcs_from.get(sp.node_id, []):
                         key = (s_i, a.arc_id, t)
                         if key in f:
@@ -1315,42 +1455,78 @@ class MaterialFlowOptimizer:
                                 rec_t += r_val
                                 for qk, qv in st.quality.items():
                                     rec_q_num[qk] += r_val * qv
+                                    rec_q_w[qk] += r_val
                     c_val = float(inv[(s_i, sp.node_id, t)].solution_value())
                     if c_val > 1e-4:
                         close_t += c_val
+                        is_open_s = st.stream_id == f"open_{sp.node_id}"
                         for qk, qv in st.quality.items():
-                            close_q_num[qk] += c_val * qv
+                            w_frac = base_open_cov.get(qk, 1.0) if is_open_s else 1.0
+                            close_q_num[qk] += c_val * w_frac * qv
+                            close_q_w[qk] += c_val * w_frac
 
-                # FLOW-R4: Include wash-plant reject inflows in stockpile additions & closing balance
+                # H-03 / FLOW-R4: Include wash-plant reject inflows AND reject quality/coverage
                 rej_add_t = 0.0
                 for wp_node in plant_nodes:
                     for a in arcs_to.get(sp.node_id, []):
-                        rkey = (wp_node.node_id, a.arc_id, t)
-                        if rkey in wp_rej_arc:
-                            rv_sol = float(wp_rej_arc[rkey].solution_value())
+                        if a.from_node_id != wp_node.node_id:
+                            continue
+                        for ws_idx, meta in washed_meta.items():
+                            if meta.wp_id != wp_node.node_id:
+                                continue
+                            rsk = (ws_idx, a.arc_id, t)
+                            if rsk in wp_rej_stream_arc:
+                                rv_sol = float(wp_rej_stream_arc[rsk].solution_value())
+                                if rv_sol > 1e-4:
+                                    rej_add_t += rv_sol
+                                    for qk, qv in meta.rej_q.items():
+                                        add_q_num[qk] += rv_sol * qv
+                                        add_q_w[qk] += rv_sol
+                                        cum_rej_q_num[qk] += rv_sol * qv
+                                        cum_rej_q_w[qk] += rv_sol
+                    syn_arc_id = f"rej::{wp_node.node_id}->{sp.node_id}"
+                    for ws_idx, meta in washed_meta.items():
+                        if meta.wp_id != wp_node.node_id:
+                            continue
+                        rsk = (ws_idx, syn_arc_id, t)
+                        if rsk in wp_rej_stream_arc:
+                            rv_sol = float(wp_rej_stream_arc[rsk].solution_value())
                             if rv_sol > 1e-4:
                                 rej_add_t += rv_sol
-                    syn_k = (wp_node.node_id, f"rej::{wp_node.node_id}->{sp.node_id}", t)
-                    if syn_k in wp_rej_arc:
-                        rv_sol = float(wp_rej_arc[syn_k].solution_value())
-                        if rv_sol > 1e-4:
-                            rej_add_t += rv_sol
+                                for qk, qv in meta.rej_q.items():
+                                    add_q_num[qk] += rv_sol * qv
+                                    add_q_w[qk] += rv_sol
+                                    cum_rej_q_num[qk] += rv_sol * qv
+                                    cum_rej_q_w[qk] += rv_sol
                 add_t += rej_add_t
                 cum_rej_close_t += rej_add_t
                 close_t += cum_rej_close_t
+                for qk in cum_rej_q_num:
+                    close_q_num[qk] += cum_rej_q_num[qk]
+                    close_q_w[qk] += cum_rej_q_w[qk]
 
                 add_q = (
-                    {k: round(v / add_t, 4) for k, v in add_q_num.items()}
+                    {k: round(add_q_num[k] / add_q_w[k], 4) for k in add_q_num if add_q_w[k] > 1e-6}
+                    if add_t > 1e-4
+                    else {}
+                )
+                add_cov = (
+                    {k: round(min(1.0, add_q_w[k] / add_t), 6) for k in add_q_w if add_q_w[k] > 1e-6}
                     if add_t > 1e-4
                     else {}
                 )
                 rec_q = (
-                    {k: round(v / rec_t, 4) for k, v in rec_q_num.items()}
+                    {k: round(rec_q_num[k] / rec_q_w[k], 4) for k in rec_q_num if rec_q_w[k] > 1e-6}
                     if rec_t > 1e-4
                     else {}
                 )
                 close_q = (
-                    {k: round(v / close_t, 4) for k, v in close_q_num.items()}
+                    {k: round(close_q_num[k] / close_q_w[k], 4) for k in close_q_num if close_q_w[k] > 1e-6}
+                    if close_t > 1e-4
+                    else {}
+                )
+                close_cov = (
+                    {k: round(min(1.0, close_q_w[k] / close_t), 6) for k in close_q_w if close_q_w[k] > 1e-6}
                     if close_t > 1e-4
                     else {}
                 )
@@ -1365,7 +1541,10 @@ class MaterialFlowOptimizer:
                     reclaim_tonnes=round(rec_t, 4),
                     closing_tonnes=round(close_t, 4),
                     opening_quality_vector=prev_q,
+                    additions_quality_vector=add_q,
                     closing_quality_vector=close_q,
+                    additions_quality_coverage=add_cov,
+                    closing_quality_coverage=close_cov,
                     capacity_tonnes=cap_sp,
                     utilization_percent=util,
                 )
@@ -1385,14 +1564,18 @@ class MaterialFlowOptimizer:
                         "additions_quality_vector": add_q,
                         "reclaim_quality_vector": rec_q,
                         "closing_quality_vector": close_q,
+                        "additions_quality_coverage": add_cov,
+                        "closing_quality_coverage": close_cov,
                         "utilization_percent": util,
                         "stockpile_mixing_mode": "SegregatedStreamLP",
                     }
                 )
                 prev_close = close_t
                 prev_q = close_q
+                prev_cov = close_cov
             total_closing_stockpile_tonnes += prev_close
             total_reject_in_stockpiles += cum_rej_close_t
+            final_stockpile_snapshots[sp.node_id] = (prev_close, prev_q, prev_cov)
 
         # Enforced Exact Mass Balance Verification (Re-Audit C-05, FLOW-R4: avoid double-counting stocked rejects!)
         total_mined_coal = sum(s.tonnes for s in raw_streams if not s.stream_id.startswith("open_"))
@@ -1488,6 +1671,22 @@ class MaterialFlowOptimizer:
                 total_penalty=total_penalty,
             )
         )
+        # Sync final-period closing state to StockpileConfig ONLY after mass balance passes (H-03)
+        for sp_node_id, (close_t, close_q, close_cov) in final_stockpile_snapshots.items():
+            sc = sp_configs.get(sp_node_id)
+            if sc is None:
+                continue
+            if close_t <= 1e-9:
+                sc.current_inventory_tonnes = 0.0
+                sc.current_grade_vector = {}
+                sc.current_quality_coverage = {}
+            else:
+                sc.current_inventory_tonnes = round(close_t, 4)
+                sc.current_grade_vector = dict(close_q)
+                sc.current_quality_coverage = dict(close_cov)
+            flag_modified(sc, "current_grade_vector")
+            flag_modified(sc, "current_quality_coverage")
+
         db.commit()
 
         return {
