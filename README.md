@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.12.0"><strong>Latest Release: v2.12.0</strong></a> &middot;
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.33.2"><strong>Latest Release: v2.33.2</strong></a> &middot;
   <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases">All Releases</a> &middot;
   <a href="CHANGELOG.md">Changelog</a> &middot;
   <a href="docs/RELEASE_POLICY.md">Release Policy</a>
@@ -52,6 +52,7 @@ Every chapter below plays **inline with sound** right inside GitHub — zero cod
 - **Full 1080p on YouTube (`28:57`):** [`https://youtu.be/Cyq-zHbvXVM`](https://youtu.be/Cyq-zHbvXVM)
 - **Offline 1080p MP4 (`159.8 MB`):** [`mineopt-pro-setup-walkthrough.mp4` (Release v2.6.4)](https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.6.4/mineopt-pro-setup-walkthrough.mp4)
 - *Includes dedicated on-screen data-format inspector plates explaining every expected file structure and supported alternative format (`.asc`/`.dxf`/`.xml`/`.grd`/`.tif`/`.csv`/`.xyz` DTMs, 4-table borehole CSV/TXT schemas, CAD strings, GeoTIFF/ECW aerial imagery, float-sink washability CSV, and operational actuals reconciliation CSV).*
+- > **Note on version alignment:** The narrated Trailer and 10 walkthrough chapters below cover the full end-to-end 7-stage workflow. Releases **`v2.13.0` → `v2.33.2`** expanded and hardened the underlying engines — including flexible multi-granularity/hybrid calendars with IANA timezones, lidless corner-preserving pit shells with auto-carved terrain, reject-stream quality &amp; persisted stockpile coverage, like-for-like reconciliation, dated XIRR &amp; bankability gates, fail-closed safety-dated qualifications, and enterprise tenant/auth/metrics security. See [Key Engineering &amp; Security Hardening](#key-engineering--security-hardening-v2130--v2332) and [`CHANGELOG.md`](CHANGELOG.md).
 
 <details open>
 <summary><strong>Part 01 — Getting, Configuring &amp; Starting MineOpt Pro (03:13)</strong></summary>
@@ -65,7 +66,7 @@ https://github.com/user-attachments/assets/ed7b3ab0-d7f0-4090-aa2c-30f33e74ac6c
 <details>
 <summary><strong>Part 02 — Signing In &amp; Setting Up a New Mine (03:16)</strong></summary>
 
-Signing in, touring the 7-stage workspace, creating `Mpumalanga North Colliery` (`EPSG:32735`), rock densities, Ash/CV quality specs, 12-month planning calendar &amp; fleets. ([Jump on YouTube at `03:13`](https://youtu.be/Cyq-zHbvXVM?t=193))
+Signing in, touring the 7-stage workspace, creating `Mpumalanga North Colliery` (`EPSG:32735`), rock densities, Ash/CV quality specs, flexible multi-granularity/hybrid planning calendars with IANA timezones &amp; fleets *(inline calendar-settings editing added in `v2.33.1`)*. ([Jump on YouTube at `03:13`](https://youtu.be/Cyq-zHbvXVM?t=193))
 
 https://github.com/user-attachments/assets/43057bc2-3da6-4edb-a95e-5f5f411dfdfa
 
@@ -101,7 +102,7 @@ https://github.com/user-attachments/assets/d9001aa3-7fe3-45e3-8d16-c67de1d4314c
 <details>
 <summary><strong>Part 05 — Stage 3: Pit Design, Mining Blocks &amp; Blasting (02:42)</strong></summary>
 
-Max-Flow Ultimate Pit Optimizer (`RF_40 ★`), nested pushbacks, 5-bench pit shell &amp; spiral haul ramp, `266` mining areas &amp; Kuz-Ram drill/blast (`71,111` holes, `X50/X80 318.3/549.9 mm`). ([Jump on YouTube at `17:26`](https://youtu.be/Cyq-zHbvXVM?t=1046))
+Max-Flow Ultimate Pit Optimizer (`RF_40 ★`), nested pushbacks, 5-bench pit shell &amp; spiral haul ramp, `266` mining areas &amp; Kuz-Ram drill/blast (`71,111` holes, `X50/X80 318.3/549.9 mm`) *(updated through `v2.33.1` with corner-preserving lidless downward shells, ear-clipped concave floor triangulation, crest-ring auto-carved terrain swap, exact prismoidal volumes &amp; solved-depth materialization)*. ([Jump on YouTube at `17:26`](https://youtu.be/Cyq-zHbvXVM?t=1046))
 
 https://github.com/user-attachments/assets/3be36e5a-96e3-43df-ae51-03fa38f6aa94
 
@@ -119,7 +120,7 @@ https://github.com/user-attachments/assets/249b6922-cbb8-4285-8214-78b4a4025924
 <details>
 <summary><strong>Part 07 — Stage 5: Wash Plant, Blending &amp; 3D Haulage (02:29)</strong></summary>
 
-7-node/7-arc CHPP flowsheet, on-screen float-sink washability CSV format guide, live RD `1.50` cut-density simulation (`79.29%` yield), balanced mass flow &amp; rimpull fleet sizing (`14` CAT 785D trucks peak, `$28.75M` total haul cost). ([Jump on YouTube at `21:55`](https://youtu.be/Cyq-zHbvXVM?t=1316))
+7-node/7-arc CHPP flowsheet, on-screen float-sink washability CSV format guide, live RD `1.50` cut-density simulation (`79.29%` yield), balanced mass flow &amp; rimpull fleet sizing (`14` CAT 785D trucks peak, `$28.75M` total haul cost) *(updated through `v2.30.0` with per-stream reject-arc quality constraints, persisted stockpile assay coverage &amp; strict basis-aware canonical quality validation)*. ([Jump on YouTube at `21:55`](https://youtu.be/Cyq-zHbvXVM?t=1316))
 
 https://github.com/user-attachments/assets/c95ef421-a5b8-498d-afac-4d6aeafd5d6d
 
@@ -128,7 +129,7 @@ https://github.com/user-attachments/assets/c95ef421-a5b8-498d-afac-4d6aeafd5d6d
 <details>
 <summary><strong>Part 08 — Stage 6: Budget, Cashflow &amp; Financial Risk (02:06)</strong></summary>
 
-Cost/price deck, LOM cashflow &amp; Unit-Cost Margin Waterfall (`$75.9` realized down to `$42.4/t` free margin), `±15%` tornado chart, 1,000-trial Monte Carlo (`P50 $905.51M`, `100%` Prob &gt; 0) &amp; scenario comparison. ([Jump on YouTube at `24:25`](https://youtu.be/Cyq-zHbvXVM?t=1465))
+Cost/price deck, LOM cashflow &amp; Unit-Cost Margin Waterfall (`$75.9` realized down to `$42.4/t` free margin), `±15%` tornado chart, 1,000-trial Monte Carlo (`P50 $905.51M`, `100%` Prob &gt; 0) &amp; scenario comparison *(updated through `v2.32.0` with elapsed-year multi-bracket dated XIRR, shared deterministic/MC bankability gates, tri-state material classification &amp; depreciation horizon-tail disclosure)*. ([Jump on YouTube at `24:25`](https://youtu.be/Cyq-zHbvXVM?t=1465))
 
 https://github.com/user-attachments/assets/7bc517a7-c4a9-4fb2-9c73-5e18e6acf5fd
 
@@ -137,7 +138,7 @@ https://github.com/user-attachments/assets/7bc517a7-c4a9-4fb2-9c73-5e18e6acf5fd
 <details>
 <summary><strong>Part 09 — Stage 7: Crews, Actuals &amp; Technical Drafting Memos (02:26)</strong></summary>
 
-Rotating crews &amp; personnel (`100%` coverage, `24` manned / `0` unmanned), on-screen Q1 actuals CSV format guide, `F1`/`F2`/`F3` reconciliation, Dual SAMREC (2016) + JORC (2012) drafting memo (`GTIS 261.67 Mt`, SHA-256 fingerprint) &amp; `Ctrl+K` quick-jump. ([Jump on YouTube at `26:31`](https://youtu.be/Cyq-zHbvXVM?t=1591))
+Rotating crews &amp; personnel (`100%` coverage, `24` manned / `0` unmanned), on-screen Q1 actuals CSV format guide, `F1`/`F2`/`F3` reconciliation, Dual SAMREC (2016) + JORC (2012) drafting memo (`GTIS 261.67 Mt`, SHA-256 fingerprint) &amp; `Ctrl+K` quick-jump *(updated through `v2.33.1` with like-for-like horizon-scoped reconciliation, fail-closed safety-dated qualifications &amp; per-factor modifying-factor provenance badges)*. ([Jump on YouTube at `26:31`](https://youtu.be/Cyq-zHbvXVM?t=1591))
 
 https://github.com/user-attachments/assets/a4966217-ff1a-490b-8081-241d026c22f6
 
@@ -230,21 +231,33 @@ Workspace navigation follows a progressive 7-stage engineering ribbon backed by 
 
 | Stage | Workbench & Engines | Key Capabilities |
 | :--- | :--- | :--- |
-| **1. Data & CAD** | `CadDraftingPanel`, `LayerTreePanel`, `PropertiesInspectorPanel`, `SectionViewerPanel` | Multi-format ingestion (4-table CSV boreholes, AutoCAD DXF with `INSERT`/bulge/arc support, Esri ASCII grids, GeoTIFF/ECW orthophotos with CRS reprojection, Surfer/GeoJSON), Float64 floating-origin precision, **always-visible live 3D pointer XYZ coordinate HUD** (`ViewportCursorCoordsHud` with 3-tier BVH/datum/sky raycasting & synced `CadStatusBar`), 3D CAD string geometry (offset, fillet, smooth, densify, simplify, TIN drape, hole-preserving `Union` / `Intersect` / `Subtract` booleans, authenticated DXF export), `3D + Sec` synchronized split cross-sections (`E–W Pit`, `N–S Pit`, `NW–SE`). |
-| **2. Geology** | `GeologyToolsPanel`, `Viewport3DPanel` | `PyKrige` 2D & true 3D Ordinary Kriging, multi-seam stratigraphic surface gridding, seam correlation matrix, borehole fence correlation diagrams, Grid Math & economic strip-ratio cut-off corridors, variography, directional swath validation, and **Coal Quality Analytics** (`Ash % vs CV MJ/kg` OLS regression `R²` & `E–W`/`N–S` swath profiles). |
-| **3. Mine Design** | `MineDesignPanel` | **3D Max-Flow / Min-Cut Ultimate Pit Optimizer** (`PitOptimizerService` via OR-Tools `SimpleMaxFlow` across Revenue Factors `0.40`–`1.20` using native exact closure or volume-conserving super-cell aggregation, exact axial/diagonal slope-cone validation, Best/Worst/Specified NPV + 1-click 3D materialization), multi-sector pit shell & haul-ramp projection, nested pushback phasing, Geo-to-Mining-Model bench block slicing, dump cut/fill volumes, and **Cunningham Kuz-Ram Drill & Blast** (`X50`/`X80`, uniformity `n`, 14-point Rosin-Rammler PSD, `v_cut`/`echelon`/`row_by_row` timing, `8 ms` MIC, USBM PPV vibration). |
-| **4. Schedule** | `ScheduleGanttPanel` | Unified **OR-Tools MILP (`SCIP`/`CBC`/`GLOP`)** LOM scheduler enforcing slice mass conservation, vertical bench & explicit `PrecedenceRule` lag sequencing, task pinning, Draft -> Fork -> Immutable Published versioning, Gantt-to-3D period playback, and **Schedule Quality & Blending** compliance tracking (`Ash %`, `CV MJ/kg`, strip ratio thresholds). |
-| **5. Plant & Blend** | `MaterialFlowPanel`, `HaulagePanel` | Multi-period **OR-Tools MILP** coupling mining tonnes through ROM stockpiles (`StagedStockpile`), linear blending constraints, **Tromp Partition Curve (`Ep`)** multi-stage CHPP washability optimization (`@xyflow/react` network canvas), plus 3D rimpull haulage truck cycle simulation & fleet sizing. |
-| **6. Budget** | `BudgetingPanel` | Full LOM economic valuation: dual-axis Period Revenue / OPEX+CAPEX / Cumulative FCF chart, Unit-Cost Margin Waterfall (`$/Saleable t`), Cost & Price Deck editor, `±15%` Tornado Sensitivity, **1,000-Trial Monte Carlo NPV Risk Engine** (`P10`/`P50`/`P90`, `VaR 5%`, `Prob(NPV > 0)`, histogram & S-curve), Multi-Scenario Ranking, and print-ready HTML/PDF + CSV exports. |
-| **7. Ops & Reports** | `ShiftRosterPanel`, `ReconciliationPanel`, `DiagnosticsPanel`, `AdminPanel` | **OR-Tools CP-SAT** non-destructive shift & crew rostering (`2D/2N/4O`, `7-on/7-off`, custom templates, certifications, fatigue rules) with printable Shift Supervisor Handover Sheets; survey auto-depletion & `F1`/`F2`/`F3` reconciliation; RBAC user & audit governance; **Executive Packs** and **SAMREC (2016) / SANS 10320 & JORC (2012) Table 1 Technical Drafting Memos** (`DRAFT — Not for Statutory Sign-Off`, fail-closed missing inputs, full-payload SHA-256). |
+| **1. Data & CAD** | `CadDraftingPanel`, `LayerTreePanel`, `PropertiesInspectorPanel`, `SectionViewerPanel`, `ProjectSetupModal` | Multi-format ingestion (4-table CSV boreholes, AutoCAD DXF with `INSERT`/bulge/arc support, Esri ASCII grids, GeoTIFF/ECW orthophotos with CRS reprojection, Surfer/GeoJSON), **flexible multi-granularity & hybrid planning calendars** (`Shift`/`Day`/`Week`/`Fortnight`/`Month`/`Quarter`/`SemiAnnual`/`Year`/`Custom`/`Hybrid`, IANA timezone, week-start, FY start month, inline edit/recompute, strict split/merge, FK-safe delete & PostgreSQL `EXCLUDE USING gist` overlap guard), Float64 floating-origin precision, **always-visible live 3D pointer XYZ coordinate HUD** (`ViewportCursorCoordsHud` with 3-tier BVH/datum/sky raycasting & synced `CadStatusBar`), 3D CAD string geometry (offset, fillet, smooth, densify, simplify, TIN drape, hole-preserving `Union` / `Intersect` / `Subtract` booleans, aggregate multi-component area, authenticated DXF export), `3D + Sec` synchronized split cross-sections (`E–W Pit`, `N–S Pit`, `NW–SE`). |
+| **2. Geology** | `GeologyToolsPanel`, `Viewport3DPanel` | `PyKrige` 2D & true 3D Ordinary Kriging with unified anisotropic transform across PyKrige and fallback paths, multi-seam stratigraphic surface gridding, canonical per-factor modifying-factor provenance (`dilution_ash`, `waste_density`, `bow_depth_m`), seam correlation matrix, borehole fence correlation diagrams, Grid Math & economic strip-ratio cut-off corridors, variography, directional swath validation, and **Coal Quality Analytics** (`Ash % vs CV MJ/kg` OLS regression `R²` & `E–W`/`N–S` swath profiles). |
+| **3. Mine Design** | `MineDesignPanel` | **3D Max-Flow / Min-Cut Ultimate Pit Optimizer** (`PitOptimizerService` via OR-Tools `SimpleMaxFlow` across Revenue Factors `0.40`–`1.20` using native exact closure or volume-conserving super-cell aggregation, exact axial/diagonal slope-cone validation, unclamped robust NPV shell ranking & solved-depth materialization), **corner-preserving lidless downward pit shells** with ear-clipped concave floor triangulation, winding audit & **crest-ring terrain carving with automatic 3D viewport terrain swap**, exact mid-section prismoidal volumes, pre-clamp haul-ramp terrain clearance audit, nested pushback phasing, Geo-to-Mining-Model bench block slicing, dump cut/fill volumes, and **Cunningham Kuz-Ram Drill & Blast** (`X50`/`X80`, uniformity `n`, 14-point Rosin-Rammler PSD, `v_cut`/`echelon`/`row_by_row` timing, `8 ms` MIC, USBM PPV vibration). |
+| **4. Schedule** | `ScheduleGanttPanel` | Unified **OR-Tools MILP (`SCIP`/`CBC`/`GLOP`)** LOM scheduler with preflight calendar/horizon validation (`422` before persisting), slice mass conservation, original-order vertical bench precedence across fully and partially pinned slices, explicit `PrecedenceRule` lag sequencing, unique `(horizon_id, period_id)` targets, Draft -> Fork -> Immutable Published versioning, Gantt-to-3D period playback, and **Schedule Quality & Blending** compliance tracking (`Ash %`, `CV MJ/kg`, strip ratio thresholds). |
+| **5. Plant & Blend** | `MaterialFlowPanel`, `HaulagePanel` | Multi-period **OR-Tools MILP** coupling mining tonnes through ROM stockpiles (`StagedStockpile` with FIFO reclaim & delayed `BuildSpec` auto-assignment), **per-stream CHPP reject-arc quality constraints & persisted reject quality**, persisted & mandatory stockpile assay coverage, strict basis-aware canonical quality validation (rejecting cross-basis/key collisions & silent fallbacks), idempotent optimizer-to-stockpile sync, linear blending constraints, **Tromp Partition Curve (`Ep`)** multi-stage CHPP washability optimization (`@xyflow/react` network canvas), plus 3D rimpull haulage truck cycle simulation & fleet sizing. |
+| **6. Budget** | `BudgetingPanel` | Full LOM economic valuation: dual-axis Period Revenue / OPEX+CAPEX / Cumulative FCF chart, Unit-Cost Margin Waterfall (`$/Saleable t`), Cost & Price Deck editor, `±15%` Tornado Sensitivity, **elapsed-year multi-bracket dated XIRR** (converging on deep-negative returns with explicit `irr_status`), **shared deterministic & 1,000-Trial Monte Carlo NPV Risk Engine** bankability gates (`P10`/`P50`/`P90`, `VaR 5%`, `Prob(NPV > 0)`, covariance eigenvalue checks), tri-state coal/waste/unknown classification, explicit `calendar_id` selection with exclusion provenance, depreciation horizon-tail disclosure, Multi-Scenario Ranking with stale-request abort safety, and print-ready HTML/PDF + CSV exports. |
+| **7. Ops & Reports** | `ShiftRosterPanel`, `ReconciliationPanel`, `DiagnosticsPanel`, `AdminPanel` | **OR-Tools CP-SAT** non-destructive shift & crew rostering (`2D/2N/4O`, `7-on/7-off`, custom templates, persisted fatigue rule sets, calendar-day sliding-window consecutive caps, **fail-closed safety-dated personnel qualifications** rejecting undated or inverted-window certs) with printable Shift Supervisor Handover Sheets; **like-for-like horizon-scoped reconciliation** (`F1`/`F2`/`F3` with no fabricated ratios when counterpart actuals are absent & survey auto-depletion); RBAC user & audit governance; **Executive Packs** and **SAMREC (2016) / SANS 10320 & JORC (2012) Table 1 Technical Drafting Memos** (`DRAFT — Not for Statutory Sign-Off`, fail-closed missing inputs, per-factor provenance badges, full-payload SHA-256). |
+
+---
+
+## Key Engineering & Security Hardening (`v2.13.0` → `v2.33.2`)
+
+- **Flexible Multi-Granularity Calendars & Referential Integrity:** Full DST/offset wall-time normalization, anchored month-end/leap-year generation, independent split flag recomputation, inline UI editing of timezone/week-start/FY start (`PUT /calendar/{id}`), demand/horizon FK enforcement (`409` on conflict), and PostgreSQL `EXCLUDE USING gist` concurrent non-overlap constraint (`d0e4f5a6b7c8`).
+- **Pit Geometry, Optimizer & Kriging Fidelity:** Lidless downward excavation shells with exact corner preservation, ear-clipped concave floor triangulation + winding audit, crest-ring terrain carving with automatic 3D terrain swap, exact prismoidal volumes, pre-clamp ramp clearance audit, unclamped robust NPV shell selection, solved-depth materialization, and shared anisotropic Kriging transform across PyKrige and fallback paths.
+- **Production, Flow, Stockpiles & Shift Safety:** Original-order vertical precedence across fully/partially pinned slices, unique `(horizon_id, period_id)` targets, per-stream CHPP reject quality enforcement, persisted mandatory stockpile assay coverage, strict basis-aware canonical quality checks, idempotent stockpile sync, persisted fatigue rule sets, calendar-day consecutive-shift caps, and fail-closed safety-dated personnel qualifications.
+- **Like-for-Like Reconciliation, Valuation & Statutory Drafting Memos:** Site-scoped and horizon-filtered reconciliation with zero fabricated `F2`/spatial ratios, per-factor modifying-factor provenance (`dilution_ash`, `waste_density`, `bow_depth_m`), elapsed-year multi-bracket dated XIRR, shared deterministic/Monte Carlo bankability gates, tri-state material classification, and depreciation horizon-tail disclosure.
+- **Enterprise Security, Observability & Resilience:** ORM tenant isolation across `SELECT`, `count()`, subqueries/CTEs, bulk `UPDATE`/`DELETE`, and `sites` ownership; HttpOnly `SameSite=Lax` cookie refresh rotation with dual-path legacy cookie cleanup and login/refresh/logout CSRF origin checks; atomic DB-backed rate limiting; idempotent Redis Lua multi-worker metrics flush + Prometheus scrape-token wiring (`docs/monitoring/prometheus.yml`); real lazy-chunk `ErrorBoundary` recovery (`createReloadableLazy`); and SHA-pinned release workflow attaching `provenance.json` + `SHA256SUMS.txt`.
+
+*Full wave-by-wave details, PRs, and migrations are documented in [`CHANGELOG.md`](CHANGELOG.md) and [GitHub Releases](https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases).*
 
 ---
 
 ## Architecture & Tech Stack
 
-- **Backend (`backend/`)**: FastAPI, SQLAlchemy 2, Alembic (`72`-table ORM schema / `73` physical tables with Alembic version and integrity constraints/indexes), PostgreSQL (primary production DB; enforced when `ENVIRONMENT=production`) / SQLite (portable dev/demo/unit tests), pinned `requirements.lock`, Google OR-Tools (`ortools`), NumPy, SciPy, PyKrige, Shapely, Rasterio, PyProj, ezdxf, WeasyPrint, `bcrypt` + `PyJWT` HS256 auth + DB-backed session revocation & audit logs (**35 mounted API routers**: `auth`, `health`, `admin`, and 32 JWT/site-scope-protected domain routers).
-- **Frontend (`frontend/`)**: React 19, Vite 7, Tailwind CSS v4, Dockview (`dockview`), Three.js + React Three Fiber (`@react-three/fiber`, `@react-three/drei`, `three-mesh-bvh`), XYFlow (`@xyflow/react`), Zustand (`workspaceStore.js`), and Lucide icons, with `0` production `npm audit` vulnerabilities and live 3D pointer XYZ tracking (`pointerTracker.js`).
-- **Docs, CI & Reporting**: OpenAPI-generated [`docs/API_DOCUMENTATION.md`](docs/API_DOCUMENTATION.md) with CI drift/migration/audit checks (`.github/workflows/ci.yml`), automated GitHub Releases (`.github/workflows/release.yml`), SAMREC (2016) / SANS 10320 & JORC (2012) Table 1 Technical Drafting Memos (requiring independent Competent Person review and sign-off), Executive Mine Planning Packs, LOM Financial Budget Printouts, and Operational Schedule reports (JSON, formula-sanitized CSV, escaped HTML, Print-to-PDF).
+- **Backend (`backend/`)**: FastAPI, SQLAlchemy 2, Alembic (`74`-table ORM schema / `75` physical tables incl. `alembic_version`, PostgreSQL `EXCLUDE USING gist` overlap constraint & integrity indexes), PostgreSQL (primary production DB; enforced when `ENVIRONMENT=production`) / SQLite (portable dev/demo/unit tests), pinned `requirements.lock`, Google OR-Tools (`ortools`), NumPy, SciPy, PyKrige, Shapely, Rasterio, PyProj, ezdxf, WeasyPrint, `bcrypt` + `PyJWT` HS256 auth, HttpOnly `SameSite=Lax` cookie refresh rotation with login/refresh/logout CSRF origin checks, ORM tenant isolation (`SELECT`, `count()`, subqueries/CTEs, bulk `UPDATE`/`DELETE`, `sites` ownership), atomic DB rate limiting, idempotent Redis Lua multi-worker metrics + Prometheus scrape-token config ([`docs/monitoring/prometheus.yml`](docs/monitoring/prometheus.yml)), and DB-backed session revocation & audit logs (**35 mounted API routers / 388 OpenAPI paths / 442 operations**: `auth`, `health`, `admin`, and 32 JWT/site-scope-protected domain routers).
+- **Frontend (`frontend/`)**: React 19, Vite 7, Tailwind CSS v4, Dockview (`dockview`), Three.js + React Three Fiber (`@react-three/drei`, `@react-three/fiber`, `three-mesh-bvh`), XYFlow (`@xyflow/react`), Zustand (`workspaceStore.js`), and Lucide icons, with `0` production `npm audit` vulnerabilities, live 3D pointer XYZ tracking (`pointerTracker.js`), and real lazy-chunk `ErrorBoundary` recovery (`createReloadableLazy`).
+- **Docs, CI & Reporting**: OpenAPI-generated [`docs/API_DOCUMENTATION.md`](docs/API_DOCUMENTATION.md) with CI drift/migration/audit checks (`.github/workflows/ci.yml`), SHA-pinned GitHub Releases workflow (`.github/workflows/release.yml`) attaching `provenance.json` + `SHA256SUMS.txt`, SAMREC (2016) / SANS 10320 & JORC (2012) Table 1 Technical Drafting Memos (requiring independent Competent Person review and sign-off), Executive Mine Planning Packs, LOM Financial Budget Printouts, and Operational Schedule reports (JSON, formula-sanitized CSV, escaped HTML, Print-to-PDF).
 
 ---
 
@@ -303,16 +316,19 @@ For importing real public-domain **USGS Data Series 713** borehole tables placed
 All core engineering engines and UI panels are covered by automated tests:
 
 ```bash
-# Backend unit, security, solver oracle, migration & OpenAPI drift suites (375 tests)
+# Backend unit, security, solver oracle, migration & OpenAPI drift suites (579 tests)
 cd backend && pytest -q
 
 # Root ASGI module resolution check (2 tests)
 PYTHONPATH=. pytest tests -q
 
+# Alembic round-trip, Ruff fatal checks & scoped mypy
+cd backend && alembic upgrade head && ruff check app tests --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706
+
 # OpenAPI reference freshness check
 python backend/scripts/generate_api_docs.py --check
 
-# Frontend ESLint, Jest (15 suites / 38 tests), and Vite production build
+# Frontend ESLint, Jest (21 suites / 60 tests), and Vite production build
 cd frontend && npm run lint && npm test -- --watchAll=false && npm run build
 ```
 

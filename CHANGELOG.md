@@ -4,6 +4,12 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.33.2] — 2026-12-26 (README Alignment with Latest Release, Hardening Summary & Video Chapters)
+
+### Documentation
+- **Aligned `README.md` to `v2.33.2`**: Updated release link (`v2.12.0` → `v2.33.2`), refreshed walkthrough chapter descriptions (Parts `02`, `05`, `07`, `08`, `09`) with a version-alignment note while preserving all **11** inline playable GitHub videos, YouTube links, offline MP4 links, and all **14** workspace screenshots.
+- **Updated Pipeline, Hardening Summary, Architecture & Verification Metrics**: Documented `v2.13.0` → `v2.33.2` engineering and security hardening highlights and synced verified counts (`74` ORM / `75` physical tables, `35` mounted routers / `388` OpenAPI paths / `442` operations, `579` backend tests, `2` root module tests, `21` Jest suites / `60` frontend tests).
+
 ## [2.33.1] — 2026-12-26 (Wave 22: Fifth Deep Audit Residual Polish)
 
 ### Fixed
