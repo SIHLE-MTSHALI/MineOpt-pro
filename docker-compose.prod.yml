@@ -12,6 +12,7 @@ services:
       ENVIRONMENT: production
       ALLOW_PUBLIC_REGISTRATION: "false"
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set in production}
+      METRICS_SCRAPE_TOKEN: ${METRICS_SCRAPE_TOKEN:-}
       DATABASE_URL: postgresql://${POSTGRES_USER:-mineopt}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in production}@postgres:5432/${POSTGRES_DB:-mineopt_pro}
     ports: []
     command: >

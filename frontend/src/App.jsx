@@ -1,13 +1,14 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import ErrorBoundary from './components/ui/ErrorBoundary';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SiteProvider } from './context/SiteContext';
 import { ToastProvider } from './context/ToastContext';
+import { createReloadableLazy } from './utils/lazyWithRetry';
 
-const LoginPage = lazy(() => import('./pages/LoginPage'));
-const WorkspacePage = lazy(() => import('./pages/WorkspacePage'));
-const NotFoundPage = lazy(() => import('./pages/NotFoundPage'));
+const LoginPage = createReloadableLazy(() => import('./pages/LoginPage'));
+const WorkspacePage = createReloadableLazy(() => import('./pages/WorkspacePage'));
+const NotFoundPage = createReloadableLazy(() => import('./pages/NotFoundPage'));
 
 export function ProtectedRoute({ children }) {
   const { isAuthenticated, loading, authError, token, refreshUser, logout } = useAuth();
@@ -73,10 +74,34 @@ function AuthRoute({ children }) {
   return children;
 }
 
-export default function App() {
+function RouteBoundary({ fallbackTitle, LazyComponent, componentProps }) {
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const handleReset = () => {
+    if (typeof LazyComponent.reset === 'function') {
+      LazyComponent.reset();
+    }
+    setReloadNonce((n) => n + 1);
+  };
   return (
-    <ErrorBoundary fallbackTitle="Application Error">
-      <BrowserRouter>
+    <ErrorBoundary fallbackTitle={fallbackTitle} onReset={handleReset}>
+      <LazyComponent reloadNonce={reloadNonce} {...componentProps} />
+    </ErrorBoundary>
+  );
+}
+
+export default function App() {
+  const [appNonce, setAppNonce] = useState(0);
+  return (
+    <ErrorBoundary
+      fallbackTitle="Application Error"
+      onReset={() => {
+        LoginPage.reset?.();
+        WorkspacePage.reset?.();
+        NotFoundPage.reset?.();
+        setAppNonce((n) => n + 1);
+      }}
+    >
+      <BrowserRouter key={appNonce}>
         <AuthProvider>
           <SiteProvider>
             <ToastProvider>
@@ -93,7 +118,11 @@ export default function App() {
                     path="/login"
                     element={
                       <AuthRoute>
-                        <LoginPage defaultMode="login" />
+                        <RouteBoundary
+                          fallbackTitle="Login View Error"
+                          LazyComponent={LoginPage}
+                          componentProps={{ defaultMode: 'login' }}
+                        />
                       </AuthRoute>
                     }
                   />
@@ -101,7 +130,11 @@ export default function App() {
                     path="/register"
                     element={
                       <AuthRoute>
-                        <LoginPage defaultMode="register" />
+                        <RouteBoundary
+                          fallbackTitle="Registration View Error"
+                          LazyComponent={LoginPage}
+                          componentProps={{ defaultMode: 'register' }}
+                        />
                       </AuthRoute>
                     }
                   />
@@ -109,11 +142,24 @@ export default function App() {
                     path="/workspace"
                     element={
                       <ProtectedRoute>
-                        <WorkspacePage />
+                        <RouteBoundary
+                          fallbackTitle="Workspace Error"
+                          LazyComponent={WorkspacePage}
+                          componentProps={{}}
+                        />
                       </ProtectedRoute>
                     }
                   />
-                  <Route path="*" element={<NotFoundPage />} />
+                  <Route
+                    path="*"
+                    element={
+                      <RouteBoundary
+                        fallbackTitle="Page Error"
+                        LazyComponent={NotFoundPage}
+                        componentProps={{}}
+                      />
+                    }
+                  />
                 </Routes>
               </Suspense>
             </ToastProvider>

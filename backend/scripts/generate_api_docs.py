@@ -30,9 +30,18 @@ def render_markdown() -> str:
             tags = op.get("tags") or ["General"]
             summary = (op.get("summary") or op.get("operationId") or "").replace("\n", " ").strip()
             summary = summary.replace("|", "\\|")
-            auth = "Public" if (path.startswith("/health") or path in {"/", "/auth/token", "/auth/register", "/auth/refresh"}) else "JWT + Site Scope"
-            if path.startswith("/admin"):
+            if path == "/health/detailed":
                 auth = "JWT + Admin"
+            elif path == "/health/metrics":
+                auth = "Metrics Token / JWT + Admin"
+            elif path == "/auth/audit":
+                auth = "JWT + Admin"
+            elif path.startswith("/admin"):
+                auth = "JWT + Admin"
+            elif path in {"/", "/health", "/health/live", "/health/ready", "/auth/token", "/auth/register", "/auth/token/refresh"}:
+                auth = "Public"
+            else:
+                auth = "JWT + Site Scope"
             by_tag[tags[0]].append((method.upper(), path, auth, summary))
 
     lines = [

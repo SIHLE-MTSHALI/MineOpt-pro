@@ -31,6 +31,7 @@ _SECRET_KEY_PARTS = (
 _SESSION_REF_KEYS = {"session_id", "invalidated_session", "refresh_token_jti"}
 
 _METRICS_LOCK = threading.Lock()
+_FLUSH_LOCK = threading.Lock()
 _METRICS: Dict[str, int] = {}
 _PENDING_REDIS_DELTAS: Dict[str, int] = {}
 _REDIS_METRICS_PREFIX = "mineopt:metrics"
@@ -40,29 +41,33 @@ _REDIS_METRICS_NEXT_RETRY: float = 0.0
 
 
 def _get_metrics_redis() -> Any:
-    """Return Redis client for multi-worker metric aggregation with 30s retry cooldown."""
+    """Return Redis client for multi-worker metric aggregation with thread-safe 30s retry cooldown (DEL-F01)."""
     global _REDIS_METRICS_CLIENT, _REDIS_METRICS_URL, _REDIS_METRICS_NEXT_RETRY
     url = os.environ.get("REDIS_URL", "").strip()
-    if not url:
-        _REDIS_METRICS_CLIENT = None
-        return None
-    now = time.monotonic()
-    if url == _REDIS_METRICS_URL and _REDIS_METRICS_CLIENT is not None:
-        return _REDIS_METRICS_CLIENT
-    if url == _REDIS_METRICS_URL and now < _REDIS_METRICS_NEXT_RETRY:
-        return None
-    _REDIS_METRICS_URL = url
+    with _METRICS_LOCK:
+        if not url:
+            _REDIS_METRICS_CLIENT = None
+            return None
+        now = time.monotonic()
+        if url == _REDIS_METRICS_URL and _REDIS_METRICS_CLIENT is not None:
+            return _REDIS_METRICS_CLIENT
+        if url == _REDIS_METRICS_URL and now < _REDIS_METRICS_NEXT_RETRY:
+            return None
+        _REDIS_METRICS_URL = url
     try:
         import redis  # type: ignore[import-untyped]
 
         client = redis.from_url(url, socket_connect_timeout=0.3, socket_timeout=0.3)
         client.ping()
-        _REDIS_METRICS_CLIENT = client
-        _REDIS_METRICS_NEXT_RETRY = 0.0
+        with _METRICS_LOCK:
+            _REDIS_METRICS_CLIENT = client
+            _REDIS_METRICS_NEXT_RETRY = 0.0
+        return client
     except Exception:
-        _REDIS_METRICS_CLIENT = None
-        _REDIS_METRICS_NEXT_RETRY = now + 30.0
-    return _REDIS_METRICS_CLIENT
+        with _METRICS_LOCK:
+            _REDIS_METRICS_CLIENT = None
+            _REDIS_METRICS_NEXT_RETRY = time.monotonic() + 30.0
+        return None
 
 
 def set_correlation_id(cid: Optional[str] = None) -> str:
@@ -82,35 +87,35 @@ def get_correlation_id() -> str:
 
 
 def _flush_pending_redis_deltas(r_client: Any) -> bool:
-    """Flush buffered outage metric deltas into Redis without losing concurrent writes."""
-    with _METRICS_LOCK:
-        if not _PENDING_REDIS_DELTAS:
-            return True
-        pending = list(_PENDING_REDIS_DELTAS.items())
-    for k, v in pending:
-        if v == 0:
-            with _METRICS_LOCK:
-                if _PENDING_REDIS_DELTAS.get(k) == 0:
-                    _PENDING_REDIS_DELTAS.pop(k, None)
-            continue
-        try:
-            r_client.hincrby(_REDIS_METRICS_PREFIX, k, v)
-        except Exception:
-            return False
+    """Atomically claim and flush buffered outage metric deltas (prevents double-count / negative pending, DEL-F01)."""
+    with _FLUSH_LOCK:
         with _METRICS_LOCK:
-            rem = _PENDING_REDIS_DELTAS.get(k, 0) - v
-            if rem == 0:
-                _PENDING_REDIS_DELTAS.pop(k, None)
-            else:
-                _PENDING_REDIS_DELTAS[k] = rem
+            if not _PENDING_REDIS_DELTAS:
+                return True
+            claimed = dict(_PENDING_REDIS_DELTAS)
+            _PENDING_REDIS_DELTAS.clear()
+        items = list(claimed.items())
+        for idx, (k, v) in enumerate(items):
+            if v == 0:
+                continue
+            try:
+                r_client.hincrby(_REDIS_METRICS_PREFIX, k, v)
+            except Exception:
+                # Re-queue ONLY unflushed deltas (including the failed one).
+                with _METRICS_LOCK:
+                    for rem_k, rem_v in items[idx:]:
+                        if rem_v != 0:
+                            _PENDING_REDIS_DELTAS[rem_k] = _PENDING_REDIS_DELTAS.get(rem_k, 0) + rem_v
+                return False
     return True
 
 
 def _mark_redis_metrics_down() -> None:
-    """Reset Redis metrics client and apply 30s retry cooldown."""
+    """Reset Redis metrics client and apply 30s retry cooldown under lock."""
     global _REDIS_METRICS_CLIENT, _REDIS_METRICS_NEXT_RETRY
-    _REDIS_METRICS_CLIENT = None
-    _REDIS_METRICS_NEXT_RETRY = time.monotonic() + 30.0
+    with _METRICS_LOCK:
+        _REDIS_METRICS_CLIENT = None
+        _REDIS_METRICS_NEXT_RETRY = time.monotonic() + 30.0
 
 
 def increment_metric(name: str, amount: int = 1) -> int:
@@ -145,16 +150,16 @@ def get_metrics_snapshot() -> Dict[str, int]:
     if r_client is not None:
         try:
             _flush_pending_redis_deltas(r_client)
-            raw = r_client.hgetall(_REDIS_METRICS_PREFIX)
-            if raw:
-                merged = {
-                    (k.decode("utf-8") if isinstance(k, bytes) else str(k)): int(v)
-                    for k, v in raw.items()
-                }
-                with _METRICS_LOCK:
-                    for k, v in _PENDING_REDIS_DELTAS.items():
+            raw = r_client.hgetall(_REDIS_METRICS_PREFIX) or {}
+            merged = {
+                (k.decode("utf-8") if isinstance(k, bytes) else str(k)): int(v)
+                for k, v in raw.items()
+            }
+            with _METRICS_LOCK:
+                for k, v in _PENDING_REDIS_DELTAS.items():
+                    if v != 0:
                         merged[k] = merged.get(k, 0) + v
-                return merged
+            return merged
         except Exception:
             _mark_redis_metrics_down()
     with _METRICS_LOCK:
@@ -162,15 +167,17 @@ def get_metrics_snapshot() -> Dict[str, int]:
 
 
 def render_prometheus_metrics() -> str:
-    """Render registered operational & security counters in Prometheus text exposition format."""
+    """Render registered operational & security counters with valid per-metric # TYPE headers (DEL-F01)."""
     snap = get_metrics_snapshot()
-    lines = [
-        "# HELP mineopt_event_total Aggregated operational and security event counters.",
-        "# TYPE mineopt_event_total counter",
-    ]
+    if not snap:
+        return "# No metrics recorded yet.\n"
+    lines = []
     for name in sorted(snap.keys()):
         safe_name = _PROM_NAME_RE.sub("_", name)
-        lines.append(f'mineopt_{safe_name} {int(snap[name])}')
+        metric_id = f"mineopt_{safe_name}"
+        lines.append(f"# HELP {metric_id} Operational counter for {safe_name}.")
+        lines.append(f"# TYPE {metric_id} counter")
+        lines.append(f"{metric_id} {int(snap[name])}")
     return "\n".join(lines) + "\n"
 
 
