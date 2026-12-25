@@ -907,6 +907,8 @@ class PitOptimizerService:
             "num_benches": resolved_benches,
             "bench_height_m": bench_height_m,
             "base_rl": base_rl,
+            "carved_from_surface_id": topo_surf.surface_id if topo_surf else None,
+            "carved_surface_id": pit_res.get("carved_surface_id"),
             "pit_shell": pit_res,
             "pushbacks": pb_res,
         }

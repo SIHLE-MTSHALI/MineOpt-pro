@@ -6,12 +6,12 @@ crews, personnel, equipment units, leave/maintenance windows, plus OR-Tools
 CP-SAT solving and ResourcePeriodParameters capacity roll-up queries.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -94,6 +94,30 @@ class AssignQualificationRequest(BaseModel):
     issued_date: Optional[datetime] = None
     expiry_date: Optional[datetime] = None
     is_active: bool = True
+
+    @model_validator(mode="after")
+    def _validate_qualification_dates(self) -> "AssignQualificationRequest":
+        if self.issued_date is None and self.expiry_date is None:
+            raise ValueError(
+                "Safety compliance requires at least an issued_date or expiry_date on personnel qualifications."
+            )
+        if self.issued_date is not None and self.expiry_date is not None:
+            issued = (
+                self.issued_date.astimezone(timezone.utc)
+                if self.issued_date.tzinfo is not None
+                else self.issued_date
+            )
+            expiry = (
+                self.expiry_date.astimezone(timezone.utc)
+                if self.expiry_date.tzinfo is not None
+                else self.expiry_date
+            )
+            if (issued.tzinfo is None) != (expiry.tzinfo is None):
+                issued = issued.replace(tzinfo=None)
+                expiry = expiry.replace(tzinfo=None)
+            if expiry < issued:
+                raise ValueError("expiry_date cannot be earlier than issued_date.")
+        return self
 
 
 class EquipmentUnitCreate(BaseModel):

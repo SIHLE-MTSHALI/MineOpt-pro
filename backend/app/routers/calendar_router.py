@@ -368,9 +368,16 @@ def add_period(
         notes=payload.notes,
     )
     db.add(period)
-    db.flush()
-    calendar_service._resequence_periods(db, calendar_id)
-    db.commit()
+    try:
+        db.flush()
+        calendar_service._resequence_periods(db, calendar_id)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Period overlaps an existing period in this calendar.",
+        ) from exc
     db.refresh(period)
     return period
 
@@ -452,7 +459,14 @@ def update_period(
     if payload.notes is not None:
         period.notes = payload.notes
     calendar_service._resequence_periods(db, period.calendar_id)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Period overlaps an existing period in this calendar.",
+        ) from exc
     db.refresh(period)
     return period
 

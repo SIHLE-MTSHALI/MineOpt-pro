@@ -170,6 +170,145 @@ class PitDesignService:
             ))
         return out
 
+    @staticmethod
+    def _ring_signed_area_2d(ring: List[Tuple[float, float, float]]) -> float:
+        """Return signed 2D shoelace area (positive = CCW in XY)."""
+        n = len(ring)
+        if n < 3:
+            return 0.0
+        area2 = 0.0
+        for i in range(n):
+            x0, y0 = ring[i][0], ring[i][1]
+            x1, y1 = ring[(i + 1) % n][0], ring[(i + 1) % n][1]
+            area2 += x0 * y1 - x1 * y0
+        return 0.5 * area2
+
+    @staticmethod
+    def _point_in_triangle_2d(
+        px: float,
+        py: float,
+        ax: float,
+        ay: float,
+        bx: float,
+        by: float,
+        cx: float,
+        cy: float,
+    ) -> bool:
+        """Return True if point (px, py) lies inside or on CCW triangle (a, b, c)."""
+        eps = 1e-10
+        d1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+        d2 = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+        d3 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+        return d1 >= -eps and d2 >= -eps and d3 >= -eps
+
+    @classmethod
+    def _triangulate_polygon_2d(
+        cls,
+        pts_2d: List[Tuple[float, float]],
+    ) -> List[Tuple[int, int, int]]:
+        """Ear-clip a simple convex or concave 2D polygon into CCW vertex-index triples (H-05)."""
+        n = len(pts_2d)
+        if n < 3:
+            return []
+        if n == 3:
+            return [(0, 1, 2)]
+
+        # Work on a CCW index list without mutating caller indices.
+        area2 = sum(
+            pts_2d[i][0] * pts_2d[(i + 1) % n][1] - pts_2d[(i + 1) % n][0] * pts_2d[i][1]
+            for i in range(n)
+        )
+        indices = list(range(n))
+        if area2 < 0:
+            indices.reverse()
+
+        tris: List[Tuple[int, int, int]] = []
+        guard = 0
+        max_iter = n * n + 10
+        while len(indices) > 3 and guard < max_iter:
+            guard += 1
+            m = len(indices)
+            clipped = False
+            for pos in range(m):
+                i_prev = indices[(pos - 1) % m]
+                i_curr = indices[pos]
+                i_next = indices[(pos + 1) % m]
+                ax, ay = pts_2d[i_prev]
+                bx, by = pts_2d[i_curr]
+                cx, cy = pts_2d[i_next]
+                cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+                if cross <= 1e-10:
+                    continue
+                if any(
+                    cls._point_in_triangle_2d(pts_2d[idx][0], pts_2d[idx][1], ax, ay, bx, by, cx, cy)
+                    for idx in indices
+                    if idx not in (i_prev, i_curr, i_next)
+                ):
+                    continue
+                tris.append((i_prev, i_curr, i_next))
+                del indices[pos]
+                clipped = True
+                break
+            if not clipped:
+                # Near-collinear/degenerate polygon fallback: strip remaining vertices in order.
+                for k in range(1, len(indices) - 1):
+                    tris.append((indices[0], indices[k], indices[k + 1]))
+                indices = []
+                break
+        if len(indices) == 3:
+            tris.append((indices[0], indices[1], indices[2]))
+        return tris
+
+    @staticmethod
+    def _audit_tin_winding(
+        tin: TINSurface,
+        floor_cap_triangle_indices: Optional[List[int]] = None,
+        wall_triangle_count: int = 0,
+    ) -> Dict[str, Any]:
+        """Audit triangle degeneracy, floor-cap upward normals, and wall edge-winding consistency."""
+        verts = tin.vertices
+        tris = tin.triangles
+        degenerate = 0
+        for tri in tris:
+            a, b, c = verts[tri.i], verts[tri.j], verts[tri.k]
+            ux, uy, uz = b.x - a.x, b.y - a.y, b.z - a.z
+            vx, vy, vz = c.x - a.x, c.y - a.y, c.z - a.z
+            nx = uy * vz - uz * vy
+            ny = uz * vx - ux * vz
+            nz = ux * vy - uy * vx
+            if (nx * nx + ny * ny + nz * nz) <= 1e-16:
+                degenerate += 1
+
+        floor_cap_upward_normals_ok = True
+        if floor_cap_triangle_indices:
+            for ti in floor_cap_triangle_indices:
+                tri = tris[ti]
+                a, b, c = verts[tri.i], verts[tri.j], verts[tri.k]
+                nz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+                if nz <= 0.0:
+                    floor_cap_upward_normals_ok = False
+                    break
+
+        # Consistent manifold wall winding: no directed half-edge (u -> v) used twice in wall faces.
+        directed_edges = set()
+        consistent_wall_winding = True
+        limit = min(len(tris), wall_triangle_count) if wall_triangle_count > 0 else len(tris)
+        for ti in range(limit):
+            tri = tris[ti]
+            for u, v in ((tri.i, tri.j), (tri.j, tri.k), (tri.k, tri.i)):
+                if (u, v) in directed_edges:
+                    consistent_wall_winding = False
+                    break
+                directed_edges.add((u, v))
+            if not consistent_wall_winding:
+                break
+
+        return {
+            "degenerate_triangles": degenerate,
+            "floor_cap_upward_normals_ok": floor_cap_upward_normals_ok,
+            "consistent_wall_winding": consistent_wall_winding,
+        }
+
     @classmethod
     def _stitch_rings_to_tin(
         cls,
@@ -187,6 +326,8 @@ class PitDesignService:
         norm_rings: List[List[Tuple[float, float, float]]] = []
         for idx_r, ring in enumerate(rings_3d):
             r3d = [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in ring]
+            if cls._ring_signed_area_2d(r3d) < 0.0:
+                r3d.reverse()
             if idx_r > 0:
                 r3d = cls._align_ring_start(norm_rings[-1], r3d)
             norm_rings.append(r3d)
@@ -245,27 +386,27 @@ class PitDesignService:
                 triangles.append(Triangle(i=a, j=d, k=c))
 
         # Only cap ring 0 when explicitly requested (e.g., upward dump base), NEVER a downward crest!
+        # Use 2D ear-clipping so concave simple polygons (e.g. L-shaped pits) never place triangles
+        # outside the ring via a centroid fan, and guarantee positive upward normals (nz > 0).
         if cap_base and aligned_rings:
             base_ring = aligned_rings[0]
-            cx = sum(p[0] for p in base_ring) / len(base_ring)
-            cy = sum(p[1] for p in base_ring) / len(base_ring)
-            cz = sum(p[2] for p in base_ring) / len(base_ring)
-            center_idx = len(vertices)
-            vertices.append(Point3D(x=cx, y=cy, z=cz))
-            for k in range(n_pts):
-                kn = (k + 1) % n_pts
-                triangles.append(Triangle(i=center_idx, j=kn, k=k))
+            cap_tris = cls._triangulate_polygon_2d([(p[0], p[1]) for p in base_ring])
+            for i0, i1, i2 in cap_tris:
+                p0, p1, p2 = base_ring[i0], base_ring[i1], base_ring[i2]
+                nz = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+                if nz < 0.0:
+                    i1, i2 = i2, i1
+                triangles.append(Triangle(i=i0, j=i1, k=i2))
         elif cap_floor_ring and aligned_rings:
             floor_ring = aligned_rings[-1]
             base_off = (len(aligned_rings) - 1) * n_pts
-            cx = sum(p[0] for p in floor_ring) / len(floor_ring)
-            cy = sum(p[1] for p in floor_ring) / len(floor_ring)
-            cz = sum(p[2] for p in floor_ring) / len(floor_ring)
-            center_idx = len(vertices)
-            vertices.append(Point3D(x=cx, y=cy, z=cz))
-            for k in range(n_pts):
-                kn = (k + 1) % n_pts
-                triangles.append(Triangle(i=center_idx, j=base_off + k, k=base_off + kn))
+            cap_tris = cls._triangulate_polygon_2d([(p[0], p[1]) for p in floor_ring])
+            for i0, i1, i2 in cap_tris:
+                p0, p1, p2 = floor_ring[i0], floor_ring[i1], floor_ring[i2]
+                nz = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+                if nz < 0.0:
+                    i1, i2 = i2, i1
+                triangles.append(Triangle(i=base_off + i0, j=base_off + i1, k=base_off + i2))
 
         return TINSurface(
             name=name,
@@ -946,6 +1087,17 @@ class PitDesignService:
             else batter_angle_deg
         )
 
+        wall_tri_count = 0
+        if len(rings_3d) >= 2:
+            ring_len = len(tin.vertices) // len(rings_3d) if rings_3d else 0
+            wall_tri_count = max(0, (len(rings_3d) - 1) * ring_len * 2)
+        cap_indices = list(range(wall_tri_count, len(tin.triangles))) if wall_tri_count < len(tin.triangles) else []
+        winding_audit = self._audit_tin_winding(
+            tin,
+            floor_cap_triangle_indices=cap_indices,
+            wall_triangle_count=wall_tri_count,
+        )
+
         geometry_audit = {
             "direction": dir_norm,
             "requested_benches": num_benches,
@@ -960,6 +1112,7 @@ class PitDesignService:
             "raw_base_mean_z": round(mean_raw_z, 3),
             "min_z": round(min_z, 3),
             "max_z": round(max_z, 3),
+            **winding_audit,
             "volume_basis": (
                 ("upward_frustum_clipped_to_terrain" if clip_tin is not None else "upward_unclipped_frustum")
                 if dir_norm == "up"

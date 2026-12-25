@@ -1217,6 +1217,7 @@ export default function Viewport3DPanel() {
   const setHeatmapAttribute = useWorkspaceStore((s) => s.setHeatmapAttribute);
   const show3DFence = useWorkspaceStore((s) => s.show3DFence);
   const hiddenSurfaceIds = useWorkspaceStore((s) => s.hiddenSurfaceIds);
+  const setSurfaceHidden = useWorkspaceStore((s) => s.setSurfaceHidden);
   const surfaceOpacities = useWorkspaceStore((s) => s.surfaceOpacities);
   const setHiddenSurfaceIdsMap = useWorkspaceStore((s) => s.setHiddenSurfaceIdsMap);
   const setSceneCatalog = useWorkspaceStore((s) => s.setSceneCatalog);
@@ -1964,7 +1965,12 @@ export default function Viewport3DPanel() {
         berm_width_m: Number(bermWidth),
         direction: 'up',
         clip_to_surface_id: terrainSurf?.surface_id || null,
+        carve_into_surface_id: terrainSurf?.surface_id || null,
       });
+      if (res?.carved_surface_id && terrainSurf?.surface_id) {
+        setSurfaceHidden?.(terrainSurf.surface_id, true);
+        setSurfaceHidden?.(res.carved_surface_id, false);
+      }
       bumpSceneRevision();
       showToast(`Projected ${res.benches_projected}-bench pit shell (${res.triangle_count} tris)`, 'success');
     } catch (err) {

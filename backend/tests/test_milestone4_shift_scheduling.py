@@ -510,7 +510,10 @@ def test_shift_scheduling_router_end_to_end(api_client):
     cert_resp = client.post(
         f"/shift-scheduling/personnel/{pers_id}/qualifications",
         headers=headers,
-        json={"qualification_id": qual_id},
+        json={
+            "qualification_id": qual_id,
+            "expiry_date": (datetime.now() + timedelta(days=90)).isoformat(),
+        },
     )
     assert cert_resp.status_code == 200
 
