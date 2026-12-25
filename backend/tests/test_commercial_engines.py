@@ -126,7 +126,15 @@ def test_commercial_pit_opt_kuzram_boolean_mc_and_analytics(comm_client):
     if len(opt_sh["crest_vertices"]) >= 3:
         mat = client.post(
             "/design/pit-optimizer/materialize",
-            json={"site_id": sid, "crest_vertices": opt_sh["crest_vertices"], "rf": opt_sh["rf"], "three_phase_pushbacks": True},
+            json={
+                "site_id": sid,
+                "crest_vertices": opt_sh["crest_vertices"],
+                "rf": opt_sh["rf"],
+                "bench_height_m": opt_sh["bench_height_m"],
+                "num_benches": opt_sh["num_benches"],
+                "base_rl": opt_sh["base_rl"],
+                "three_phase_pushbacks": True,
+            },
             headers=headers,
         )
         assert mat.status_code == 200 and mat.json()["pit_shell"]["surface_id"]

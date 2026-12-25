@@ -125,6 +125,9 @@ const mockRunPitOptimizer = jest.fn().mockResolvedValue({
       shell_id: 'RF_100',
       rf: 1.0,
       footprint_ha: 58.6,
+      base_rl: 1017,
+      bench_height_m: 15,
+      num_benches: 5,
       coal_tonnes: 5800000,
       waste_bcm: 19400000,
       strip_ratio: 3.34,
@@ -287,9 +290,20 @@ describe('Geology & 3D Mine Design Workbenches', () => {
     fireEvent.click(screen.getByRole('button', { name: /Pit Optimizer \(RF\)/i }));
     fireEvent.click(screen.getByRole('button', { name: /Run Max-Flow Pit Optimizer/i }));
     await waitFor(() => expect(mockRunPitOptimizer).toHaveBeenCalledTimes(1));
+    expect(mockRunPitOptimizer).toHaveBeenCalledWith(
+      expect.objectContaining({ bench_height_m: expect.any(Number) })
+    );
     expect(await screen.findByRole('img', { name: /Pit-by-Pit Revenue Factor Optimization Chart/i })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Materialize RF 100 in 3D/i }));
     await waitFor(() => expect(mockMaterializeShell).toHaveBeenCalledTimes(1));
+    expect(mockMaterializeShell).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rf: 1.0,
+        bench_height_m: 15,
+        num_benches: 5,
+        base_rl: 1017,
+      })
+    );
 
     fireEvent.click(screen.getByRole('button', { name: /Pushback Phases/i }));
     fireEvent.click(screen.getByRole('button', { name: /Generate Nested Pushbacks/i }));

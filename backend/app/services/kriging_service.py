@@ -370,6 +370,37 @@ class KrigingService:
             )
         raise RuntimeError("PyKrige is required for ordinary kriging when allow_idw_fallback=False.")
     
+    @staticmethod
+    def _build_aniso_transform(params: VariogramParams) -> Any:
+        """Validate anisotropy/azimuth and return shared 3D rotation+scale transform (GEO-R6, GEO-R7)."""
+        aniso = getattr(params, "anisotropy", (1.0, 1.0, 1.0))
+        if isinstance(aniso, (list, tuple)) and len(aniso) >= 3:
+            raw_scales = [aniso[0], aniso[1], aniso[2]]
+        elif isinstance(aniso, (int, float)) and not isinstance(aniso, bool):
+            raw_scales = [1.0, 1.0, float(aniso)]
+        else:
+            raw_scales = [1.0, 1.0, 1.0]
+
+        for idx_a, sc in enumerate(raw_scales):
+            fsc = float(sc if sc is not None else 1.0)
+            if not math.isfinite(fsc) or fsc <= 0.05:
+                raise ValueError(
+                    f"anisotropy[{idx_a}] must be finite and > 0.05 (got {sc!r})"
+                )
+        sx_sc, sy_sc, sz_sc = (float(s if s is not None else 1.0) for s in raw_scales)
+        az_val = float(getattr(params, "azimuth", 0.0) or 0.0)
+        if not math.isfinite(az_val):
+            raise ValueError(f"azimuth must be finite (got {az_val!r})")
+        az_rad = math.radians(az_val)
+        sin_az, cos_az = math.sin(az_rad), math.cos(az_rad)
+
+        def _transform_aniso(x_val: float, y_val: float, z_val: float) -> Tuple[float, float, float]:
+            u = x_val * sin_az + y_val * cos_az
+            v = x_val * cos_az - y_val * sin_az
+            return (u * sx_sc, v * sy_sc, z_val * sz_sc)
+
+        return _transform_aniso
+
     def _kriging_with_pykrige(
         self,
         samples: List[SamplePoint],
@@ -391,31 +422,20 @@ class KrigingService:
             VariogramModel.LINEAR: "linear",
         }
         v_model = model_map.get(params.model, "spherical")
-        sill = max(float(params.sill), 1e-9)
-        nugget = min(max(float(params.nugget), 0.0), sill * 0.99)
-        v_range = max(float(params.range), 1e-3)
+        sill = float(params.sill)
+        nugget = float(params.nugget)
+        v_range = float(params.range)
+        if not (math.isfinite(sill) and math.isfinite(nugget) and math.isfinite(v_range)):
+            raise ValueError("Variogram sill, nugget, and range must be finite")
+        sill = max(sill, 1e-9)
+        nugget = min(max(nugget, 0.0), sill * 0.99)
+        v_range = max(v_range, 1e-3)
         if v_model == "linear":
             v_params = {"slope": max((sill - nugget) / v_range, 1e-9), "nugget": nugget}
         else:
             v_params = {"sill": sill, "range": v_range, "nugget": nugget}
 
-        aniso = getattr(params, "anisotropy", (1.0, 1.0, 1.0))
-        if isinstance(aniso, (list, tuple)) and len(aniso) >= 3:
-            sx_sc = max(0.05, float(aniso[0] if aniso[0] is not None else 1.0))
-            sy_sc = max(0.05, float(aniso[1] if aniso[1] is not None else 1.0))
-            sz_sc = max(0.05, float(aniso[2] if aniso[2] is not None else 1.0))
-        elif isinstance(aniso, (int, float)) and not isinstance(aniso, bool):
-            sx_sc, sy_sc, sz_sc = 1.0, 1.0, max(0.05, float(aniso))
-        else:
-            sx_sc, sy_sc, sz_sc = 1.0, 1.0, 1.0
-        az_rad = math.radians(float(getattr(params, "azimuth", 0.0) or 0.0))
-        sin_az, cos_az = math.sin(az_rad), math.cos(az_rad)
-
-        def _transform_aniso(x_val: float, y_val: float, z_val: float) -> Tuple[float, float, float]:
-            # Rotate XY into major/minor compass frame then scale all 3 axes.
-            u = x_val * sin_az + y_val * cos_az
-            v = x_val * cos_az - y_val * sin_az
-            return (u * sx_sc, v * sy_sc, z_val * sz_sc)
+        _transform_aniso = self._build_aniso_transform(params)
 
         def _fit_and_exec(local_samples: List[SamplePoint], tx: float, ty: float, tz: float) -> Tuple[float, float, str]:
             t_pts = [_transform_aniso(s.x, s.y, s.z) for s in local_samples]
@@ -555,7 +575,7 @@ class KrigingService:
                     x=tx, y=ty, z=tz,
                     estimated_value=idw_est,
                     estimation_variance=float("nan"),
-                    estimation_method="idw_fallback",
+                    estimation_method="idw_fallback" if (idw_used_count > 0 and math.isfinite(idw_est)) else "unestimated",
                     num_samples=idw_used_count,
                 ))
             else:
@@ -579,21 +599,42 @@ class KrigingService:
         min_samples: int,
         search_radius: Optional[float]
     ) -> List[BlockEstimate]:
-        """Simple kriging fallback when PyKrige is unavailable (forwards neighborhood params — Re-Audit #38)."""
-        estimates = self.inverse_distance_weighting(
-            samples,
-            target_points,
-            power=2.0,
-            max_samples=max_samples,
-            search_radius=search_radius,
-        )
-        for est in estimates:
-            if math.isfinite(est.estimated_value) and est.num_samples >= min_samples:
-                est.estimation_method = "idw_fallback"
+        """Fallback IDW sharing exact anisotropy & azimuth transform with PyKrige path (GEO-R6)."""
+        transform_fn = self._build_aniso_transform(params)
+        estimates: List[BlockEstimate] = []
+        for i, (tx, ty, tz) in enumerate(target_points):
+            est_val, used_count = self._idw_single_point_with_count(
+                samples,
+                tx,
+                ty,
+                tz,
+                power=2.0,
+                max_samples=max_samples,
+                search_radius=search_radius,
+                transform_fn=transform_fn,
+            )
+            if used_count >= min_samples and math.isfinite(est_val):
+                estimates.append(BlockEstimate(
+                    block_id=f"block_{i}",
+                    x=tx,
+                    y=ty,
+                    z=tz,
+                    estimated_value=est_val,
+                    estimation_variance=float("nan"),
+                    estimation_method="idw_fallback",
+                    num_samples=used_count,
+                ))
             else:
-                est.estimated_value = float("nan")
-                est.estimation_variance = float("nan")
-                est.estimation_method = "unestimated"
+                estimates.append(BlockEstimate(
+                    block_id=f"block_{i}",
+                    x=tx,
+                    y=ty,
+                    z=tz,
+                    estimated_value=float("nan"),
+                    estimation_variance=float("nan"),
+                    estimation_method="unestimated",
+                    num_samples=used_count,
+                ))
         return estimates
     
     # =========================================================================
@@ -709,8 +750,6 @@ class KrigingService:
         total_weight = sum(weights)
         estimate = sum(w * v for w, v in zip(weights, values)) / total_weight
         return estimate, len(weights)
-        
-        return estimate
     
     # =========================================================================
     # CROSS-VALIDATION

@@ -235,11 +235,14 @@ def boolean_strings(request: BooleanStringsRequest, db: Session = Depends(get_db
         return {
             "operation": res["operation"],
             "area_ha": res["area_ha"],
+            "primary_area_m2": round(float(res["primary_component_area_ha"]) * 10000.0, 2),
             "primary_component_area_ha": res["primary_component_area_ha"],
             "persisted_area_ha": res["persisted_area_ha"],
             "total_area_ha": res["total_area_ha"],
+            "total_area_m2": round(float(res["total_area_ha"]) * 10000.0, 2),
             "component_count": res["component_count"],
             "hole_count": res["hole_count"],
+            "holes": [string_to_response(h) for h in res["hole_strings"]],
             "string": string_to_response(res["string"]),
             "strings": [string_to_response(s) for s in res["strings"]],
             "hole_strings": [string_to_response(h) for h in res["hole_strings"]],
@@ -616,15 +619,42 @@ def get_string_length(string_id: str, db: Session = Depends(get_db)):
 
 @router.get("/{string_id}/area")
 def get_string_area(string_id: str, db: Session = Depends(get_db)):
-    """Calculate area of closed polygon."""
+    """Calculate area of closed polygon including aggregate m²/ha & hole metadata (GEO-R5)."""
+    from ..domain.models_surface import CADString
+
     service = CADStringService(db)
-    
-    area = service.calculate_area(string_id)
-    
-    if area is None:
-        raise HTTPException(status_code=400, detail="String not found or not closed")
-    
-    return {"area": area, "unit": "m²"}
+    target = service.get_string(string_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="String not found")
+    if not target.is_closed:
+        raise HTTPException(status_code=400, detail="String is not closed")
+
+    primary_area_m2 = float(service.calculate_area(string_id) or 0.0)
+    holes = (
+        db.query(CADString)
+        .filter(CADString.parent_string_id == target.string_id, CADString.string_type == "hole")
+        .all()
+    )
+    siblings = (
+        db.query(CADString)
+        .filter(CADString.parent_string_id == target.parent_string_id, CADString.string_type != "hole")
+        .all()
+        if target.parent_string_id
+        else [target]
+    )
+    total_area_m2 = sum(
+        float(service.calculate_area(s.string_id) or 0.0) for s in siblings if s.is_closed
+    )
+    return {
+        "area": round(primary_area_m2, 2),
+        "primary_area_m2": round(primary_area_m2, 2),
+        "total_area_m2": round(total_area_m2, 2),
+        "area_ha": round(primary_area_m2 / 10000.0, 4),
+        "total_area_ha": round(total_area_m2 / 10000.0, 4),
+        "hole_count": len(holes),
+        "holes": [string_to_response(h) for h in holes],
+        "unit": "m²",
+    }
 
 
 @router.get("/{string_id}/gradient", response_model=GradientResponse)

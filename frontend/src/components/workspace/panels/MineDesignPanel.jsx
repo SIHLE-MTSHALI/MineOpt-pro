@@ -392,6 +392,7 @@ export default function MineDesignPanel() {
         coal_mining_cost_per_t: Number(optCoalCost),
         chpp_yield_pct: Number(optYield),
         overall_slope_angle_deg: Number(optSlopeDeg),
+        bench_height_m: Number(benchHeight),
         discount_rate_pct: Number(optDiscount),
       });
       setOptRes(res);
@@ -412,11 +413,16 @@ export default function MineDesignPanel() {
     }
     setBusy(true);
     try {
+      const solvedBenchHeight = Number(sh.bench_height_m ?? optRes?.parameters?.bench_height_m ?? benchHeight);
+      const solvedNumBenches = sh.num_benches != null ? Number(sh.num_benches) : undefined;
+      const solvedBaseRl = sh.base_rl != null ? Number(sh.base_rl) : undefined;
       await pitDesignAPI.materializePitShell({
         site_id: currentSiteId,
         crest_vertices: sh.crest_vertices,
         rf: sh.rf,
-        bench_height_m: Number(benchHeight),
+        bench_height_m: solvedBenchHeight,
+        num_benches: solvedNumBenches,
+        base_rl: solvedBaseRl,
         batter_angle_deg: Number(batterAngle),
         berm_width_m: Number(bermWidth),
         ramp_width_m: Number(rampWidth),

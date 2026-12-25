@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -14,6 +14,7 @@ router = APIRouter(prefix="/design", tags=["Pit & Strip Design"])
 
 
 class ProjectPitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     site_id: str
     base_vertices: List[List[float]] = Field(..., min_length=3)
     direction: str = Field("down", description="down (from crest, default) | up (from toe)")
@@ -150,6 +151,7 @@ class PitOptimizerRequest(BaseModel):
 
 
 class MaterializeShellRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     site_id: str
     crest_vertices: List[List[float]] = Field(..., min_length=3)
     rf: float = 1.0
@@ -158,6 +160,9 @@ class MaterializeShellRequest(BaseModel):
     berm_width_m: float = Field(8.0, ge=0.0, le=40.0)
     ramp_width_m: float = Field(24.0, ge=0.0, le=60.0)
     three_phase_pushbacks: bool = False
+    num_benches: Optional[int] = Field(None, ge=1, le=40)
+    base_rl: Optional[float] = None
+    top_surface_id: Optional[str] = None
 
 
 class AuditRampRequest(BaseModel):
@@ -341,4 +346,4 @@ def materialize_pit_shell(payload: MaterializeShellRequest, db: Session = Depend
     try:
         return PitOptimizerService(db).materialize_pit_shell(**payload.model_dump())
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

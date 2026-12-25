@@ -101,32 +101,140 @@ class PitDesignService:
         return out
 
     @classmethod
+    def _align_ring_start(
+        cls,
+        ref_ring: List[Tuple[float, float, float]],
+        ring: List[Tuple[float, float, float]],
+    ) -> List[Tuple[float, float, float]]:
+        """Rotate closed ring so vertex 0 is closest to ref_ring[0] (prevents wall twist)."""
+        if not ref_ring or not ring:
+            return ring
+        rx, ry = ref_ring[0][0], ref_ring[0][1]
+        best_i = min(
+            range(len(ring)),
+            key=lambda i: (ring[i][0] - rx) ** 2 + (ring[i][1] - ry) ** 2,
+        )
+        return ring[best_i:] + ring[:best_i]
+
+    @staticmethod
+    def _arc_length_fractions(ring: List[Tuple[float, float, float]]) -> List[float]:
+        """Return cumulative normalized [0, 1) arc-length fraction for each ring vertex."""
+        n = len(ring)
+        if n <= 1:
+            return [0.0] * n
+        cum = [0.0]
+        for i in range(n):
+            p0 = ring[i]
+            p1 = ring[(i + 1) % n]
+            cum.append(cum[-1] + math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+        total = cum[-1] or 1.0
+        return [c / total for c in cum[:-1]]
+
+    @staticmethod
+    def _eval_ring_at_fracs(
+        ring: List[Tuple[float, float, float]],
+        fracs: List[float],
+    ) -> List[Tuple[float, float, float]]:
+        """Evaluate closed 3D ring at exact fractional arc lengths (preserving original vertices)."""
+        n = len(ring)
+        if n == 0:
+            return []
+        cum = [0.0]
+        for i in range(n):
+            p0 = ring[i]
+            p1 = ring[(i + 1) % n]
+            cum.append(cum[-1] + math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+        total = cum[-1] or 1.0
+        out: List[Tuple[float, float, float]] = []
+        for f_val in fracs:
+            target_d = (f_val % 1.0) * total
+            # Snap directly to existing corner vertex when within tolerance.
+            snapped = False
+            for idx_v in range(n):
+                if abs(cum[idx_v] - target_d) <= 1e-6 * total:
+                    out.append(ring[idx_v])
+                    snapped = True
+                    break
+            if snapped:
+                continue
+            seg = 0
+            while seg < n - 1 and cum[seg + 1] < target_d:
+                seg += 1
+            d0, d1 = cum[seg], cum[seg + 1]
+            t = (target_d - d0) / (d1 - d0) if d1 > d0 else 0.0
+            p0, p1 = ring[seg], ring[(seg + 1) % n]
+            out.append((
+                p0[0] + t * (p1[0] - p0[0]),
+                p0[1] + t * (p1[1] - p0[1]),
+                p0[2] + t * (p1[2] - p0[2]),
+            ))
+        return out
+
+    @classmethod
     def _stitch_rings_to_tin(
         cls,
         rings_3d: List[List[Tuple[float, float, float]]],
         name: str,
         surface_type: str,
-        cap_base: bool = True,
+        cap_base: bool = False,
+        cap_floor_ring: bool = False,
+        subdivide_max_segments: Optional[int] = None,
     ) -> TINSurface:
-        """Stitch concentric closed 3D bench/lift rings into a clean triangulated TIN."""
+        """Stitch concentric closed 3D bench/lift rings into a corner-preserving TIN (H-05)."""
         if len(rings_3d) < 2:
             raise ValueError("At least two rings required to build pit/dump TIN")
-        n_pts = max(32, max(len(r) for r in rings_3d))
-        resampled: List[List[Tuple[float, float, float]]] = []
-        for ring in rings_3d:
-            r3d = cls._resample_ring_3d(
-                [(p[0], p[1], p[2] if len(p) > 2 else 0.0) for p in ring],
-                n_pts,
-            )
-            resampled.append(r3d)
 
+        norm_rings: List[List[Tuple[float, float, float]]] = []
+        for idx_r, ring in enumerate(rings_3d):
+            r3d = [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in ring]
+            if idx_r > 0:
+                r3d = cls._align_ring_start(norm_rings[-1], r3d)
+            norm_rings.append(r3d)
+
+        # Preserve exact breakpoint corners: keep direct 1:1 pairing when all rings have
+        # identical vertex count; otherwise merge exact arc-length corner fractions across rings.
+        counts = {len(r) for r in norm_rings}
+        if len(counts) == 1:
+            if subdivide_max_segments and len(norm_rings[0]) < subdivide_max_segments:
+                n_orig = len(norm_rings[0])
+                n_sub = max(2, int(math.ceil(subdivide_max_segments / n_orig)))
+                aligned_rings = []
+                for r in norm_rings:
+                    sub_r: List[Tuple[float, float, float]] = []
+                    for idx_v in range(n_orig):
+                        p0 = r[idx_v]
+                        p1 = r[(idx_v + 1) % n_orig]
+                        for s_i in range(n_sub):
+                            t = s_i / float(n_sub)
+                            sub_r.append((
+                                p0[0] + t * (p1[0] - p0[0]),
+                                p0[1] + t * (p1[1] - p0[1]),
+                                p0[2] + t * (p1[2] - p0[2]),
+                            ))
+                    aligned_rings.append(sub_r)
+            else:
+                aligned_rings = norm_rings
+        else:
+            raw_fracs: List[float] = []
+            for r in norm_rings:
+                raw_fracs.extend(cls._arc_length_fractions(r))
+            raw_fracs.sort()
+            merged_fracs: List[float] = []
+            for fv in raw_fracs:
+                if not merged_fracs or abs(fv - merged_fracs[-1]) > 1e-4:
+                    merged_fracs.append(fv)
+            if len(merged_fracs) < 3:
+                merged_fracs = [i / 3.0 for i in range(3)]
+            aligned_rings = [cls._eval_ring_at_fracs(r, merged_fracs) for r in norm_rings]
+
+        n_pts = len(aligned_rings[0])
         vertices: List[Point3D] = []
         triangles: List[Triangle] = []
-        for ring in resampled:
+        for ring in aligned_rings:
             for vx, vy, vz in ring:
                 vertices.append(Point3D(x=vx, y=vy, z=vz))
 
-        for r_idx in range(len(resampled) - 1):
+        for r_idx in range(len(aligned_rings) - 1):
             base0 = r_idx * n_pts
             base1 = (r_idx + 1) * n_pts
             for k in range(n_pts):
@@ -136,8 +244,9 @@ class PitDesignService:
                 triangles.append(Triangle(i=a, j=b, k=d))
                 triangles.append(Triangle(i=a, j=d, k=c))
 
-        if cap_base and resampled:
-            base_ring = resampled[0]
+        # Only cap ring 0 when explicitly requested (e.g., upward dump base), NEVER a downward crest!
+        if cap_base and aligned_rings:
+            base_ring = aligned_rings[0]
             cx = sum(p[0] for p in base_ring) / len(base_ring)
             cy = sum(p[1] for p in base_ring) / len(base_ring)
             cz = sum(p[2] for p in base_ring) / len(base_ring)
@@ -146,6 +255,17 @@ class PitDesignService:
             for k in range(n_pts):
                 kn = (k + 1) % n_pts
                 triangles.append(Triangle(i=center_idx, j=kn, k=k))
+        elif cap_floor_ring and aligned_rings:
+            floor_ring = aligned_rings[-1]
+            base_off = (len(aligned_rings) - 1) * n_pts
+            cx = sum(p[0] for p in floor_ring) / len(floor_ring)
+            cy = sum(p[1] for p in floor_ring) / len(floor_ring)
+            cz = sum(p[2] for p in floor_ring) / len(floor_ring)
+            center_idx = len(vertices)
+            vertices.append(Point3D(x=cx, y=cy, z=cz))
+            for k in range(n_pts):
+                kn = (k + 1) % n_pts
+                triangles.append(Triangle(i=center_idx, j=base_off + k, k=base_off + kn))
 
         return TINSurface(
             name=name,
@@ -153,6 +273,24 @@ class PitDesignService:
             triangles=triangles,
             surface_type=surface_type,
         )
+
+    @staticmethod
+    def _subdivide_ring_preserve_corners(
+        ring: List[Tuple[float, float]],
+        max_seg_len: float = 15.0,
+    ) -> List[Tuple[float, float]]:
+        """Subdivide long polygon edges while keeping every original corner vertex exact."""
+        out: List[Tuple[float, float]] = []
+        n = len(ring)
+        for i in range(n):
+            p0 = ring[i]
+            p1 = ring[(i + 1) % n]
+            seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            n_sub = max(1, int(math.ceil(seg_len / max(1.0, max_seg_len))))
+            for s in range(n_sub):
+                t = s / float(n_sub)
+                out.append((p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])))
+        return out
 
     def carve_pit_into_surface(
         self,
@@ -162,7 +300,7 @@ class PitDesignService:
         outer_ring_2d: Optional[List[List[float]]] = None,
         name: str = "Excavated Mine Topography",
     ) -> Dict[str, Any]:
-        """Cut a polygonal open-pit daylight opening out of the base Topography DTM TIN."""
+        """Cut a polygonal open-pit daylight opening out of the base Topography DTM TIN (H-06)."""
         surf_svc = SurfaceService(self.db)
         topo_tin = surf_svc.load_surface(base_surface_id)
         pit_tin = surf_svc.load_surface(pit_surface_id)
@@ -181,20 +319,25 @@ class PitDesignService:
 
         if not outer_poly.is_valid:
             outer_poly = outer_poly.buffer(0)
-        excl_margin = outer_poly.buffer(2.0)
-        inner_check = outer_poly.buffer(-0.2) if outer_poly.area > 100.0 else outer_poly
+        inner_check = outer_poly.buffer(-1e-3) if outer_poly.area > 1.0 else outer_poly
 
-        # Keep base DTM vertices outside pit crest + add resampled crest rim vertices draped onto base DTM
+        # Keep ONLY base DTM vertices strictly outside the crest footprint (removing interior + rim duplicates)
         pts_3d: List[Tuple[float, float, float]] = []
         for v in topo_tin.vertices:
-            if not excl_margin.contains(ShapelyPoint(v.x, v.y)):
-                pts_3d.append((float(v.x), float(v.y), float(v.z)))
+            pt = ShapelyPoint(v.x, v.y)
+            if outer_poly.contains(pt) or outer_poly.boundary.distance(pt) <= 1e-2:
+                continue
+            pts_3d.append((float(v.x), float(v.y), float(v.z)))
 
-        rim_2d = self._resample_ring([(float(x), float(y)) for x, y in ring], 72)
+        # Preserve every exact crest corner vertex + subdivided perimeter points draped onto base DTM
+        perim = float(outer_poly.length)
+        seg_step = max(2.0, min(20.0, perim / 48.0))
+        rim_2d = self._subdivide_ring_preserve_corners(
+            [(float(x), float(y)) for x, y in ring], max_seg_len=seg_step
+        )
         for rx, ry in rim_2d:
             tz = surf_svc.query_elevation(topo_tin, rx, ry)
             if tz is None:
-                # fallback nearest topo vertex
                 nearest = min(topo_tin.vertices, key=lambda v: (v.x - rx) ** 2 + (v.y - ry) ** 2)
                 tz = nearest.z
             pts_3d.append((float(rx), float(ry), float(tz)))
@@ -207,9 +350,16 @@ class PitDesignService:
         tri = Delaunay(xy_arr)
         kept_tris: List[Triangle] = []
         for a, b, c in tri.simplices:
-            cx = (pts_3d[a][0] + pts_3d[b][0] + pts_3d[c][0]) / 3.0
-            cy = (pts_3d[a][1] + pts_3d[b][1] + pts_3d[c][1]) / 3.0
+            pa, pb, pc = pts_3d[a], pts_3d[b], pts_3d[c]
+            cx = (pa[0] + pb[0] + pc[0]) / 3.0
+            cy = (pa[1] + pb[1] + pc[1]) / 3.0
             if inner_check.contains(ShapelyPoint(cx, cy)):
+                continue
+            # Also drop any chord bridging across the crest opening
+            m_ab = ShapelyPoint(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]))
+            m_bc = ShapelyPoint(0.5 * (pb[0] + pc[0]), 0.5 * (pb[1] + pc[1]))
+            m_ca = ShapelyPoint(0.5 * (pc[0] + pa[0]), 0.5 * (pc[1] + pa[1]))
+            if inner_check.contains(m_ab) or inner_check.contains(m_bc) or inner_check.contains(m_ca):
                 continue
             kept_tris.append(Triangle(i=int(a), j=int(b), k=int(c)))
 
@@ -232,6 +382,7 @@ class PitDesignService:
             "vertex_count": len(carved_tin.vertices),
             "triangle_count": len(carved_tin.triangles),
             "cutout_area_ha": round(float(outer_poly.area) / 10000.0, 2),
+            "cutout_area_m2": round(float(outer_poly.area), 2),
         }
 
     @staticmethod
@@ -379,8 +530,8 @@ class PitDesignService:
 
         rings_3d: List[List[Tuple[float, float, float]]] = [base_3d]
         created_strings: List[CADString] = []
-        # Store (start_area, end_area, bench_dh) per completed bench (includes berm step-ins).
-        bench_frustums: List[Tuple[float, float, float]] = []
+        # Store (top_area, mid_area, bot_area, bench_dh) per completed bench for exact prismoidal volume (GEO-R1).
+        bench_frustums: List[Tuple[float, float, float, float]] = []
         all_ring_areas: List[float] = [poly.area]
 
         def _clamp_ring_to_terrain(
@@ -440,17 +591,26 @@ class PitDesignService:
                     ext_src, cx_cent, cy_cent, sign, bench_height_m,
                     batter_angle_deg, berm_width_m, False, 0.0, domains,
                 )
+                ext_mid = self._sector_offset_ring(
+                    ext_src, cx_cent, cy_cent, sign, 0.5 * bench_height_m,
+                    batter_angle_deg, berm_width_m, False, 0.0, domains,
+                )
+                mid_poly = ShapelyPolygon(ext_mid)
+                if not mid_poly.is_valid:
+                    mid_poly = mid_poly.buffer(0)
                 next_poly = ShapelyPolygon(ext_face)
                 if not next_poly.is_valid:
                     next_poly = next_poly.buffer(0)
             else:
                 face_offset = sign * dx_face
+                mid_poly = cur_poly.buffer(0.5 * face_offset, join_style=2, mitre_limit=5.0)
                 next_poly = cur_poly.buffer(face_offset, join_style=2, mitre_limit=5.0)
             if next_poly.is_empty:
                 pinched_out = True
                 break
             if hasattr(next_poly, "geoms"):
                 next_poly = max(next_poly.geoms, key=lambda g: g.area)
+            mid_area = float(mid_poly.area) if (mid_poly is not None and not mid_poly.is_empty) else 0.25 * (cur_poly.area + next_poly.area + 2.0 * math.sqrt(max(0.0, cur_poly.area * next_poly.area)))
 
             prev_ring_mean_z = float(sum(p[2] for p in rings_3d[-1]) / len(rings_3d[-1]))
             target_z = prev_ring_mean_z + z_sign * bench_height_m
@@ -461,7 +621,7 @@ class PitDesignService:
             cur_z = face_mean_z
 
             rings_3d.append(face_3d)
-            bench_frustums.append((cur_poly.area, next_poly.area, dh_actual))
+            bench_frustums.append((float(cur_poly.area), mid_area, float(next_poly.area), dh_actual))
             all_ring_areas.append(next_poly.area)
             actual_benches_projected += 1
 
@@ -630,8 +790,9 @@ class PitDesignService:
                 and abs(measured_overall_grade_pct - target_pct) <= max(1.5, target_pct * 0.20)
             )
             turn_radius_compliant = min_turn_radius_m >= min_req_turn_radius
+            # GEO-R8: Evaluate terrain clearance on PRE-CLAMP elevation (not post-clamp tautology!).
             terrain_clearance_compliant = (
-                clip_tin is None or (ramp_max_above_terrain <= 1e-2 and ramp_outside_pts == 0)
+                clip_tin is None or (ramp_max_above_terrain_pre_clamp <= 1e-2 and ramp_outside_pts == 0)
             )
             emitted = grade_compliant and turn_radius_compliant and terrain_clearance_compliant
             reasons: List[str] = []
@@ -646,7 +807,7 @@ class PitDesignService:
                 )
             if not terrain_clearance_compliant:
                 reasons.append(
-                    f"ramp exceeds terrain ({ramp_max_above_terrain:.2f}m above, {ramp_outside_pts} outside TIN)"
+                    f"ramp exceeds terrain ({ramp_max_above_terrain_pre_clamp:.2f}m pre-clamp above, {ramp_outside_pts} outside TIN)"
                 )
 
             ramp_audit = {
@@ -683,12 +844,24 @@ class PitDesignService:
                     "Ramp geometry non-compliant: " + "; ".join(reasons) + "."
                 )
 
+        # H-05: Never cap the top/crest ring on downward excavation shells!
+        # For upward pushbacks, ring 0 is the floor/toe (not a top lid).
         tin = self._stitch_rings_to_tin(
             rings_3d,
             name=f"{name_prefix}_PitShell_{actual_benches_projected}B",
             surface_type=SurfaceType.PIT_DESIGN.value,
-            cap_base=True,
+            cap_base=(dir_norm == "up"),
+            cap_floor_ring=(dir_norm == "down"),
+            subdivide_max_segments=32 if clip_tin is not None else None,
         )
+
+        # Clamp any subdivided interior edge vertices strictly onto/below terrain so
+        # no subdivided edge midpoint can float above a concave/funnel terrain (H-05).
+        if clip_tin is not None:
+            for idx_v, v in enumerate(tin.vertices):
+                tz = surf_svc.query_elevation(clip_tin, v.x, v.y)
+                if tz is not None and v.z > float(tz):
+                    tin.vertices[idx_v] = Point3D(x=v.x, y=v.y, z=float(tz))
 
         # Triangle-level terrain footprint clip & geometry audit.
         triangles_dropped_outside = 0
@@ -744,26 +917,27 @@ class PitDesignService:
 
         carved_surface_id = None
         if carve_into_surface_id and rings_3d:
+            # H-06: Always carve using the CREST (daylight) ring — rings_3d[0] for down, rings_3d[-1] for up!
+            crest_ring = rings_3d[0] if dir_norm == "down" else rings_3d[-1]
             carve_res = self.carve_pit_into_surface(
                 site_id=site_id,
                 base_surface_id=carve_into_surface_id,
                 pit_surface_id=surf_id,
-                outer_ring_2d=[[p[0], p[1]] for p in rings_3d[-1]],
+                outer_ring_2d=[[p[0], p[1]] for p in crest_ring],
                 name=f"Excavated Topography ({name_prefix})",
             )
             carved_surface_id = carve_res["surface_id"]
 
-        # Geotechnical & volumetric summary using exact berm-ring frustums (S-4).
+        # Geotechnical & volumetric summary using exact prismoidal mid-section rule (GEO-R1).
         top_area_m2 = max(all_ring_areas) if all_ring_areas else 0.0
         base_area_m2 = min(all_ring_areas) if all_ring_areas else 0.0
         all_zs = [v.z for v in tin.vertices] if tin.vertices else [base_z]
         min_z = float(min(all_zs))
         max_z = float(max(all_zs))
         pit_depth_m = abs(max_z - min_z)
-        # GEO-R1: Exact frustum volume dh/3 * (A0 + A1 + sqrt(A0 * A1)) (NOT trapezoid!).
         excav_bcm = sum(
-            (dh / 3.0) * (a0 + a1 + math.sqrt(max(0.0, a0 * a1)))
-            for a0, a1, dh in bench_frustums
+            (dh / 6.0) * (a0 + 4.0 * amid + a1)
+            for a0, amid, a1, dh in bench_frustums
         )
         horiz_step = dx_face + berm_width_m
         osa_deg = (
