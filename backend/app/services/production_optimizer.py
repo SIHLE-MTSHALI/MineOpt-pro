@@ -223,12 +223,40 @@ class ProductionOptimizer:
 
         period_by_id = {p.period_id: p for p in all_periods}
         periods = list(all_periods)
-        if config.horizon_start_period_id and config.horizon_start_period_id in period_by_id:
+        start_dt = None
+        end_dt = None
+        if config.horizon_start_period_id:
+            if config.horizon_start_period_id not in period_by_id:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="INVALID_HORIZON_BOUND",
+                    schedule_version_id=config.schedule_version_id,
+                    diagnostics=[
+                        f"Start period '{config.horizon_start_period_id}' does not belong to calendar '{selected_cal.name}'."
+                    ],
+                )
             start_dt = period_by_id[config.horizon_start_period_id].start_datetime
             periods = [p for p in periods if p.start_datetime >= start_dt]
-        if config.horizon_end_period_id and config.horizon_end_period_id in period_by_id:
+        if config.horizon_end_period_id:
+            if config.horizon_end_period_id not in period_by_id:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="INVALID_HORIZON_BOUND",
+                    schedule_version_id=config.schedule_version_id,
+                    diagnostics=[
+                        f"End period '{config.horizon_end_period_id}' does not belong to calendar '{selected_cal.name}'."
+                    ],
+                )
             end_dt = period_by_id[config.horizon_end_period_id].start_datetime
             periods = [p for p in periods if p.start_datetime <= end_dt]
+
+        if start_dt is not None and end_dt is not None and start_dt > end_dt:
+            return ProductionScheduleResult(
+                success=False,
+                solver_status="INVALID_HORIZON_BOUND",
+                schedule_version_id=config.schedule_version_id,
+                diagnostics=["horizon_start_period_id must be on or before horizon_end_period_id."],
+            )
 
         if not periods:
             return ProductionScheduleResult(

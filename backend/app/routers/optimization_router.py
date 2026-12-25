@@ -72,10 +72,14 @@ class AsyncJobRequest(BaseModel):
     schedule_version_id: str
     mode: str = "full"
     calendar_id: Optional[str] = None
+    horizon_start_period_id: Optional[str] = None
+    horizon_end_period_id: Optional[str] = None
     planning_horizon_id: Optional[str] = None
     objective_profile_id: Optional[str] = None
+    time_limit_seconds: int = 30
     coal_value_per_tonne: Optional[float] = None
     waste_value_per_tonne: Optional[float] = None
+    discount_rate_per_period: Optional[float] = None
     enforce_full_extraction: bool = False
 
 
@@ -124,7 +128,10 @@ def run_fast_pass(request: OptimizationRequest, db: Session = Depends(get_db)):
     )
     
     engine = ScheduleEngine(db)
-    run_request = engine.create_run_request(config, "FastPass")
+    try:
+        run_request = engine.create_run_request(config, "FastPass")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     result = engine.run_fast_pass(config)
     engine.update_run_status(
         run_request.request_id,
@@ -218,7 +225,10 @@ def run_full_pass(
     )
     
     engine = ScheduleEngine(db)
-    run_request = engine.create_run_request(config, "FullPass")
+    try:
+        run_request = engine.create_run_request(config, "FullPass")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     result = engine.run_full_pass(config)
     engine.update_run_status(
         run_request.request_id, 

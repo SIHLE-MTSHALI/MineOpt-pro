@@ -233,12 +233,13 @@ def test_cal03_split_recomputes_flags_and_merge_refuses_heterogeneous():
     )
     assert r_het.status_code == 422
 
-    # Explicit opt-in succeeds
-    r_ok = client.post(
+    # Fifth Audit CAL-F05: heterogeneous merges are forbidden even with allow_heterogeneous=True
+    r_block = client.post(
         f"/calendar/{cid}/periods/merge",
         json={"period_ids": [fri_id, sat_id], "allow_heterogeneous": True},
     )
-    assert r_ok.status_code == 200
+    assert r_block.status_code == 422
+    assert "HETEROGENEOUS_MERGE_FORBIDDEN" in r_block.text
 
 
 def test_cal04_merge_requires_exact_zero_second_contiguity():

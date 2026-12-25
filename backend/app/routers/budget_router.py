@@ -78,7 +78,14 @@ class MonteCarloRequest(BaseModel):
 
 
 def _budget_error_status(msg: str) -> int:
-    if msg.startswith(("INSUFFICIENT_PLAN_DATA", "INVALID_BUDGET_PARAMETER", "INVALID_CAPEX_PERIOD")):
+    if msg.startswith((
+        "INSUFFICIENT_PLAN_DATA",
+        "INVALID_BUDGET_PARAMETER",
+        "INVALID_CAPEX_PERIOD",
+        "MIXED_CALENDAR_SCHEDULE",
+        "INVALID_CALENDAR",
+        "INVALID_CORRELATION_MATRIX",
+    )):
         return 422
     return 404
 
@@ -155,10 +162,13 @@ def delete_budget_scenario(scenario_id: str, db: Session = Depends(get_db)):
 def evaluate_budget_scenario(
     scenario_id: str,
     actuals_source_type: str = Query("survey", description="survey | weighbridge | plant_feed"),
+    calendar_id: Optional[str] = Query(None, description="Explicit calendar ID for mixed-calendar schedules"),
     db: Session = Depends(get_db),
 ):
     try:
-        return BudgetService(db).evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type)
+        return BudgetService(db).evaluate_scenario(
+            scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id
+        )
     except ValueError as exc:
         msg = str(exc)
         raise HTTPException(status_code=_budget_error_status(msg), detail=msg) from exc
@@ -169,13 +179,17 @@ def run_monte_carlo(
     scenario_id: str,
     payload: Optional[MonteCarloRequest] = None,
     actuals_source_type: str = Query("survey", description="survey | weighbridge | plant_feed"),
+    calendar_id: Optional[str] = Query(None, description="Explicit calendar ID for mixed-calendar schedules"),
     db: Session = Depends(get_db),
 ):
     """Run vectorized Monte Carlo NPV simulation with P10/P50/P90 & cumulative probability S-curve."""
     req = payload or MonteCarloRequest()
     try:
         return BudgetService(db).run_monte_carlo(
-            scenario_id, actuals_source_type=actuals_source_type, **req.model_dump()
+            scenario_id,
+            actuals_source_type=actuals_source_type,
+            calendar_id=calendar_id,
+            **req.model_dump(),
         )
     except ValueError as exc:
         msg = str(exc)
@@ -183,12 +197,16 @@ def run_monte_carlo(
 
 
 @router.post("/site/{site_id}/compare")
-def compare_site_scenarios(site_id: str, db: Session = Depends(get_db)):
+def compare_site_scenarios(
+    site_id: str,
+    calendar_id: Optional[str] = Query(None, description="Explicit calendar ID for mixed-calendar schedules"),
+    db: Session = Depends(get_db),
+):
     """Evaluate and rank all budget scenarios for a site side-by-side."""
     if not db.query(Site).filter(Site.site_id == site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
     try:
-        return BudgetService(db).compare_scenarios(site_id)
+        return BudgetService(db).compare_scenarios(site_id, calendar_id=calendar_id)
     except ValueError as exc:
         msg = str(exc)
         raise HTTPException(status_code=_budget_error_status(msg), detail=msg) from exc
@@ -199,14 +217,21 @@ def export_budget_scenario(
     scenario_id: str,
     format: str = Query("csv", description="csv | html"),
     actuals_source_type: str = Query("survey", description="survey | weighbridge | plant_feed"),
+    calendar_id: Optional[str] = Query(None, description="Explicit calendar ID for mixed-calendar schedules"),
     db: Session = Depends(get_db),
 ):
     svc = BudgetService(db)
     try:
         if format.lower().strip() == "html":
-            return HTMLResponse(content=svc.export_html(scenario_id, actuals_source_type=actuals_source_type))
+            return HTMLResponse(
+                content=svc.export_html(
+                    scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id
+                )
+            )
         return PlainTextResponse(
-            content=svc.export_csv(scenario_id, actuals_source_type=actuals_source_type),
+            content=svc.export_csv(
+                scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id
+            ),
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="mine_budget_{scenario_id[:8]}.csv"'},
         )

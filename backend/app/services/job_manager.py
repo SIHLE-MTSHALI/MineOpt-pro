@@ -64,10 +64,14 @@ class OptimizationJobManager:
         mode: str = "full",
         session_factory: Callable = SessionLocal,
         calendar_id: Optional[str] = None,
+        horizon_start_period_id: Optional[str] = None,
+        horizon_end_period_id: Optional[str] = None,
         planning_horizon_id: Optional[str] = None,
         objective_profile_id: Optional[str] = None,
+        time_limit_seconds: int = 30,
         coal_value_per_tonne: Optional[float] = None,
         waste_value_per_tonne: Optional[float] = None,
+        discount_rate_per_period: Optional[float] = None,
         enforce_full_extraction: bool = False,
     ) -> JobState:
         job_id = str(uuid.uuid4())
@@ -101,10 +105,18 @@ class OptimizationJobManager:
                         schedule_version_id=schedule_version_id,
                         mode=mode,
                         calendar_id=calendar_id,
+                        horizon_start_period_id=horizon_start_period_id,
+                        horizon_end_period_id=horizon_end_period_id,
                         planning_horizon_id=planning_horizon_id,
                         objective_profile_id=objective_profile_id,
+                        time_limit_seconds=time_limit_seconds,
                         coal_value_per_tonne=coal_value_per_tonne,
                         waste_value_per_tonne=waste_value_per_tonne,
+                        discount_rate_per_period=(
+                            discount_rate_per_period
+                            if discount_rate_per_period is not None
+                            else 0.015
+                        ),
                         enforce_full_extraction=enforce_full_extraction,
                     ),
                 )

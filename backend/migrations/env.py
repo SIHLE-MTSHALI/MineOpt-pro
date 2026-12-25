@@ -20,8 +20,14 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 database_url = os.environ.get("DATABASE_URL")
-if database_url:
-    config.set_main_option("sqlalchemy.url", database_url)
+configured_url = config.get_main_option("sqlalchemy.url") or ""
+_backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_default_sqlite_url = f"sqlite:///{os.path.join(_backend_dir, 'mineopt_pro.db')}".replace("\\", "/")
+_configured_norm = configured_url.replace("\\", "/")
+# Respect explicit programmatic sqlalchemy.url overrides (e.g. per-test tmp DBs),
+# falling back to DATABASE_URL when alembic.ini still holds its default placeholder.
+if database_url and (not _configured_norm or _configured_norm == _default_sqlite_url or _configured_norm == "sqlite:///./mineopt_pro.db"):
+    config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 
 def run_migrations_offline() -> None:

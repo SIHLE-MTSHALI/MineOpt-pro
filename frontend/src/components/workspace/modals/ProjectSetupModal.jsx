@@ -57,7 +57,14 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
   const [calShiftsPerDay, setCalShiftsPerDay] = useState('2');
   const [calFyStartMonth, setCalFyStartMonth] = useState('1');
   const [calWeekStartDay, setCalWeekStartDay] = useState('0');
+  const [calTimezone, setCalTimezone] = useState(() => currentSite?.time_zone || 'UTC');
   const [calWorkDays, setCalWorkDays] = useState([0, 1, 2, 3, 4, 5, 6]);
+
+  useEffect(() => {
+    if (currentSite?.time_zone) {
+      setCalTimezone(currentSite.time_zone);
+    }
+  }, [currentSite?.site_id, currentSite?.time_zone]);
   const [calCustomUnit, setCalCustomUnit] = useState('days');
   const [calCustomValue, setCalCustomValue] = useState('10');
   const [calIsDefault, setCalIsDefault] = useState(false);
@@ -204,6 +211,7 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
         shifts_per_day: Number(calShiftsPerDay) || 2,
         fiscal_year_start_month: Number(calFyStartMonth) || 1,
         week_start_day: Number(calWeekStartDay) || 0,
+        timezone: calTimezone || currentSite?.time_zone || 'UTC',
         working_days_of_week: calWorkDays,
         is_default: calIsDefault,
       };
@@ -638,6 +646,16 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
                       <option value="Custom">Custom Interval</option>
                       <option value="Hybrid">Hybrid Multi-Res</option>
                     </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Timezone (IANA)</span>
+                    <input
+                      aria-label="Calendar timezone"
+                      value={calTimezone}
+                      onChange={(e) => setCalTimezone(e.target.value)}
+                      placeholder="Africa/Johannesburg"
+                      className="w-40 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                    />
                   </label>
                   {calGranularity !== 'Hybrid' && (
                     <label className="space-y-1">

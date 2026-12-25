@@ -429,8 +429,9 @@ class BudgetService:
 
         mat_map = {m.material_type_id: m for m in self.db.query(MaterialType).filter(MaterialType.site_id == site_id).all()}
 
-        # Group shift assignments by period (only positive hours inside selected calendar — FIN-02)
+        # Group shift assignments by period (only positive hours inside selected calendar — FIN-02 / CAL-F10)
         shift_hours_by_period: Dict[str, float] = {}
+        shift_excluded_other_cal_count = 0
         assigns: List[ShiftAssignment] = []
         if period_map:
             assigns = (
@@ -440,12 +441,15 @@ class BudgetService:
             )
             for a in assigns:
                 hrs = getattr(a, "planned_productive_hours", None)
-                if hrs is not None and float(hrs) > 0.0 and a.period_id in period_map:
-                    shift_hours_by_period[a.period_id] = shift_hours_by_period.get(a.period_id, 0.0) + float(hrs)
+                if hrs is not None and float(hrs) > 0.0:
+                    if a.period_id in period_map:
+                        shift_hours_by_period[a.period_id] = shift_hours_by_period.get(a.period_id, 0.0) + float(hrs)
+                    else:
+                        shift_excluded_other_cal_count += 1
         shift_hours_source = "shift_assignments" if shift_hours_by_period else "none"
         labor_modeled = False
 
-        # Actual production records filtered strictly to a single reporting basis (FIN-04)
+        # Actual production records filtered strictly to a single reporting basis & calendar (FIN-04 / CAL-F10)
         actuals = (
             self.db.query(ActualProductionRecord)
             .filter(ActualProductionRecord.site_id == site_id)
@@ -454,6 +458,9 @@ class BudgetService:
         actual_by_period: Dict[str, float] = {}
         actuals_included_count = 0
         actuals_excluded_count = 0
+        actuals_excluded_other_cal_count = 0
+        actuals_excluded_other_cal_tonnes = 0.0
+        actuals_unassigned_period_count = 0
         for act in actuals:
             rec_source = (getattr(act, "source_type", None) or "").strip().lower()
             if rec_source != norm_source:
@@ -462,22 +469,44 @@ class BudgetService:
             if norm_source == "survey" and not is_comparable_mine_survey_record(act):
                 actuals_excluded_count += 1
                 continue
-            if act.period_id and act.period_id in period_map:
+            if not act.period_id:
+                actuals_unassigned_period_count += 1
+                continue
+            if act.period_id in period_map:
                 actual_by_period[act.period_id] = actual_by_period.get(act.period_id, 0.0) + float(act.actual_tonnes or 0.0)
                 actuals_included_count += 1
+            else:
+                actuals_excluded_other_cal_count += 1
+                actuals_excluded_other_cal_tonnes += max(0.0, float(act.actual_tonnes or 0.0))
+
+        cal_tz = "UTC"
+        if selected_cal_id is not None:
+            cal_obj = self.db.query(Calendar).filter(Calendar.calendar_id == selected_cal_id).first()
+            if cal_obj is not None and getattr(cal_obj, "timezone", None):
+                cal_tz = str(cal_obj.timezone)
 
         if tasks and periods:
+            from .calendar_service import elapsed_hours as _cal_elapsed_hours
+
             t0_dt = periods[0].start_datetime
             buckets: Dict[str, Dict[str, Any]] = {}
             for i, p in enumerate(periods):
-                el_yrs = (
-                    max(0.0, (p.start_datetime - t0_dt).total_seconds() / (365.25 * 86400.0))
-                    if (p.start_datetime is not None and t0_dt is not None)
-                    else None
-                )
+                el_yrs: Optional[float] = None
+                if p.start_datetime is not None and t0_dt is not None:
+                    try:
+                        el_yrs = max(0.0, _cal_elapsed_hours(t0_dt, p.start_datetime, cal_tz) / (365.25 * 24.0))
+                    except ValueError:
+                        el_yrs = max(0.0, (p.start_datetime - t0_dt).total_seconds() / (365.25 * 86400.0))
+                dur_h = float(getattr(p, "duration_hours", None) or 0.0)
+                if dur_h <= 0.0 and p.start_datetime is not None and p.end_datetime is not None:
+                    try:
+                        dur_h = max(0.0, _cal_elapsed_hours(p.start_datetime, p.end_datetime, cal_tz))
+                    except ValueError:
+                        dur_h = max(0.0, (p.end_datetime - p.start_datetime).total_seconds() / 3600.0)
                 buckets[p.period_id] = {
                     "calendar_period_index": i,
                     "elapsed_years": el_yrs,
+                    "duration_hours": dur_h,
                     "period_id": p.period_id,
                     "period_name": p.name,
                     "coal_tonnes": 0.0,
@@ -557,6 +586,10 @@ class BudgetService:
                     "actuals_source_type": norm_source,
                     "actuals_records_included": actuals_included_count,
                     "actuals_records_excluded_other_sources": actuals_excluded_count,
+                    "actuals_excluded_other_calendar_count": actuals_excluded_other_cal_count,
+                    "actuals_excluded_other_calendar_tonnes": round(actuals_excluded_other_cal_tonnes, 2),
+                    "actuals_unassigned_period_count": actuals_unassigned_period_count,
+                    "shift_assignments_excluded_other_calendar_count": shift_excluded_other_cal_count,
                     "period_count": len(ordered),
                     "leading_zero_volume_periods_preserved": first_idx,
                     "zero_volume_periods_preserved": zero_count,
@@ -673,6 +706,10 @@ class BudgetService:
         tot_rom_coal = tot_saleable = tot_waste_bcm = tot_waste_tonnes = 0.0
         tot_mining_cost = tot_db_cost = tot_haul_cost = tot_chpp_cost = tot_rehab_cost = tot_overhead_cost = tot_labor_cost = tot_royalty = 0.0
 
+        durs = [float(b.get("duration_hours") or 0.0) for b in buckets if float(b.get("duration_hours") or 0.0) > 0.0]
+        is_heterogeneous_durations = bool(durs) and (max(durs) / max(1e-6, min(durs)) > 1.25)
+        ref_overhead_period_hours = 8766.0 / max(1.0, float(sc.periods_per_year or 4.0))
+
         for idx, b in enumerate(buckets):
             cal_idx = int(b.get("calendar_period_index", idx))
             coal_t = float(b["coal_tonnes"])
@@ -690,7 +727,11 @@ class BudgetService:
             chpp = coal_t * float(sc.chpp_processing_cost_per_t) * mining_cost_mult
             rehab = waste_bcm * float(sc.rehab_closure_cost_per_bcm) * mining_cost_mult
             labor = float(b["shift_hours"]) * float(sc.labor_cost_per_shift_hour) * mining_cost_mult
-            overhead = float(sc.fixed_overhead_per_period)
+            b_dur = float(b.get("duration_hours") or 0.0)
+            if is_heterogeneous_durations and b_dur > 0.0:
+                overhead = float(sc.fixed_overhead_per_period) * (b_dur / ref_overhead_period_hours)
+            else:
+                overhead = float(sc.fixed_overhead_per_period)
 
             non_roy_opex = waste_mine + coal_mine + drill_blast + haulage + chpp + rehab + labor + overhead
             opex = non_roy_opex + royalty
@@ -891,6 +932,19 @@ class BudgetService:
                 f"({float(provenance.get('excluded_other_calendar_task_tonnes') or 0.0):,.1f} t) "
                 "belong to a different calendar and were excluded from valuation."
             )
+        excl_act_cnt = int(provenance.get("actuals_excluded_other_calendar_count") or 0)
+        if excl_act_cnt > 0:
+            warnings.append(
+                f"EXCLUDED_OTHER_CALENDAR_ACTUALS: {excl_act_cnt} actual record(s) "
+                f"({float(provenance.get('actuals_excluded_other_calendar_tonnes') or 0.0):,.1f} t) "
+                "belong to a different calendar and were excluded from variance tracking."
+            )
+        excl_shift_cnt = int(provenance.get("shift_assignments_excluded_other_calendar_count") or 0)
+        if excl_shift_cnt > 0:
+            warnings.append(
+                f"EXCLUDED_OTHER_CALENDAR_SHIFTS: {excl_shift_cnt} shift assignment(s) "
+                "belong to a different calendar and were excluded from labor hours."
+            )
         for item in base["unallocated_capex_items"]:
             warnings.append(
                 f"OUT_OF_HORIZON_CAPEX: '{item['item']}' at period_index={item['period_index']} "
@@ -1056,6 +1110,7 @@ class BudgetService:
         price_yield_corr: float = 0.0,
         opex_capex_corr: float = 0.20,
         actuals_source_type: str = "survey",
+        calendar_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Vectorized correlated Monte Carlo NPV simulation matching deterministic tax/depreciation/loss-CF."""
         import numpy as np
@@ -1092,7 +1147,9 @@ class BudgetService:
                 raise ValueError(f"INVALID_BUDGET_PARAMETER: {name} must be in [-0.99, 0.99].")
 
         data_source, _, buckets, provenance = self._gather_period_volumes(
-            sc.site_id, sc.schedule_version_id, actuals_source_type=actuals_source_type
+            sc.site_id, sc.schedule_version_id,
+            actuals_source_type=actuals_source_type,
+            calendar_id=calendar_id,
         )
         base = self._run_cashflow_pass(buckets, sc, include_details=True)
 
@@ -1230,12 +1287,12 @@ class BudgetService:
             "histogram": histogram,
         }
 
-    def compare_scenarios(self, site_id: str) -> Dict[str, Any]:
+    def compare_scenarios(self, site_id: str, calendar_id: Optional[str] = None) -> Dict[str, Any]:
         """Evaluate and compare all saved budget scenarios for a site side-by-side."""
         rows = self.list_scenarios(site_id)
         compared = []
         for sc in rows:
-            ev = self.evaluate_scenario(sc.scenario_id)
+            ev = self.evaluate_scenario(sc.scenario_id, calendar_id=calendar_id)
             k = ev["kpis"]
             min_cum = min((p["cumulative_cashflow"] for p in ev["periods"]), default=0.0)
             compared.append({
@@ -1268,10 +1325,10 @@ class BudgetService:
             "scenarios": bankable_list + non_bankable_list,
         }
 
-    def export_csv(self, scenario_id: str, actuals_source_type: str = "survey") -> str:
+    def export_csv(self, scenario_id: str, actuals_source_type: str = "survey", calendar_id: Optional[str] = None) -> str:
         from .csv_safety import sanitize_csv_cell
 
-        rep = self.evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type)
+        rep = self.evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id)
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["MineOpt Pro Mine Budget & LOM Cashflow Model"])
@@ -1302,8 +1359,8 @@ class BudgetService:
             ])
         return buf.getvalue()
 
-    def export_html(self, scenario_id: str, actuals_source_type: str = "survey") -> str:
-        rep = self.evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type)
+    def export_html(self, scenario_id: str, actuals_source_type: str = "survey", calendar_id: Optional[str] = None) -> str:
+        rep = self.evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id)
         k = rep["kpis"]
         cur = html.escape(rep["currency"])
         warnings_html = ""

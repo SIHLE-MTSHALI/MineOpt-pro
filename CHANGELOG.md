@@ -4,6 +4,18 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.28.0] — 2026-12-25 (Fifth Deep Audit Wave 16: Calendar Horizon Preflight, Demand FKs, DST Normalizer & Test DB Isolation)
+
+### Fixed
+- **Horizon & Calendar Preflight (`H-01`, `CAL-F02`, `SOL-F06`, `#178`)**: Validated calendar existence, non-empty periods, explicit horizon boundary ownership, and `start <= end` inside `ScheduleEngine.validate_calendar_and_horizon` before persisting `ScheduleRunRequest` (making `horizon_start_period`/`horizon_end_period` nullable in Alembic `a7b1c2d3e4f5`, never writing `""` FKs). `/optimization/run-fast` and `/run-full` return `422` instead of `500` on missing/unknown/empty calendars; `production_optimizer.py` fails closed with `INVALID_HORIZON_BOUND` instead of silently widening to the full calendar; `AsyncJobRequest` / `job_manager.py` forward horizon bounds, `time_limit_seconds`, and `discount_rate_per_period`.
+- **Demand Foreign Keys (`H-02`, `#178`)**: Added `ForeignKey("periods.period_id")` on `demand_schedules.period_id` and `demand_fulfillments.period_id` (+ `schedule_versions.version_id` on `demand_fulfillments.schedule_version_id`) via Alembic `a7b1c2d3e4f5`, enabling `assert_periods_unused` to return `409` before split/merge/delete.
+- **Strict Calendar Normalizer, Interval Flags, Merge & Settings Recompute (`CAL-F04`–`CAL-F08`, `CAL-F12`, `#178`)**: Added `normalize_calendar_datetime` (converting offset-aware ISO timestamps cleanly into local wall time and rejecting spring-forward nonexistent DST times with `422`); computed full-interval working/maintenance flags and always recomputed split children independently; blocked `["p1", "p1"]` self-merges and flag-destroying heterogeneous merges; recomputed derived period duration/group labels on `PUT /calendar/{id}`; enforced `assert_periods_unused` on period date edits, half-open `[start, end)` filtering, timezone-aware `/current-period`, and Hybrid/split `<= 1095` caps.
+- **Budget Calendar API, Exclusion Provenance & UI Timezone (`CAL-F09`–`CAL-F11`, `#178`)**: Added `calendar_id` query parameter across all `/budget/*` endpoints, mapped `MIXED_CALENDAR_SCHEDULE`/`INVALID_CALENDAR`/`INVALID_CORRELATION_MATRIX` to `422` (not `404`), reported excluded other-calendar actuals/shifts with warnings, scaled fixed overhead proportionally on heterogeneous-duration calendars, and seeded/sent calendar `timezone` in `ProjectSetupModal.jsx`.
+- **Test Database Isolation (`DEL-F06`, `#178`)**: Configured an isolated temporary SQLite database in `backend/tests/conftest.py` *before* importing `app.database`/`app.main` with strict `Path.relative_to` validation and automatic `Base.metadata.create_all`.
+
+### Testing
+- Added `backend/tests/test_fifth_audit_wave16_calendars_and_horizons.py` covering `H-01`, `H-02`, `CAL-F02`, `CAL-F04`–`CAL-F10`, `CAL-F12`, `SOL-F06`, and `DEL-F06`.
+
 ## [2.27.0] — 2026-12-24 (Fourth Deep Audit Wave 15: Delivery Hardening, Observability Resilience & UI Abort Isolation)
 
 ### Fixed
