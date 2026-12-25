@@ -47,33 +47,48 @@ jobs:
             echo "Invalid semantic version tag: $TAG" >&2
             exit 1
           fi
-          git fetch origin main:refs/remotes/origin/main
+          git fetch origin +refs/heads/main:refs/remotes/origin/main
           if ! git merge-base --is-ancestor "refs/tags/$TAG" refs/remotes/origin/main; then
             echo "Tag $TAG is not an ancestor of origin/main — refusing to publish release." >&2
             exit 1
           fi
+          VERSION="${TAG#v}"
+          REPO_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ "$REPO_VERSION" != "$VERSION" ]]; then
+            echo "Tag version ($VERSION) does not match VERSION file ($REPO_VERSION)." >&2
+            exit 1
+          fi
           TARGET_SHA="$(git rev-list -n 1 "refs/tags/$TAG")"
-          echo "Verifying green CI checks for commit $TARGET_SHA..."
+          echo "Verifying green GitHub Actions CI checks for commit $TARGET_SHA..."
           CI_STATUS="missing"
-          for attempt in $(seq 1 24); do
-            CI_STATUS="$(gh api "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '
-              [.check_runs[] | select(.name == "backend" or .name == "frontend")] as $req |
-              if ($req | length) < 2 then "missing"
-              elif any($req[]; .status != "completed") then "pending"
-              elif all($req[]; .conclusion == "success") then "ok"
+          for attempt in $(seq 1 36); do
+            CI_STATUS="$(gh api --paginate "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '
+              [(.check_runs // [])[]
+                | select(.app.slug == "github-actions")
+                | select(.name == "backend" or .name == "frontend")]
+              | group_by(.name)
+              | map(sort_by(.started_at // .created_at // "") | last) as $latest |
+              if ([$latest[] | .name] | sort) != ["backend", "frontend"] then "missing"
+              elif any($latest[]; .status != "completed") then "pending"
+              elif all($latest[]; .conclusion == "success") then "ok"
               else "failed" end
             ')"
             if [[ "$CI_STATUS" == "ok" || "$CI_STATUS" == "failed" ]]; then
               break
             fi
-            echo "Attempt $attempt/24: CI status=$CI_STATUS — waiting 15s..."
+            echo "Attempt $attempt/36: CI status=$CI_STATUS — waiting 15s..."
             sleep 15
           done
           if [[ "$CI_STATUS" != "ok" ]]; then
-            echo "Required CI check runs (backend, frontend) are not green for $TARGET_SHA (status=$CI_STATUS)." >&2
+            echo "Required CI check runs (backend, frontend) from github-actions are not green for $TARGET_SHA (status=$CI_STATUS)." >&2
             exit 1
           fi
-          VERSION="${TAG#v}"
+
+          # Record tag signature status honestly (enforcing GPG/Sigstore requires maintainer signing key secret).
+          TAG_SIGNED="false"
+          if git verify-tag "$TAG" >/dev/null 2>&1; then
+            TAG_SIGNED="true"
+          fi
 
           # Determine previous semantic version tag strictly smaller than TAG
           PREV_TAG="$(git tag -l 'v*.*.*' --sort=v:refname | awk -v cur="$TAG" '
@@ -99,13 +114,32 @@ jobs:
               --output "$NOTES_FILE"
           fi
 
+          MANIFEST_DIR="$(mktemp -d)"
+          cat > "$MANIFEST_DIR/provenance.json" <<EOF
+          {
+            "repository": "$REPO",
+            "tag": "$TAG",
+            "version": "$VERSION",
+            "commit_sha": "$TARGET_SHA",
+            "tag_signature_verified": $TAG_SIGNED,
+            "required_checks_app": "github-actions",
+            "required_checks": ["backend", "frontend"],
+            "workflow_run_id": "${GITHUB_RUN_ID:-}",
+            "generated_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          (cd "$MANIFEST_DIR" && sha256sum provenance.json > SHA256SUMS.txt)
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             # Edit in place to preserve any attached binary/video assets
             gh release edit "$TAG" \
               --title "$TITLE" \
               --notes-file "$NOTES_FILE"
+            gh release upload "$TAG" "$MANIFEST_DIR/provenance.json" "$MANIFEST_DIR/SHA256SUMS.txt" --clobber
           else
             gh release create "$TAG" \
+              "$MANIFEST_DIR/provenance.json" \
+              "$MANIFEST_DIR/SHA256SUMS.txt" \
               --title "$TITLE" \
               --notes-file "$NOTES_FILE" \
               --verify-tag

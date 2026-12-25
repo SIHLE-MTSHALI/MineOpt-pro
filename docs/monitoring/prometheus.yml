@@ -1,0 +1,15 @@
+# Sample Prometheus scrape configuration for MineOpt Pro
+# Set METRICS_SCRAPE_TOKEN in backend environment and mount the matching token file.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+scrape_configs:
+  - job_name: mineopt-backend
+    metrics_path: /health/metrics
+    scheme: http
+    static_configs:
+      - targets: ["backend:8000"]
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/mineopt_metrics_token

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useRef } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { DockviewReact } from 'dockview';
 import ErrorBoundary from '../ui/ErrorBoundary';
 import LayerTreePanel from './panels/LayerTreePanel';
@@ -6,24 +6,33 @@ import PropertiesInspectorPanel from './panels/PropertiesInspectorPanel';
 import { useAuth } from '../../context/AuthContext';
 import { useSite } from '../../context/SiteContext';
 import { useWorkspaceStore } from '../../store/workspaceStore';
+import { createReloadableLazy } from '../../utils/lazyWithRetry';
 
-const Viewport3DPanel = lazy(() => import('./panels/Viewport3DPanel'));
-const CadDraftingPanel = lazy(() => import('./panels/CadDraftingPanel'));
-const ScheduleGanttPanel = lazy(() => import('./panels/ScheduleGanttPanel'));
-const MaterialFlowPanel = lazy(() => import('./panels/MaterialFlowPanel'));
-const ShiftRosterPanel = lazy(() => import('./panels/ShiftRosterPanel'));
-const DiagnosticsPanel = lazy(() => import('./panels/DiagnosticsPanel'));
-const GeologyToolsPanel = lazy(() => import('./panels/GeologyToolsPanel'));
-const MineDesignPanel = lazy(() => import('./panels/MineDesignPanel'));
-const SectionViewerPanel = lazy(() => import('./panels/SectionViewerPanel'));
-const HaulagePanel = lazy(() => import('./panels/HaulagePanel'));
-const BudgetingPanel = lazy(() => import('./panels/BudgetingPanel'));
-const ReconciliationPanel = lazy(() => import('./panels/ReconciliationPanel'));
-const AdminPanel = lazy(() => import('./panels/AdminPanel'));
+const Viewport3DPanel = createReloadableLazy(() => import('./panels/Viewport3DPanel'));
+const CadDraftingPanel = createReloadableLazy(() => import('./panels/CadDraftingPanel'));
+const ScheduleGanttPanel = createReloadableLazy(() => import('./panels/ScheduleGanttPanel'));
+const MaterialFlowPanel = createReloadableLazy(() => import('./panels/MaterialFlowPanel'));
+const ShiftRosterPanel = createReloadableLazy(() => import('./panels/ShiftRosterPanel'));
+const DiagnosticsPanel = createReloadableLazy(() => import('./panels/DiagnosticsPanel'));
+const GeologyToolsPanel = createReloadableLazy(() => import('./panels/GeologyToolsPanel'));
+const MineDesignPanel = createReloadableLazy(() => import('./panels/MineDesignPanel'));
+const SectionViewerPanel = createReloadableLazy(() => import('./panels/SectionViewerPanel'));
+const HaulagePanel = createReloadableLazy(() => import('./panels/HaulagePanel'));
+const BudgetingPanel = createReloadableLazy(() => import('./panels/BudgetingPanel'));
+const ReconciliationPanel = createReloadableLazy(() => import('./panels/ReconciliationPanel'));
+const AdminPanel = createReloadableLazy(() => import('./panels/AdminPanel'));
 
-function PanelSlot({ fallbackTitle, resetKey, children }) {
+function PanelSlot({ fallbackTitle, resetKey, lazyComponent, children }) {
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const handleReset = useCallback(() => {
+    if (lazyComponent && typeof lazyComponent.reset === 'function') {
+      lazyComponent.reset();
+    }
+    setReloadNonce((n) => n + 1);
+  }, [lazyComponent]);
+  const combinedKey = `${resetKey || 'static'}:${reloadNonce}`;
   return (
-    <ErrorBoundary key={resetKey} fallbackTitle={fallbackTitle}>
+    <ErrorBoundary key={combinedKey} fallbackTitle={fallbackTitle} onReset={handleReset}>
       <Suspense
         fallback={
           <div className="flex h-full w-full items-center justify-center bg-[var(--surface-0)] text-xs text-[var(--text-secondary)]">
@@ -31,98 +40,63 @@ function PanelSlot({ fallbackTitle, resetKey, children }) {
           </div>
         }
       >
-        {children}
+        {React.isValidElement(children) && lazyComponent
+          ? React.cloneElement(children, { reloadNonce })
+          : children}
       </Suspense>
     </ErrorBoundary>
   );
 }
 
-function Viewport3DSlot() {
+function usePanelContextKey() {
   const { currentSiteId } = useSite();
   const { user } = useAuth();
   const roleKey = Array.isArray(user?.roles)
     ? [...user.roles].sort().join(',')
     : user?.role || '';
-  const contextKey = `${currentSiteId || 'none'}:${user?.user_id || user?.username || 'anon'}:${roleKey}`;
+  return `${currentSiteId || 'none'}:${user?.user_id || user?.username || 'anon'}:${roleKey}`;
+}
+
+function Viewport3DSlot() {
+  const contextKey = usePanelContextKey();
   return (
-    <PanelSlot fallbackTitle="3D CAD Viewport Error" resetKey={contextKey}>
+    <PanelSlot fallbackTitle="3D CAD Viewport Error" resetKey={contextKey} lazyComponent={Viewport3DPanel}>
       <Viewport3DPanel key={contextKey} />
     </PanelSlot>
   );
 }
 
+function makePanelComponent(fallbackTitle, Component, isLazy = true) {
+  return function DockPanelEntry() {
+    const contextKey = usePanelContextKey();
+    return (
+      <PanelSlot
+        fallbackTitle={fallbackTitle}
+        resetKey={contextKey}
+        lazyComponent={isLazy ? Component : null}
+      >
+        <Component />
+      </PanelSlot>
+    );
+  };
+}
+
 const PANEL_COMPONENTS = {
   viewport3d: Viewport3DSlot,
-  layerTree: () => (
-    <PanelSlot fallbackTitle="Layer Tree Error">
-      <LayerTreePanel />
-    </PanelSlot>
-  ),
-  properties: () => (
-    <PanelSlot fallbackTitle="Properties Inspector Error">
-      <PropertiesInspectorPanel />
-    </PanelSlot>
-  ),
-  cadTools: () => (
-    <PanelSlot fallbackTitle="CAD Drafting Studio Error">
-      <CadDraftingPanel />
-    </PanelSlot>
-  ),
-  geology: () => (
-    <PanelSlot fallbackTitle="Geology Tools Error">
-      <GeologyToolsPanel />
-    </PanelSlot>
-  ),
-  mineDesign: () => (
-    <PanelSlot fallbackTitle="Mine Design Studio Error">
-      <MineDesignPanel />
-    </PanelSlot>
-  ),
-  gantt: () => (
-    <PanelSlot fallbackTitle="Schedule Gantt Error">
-      <ScheduleGanttPanel />
-    </PanelSlot>
-  ),
-  flow: () => (
-    <PanelSlot fallbackTitle="Material Flow Error">
-      <MaterialFlowPanel />
-    </PanelSlot>
-  ),
-  budget: () => (
-    <PanelSlot fallbackTitle="Mine Budgeting & Cashflow Error">
-      <BudgetingPanel />
-    </PanelSlot>
-  ),
-  roster: () => (
-    <PanelSlot fallbackTitle="Shift Roster Error">
-      <ShiftRosterPanel />
-    </PanelSlot>
-  ),
-  diagnostics: () => (
-    <PanelSlot fallbackTitle="Diagnostics Error">
-      <DiagnosticsPanel />
-    </PanelSlot>
-  ),
-  sectionViewer: () => (
-    <PanelSlot fallbackTitle="2D Section Viewer Error">
-      <SectionViewerPanel />
-    </PanelSlot>
-  ),
-  haulage: () => (
-    <PanelSlot fallbackTitle="3D Haulage & Fleet Error">
-      <HaulagePanel />
-    </PanelSlot>
-  ),
-  reconciliation: () => (
-    <PanelSlot fallbackTitle="Reconciliation Error">
-      <ReconciliationPanel />
-    </PanelSlot>
-  ),
-  admin: () => (
-    <PanelSlot fallbackTitle="Admin & Governance Error">
-      <AdminPanel />
-    </PanelSlot>
-  ),
+  layerTree: makePanelComponent('Layer Tree Error', LayerTreePanel, false),
+  properties: makePanelComponent('Properties Inspector Error', PropertiesInspectorPanel, false),
+  cadTools: makePanelComponent('CAD Drafting Studio Error', CadDraftingPanel),
+  geology: makePanelComponent('Geology Tools Error', GeologyToolsPanel),
+  mineDesign: makePanelComponent('Mine Design Studio Error', MineDesignPanel),
+  gantt: makePanelComponent('Schedule Gantt Error', ScheduleGanttPanel),
+  flow: makePanelComponent('Material Flow Error', MaterialFlowPanel),
+  budget: makePanelComponent('Mine Budgeting & Cashflow Error', BudgetingPanel),
+  roster: makePanelComponent('Shift Roster Error', ShiftRosterPanel),
+  diagnostics: makePanelComponent('Diagnostics Error', DiagnosticsPanel),
+  sectionViewer: makePanelComponent('2D Section Viewer Error', SectionViewerPanel),
+  haulage: makePanelComponent('3D Haulage & Fleet Error', HaulagePanel),
+  reconciliation: makePanelComponent('Reconciliation Error', ReconciliationPanel),
+  admin: makePanelComponent('Admin & Governance Error', AdminPanel),
 };
 
 const MODE_TO_PANEL = {

@@ -94,8 +94,21 @@ def _set_refresh_cookie(response: Response, token: str) -> None:
     )
 
 
+_DUMMY_BCRYPT_HASH = AuthService.get_password_hash("mineopt-dummy-constant-time-check")
+
+
 def _clear_refresh_cookie(response: Response) -> None:
-    response.delete_cookie(REFRESH_COOKIE_NAME, path=REFRESH_COOKIE_PATH)
+    """Clear both current default path and legacy /auth cookie path with matching flags (SEC-F02)."""
+    is_prod = os.environ.get("ENVIRONMENT", "development").lower() == "production"
+    paths_to_clear = {REFRESH_COOKIE_PATH, "/", "/auth"}
+    for cpath in paths_to_clear:
+        response.delete_cookie(
+            REFRESH_COOKIE_NAME,
+            path=cpath,
+            httponly=True,
+            samesite="lax",
+            secure=is_prod,
+        )
 
 
 class UserCreate(BaseModel):
@@ -105,12 +118,6 @@ class UserCreate(BaseModel):
     password: str = Field(..., min_length=8, max_length=128)
     email: Optional[str] = None
     display_name: Optional[str] = None
-
-
-class TokenRefreshRequest(BaseModel):
-    """Refresh token payload."""
-
-    refresh_token: str
 
 
 def _get_or_create_role(db: Session, name: str, permissions: list[str]) -> models_core.Role:
@@ -206,6 +213,8 @@ def login_for_access_token(
     db: Session = Depends(get_db),
 ):
     """Authenticate user credentials against bcrypt hashes and issue JWTs + httpOnly refresh cookie."""
+    # SEC-F03: Block cross-site login CSRF before checking credentials or setting cookies.
+    _verify_cookie_origin(request)
     ip_address = resolve_client_ip(request)
     user_agent = request.headers.get("user-agent", "")
     username_lower = form_data.username.lower()
@@ -223,6 +232,8 @@ def login_for_access_token(
     )
 
     if not user or not user.is_active:
+        # Constant-time dummy bcrypt check to avoid username timing oracle.
+        AuthService.verify_password(form_data.password, _DUMMY_BCRYPT_HASH)
         audit_logger.log_auth_event(
             db=db,
             event_type="failed_login",
@@ -306,6 +317,7 @@ def refresh_token(
 ):
     """Issue a new access + refresh token pair using ONLY the httpOnly refresh cookie (SEC-05)."""
     ip_address = resolve_client_ip(request)
+    auth_rate_limiter.check_and_record(f"refresh:ip:{ip_address}", max_events=60, window_seconds=300, db=db)
     raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
 
     def _unauth_clear(detail: str) -> JSONResponse:
@@ -416,6 +428,8 @@ def logout(
     db: Session = Depends(get_db),
 ):
     """Invalidate current session via access token OR httpOnly refresh cookie, and clear cookie (SEC-05)."""
+    ip_address = resolve_client_ip(request)
+    auth_rate_limiter.check_and_record(f"logout:ip:{ip_address}", max_events=60, window_seconds=300, db=db)
     session_id = None
     username = "anonymous"
     user_id = None

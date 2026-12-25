@@ -4,6 +4,20 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.33.0] — 2026-12-25 (Fifth Deep Audit Wave 21: Tenant DML/Count Guard, Auth CSRF/Cookies, Atomic Metrics, Delivery Provenance & Real Lazy Recovery)
+
+### Fixed
+- **Tenant Guard for Counts, Subqueries, Bulk DML & `sites` Writes (`SEC-F01`, `#182`)**: Extended `tenant_guard.py` `_do_orm_execute_tenant_guard` to inject tenant `WHERE` predicates into bulk ORM `UPDATE`/`DELETE` statements and nested `Select`/subquery/CTE/join clauses (closing `Query.count()` bypassing `with_loader_criteria`); enforced `sites` table write/delete ownership in `_before_flush_tenant_guard` and `_after_flush_tenant_guard`.
+- **Legacy `/auth` Cookie Clearing & Login CSRF Protection (`SEC-F02`, `SEC-F03`, `#182`)**: Cleared BOTH `/` and legacy `/auth` refresh cookies with matching security attributes (`httponly`, `samesite="lax"`, `secure` in production); enforced `_verify_cookie_origin(request)` on `POST /auth/token` before credential checks or cookie writes; rate-limited `/auth/token/refresh` and `/auth/logout`; added constant-time dummy bcrypt check on missing/inactive accounts; removed unused `TokenRefreshRequest`.
+- **Atomic Redis Outage Recovery Metrics Flush (`DEL-F01`, `#182`)**: Guarded Redis metrics client globals under `_METRICS_LOCK`; serialized and atomically claimed/cleared pending deltas under `_FLUSH_LOCK` (re-queuing only unflushed items on error) so concurrent `Barrier(2)` threads cannot double-count or drive pending counts negative; returned `{}` when Redis is empty; emitted valid per-metric Prometheus `# TYPE` headers.
+- **Metrics Scraper Wiring, API Auth Docs & Release Provenance (`DEL-F02`, `DEL-F03`, `#182`)**: Wired `METRICS_SCRAPE_TOKEN` into `docker-compose.yml`, `docker-compose.prod.yml`, and `.env.example`; added sample `docs/monitoring/prometheus.yml`; corrected `generate_api_docs.py` auth classification for `/health/detailed`, `/health/metrics`, and `/auth/audit`; hardened `.github/workflows/release.yml` with `--paginate`, `app.slug == "github-actions"`, latest-run selection requiring both `backend` and `frontend`, `VERSION` tag match assertion, `36×15s` polling, and SHA-256 `provenance.json` / `SHA256SUMS.txt` manifests.
+- **Budget Panel Unified Op Sequence & Ref-Counted Busy (`DEL-F04`, `#182`)**: Unified `load`, `select`, `save`, and `fork` under `scenarioOpSeqRef`, aborted `load`/`fork`/`mc`/`compare`/`export` on site/scenario switch, and replaced boolean `busy` with ref-counted `busyCount` so stale forks cannot overwrite a newer selection or prematurely clear `busy`.
+- **Genuine Lazy Chunk Recovery (`DEL-F05`, `#182`)**: Added `frontend/src/utils/lazyWithRetry.js` (`createReloadableLazy`) so `ErrorBoundary` "Recover View" recreates `React.lazy(loader)` and re-attempts rejected dynamic imports instead of hitting React's cached rejection; wired route-level `ErrorBoundary` in `App.jsx` and `resetKey`/`onReset` across all 15 `PanelSlot`s in `WorkspaceDock.jsx`.
+
+### Testing
+- Added `backend/tests/test_fifth_audit_wave21_security_and_delivery.py` covering `SEC-F01`–`SEC-F03` and `DEL-F01`–`DEL-F02`.
+- Added `frontend/src/__tests__/Wave21RealAppResilience.test.jsx` testing real `createReloadableLazy` + `ErrorBoundary` chunk-rejection recovery and overlapping `BudgetingPanel` Fork-vs-Select race safety.
+
 ## [2.32.0] — 2026-12-25 (Fifth Deep Audit Wave 20: Like-for-Like Reconciliation, Per-Factor Provenance & Financial Tail/IRR Hardening)
 
 ### Fixed

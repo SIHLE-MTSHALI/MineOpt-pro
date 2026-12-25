@@ -22,6 +22,8 @@ from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 from fastapi import HTTPException, status
 from sqlalchemy import Table, event, inspect as sa_inspect, select
 from sqlalchemy.orm import Session, with_loader_criteria
+from sqlalchemy.sql import visitors
+from sqlalchemy.sql.selectable import Select
 
 from ..database import Base
 
@@ -443,7 +445,18 @@ def _before_flush_tenant_guard(
 
         for obj in touched:
             tbl = getattr(obj, "__table__", None)
-            if tbl is None or tbl.name in GLOBAL_TABLES:
+            if tbl is None:
+                continue
+            if tbl.name == "sites":
+                # SEC-F01: Non-admin guarded sessions cannot create/modify/delete foreign Site rows.
+                s_id = getattr(obj, "site_id", None)
+                if not s_id or s_id not in authorized_sites:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Access denied to site {s_id}",
+                    )
+                continue
+            if tbl.name in GLOBAL_TABLES:
                 continue
             if tbl.name not in paths:
                 raise HTTPException(
@@ -490,7 +503,17 @@ def _after_flush_tenant_guard(session: Session, _flush_context: Any) -> None:
             if obj in session.deleted:
                 continue
             tbl = getattr(obj, "__table__", None)
-            if tbl is None or tbl.name in GLOBAL_TABLES:
+            if tbl is None:
+                continue
+            if tbl.name == "sites":
+                s_id = getattr(obj, "site_id", None)
+                if not s_id or s_id not in authorized_sites:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Access denied to site {s_id}",
+                    )
+                continue
+            if tbl.name in GLOBAL_TABLES:
                 continue
             if tbl.name not in paths:
                 raise HTTPException(
@@ -544,10 +567,70 @@ def _build_site_filter_expr(
     return getattr(model_cls, first_fk).in_(sub_expr)
 
 
+def _build_table_site_filter_expr(
+    table_name: str, tbl: Any, authorized_sites: FrozenSet[str]
+):
+    """Build concrete SQLAlchemy Core Table-column site filter (works for bulk DML & subqueries)."""
+    if table_name == "sites":
+        return tbl.c.site_id.in_(authorized_sites)
+    paths = get_ownership_paths()
+    tables = Base.metadata.tables
+    path = paths.get(table_name)
+    if path is None:
+        return None
+    if not path:
+        return tbl.c.site_id.in_(authorized_sites)
+
+    first_fk, _, _ = path[0]
+    sub_expr = None
+    for idx in range(len(path) - 1, -1, -1):
+        _fk_col, parent_tbl_name, parent_pk_col = path[idx]
+        p_tbl = tables[parent_tbl_name]
+        if idx == len(path) - 1:
+            sub_expr = select(p_tbl.c[parent_pk_col]).where(
+                p_tbl.c.site_id.in_(authorized_sites)
+            )
+        else:
+            next_fk_col, _, _ = path[idx + 1]
+            sub_expr = select(p_tbl.c[parent_pk_col]).where(
+                p_tbl.c[next_fk_col].in_(sub_expr)
+            )
+    if sub_expr is None:
+        return None
+    return tbl.c[first_fk].in_(sub_expr)
+
+
+def _apply_nested_select_site_filters(
+    stmt: Any,
+    model_map: Dict[str, Any],
+    paths: Dict[str, List[Tuple[str, str, str]]],
+    authorized_sites: FrozenSet[str],
+) -> Any:
+    """Inject tenant WHERE predicates inside subqueries/CTEs/joins (closes Query.count() bypass, SEC-F01)."""
+
+    def _inject(elem: Any) -> Any:
+        if not isinstance(elem, Select):
+            return None
+        froms = elem.get_final_froms()
+        extra_preds = []
+        for fobj in froms:
+            if isinstance(fobj, Table):
+                tname = fobj.name
+                if tname == "sites":
+                    extra_preds.append(fobj.c.site_id.in_(authorized_sites))
+                elif tname not in GLOBAL_TABLES and tname in paths:
+                    expr = _build_table_site_filter_expr(tname, fobj, authorized_sites)
+                    if expr is not None:
+                        extra_preds.append(expr)
+        if not extra_preds:
+            return None
+        return elem.where(*extra_preds)
+
+    return visitors.replacement_traverse(stmt, {}, _inject)
+
+
 def _do_orm_execute_tenant_guard(execute_state: Any) -> None:
-    """Attach tenant-isolation loader criteria to ORM SELECT queries."""
-    if not execute_state.is_select:
-        return
+    """Attach tenant-isolation predicates to ORM SELECT, COUNT/subquery, UPDATE, and DELETE queries (SEC-F01)."""
     if execute_state.execution_options.get("tenant_bypass"):
         return
     session = execute_state.session
@@ -555,21 +638,43 @@ def _do_orm_execute_tenant_guard(execute_state: Any) -> None:
     if not guarded or authorized_sites is None:
         return
 
-    # Only apply criteria for mapped entities actually referenced by the query
-    # to avoid bloating unrelated queries with 60+ global criteria objects.
     model_map = get_table_to_model()
     paths = get_ownership_paths()
+
+    # SEC-F01: Enforce tenant WHERE predicate on bulk ORM UPDATE / DELETE statements!
+    if execute_state.is_update or execute_state.is_delete:
+        stmt = execute_state.statement
+        target_tbl = getattr(stmt, "table", None)
+        if isinstance(target_tbl, Table):
+            tname = target_tbl.name
+            if tname == "sites":
+                execute_state.statement = stmt.where(target_tbl.c.site_id.in_(authorized_sites))
+            elif tname in GLOBAL_TABLES:
+                return
+            elif tname in paths:
+                expr = _build_table_site_filter_expr(tname, target_tbl, authorized_sites)
+                if expr is not None:
+                    execute_state.statement = stmt.where(expr)
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Tenant ownership undefined for table '{tname}'",
+                )
+        return
+
+    if not execute_state.is_select:
+        return
+
+    # Inspect ALL tables across column descriptions, joins, aliases, subqueries, and CTEs.
     target_tables: Set[str] = set()
     for desc in execute_state.statement.column_descriptions or ():
         entity = desc.get("entity")
         tbl = getattr(entity, "__table__", None) if entity is not None else None
         if tbl is not None:
             target_tables.add(tbl.name)
-    # Also inspect FROM tables for joins/exists.
-    for from_obj in execute_state.statement.get_final_froms():
-        tname = getattr(from_obj, "name", None)
-        if isinstance(tname, str) and tname in model_map:
-            target_tables.add(tname)
+    for node in visitors.iterate(execute_state.statement):
+        if isinstance(node, Table) and node.name in model_map:
+            target_tables.add(node.name)
 
     criteria_opts = []
     for tname in target_tables:
@@ -598,8 +703,17 @@ def _do_orm_execute_tenant_guard(execute_state: Any) -> None:
                 )
             )
 
+    stmt = execute_state.statement
+    # Apply explicit subquery/CTE/aggregate tenant filters so Query.count() cannot drop criteria!
+    has_nested_select = any(
+        isinstance(node, Select) and node is not stmt
+        for node in visitors.iterate(stmt)
+    )
+    if has_nested_select and target_tables:
+        stmt = _apply_nested_select_site_filters(stmt, model_map, paths, authorized_sites)
     if criteria_opts:
-        execute_state.statement = execute_state.statement.options(*criteria_opts)
+        stmt = stmt.options(*criteria_opts)
+    execute_state.statement = stmt
 
 
 def register_tenant_guard() -> None:
