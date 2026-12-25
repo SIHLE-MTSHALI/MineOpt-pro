@@ -34,6 +34,7 @@ class HorizonCreate(BaseModel):
 
 
 class TargetUpdate(BaseModel):
+    period_id: Optional[str] = None
     target_total_tonnes: Optional[float] = None
     target_ore_tonnes: Optional[float] = None
     target_waste_tonnes: Optional[float] = None
@@ -64,6 +65,7 @@ class HorizonResponse(BaseModel):
 
 class TargetResponse(BaseModel):
     target_id: str
+    period_id: Optional[str] = None
     period_label: Optional[str]
     sequence: Optional[int]
     target_total_tonnes: Optional[float]
@@ -148,14 +150,43 @@ def get_targets(horizon_id: str, db: Session = Depends(get_db)):
 def update_target(
     target_id: str, body: TargetUpdate, db: Session = Depends(get_db)
 ):
-    """Set planned targets for a single horizon period."""
-    from ..domain.models_planning_horizon import HorizonTarget
+    """Set planned targets for a single horizon period (validates period ownership & uniqueness)."""
+    from ..domain.models_calendar import Calendar, Period
+    from ..domain.models_planning_horizon import HorizonTarget, PlanningHorizon
 
     t = db.query(HorizonTarget).filter(HorizonTarget.target_id == target_id).first()
     if not t:
         raise HTTPException(status_code=404, detail="Target not found")
 
-    for field, value in body.dict(exclude_unset=True).items():
+    updates = body.dict(exclude_unset=True)
+    if "period_id" in updates and updates["period_id"] is not None:
+        new_pid = updates["period_id"]
+        hz = db.query(PlanningHorizon).filter(PlanningHorizon.horizon_id == t.horizon_id).first()
+        per = db.query(Period).filter(Period.period_id == new_pid).first()
+        if per is None:
+            raise HTTPException(status_code=404, detail="Period not found")
+        if hz is not None:
+            cal = db.query(Calendar).filter(Calendar.calendar_id == per.calendar_id).first()
+            if cal is None or cal.site_id != hz.site_id:
+                raise HTTPException(status_code=422, detail="Period does not belong to horizon site")
+            if hz.calendar_id and per.calendar_id != hz.calendar_id:
+                raise HTTPException(status_code=422, detail="Period does not belong to horizon calendar")
+        dup = (
+            db.query(HorizonTarget)
+            .filter(
+                HorizonTarget.horizon_id == t.horizon_id,
+                HorizonTarget.period_id == new_pid,
+                HorizonTarget.target_id != t.target_id,
+            )
+            .first()
+        )
+        if dup is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"DUPLICATE_HORIZON_TARGET: Horizon already has a target for period '{new_pid}'",
+            )
+
+    for field, value in updates.items():
         setattr(t, field, value)
     t.updated_at = datetime.utcnow()
     db.commit()
@@ -225,6 +256,7 @@ def _horizon_to_response(h) -> HorizonResponse:
 def _target_to_response(t) -> TargetResponse:
     return TargetResponse(
         target_id=t.target_id,
+        period_id=t.period_id,
         period_label=t.period_label,
         sequence=t.sequence,
         target_total_tonnes=t.target_total_tonnes,

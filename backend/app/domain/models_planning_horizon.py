@@ -7,7 +7,7 @@ Supports multi-horizon planning with configurable granularity:
   - Targets per horizon-period for tonnes, quality, stripping ratio
 """
 
-from sqlalchemy import Column, String, Float, DateTime, ForeignKey, Integer, JSON
+from sqlalchemy import Column, String, Float, DateTime, ForeignKey, Integer, JSON, UniqueConstraint
 from sqlalchemy.orm import relationship
 from ..database import Base
 import uuid
@@ -79,6 +79,9 @@ class HorizonTarget(Base):
     targets that guide the scheduling engine.
     """
     __tablename__ = "horizon_targets"
+    __table_args__ = (
+        UniqueConstraint("horizon_id", "period_id", name="uq_horizon_target_horizon_period"),
+    )
 
     target_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     horizon_id = Column(

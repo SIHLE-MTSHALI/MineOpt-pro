@@ -128,6 +128,7 @@ class SolveRosterRequest(BaseModel):
 
 class ReassignAssignmentRequest(BaseModel):
     personnel_id: str
+    fatigue_rule_set_id: Optional[str] = None
     reason: Optional[str] = None
 
 
@@ -658,6 +659,13 @@ def get_site_roster_overview(
     )
 
     if calendar_id:
+        cal_chk = (
+            db.query(Calendar)
+            .filter(Calendar.calendar_id == calendar_id, Calendar.site_id == site_id)
+            .first()
+        )
+        if cal_chk is None:
+            raise HTTPException(status_code=404, detail="Calendar not found for site")
         periods = (
             db.query(Period)
             .filter(Period.calendar_id == calendar_id)
@@ -665,12 +673,9 @@ def get_site_roster_overview(
             .all()
         )
     else:
-        first_cal = (
-            db.query(Calendar)
-            .filter(Calendar.site_id == site_id)
-            .order_by(Calendar.created_at.asc())
-            .first()
-        )
+        from ..services.calendar_service import get_default_calendar
+
+        first_cal = get_default_calendar(db, site_id)
         calendar_id = first_cal.calendar_id if first_cal else None
         periods = (
             db.query(Period)
@@ -803,14 +808,19 @@ def reassign_shift_assignment(
     )
 
     svc = ShiftSchedulingService()
-    violations = svc.validate_assignment_candidate(
-        db=db,
-        site_id=assignment.site_id,
-        period=period,
-        unit=unit,
-        person=target,
-        exclude_assignment_id=assignment_id,
-    )
+    eff_rule_set_id = req.fatigue_rule_set_id or getattr(assignment, "fatigue_rule_set_id", None)
+    try:
+        violations = svc.validate_assignment_candidate(
+            db=db,
+            site_id=assignment.site_id,
+            period=period,
+            unit=unit,
+            person=target,
+            exclude_assignment_id=assignment_id,
+            fatigue_rule_set_id=eff_rule_set_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if violations:
         raise HTTPException(
             status_code=409,
@@ -819,20 +829,69 @@ def reassign_shift_assignment(
 
     assignment.personnel_id = req.personnel_id
     assignment.crew_id = target.crew_id
+    if eff_rule_set_id:
+        assignment.fatigue_rule_set_id = eff_rule_set_id
     assignment.status = "Assigned"
     assignment.conflict_flags = []
     if unit and period:
         p_hrs = float(period.duration_hours or ((period.end_datetime - period.start_datetime).total_seconds() / 3600.0))
+        changeover = 0.5
+        if target.crew_id:
+            crew = db.query(Crew).filter(Crew.crew_id == target.crew_id).first()
+            if crew and crew.roster_template_id:
+                tpl = db.query(RosterTemplate).filter(RosterTemplate.template_id == crew.roster_template_id).first()
+                if tpl is not None:
+                    changeover = float(tpl.changeover_loss_hours or 0.0)
         assignment.planned_productive_hours = round(
-            min(float(unit.rated_hours_per_shift or p_hrs), p_hrs),
-            2,
+            max(0.0, min(float(unit.rated_hours_per_shift or p_hrs), max(0.0, p_hrs - changeover), p_hrs)),
+            4,
         )
+    db.flush()
+    # SOL-F03: Recompute ResourcePeriodParameters availability roll-up after reassignment.
+    if unit and period:
+        res_units = (
+            db.query(EquipmentUnit)
+            .filter(EquipmentUnit.site_id == assignment.site_id, EquipmentUnit.resource_id == unit.resource_id)
+            .all()
+        )
+        p_hrs = float(period.duration_hours or ((period.end_datetime - period.start_datetime).total_seconds() / 3600.0))
+        fleet_cap = sum(max(0.0, min(float(u.rated_hours_per_shift or p_hrs), p_hrs)) for u in res_units)
+        unit_ids = [u.unit_id for u in res_units]
+        manned_by_unit: dict[str, float] = {}
+        for sa_row in (
+            db.query(ShiftAssignment)
+            .filter(
+                ShiftAssignment.site_id == assignment.site_id,
+                ShiftAssignment.period_id == period.period_id,
+                ShiftAssignment.equipment_unit_id.in_(unit_ids),
+                ShiftAssignment.status == "Assigned",
+            )
+            .all()
+        ):
+            manned_by_unit[sa_row.equipment_unit_id] = max(
+                manned_by_unit.get(sa_row.equipment_unit_id, 0.0),
+                float(sa_row.planned_productive_hours or 0.0),
+            )
+        manned_hrs = sum(manned_by_unit.values())
+        avail = round(min(1.0, max(0.0, manned_hrs / fleet_cap)), 4) if fleet_cap > 0 else 0.0
+        rp = (
+            db.query(ResourcePeriodParameters)
+            .filter(
+                ResourcePeriodParameters.resource_id == unit.resource_id,
+                ResourcePeriodParameters.period_id == period.period_id,
+            )
+            .first()
+        )
+        if rp is not None:
+            rp.availability_fraction = avail
+            rp.notes = f"Shift reassign roll-up: {manned_hrs:.2f}h / {fleet_cap:.2f}h manned"
     db.commit()
     db.refresh(assignment)
     return {
         "assignment_id": assignment.assignment_id,
         "personnel_id": assignment.personnel_id,
         "crew_id": assignment.crew_id,
+        "fatigue_rule_set_id": getattr(assignment, "fatigue_rule_set_id", None),
         "personnel_name": target.full_name,
         "planned_productive_hours": assignment.planned_productive_hours,
         "warnings": [],

@@ -633,7 +633,15 @@ class ProductionOptimizer:
         )
         prec_rules = [
             pr for pr in all_prec_rules
-            if pr.predecessor_area_id is not None and pr.successor_area_id is not None
+            if pr.predecessor_area_id is not None
+            and pr.successor_area_id is not None
+            and pr.predecessor_area_id != pr.successor_area_id
+        ]
+        self_area_prec_rules = [
+            pr for pr in all_prec_rules
+            if pr.predecessor_area_id is not None
+            and pr.successor_area_id is not None
+            and pr.predecessor_area_id == pr.successor_area_id
         ]
         unsupported_prec_rules = [
             pr for pr in all_prec_rules
@@ -791,9 +799,26 @@ class ProductionOptimizer:
                 .all()
             )
             seen_per_hz: Dict[str, List[str]] = defaultdict(list)
+            seen_hz_period_count: Dict[Tuple[str, str], int] = defaultdict(int)
             for ht in all_hts:
                 if ht.period_id:
                     seen_per_hz[ht.period_id].append(ht.horizon_id)
+                    seen_hz_period_count[(ht.horizon_id, ht.period_id)] += 1
+            dups_same_hz = sorted(
+                f"{hid}@{pid}" for (hid, pid), cnt in seen_hz_period_count.items() if cnt > 1
+            )
+            if dups_same_hz:
+                return ProductionScheduleResult(
+                    success=False,
+                    solver_status="DUPLICATE_HORIZON_TARGET",
+                    schedule_version_id=config.schedule_version_id,
+                    opening_tonnes=opening_tonnes,
+                    unmined_closing_tonnes=opening_tonnes,
+                    valuation_source=valuation_source,
+                    diagnostics=[
+                        f"Duplicate HorizonTarget rows within the same horizon for {dups_same_hz}."
+                    ],
+                )
             overlaps = {pid: hzs for pid, hzs in seen_per_hz.items() if len(set(hzs)) > 1}
             if overlaps and not config.planning_horizon_id:
                 return ProductionScheduleResult(
@@ -898,11 +923,32 @@ class ProductionOptimizer:
                 diagnostics=["No unlocked ActivityArea slices with positive tonnes found."],
             )
 
-        # Collect applicable precedence links (including fully-pinned successors — PROD-R1!)
+        # Collect applicable precedence links (H-08: walk ORIGINAL slice order so fully-pinned
+        # predecessor slices are NEVER skipped!)
+        rem_slice_by_key: Dict[Tuple[str, int], int] = {
+            (s_it.area_id, s_it.slice_index): s_it.idx for s_it in slices
+        }
         vertical_pairs: List[Tuple[int, int]] = []
-        for aid, s_list in area_slice_indices.items():
-            for k in range(len(s_list) - 1):
-                vertical_pairs.append((s_list[k], s_list[k + 1]))
+        pinned_pred_to_unpinned_succ: List[Tuple[int, int]] = []  # (t_done_prev, next_rem_idx)
+        for aid, sl_order in orig_area_slice_order.items():
+            for pos in range(len(sl_order) - 1):
+                prev_si = sl_order[pos]
+                next_si = sl_order[pos + 1]
+                prev_rem_idx = rem_slice_by_key.get((aid, prev_si))
+                next_rem_idx = rem_slice_by_key.get((aid, next_si))
+                if next_rem_idx is None:
+                    continue
+                if prev_rem_idx is not None:
+                    vertical_pairs.append((prev_rem_idx, next_rem_idx))
+                else:
+                    # Fully-pinned predecessor: next slice may ONLY start strictly AFTER prev finishes!
+                    prev_pin_ts = [
+                        t_p
+                        for (a_p, si_p, t_p), q in pinned_by_slice_period.items()
+                        if a_p == aid and si_p == prev_si and q > 1e-6
+                    ]
+                    if prev_pin_ts:
+                        pinned_pred_to_unpinned_succ.append((max(prev_pin_ts), next_rem_idx))
 
         valid_prec_rules = [
             pr
@@ -1037,6 +1083,17 @@ class ProductionOptimizer:
                         solver.Add(
                             sum(vars_next_t) <= s_next.tonnes * done_slice_var[(s_prev_idx, t_idx - 1)]
                         )
+
+        # H-08: Enforce strict prior-period start after fully-pinned predecessor slices!
+        for t_done_prev, s_next_idx in pinned_pred_to_unpinned_succ:
+            for t_idx in range(min(num_periods, t_done_prev + 1)):
+                vars_next_t = [
+                    x[(s_next_idx, r_idx, t_idx)]
+                    for r_idx in range(num_res)
+                    if (s_next_idx, r_idx, t_idx) in x
+                ]
+                if vars_next_t:
+                    solver.Add(sum(vars_next_t) == 0)
 
         # Constraint D: Explicit PrecedenceRule constraints (includes pinned tonnages & fully-pinned predecessors — PROD-03)
         area_done_var: Dict[Tuple[str, float, int], Any] = {}
