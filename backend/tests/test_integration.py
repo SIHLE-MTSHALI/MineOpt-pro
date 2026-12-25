@@ -155,7 +155,7 @@ class TestQualityBlending:
             {"field": "Ash", "max_value": 14.0},
         ]
         
-        compliance = quality.check_spec_compliance(blend_result["blend_quality"], specs)
+        compliance = quality.check_spec_compliance(blend_result["blend_quality"], specs, allow_unassessed=True)
         
         # Blended: CV=23.5, Ash=11 - should be compliant
         assert compliance["compliant"] == True

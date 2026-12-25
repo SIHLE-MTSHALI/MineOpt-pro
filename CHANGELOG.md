@@ -4,6 +4,18 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.30.0] — 2026-12-25 (Fifth Deep Audit Wave 18: Reject-Stream Quality Constraints, Persisted Stockpile Coverage & Canonical Quality)
+
+### Fixed
+- **Reject-Stream Quality, Persistence & Idempotent Stockpile Sync (`H-03`, `#179`)**: Tracked per-stream CHPP reject variables (`wp_rej_stream_arc`) inside `material_flow_optimizer.py` so reject streams obey all hard/soft `ArcQualityObjective` rules (plus `Target` objectives), missing-quality exclusions, and MILP arc costs; removed duplicate-basis synthetic fallback keys; persisted tonnage-weighted reject quality vectors on `FlowResult` and `InventoryBalance` (including `additions_quality_vector`, `additions_quality_coverage`, `closing_quality_coverage`); synced final-period closing state idempotently to `StockpileConfig` (restoring period-0 baseline on repeated runs without intervening reclaim).
+- **Persisted Stockpile Assay Coverage (`H-04`, `#179`)**: Added `current_quality_coverage` on `StockpileConfig` and `additions_quality_coverage`/`closing_quality_coverage` on `InventoryBalance` via Alembic `c9d3e4f5a6b7`; threaded coverage through `StockpileService` and cleared both grade and coverage on empty.
+- **Delayed BuildSpec Auto-Assignment (`FLOW-R1`, `#179`)**: Updated `StagedStockpileService` to auto-assign pending `BuildSpec` records when accepting material with no `"Building"` pile, FIFO-order `"Full"` piles, zero dust at `<= 1e-6`, and enforce single `"Building"`/`"Depleting"` invariants.
+- **CHPP Physical Validity & Unified Fallback (`FLOW-R3`, `FLOW-R7`, `#179`)**: Added `adjust_wash_for_feed_quality_checked` returning `(yield, prod_q, rej_q, is_valid, violations)`; excluded clamped/non-conserving operating points from the MILP with `CHPP_INVALID_OPERATING_POINT` diagnostics; wrapped conflicting wash-table lookups cleanly; unified no-table synthetic fallback reference ash to `DEFAULT_REF_FEED_ASH = 24.0` across CHPP simulation and material flow optimization.
+- **Mandatory Coverage Enforcement & Strict Canonical Quality (`FLOW-R5`, `FLOW-R6`, `#179`)**: Required `field_coverage` (unless explicit `allow_unassessed=True`) and validated finite `[0, 1]` non-bool coverage on `/quality/check-constraints`; updated `canonical_quality.py` to reject normalized key collisions, equal-value cross-basis conflicts, and silent `CV -> GCV` / `TM -> IM` fallbacks.
+
+### Testing
+- Added `backend/tests/test_fifth_audit_wave18_flow_and_stockpiles.py` covering `H-03`, `H-04`, `FLOW-R1`, `FLOW-R3`, `FLOW-R5`, `FLOW-R6`, and `FLOW-R7`.
+
 ## [2.29.0] — 2026-12-25 (Fifth Deep Audit Wave 17: Pinned Vertical Precedence, Horizon Uniqueness & Unified Shift Validator)
 
 ### Fixed

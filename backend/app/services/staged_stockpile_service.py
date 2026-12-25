@@ -189,11 +189,18 @@ class StagedStockpileService:
                 reason="Staged stockpile config not found"
             )
         
-        # Find building pile
+        # Find building pile; auto-assign any delayed Pending BuildSpec if none Building (FLOW-R1)
         building_pile = self.db.query(StagedPileState)\
             .filter(StagedPileState.staged_config_id == config.config_id)\
             .filter(StagedPileState.state == "Building")\
             .first()
+        if not building_pile:
+            self._assign_next_build_spec(config)
+            self.db.flush()
+            building_pile = self.db.query(StagedPileState)\
+                .filter(StagedPileState.staged_config_id == config.config_id)\
+                .filter(StagedPileState.state == "Building")\
+                .first()
         
         if not building_pile:
             return MaterialAcceptResult(
@@ -339,6 +346,7 @@ class StagedStockpileService:
                     )
                 self._transition_pile(building_pile, "Full", reason)
                 build_spec.status = "Complete"
+                self.db.flush()
                 self._assign_next_build_spec(config)
             elif reached_target:
                 if rule == "manual":
@@ -352,6 +360,7 @@ class StagedStockpileService:
                         reason = "Target tonnage reached and BuildSpec quality met"
                         self._transition_pile(building_pile, "Full", reason)
                         build_spec.status = "Complete"
+                        self.db.flush()
                         self._assign_next_build_spec(config)
                 elif rule in {"tonnage_reached", "target_tonnes", "tonnage"}:
                     reason = (
@@ -361,6 +370,7 @@ class StagedStockpileService:
                     )
                     self._transition_pile(building_pile, "Full", reason)
                     build_spec.status = "Complete"
+                    self.db.flush()
                     self._assign_next_build_spec(config)
                 else:
                     reason = f"Unsupported switching_rule '{build_spec.switching_rule}'; pile kept open"
@@ -408,10 +418,11 @@ class StagedStockpileService:
             .first()
         
         if not depleting_pile:
-            # Check for Full pile to transition
+            # Check for Full pile to transition (FIFO order — FLOW-R1)
             full_pile = self.db.query(StagedPileState)\
                 .filter(StagedPileState.staged_config_id == config.config_id)\
                 .filter(StagedPileState.state == "Full")\
+                .order_by(StagedPileState.last_state_change.asc(), StagedPileState.pile_index.asc())\
                 .first()
             
             if full_pile:
@@ -449,8 +460,9 @@ class StagedStockpileService:
         )
         self.db.add(transaction)
         
-        # Check if empty → transition, flush (autoflush=False!), and start new build (FLOW-R1)
-        if depleting_pile.current_tonnes <= 0:
+        # Check if empty → transition (<= 1e-6 threshold with dust zeroing), flush, start new build (FLOW-R1)
+        if depleting_pile.current_tonnes <= 1e-6:
+            depleting_pile.current_tonnes = 0.0
             self._transition_pile(depleting_pile, "Empty", "Pile depleted")
             depleting_pile.current_quality_vector = {}
             depleting_pile.current_build_spec_id = None
@@ -478,13 +490,19 @@ class StagedStockpileService:
         pile.state_change_reason = reason
     
     def _assign_next_build_spec(self, config: StagedStockpileConfig):
-        """
-        Assign the next pending build spec to an empty pile.
-        """
-        # Find empty pile
+        """Assign the next pending build spec to an empty pile (single-Building invariant, FLOW-R1)."""
+        existing_building = self.db.query(StagedPileState)\
+            .filter(StagedPileState.staged_config_id == config.config_id)\
+            .filter(StagedPileState.state == "Building")\
+            .first()
+        if existing_building is not None:
+            return
+
+        # Find empty pile (lowest pile_index deterministically)
         empty_pile = self.db.query(StagedPileState)\
             .filter(StagedPileState.staged_config_id == config.config_id)\
             .filter(StagedPileState.state == "Empty")\
+            .order_by(StagedPileState.pile_index.asc())\
             .first()
         
         if not empty_pile:
@@ -527,6 +545,13 @@ class StagedStockpileService:
         
         if pile.state != "Full":
             return False, f"Pile is {pile.state}, not Full"
+
+        active_dep = self.db.query(StagedPileState)\
+            .filter(StagedPileState.staged_config_id == config.config_id)\
+            .filter(StagedPileState.state == "Depleting")\
+            .first()
+        if active_dep is not None:
+            return False, f"Pile {active_dep.pile_index} is already Depleting"
         
         self._transition_pile(pile, "Depleting", "Manual reclaim started")
         self.db.commit()

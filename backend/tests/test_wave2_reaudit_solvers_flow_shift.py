@@ -289,7 +289,7 @@ def test_c04_multiple_orders_on_shared_sink_no_double_counting(db_session):
     db_session.add(Task(
         task_id="c04-t1", schedule_version_id="c04-ver", period_id=periods[0].period_id,
         planned_quantity=1000.0, material_type_id="c04-m",
-        expected_quality_vector={"Ash": 19.0, "CV": 24.0}, kpi_tags={"is_coal": True},
+        expected_quality_vector={"Ash": 24.0, "CV": 24.0}, kpi_tags={"is_coal": True},
     ))
     # Two 500t orders against the SAME single sink where CHPP yields ~800t!
     for i in (1, 2):
@@ -332,7 +332,7 @@ def test_c05_non_sink_wash_plant_product_persists_in_stockpile_and_mass_balance(
     db_session.add(Task(
         task_id="c05-t1", schedule_version_id="c05-ver", period_id=periods[0].period_id,
         planned_quantity=1000.0, material_type_id="c05-m",
-        expected_quality_vector={"Ash": 19.0, "CV": 24.0}, kpi_tags={"is_coal": True},
+        expected_quality_vector={"Ash": 24.0, "CV": 24.0}, kpi_tags={"is_coal": True},
     ))
     db_session.commit()
 

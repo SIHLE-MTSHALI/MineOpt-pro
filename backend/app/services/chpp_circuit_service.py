@@ -214,6 +214,100 @@ def _washability_at_cutpoint(
 DEFAULT_REF_FEED_ASH = 24.0
 
 
+def adjust_wash_for_feed_quality_checked(
+    yield_frac: float,
+    prod_q: Dict[str, float],
+    rej_q: Dict[str, float],
+    feed_q: Dict[str, float],
+    ref_feed_ash: float,
+) -> tuple[float, Dict[str, float], Dict[str, float], bool, List[str]]:
+    """Calibrated feed-quality adjustment returning `(y, prod_q, rej_q, is_valid, violations)`."""
+    violations: List[str] = []
+    is_valid = True
+    try:
+        feed_ash = lookup_ash(feed_q)
+    except ValueError as exc:
+        return float(yield_frac), dict(prod_q), dict(rej_q), False, [str(exc)]
+    try:
+        feed_cv_raw = lookup_cv(feed_q)
+    except ValueError as exc:
+        return float(yield_frac), dict(prod_q), dict(rej_q), False, [str(exc)]
+
+    base_y = float(yield_frac)
+    if feed_ash is None and feed_cv_raw is None:
+        return base_y, dict(prod_q), dict(rej_q), True, []
+
+    delta_ash = (feed_ash - ref_feed_ash) if feed_ash is not None else 0.0
+    if feed_ash is not None and abs(delta_ash) >= 1e-6:
+        raw_y = base_y - 0.01 * delta_ash
+        eff_yield = max(0.05, min(0.99, raw_y))
+        if abs(eff_yield - raw_y) > 1e-6:
+            is_valid = False
+            violations.append(f"Adjusted yield {raw_y:.4f} required clamping to [{0.05}, {0.99}].")
+    else:
+        eff_yield = base_y
+
+    try:
+        base_prod_ash = lookup_ash(prod_q, default=min(feed_ash, 12.0) if feed_ash is not None else 12.0)
+    except ValueError as exc:
+        return base_y, dict(prod_q), dict(rej_q), False, [str(exc)]
+    rej_frac = max(1e-6, 1.0 - eff_yield)
+    prod_q_out = dict(prod_q)
+    rej_q_out = dict(rej_q)
+
+    ash_shift = 0.0
+    if feed_ash is not None and base_prod_ash is not None and abs(delta_ash) >= 1e-6:
+        raw_prod_ash = base_prod_ash + 0.15 * delta_ash
+        eff_prod_ash = max(1.0, min(feed_ash, raw_prod_ash))
+        if abs(eff_prod_ash - raw_prod_ash) > 1e-6:
+            is_valid = False
+            violations.append(f"Product ash {raw_prod_ash:.2f}% required clamping.")
+        ash_shift = eff_prod_ash - base_prod_ash
+        raw_rej_ash = (feed_ash - eff_yield * eff_prod_ash) / rej_frac
+        if raw_rej_ash < -1e-4 or raw_rej_ash > 100.0 + 1e-4:
+            is_valid = False
+            violations.append(f"Non-physical reject ash {raw_rej_ash:.2f}% violates dry ash conservation.")
+        eff_rej_ash = max(0.0, min(100.0, raw_rej_ash))
+
+        # Preserve distinct bases: update only matching plain "Ash" or matching basis key.
+        p_ash_key = "Ash" if "Ash" in prod_q_out else next((k for k in prod_q_out if k.lower() == "ash"), next((k for k in prod_q_out if k.lower().startswith("ash")), "Ash"))
+        prod_q_out[p_ash_key] = round(eff_prod_ash, 4)
+        r_ash_key = "Ash" if "Ash" in rej_q_out else next((k for k in rej_q_out if k.lower() == "ash"), next((k for k in rej_q_out if k.lower().startswith("ash")), "Ash"))
+        rej_q_out[r_ash_key] = round(eff_rej_ash, 4)
+
+    # Always adjust CV whenever feed_cv is provided OR ash shifted (even when feed_ash == ref_feed_ash!)
+    try:
+        base_prod_cv = lookup_cv(prod_q)
+        base_rej_cv = lookup_cv(rej_q)
+    except ValueError as exc:
+        return eff_yield, prod_q_out, rej_q_out, False, violations + [str(exc)]
+    if base_prod_cv is not None and (abs(ash_shift) >= 1e-6 or feed_cv_raw is not None):
+        raw_p_cv = base_prod_cv - 0.30 * ash_shift
+        eff_prod_cv = max(4.0, min(36.0, raw_p_cv))
+        if abs(eff_prod_cv - raw_p_cv) > 1e-6:
+            is_valid = False
+            violations.append(f"Product CV {raw_p_cv:.2f} MJ/kg required clamping.")
+        p_cv_key = "CV" if "CV" in prod_q_out else next((k for k in prod_q_out if k.lower() == "cv"), next((k for k in prod_q_out if k.lower().startswith("cv")), "CV"))
+        prod_q_out[p_cv_key] = round(eff_prod_cv, 4)
+
+        ref_feed_cv = feed_cv_raw
+        if ref_feed_cv is None and base_rej_cv is not None:
+            ref_feed_cv = base_y * base_prod_cv + (1.0 - base_y) * base_rej_cv
+        if ref_feed_cv is not None:
+            raw_rej_cv = (ref_feed_cv - eff_yield * eff_prod_cv) / rej_frac
+            if raw_rej_cv < -1e-4 or raw_rej_cv > 36.0 + 1e-4:
+                is_valid = False
+                violations.append(
+                    f"Non-physical reject CV {raw_rej_cv:.2f} MJ/kg violates energy conservation "
+                    f"(feed_cv={ref_feed_cv:.2f}, prod_cv={eff_prod_cv:.2f}, yield={eff_yield:.4f})."
+                )
+            eff_rej_cv = max(0.0, min(36.0, raw_rej_cv))
+            r_cv_key = "CV" if "CV" in rej_q_out else next((k for k in rej_q_out if k.lower() == "cv"), next((k for k in rej_q_out if k.lower().startswith("cv")), "CV"))
+            rej_q_out[r_cv_key] = round(eff_rej_cv, 4)
+
+    return eff_yield, prod_q_out, rej_q_out, is_valid, violations
+
+
 def adjust_wash_for_feed_quality(
     yield_frac: float,
     prod_q: Dict[str, float],
@@ -221,63 +315,11 @@ def adjust_wash_for_feed_quality(
     feed_q: Dict[str, float],
     ref_feed_ash: float,
 ) -> tuple[float, Dict[str, float], Dict[str, float]]:
-    """Shared calibrated feed-quality adjustment for CHPP & MILP optimizer (FLOW-12, FLOW-R3)."""
-    feed_ash = lookup_ash(feed_q)
-    if feed_ash is None or abs(feed_ash - ref_feed_ash) < 1e-6:
-        return float(yield_frac), dict(prod_q), dict(rej_q)
-
-    delta_ash = feed_ash - ref_feed_ash
-    eff_yield = max(0.05, min(0.99, float(yield_frac) - 0.01 * delta_ash))
-    base_prod_ash = lookup_ash(prod_q, default=min(feed_ash, 12.0))
-    eff_prod_ash = max(1.0, min(feed_ash, base_prod_ash + 0.15 * delta_ash))
-    rej_frac = max(1e-6, 1.0 - eff_yield)
-    eff_rej_ash = max(0.0, min(100.0, (feed_ash - eff_yield * eff_prod_ash) / rej_frac))
-
-    prod_q_out = dict(prod_q)
-    rej_q_out = dict(rej_q)
-    updated_ash_p = False
-    for k in list(prod_q_out.keys()):
-        if k.lower().startswith("ash"):
-            prod_q_out[k] = round(eff_prod_ash, 4)
-            updated_ash_p = True
-    if not updated_ash_p:
-        prod_q_out["Ash"] = round(eff_prod_ash, 4)
-    updated_ash_r = False
-    for k in list(rej_q_out.keys()):
-        if k.lower().startswith("ash"):
-            rej_q_out[k] = round(eff_rej_ash, 4)
-            updated_ash_r = True
-    if not updated_ash_r:
-        rej_q_out["Ash"] = round(eff_rej_ash, 4)
-
-    # FLOW-R3: Adjust BOTH product CV and reject CV so energy balance closes alongside dry ash balance!
-    ash_shift = eff_prod_ash - base_prod_ash
-    base_prod_cv = next((float(v) for k, v in prod_q.items() if k.lower().startswith("cv") and v is not None), None)
-    base_rej_cv = next((float(v) for k, v in rej_q.items() if k.lower().startswith("cv") and v is not None), None)
-    feed_cv_raw = next((float(v) for k, v in (feed_q or {}).items() if k.lower().startswith("cv") and v is not None), None)
-
-    eff_prod_cv = None
-    for k in list(prod_q_out.keys()):
-        if k.lower().startswith("cv"):
-            new_p_cv = round(max(4.0, min(36.0, float(prod_q_out[k]) - 0.30 * ash_shift)), 4)
-            prod_q_out[k] = new_p_cv
-            if eff_prod_cv is None:
-                eff_prod_cv = new_p_cv
-
-    ref_feed_cv = feed_cv_raw
-    if ref_feed_cv is None and base_prod_cv is not None and base_rej_cv is not None:
-        ref_feed_cv = float(yield_frac) * base_prod_cv + (1.0 - float(yield_frac)) * base_rej_cv
-    if ref_feed_cv is not None and eff_prod_cv is not None:
-        eff_rej_cv = max(0.0, min(36.0, (ref_feed_cv - eff_yield * eff_prod_cv) / rej_frac))
-        updated_cv_r = False
-        for k in list(rej_q_out.keys()):
-            if k.lower().startswith("cv"):
-                rej_q_out[k] = round(eff_rej_cv, 4)
-                updated_cv_r = True
-        if not updated_cv_r:
-            rej_q_out["CV"] = round(eff_rej_cv, 4)
-
-    return eff_yield, prod_q_out, rej_q_out
+    """Shared calibrated feed-quality adjustment for CHPP & MILP optimizer (3-tuple wrapper)."""
+    ey, pq, rq, _ok, _viols = adjust_wash_for_feed_quality_checked(
+        yield_frac, prod_q, rej_q, feed_q, ref_feed_ash
+    )
+    return ey, pq, rq
 
 
 def simulate_chpp_circuit(

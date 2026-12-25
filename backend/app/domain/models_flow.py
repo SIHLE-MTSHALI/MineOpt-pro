@@ -307,6 +307,7 @@ class StockpileConfig(Base):
     # Current state
     current_inventory_tonnes = Column(Float, default=0.0)
     current_grade_vector = Column(JSON, default=dict)
+    current_quality_coverage = Column(JSON, nullable=True, default=dict)
     
     # Parcel list (if ParcelTracked method)
     parcel_ids = Column(JSON, nullable=True)

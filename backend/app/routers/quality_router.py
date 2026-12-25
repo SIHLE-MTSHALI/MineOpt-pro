@@ -18,8 +18,9 @@ from ..services.quality_service import (
     quality_service,
     THERMAL_COAL_QUALITY_FIELDS
 )
-from pydantic import BaseModel
-from typing import Dict, List, Optional
+from pydantic import BaseModel, Field, field_validator
+from typing import Any, Dict, List, Optional
+import math
 import uuid
 
 router = APIRouter(prefix="/quality", tags=["Quality Management"])
@@ -62,10 +63,26 @@ class BlendRequest(BaseModel):
 
 class ConstraintCheckRequest(BaseModel):
     """Request body for constraint evaluation."""
-    quality_vector: Dict[str, float]
+    quality_vector: Dict[str, Optional[float]]
     constraints: List[Dict]
-    tolerance: float = 0.0
-    field_coverage: Optional[Dict[str, float]] = None
+    tolerance: float = Field(0.0, ge=0.0)
+    field_coverage: Optional[Dict[str, Any]] = None
+    allow_unassessed: bool = False
+
+    @field_validator("field_coverage")
+    @classmethod
+    def _validate_field_coverage(cls, val: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:
+        if val is None:
+            return None
+        out: Dict[str, float] = {}
+        for k, v in val.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"field_coverage[{k!r}] must be a finite number in [0, 1]")
+            fv = float(v)
+            if not math.isfinite(fv) or not (0.0 <= fv <= 1.0):
+                raise ValueError(f"field_coverage[{k!r}] must be a finite number in [0, 1]")
+            out[str(k)] = fv
+        return out
 
 
 class BasisConversionRequest(BaseModel):
@@ -302,6 +319,7 @@ def check_constraints(request: ConstraintCheckRequest):
         request.constraints,
         request.tolerance,
         field_coverage=request.field_coverage,
+        allow_unassessed=request.allow_unassessed,
     )
     return {
         "is_compliant": result.is_compliant,
