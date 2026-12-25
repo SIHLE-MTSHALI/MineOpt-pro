@@ -75,8 +75,24 @@ from app.domain.models_core import Role, User  # noqa: E402
 from app.main import app  # noqa: E402, F401
 from app.services.security import auth_rate_limiter  # noqa: E402
 
-# Ensure fresh empty temp SQLite DBs always have the full ORM schema.
-Base.metadata.create_all(bind=engine)
+# Ensure fresh empty temp SQLite DBs always run the real Alembic migration chain
+# so alembic_version matches head (keeping alembic parity tests idempotent).
+def _bootstrap_test_db_schema() -> None:
+    from sqlalchemy import inspect as _sa_inspect
+
+    if not _sa_inspect(engine).get_table_names():
+        from alembic import command as _alembic_cmd
+        from alembic.config import Config as _AlembicConfig
+
+        ini_path = Path(__file__).resolve().parents[1] / "alembic.ini"
+        cfg = _AlembicConfig(str(ini_path))
+        cfg.set_main_option("sqlalchemy.url", str(engine.url).replace("%", "%%"))
+        _alembic_cmd.upgrade(cfg, "head")
+    else:
+        Base.metadata.create_all(bind=engine)
+
+
+_bootstrap_test_db_schema()
 
 
 @pytest.fixture(autouse=True)
