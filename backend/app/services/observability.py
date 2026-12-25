@@ -10,7 +10,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 import uuid
 
 logger = logging.getLogger("mineopt.observability")
@@ -34,6 +34,20 @@ _METRICS_LOCK = threading.Lock()
 _FLUSH_LOCK = threading.Lock()
 _METRICS: Dict[str, int] = {}
 _PENDING_REDIS_DELTAS: Dict[str, int] = {}
+_INFLIGHT_BATCH: Optional[Tuple[str, Dict[str, int]]] = None
+_REDIS_IDEMPOTENT_FLUSH_TTL_S = 3600
+_REDIS_IDEMPOTENT_FLUSH_LUA = """
+-- KEYS[1] = metrics hash key, KEYS[2] = applied batch marker key
+-- ARGV[1] = ttl_seconds, ARGV[2..n] = alternating field, delta
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return 0
+end
+redis.call('SET', KEYS[2], '1', 'EX', tonumber(ARGV[1]))
+for i = 2, #ARGV, 2 do
+  redis.call('HINCRBY', KEYS[1], ARGV[i], tonumber(ARGV[i + 1]))
+end
+return 1
+""".strip()
 _REDIS_METRICS_PREFIX = "mineopt:metrics"
 _REDIS_METRICS_CLIENT: Any = None
 _REDIS_METRICS_URL: str = ""
@@ -87,27 +101,61 @@ def get_correlation_id() -> str:
 
 
 def _flush_pending_redis_deltas(r_client: Any) -> bool:
-    """Atomically claim and flush buffered outage metric deltas (prevents double-count / negative pending, DEL-F01)."""
+    """Idempotently flush buffered outage deltas using Redis Lua + persistent batch ID (DEL-F01)."""
+    global _INFLIGHT_BATCH
     with _FLUSH_LOCK:
-        with _METRICS_LOCK:
-            if not _PENDING_REDIS_DELTAS:
-                return True
-            claimed = dict(_PENDING_REDIS_DELTAS)
-            _PENDING_REDIS_DELTAS.clear()
-        items = list(claimed.items())
-        for idx, (k, v) in enumerate(items):
-            if v == 0:
-                continue
-            try:
-                r_client.hincrby(_REDIS_METRICS_PREFIX, k, v)
-            except Exception:
-                # Re-queue ONLY unflushed deltas (including the failed one).
+        # Retry any prior timed-out/failed batch with its EXACT same batch_id first.
+        for _ in range(2):
+            with _METRICS_LOCK:
+                if _INFLIGHT_BATCH is None:
+                    if not _PENDING_REDIS_DELTAS:
+                        return True
+                    claimed = {k: v for k, v in _PENDING_REDIS_DELTAS.items() if v != 0}
+                    _PENDING_REDIS_DELTAS.clear()
+                    if not claimed:
+                        return True
+                    batch_id = uuid.uuid4().hex
+                    _INFLIGHT_BATCH = (batch_id, claimed)
+                else:
+                    batch_id, claimed = _INFLIGHT_BATCH
+
+            if hasattr(r_client, "eval"):
+                flat_args: list[Any] = [_REDIS_IDEMPOTENT_FLUSH_TTL_S]
+                for k, v in claimed.items():
+                    flat_args.append(k)
+                    flat_args.append(int(v))
+                try:
+                    r_client.eval(
+                        _REDIS_IDEMPOTENT_FLUSH_LUA,
+                        2,
+                        _REDIS_METRICS_PREFIX,
+                        f"{_REDIS_METRICS_PREFIX}:applied:{batch_id}",
+                        *flat_args,
+                    )
+                except Exception:
+                    # Preserve _INFLIGHT_BATCH with the exact same batch_id for idempotent retry.
+                    return False
                 with _METRICS_LOCK:
-                    for rem_k, rem_v in items[idx:]:
-                        if rem_v != 0:
-                            _PENDING_REDIS_DELTAS[rem_k] = _PENDING_REDIS_DELTAS.get(rem_k, 0) + rem_v
-                return False
-    return True
+                    _INFLIGHT_BATCH = None
+                continue
+
+            # Legacy fallback for minimal mocks lacking Redis Lua .eval support.
+            items = list(claimed.items())
+            for idx, (k, v) in enumerate(items):
+                if v == 0:
+                    continue
+                try:
+                    r_client.hincrby(_REDIS_METRICS_PREFIX, k, v)
+                except Exception:
+                    with _METRICS_LOCK:
+                        _INFLIGHT_BATCH = None
+                        for rem_k, rem_v in items[idx:]:
+                            if rem_v != 0:
+                                _PENDING_REDIS_DELTAS[rem_k] = _PENDING_REDIS_DELTAS.get(rem_k, 0) + rem_v
+                    return False
+            with _METRICS_LOCK:
+                _INFLIGHT_BATCH = None
+        return True
 
 
 def _mark_redis_metrics_down() -> None:
@@ -156,6 +204,10 @@ def get_metrics_snapshot() -> Dict[str, int]:
                 for k, v in raw.items()
             }
             with _METRICS_LOCK:
+                if _INFLIGHT_BATCH is not None:
+                    for k, v in _INFLIGHT_BATCH[1].items():
+                        if v != 0:
+                            merged[k] = merged.get(k, 0) + v
                 for k, v in _PENDING_REDIS_DELTAS.items():
                     if v != 0:
                         merged[k] = merged.get(k, 0) + v
@@ -183,9 +235,11 @@ def render_prometheus_metrics() -> str:
 
 def reset_metrics() -> None:
     """Clear in-process counters, pending Redis deltas, and Redis metrics hash (for tests)."""
+    global _INFLIGHT_BATCH
     with _METRICS_LOCK:
         _METRICS.clear()
         _PENDING_REDIS_DELTAS.clear()
+        _INFLIGHT_BATCH = None
     r_client = _get_metrics_redis()
     if r_client is not None:
         try:

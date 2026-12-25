@@ -138,8 +138,13 @@ class ShiftSchedulingService:
         required_qual_id: Optional[str],
         at_time: datetime,
         period_end: Optional[datetime] = None,
+        allow_undated: bool = False,
     ) -> bool:
-        """Verify personnel holds an active qualification valid across the full shift [at_time, period_end] (Re-Audit #29)."""
+        """Verify personnel holds an active, dated qualification valid across [at_time, period_end] (Re-Audit #29, SOL-MINOR).
+
+        Safety-first default: qualifications missing BOTH issued_date and expiry_date
+        are rejected unless allow_undated=True is explicitly requested.
+        """
         if not required_qual_id:
             return True
         shift_end = period_end if period_end is not None else at_time
@@ -148,14 +153,26 @@ class ShiftSchedulingService:
                 continue
             if pq.qualification_id != required_qual_id:
                 continue
-            if pq.issued_date is not None:
-                issued = ShiftSchedulingService._align_dt(pq.issued_date, at_time)
-                if issued > at_time:
+            if pq.issued_date is None and pq.expiry_date is None and not allow_undated:
+                continue
+            issued = (
+                ShiftSchedulingService._align_dt(pq.issued_date, at_time)
+                if pq.issued_date is not None
+                else None
+            )
+            expiry = (
+                ShiftSchedulingService._align_dt(pq.expiry_date, shift_end)
+                if pq.expiry_date is not None
+                else None
+            )
+            if issued is not None and expiry is not None:
+                cmp_expiry = ShiftSchedulingService._align_dt(expiry, issued)
+                if cmp_expiry < issued:
                     continue
-            if pq.expiry_date is not None:
-                expiry = ShiftSchedulingService._align_dt(pq.expiry_date, shift_end)
-                if expiry < shift_end:
-                    continue
+            if issued is not None and issued > at_time:
+                continue
+            if expiry is not None and expiry < shift_end:
+                continue
             return True
         return False
 

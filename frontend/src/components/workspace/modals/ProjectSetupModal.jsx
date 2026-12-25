@@ -76,6 +76,9 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
     { granularity: 'Year', num_periods: 5 },
   ]);
   const [expandedCalId, setExpandedCalId] = useState(null);
+  const [editCalTz, setEditCalTz] = useState('UTC');
+  const [editCalWeekStart, setEditCalWeekStart] = useState('0');
+  const [editCalFyMonth, setEditCalFyMonth] = useState('1');
   const [calPeriodRows, setCalPeriodRows] = useState([]);
   const [selectedPeriodIds, setSelectedPeriodIds] = useState([]);
   const [splitTarget, setSplitTarget] = useState('Quarter');
@@ -275,6 +278,25 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
       showToast('Default calendar updated', 'success');
     } catch (err) {
       showToast(err?.response?.data?.detail || 'Failed to set default calendar', 'error');
+    }
+  };
+
+  const handleSaveCalendarSettings = async (calendarId) => {
+    setBusy(true);
+    try {
+      await calendarAPI.updateCalendar(calendarId, {
+        timezone: (editCalTz || 'UTC').trim(),
+        week_start_day: Number(editCalWeekStart) || 0,
+        fiscal_year_start_month: Number(editCalFyMonth) || 1,
+      });
+      await loadRefs(currentSiteId);
+      await loadCalPeriods(calendarId);
+      bumpSceneRevision();
+      showToast('Calendar settings updated & periods recomputed', 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to update calendar settings', 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -783,12 +805,18 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
                               setExpandedCalId(null);
                             } else {
                               setExpandedCalId(c.calendar_id);
+                              setEditCalTz(c.timezone || 'UTC');
+                              setEditCalWeekStart(String(c.week_start_day ?? 0));
+                              setEditCalFyMonth(String(c.fiscal_year_start_month ?? 1));
                               loadCalPeriods(c.calendar_id);
                             }
                           }}
                           className="text-left hover:underline"
                         >
                           <strong>{c.name}</strong> · {c.period_granularity_type} ({c.default_period_hours}h avg)
+                          <span className="ml-1.5 rounded bg-[var(--surface-1)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                            {c.timezone || 'UTC'}
+                          </span>
                           {c.is_default && <span className="ml-1.5 rounded bg-[var(--accent-primary)]/20 px-1.5 py-0.5 text-[10px] text-[var(--accent-primary)]">Default</span>}
                         </button>
                         <div className="flex items-center gap-1">
@@ -804,6 +832,52 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
                       </div>
                       {isExp && (
                         <div className="mt-2 space-y-1.5 border-t border-[var(--border-hairline)] pt-2">
+                          <div className="flex flex-wrap items-center gap-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)]/40 px-2 py-1.5 text-[10px]">
+                            <label className="flex items-center gap-1">
+                              <span className="text-[var(--text-secondary)]">Timezone:</span>
+                              <input
+                                aria-label="Edit calendar timezone"
+                                value={editCalTz}
+                                onChange={(e) => setEditCalTz(e.target.value)}
+                                placeholder="Africa/Johannesburg"
+                                className="w-36 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-1.5 py-0.5"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1">
+                              <span className="text-[var(--text-secondary)]">Week Start:</span>
+                              <select
+                                aria-label="Edit calendar week start"
+                                value={editCalWeekStart}
+                                onChange={(e) => setEditCalWeekStart(e.target.value)}
+                                className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 py-0.5"
+                              >
+                                {['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((d, idx) => (
+                                  <option key={d} value={String(idx)}>{d}</option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="flex items-center gap-1">
+                              <span className="text-[var(--text-secondary)]">FY Start:</span>
+                              <select
+                                aria-label="Edit calendar fiscal year start"
+                                value={editCalFyMonth}
+                                onChange={(e) => setEditCalFyMonth(e.target.value)}
+                                className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 py-0.5"
+                              >
+                                {['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'].map((m, idx) => (
+                                  <option key={m} value={String(idx + 1)}>{m}</option>
+                                ))}
+                              </select>
+                            </label>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleSaveCalendarSettings(c.calendar_id)}
+                              className="rounded bg-[var(--accent-primary)] px-2 py-0.5 font-medium text-white disabled:opacity-40"
+                            >
+                              Save Settings
+                            </button>
+                          </div>
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-[var(--text-muted)]">{calPeriodRows.length} periods</span>
                             <div className="flex items-center gap-1.5">

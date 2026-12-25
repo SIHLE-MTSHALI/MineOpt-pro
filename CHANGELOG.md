@@ -4,6 +4,20 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.33.1] — 2026-12-26 (Wave 22: Fifth Deep Audit Residual Polish)
+
+### Fixed
+- **Repo Hygiene (`.gitignore`)**: Added `*.ratelimit.lock` so local SQLite rate-limiter lock files are never tracked as untracked noise.
+- **Inline Edit Calendar Settings UI (`CAL-F11`)**: Displayed each calendar's IANA timezone badge in `ProjectSetupModal.jsx` and added inline **Edit Calendar Settings** (`timezone`, `week_start_day`, `fiscal_year_start_month`) wired to `PUT /calendar/{id}` with automatic period refresh.
+- **PostgreSQL Concurrent Period Non-Overlap Exclusion (`CAL-F12`)**: Added Alembic migration `d0e4f5a6b7c8` adding PostgreSQL `EXCLUDE USING gist` constraint `excl_periods_no_overlap` (clean no-op on SQLite) and mapped commit-time `IntegrityError` to HTTP `409` on `create_period` and `update_period`.
+- **Idempotent Redis Lua Metrics Flush (`DEL-F01`)**: Upgraded `_flush_pending_redis_deltas` in `observability.py` to execute an idempotent Redis Lua script keyed by a persistent per-batch UUID (`_INFLIGHT_BATCH`), eliminating double-counting on timeout-after-commit retries while keeping fallback support for legacy mocks.
+- **Concave Pit Floor Ear-Clipping, Winding Audit & Carved Terrain Auto-Swap (`H-05`, `H-06`)**: Replaced centroid-fan cap triangulation in `pit_design_service.py` with 2D ear-clipping and CCW ring normalization so concave simple polygons keep all cap triangles strictly inside the floor with upward normals; added `degenerate_triangles`, `floor_cap_upward_normals_ok`, and `consistent_wall_winding` to `geometry_audit`; returned `carved_from_surface_id` and `carved_surface_id` from `materialize_pit_shell`; wired `carve_into_surface_id` and automatic `setSurfaceHidden` terrain swap into `MineDesignPanel.jsx` and `Viewport3DPanel.jsx`.
+- **Safety-First Fail-Closed Undated Qualifications (`SOL-MINOR`)**: Updated `ShiftSchedulingService.has_valid_qualification` to reject qualifications missing both `issued_date` and `expiry_date` by default (`allow_undated=False`) and reject inverted date windows; enforced `422` validation on `AssignQualificationRequest`.
+
+### Testing
+- Added `backend/tests/test_wave22_fifth_audit_residuals.py` covering `.gitignore`, `d0e4f5a6b7c8`, `IntegrityError -> 409`, Lua timeout-after-commit idempotency, concave L-shaped pit floor winding, `materialize_pit_shell` carve metadata, and fail-closed undated qualification enforcement.
+- Added `frontend/src/__tests__/Wave22ResidualPolish.test.jsx` covering inline calendar settings edits and automatic carved-terrain visibility swapping.
+
 ## [2.33.0] — 2026-12-25 (Fifth Deep Audit Wave 21: Tenant DML/Count Guard, Auth CSRF/Cookies, Atomic Metrics, Delivery Provenance & Real Lazy Recovery)
 
 ### Fixed

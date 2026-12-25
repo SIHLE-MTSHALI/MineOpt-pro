@@ -46,6 +46,7 @@ export default function MineDesignPanel() {
   const draftStringPoints = useWorkspaceStore((s) => s.draftStringPoints);
   const activeSubTabIntent = useWorkspaceStore((s) => s.activeSubTabIntent);
   const setBlastPreviewHoles = useWorkspaceStore((s) => s.setBlastPreviewHoles);
+  const setSurfaceHidden = useWorkspaceStore((s) => s.setSurfaceHidden);
 
   const [subTab, setSubTab] = useState('pit');
   const [useSlopeDomains, setUseSlopeDomains] = useState(false);
@@ -200,11 +201,16 @@ export default function MineDesignPanel() {
         ramp_gradient_pct: Number(rampGrad),
         ramp_clockwise: rampClockwise,
         clip_to_surface_id: clipToTopo && topoSurfaceId ? topoSurfaceId : null,
+        carve_into_surface_id: clipToTopo && topoSurfaceId ? topoSurfaceId : null,
         name_prefix: pitPrefix || 'Pit',
         ...(useSlopeDomains ? { slope_domains: slopeSectors } : {}),
       });
       setPitResult(res);
       setDesignSurfId(res.surface_id);
+      if (res?.carved_surface_id && topoSurfaceId) {
+        setSurfaceHidden?.(topoSurfaceId, true);
+        setSurfaceHidden?.(res.carved_surface_id, false);
+      }
       loadDesignAssets();
       bumpSceneRevision();
       showToast(
@@ -416,7 +422,7 @@ export default function MineDesignPanel() {
       const solvedBenchHeight = Number(sh.bench_height_m ?? optRes?.parameters?.bench_height_m ?? benchHeight);
       const solvedNumBenches = sh.num_benches != null ? Number(sh.num_benches) : undefined;
       const solvedBaseRl = sh.base_rl != null ? Number(sh.base_rl) : undefined;
-      await pitDesignAPI.materializePitShell({
+      const res = await pitDesignAPI.materializePitShell({
         site_id: currentSiteId,
         crest_vertices: sh.crest_vertices,
         rf: sh.rf,
@@ -428,6 +434,12 @@ export default function MineDesignPanel() {
         ramp_width_m: Number(rampWidth),
         three_phase_pushbacks: threePhase,
       });
+      const carvedId = res?.carved_surface_id || res?.pit_shell?.carved_surface_id;
+      const sourceTopoId = res?.carved_from_surface_id || topoSurfaceId;
+      if (carvedId && sourceTopoId) {
+        setSurfaceHidden?.(sourceTopoId, true);
+        setSurfaceHidden?.(carvedId, false);
+      }
       loadDesignAssets();
       bumpSceneRevision();
       showToast(`Materialized ${sh.shell_id} into 3D Model Space${threePhase ? ' + 3 Pushbacks' : ''}`, 'success');

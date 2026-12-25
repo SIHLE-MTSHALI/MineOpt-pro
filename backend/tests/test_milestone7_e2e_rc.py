@@ -262,11 +262,16 @@ def test_full_4_pillar_rc_end_to_end_workflow(rc_uat_client):
         headers=headers,
         json={"site_id": "uat-site", "employee_code": "OP-100", "full_name": "Bongani Khumalo", "crew_id": crew_id},
     ).json()["personnel_id"]
-    client.post(
+    cert_resp = client.post(
         f"/shift-scheduling/personnel/{pers_id}/qualifications",
         headers=headers,
-        json={"qualification_id": qual_id},
+        json={
+            "qualification_id": qual_id,
+            "issued_date": (base_dt - timedelta(days=30)).isoformat(),
+            "expiry_date": (base_dt + timedelta(days=180)).isoformat(),
+        },
     )
+    assert cert_resp.status_code == 200
     unit_id = client.post(
         "/shift-scheduling/equipment-units",
         headers=headers,
