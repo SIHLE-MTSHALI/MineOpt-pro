@@ -119,10 +119,9 @@ class ShiftSchedulingService:
         window: LeaveAndMaintenanceWindow, period: Period
     ) -> bool:
         """Return True if a leave or maintenance window overlaps a scheduling period."""
-        return (
-            window.start_datetime < period.end_datetime
-            and window.end_datetime > period.start_datetime
-        )
+        w_start = ShiftSchedulingService._align_dt(window.start_datetime, period.end_datetime)
+        w_end = ShiftSchedulingService._align_dt(window.end_datetime, period.start_datetime)
+        return w_start < period.end_datetime and w_end > period.start_datetime
 
     @staticmethod
     def _align_dt(dt_val: datetime, ref: datetime) -> datetime:
@@ -174,6 +173,10 @@ class ShiftSchedulingService:
                 )
                 .first()
             )
+            if rule_set is None:
+                raise ValueError(
+                    f"INVALID_FATIGUE_RULE_SET: Rule set '{fatigue_rule_set_id}' not found for site '{site_id}'."
+                )
         if rule_set is None:
             rule_set = (
                 db.query(FatigueRuleSet)
@@ -207,6 +210,7 @@ class ShiftSchedulingService:
         unit: Optional[EquipmentUnit],
         person: Personnel,
         exclude_assignment_id: Optional[str] = None,
+        fatigue_rule_set_id: Optional[str] = None,
     ) -> List[str]:
         """Shared full-window eligibility, roster, leave & fatigue validator (SHIFT-03)."""
         errors: List[str] = []
@@ -239,8 +243,8 @@ class ShiftSchedulingService:
             )
 
         if unit is not None:
-            if (unit.status or "").strip().lower() == "maintenance":
-                errors.append(f"Equipment unit '{unit.name}' is in maintenance status.")
+            if (unit.status or "").strip().lower() in ("maintenance", "retired"):
+                errors.append(f"Equipment unit '{unit.name}' is in {unit.status.lower()} status.")
             eq_windows = (
                 db.query(LeaveAndMaintenanceWindow)
                 .filter(
@@ -308,15 +312,14 @@ class ShiftSchedulingService:
                 errors.append(f"{person.full_name} has an overlapping leave/absence window.")
                 break
 
-        # SHIFT-R1: Enforce full fatigue parity with solve_roster (rest, consecutive shifts,
-        # consecutive nights, and rolling 7-day hours cap).
+        # SOL-F02: Honor explicit/persisted fatigue_rule_set_id instead of always using default.
         (
             max_consec_shifts,
             max_consec_nights,
             min_rest_h,
             max_weekly_hours,
             _rs_id,
-        ) = self._resolve_fatigue_rules(db, site_id, None)
+        ) = self._resolve_fatigue_rules(db, site_id, fatigue_rule_set_id)
 
         if cur_dur_h <= 24.0 + 1e-6:
             existing_q = (
@@ -352,7 +355,7 @@ class ShiftSchedulingService:
                             f"Fatigue rest violation: only {gap:.1f}h rest vs required {min_rest_h:.1f}h."
                         )
 
-            # Consecutive shifts (contiguous runs & calendar days)
+            # SOL-F03: Enforce BOTH contiguous-gap run AND calendar-day sliding window (matching CP-SAT 2a!)
             shift_periods.sort(key=lambda p: p.start_datetime)
             consec_run = 1
             max_run = 1
@@ -364,9 +367,20 @@ class ShiftSchedulingService:
                         max_run = consec_run
                 else:
                     consec_run = 1
-            if max_run > max_consec_shifts:
+            distinct_dates = sorted({p.start_datetime.date() for p in shift_periods})
+            cal_day_max = 1
+            cal_day_run = 1
+            for i in range(1, len(distinct_dates)):
+                if (distinct_dates[i] - distinct_dates[i - 1]).days <= 1:
+                    cal_day_run += 1
+                    if cal_day_run > cal_day_max:
+                        cal_day_max = cal_day_run
+                else:
+                    cal_day_run = 1
+            eff_max_run = max(max_run, cal_day_max)
+            if eff_max_run > max_consec_shifts:
                 errors.append(
-                    f"Fatigue consecutive-shift violation: {max_run} shifts vs max {max_consec_shifts}."
+                    f"Fatigue consecutive-shift violation: {eff_max_run} consecutive shifts/days vs max {max_consec_shifts}."
                 )
 
             # Consecutive night shifts
@@ -430,6 +444,8 @@ class ShiftSchedulingService:
         )
         if not periods:
             return {
+                "solved": False,
+                "success": False,
                 "status": "NO_PERIODS",
                 "site_id": site_id,
                 "calendar_id": calendar_id,
@@ -827,13 +843,13 @@ class ShiftSchedulingService:
             }
 
         # Build output records
-        period_ids = [p.period_id for p in periods]
-        if persist:
+        shift_scale_period_ids = [periods[i].period_id for i in range(len(periods)) if is_shift_scale[i]]
+        if persist and shift_scale_period_ids:
             (
                 db.query(ShiftAssignment)
                 .filter(
                     ShiftAssignment.site_id == site_id,
-                    ShiftAssignment.period_id.in_(period_ids),
+                    ShiftAssignment.period_id.in_(shift_scale_period_ids),
                 )
                 .delete(synchronize_session=False)
             )
@@ -908,6 +924,7 @@ class ShiftSchedulingService:
                             "crew_id": person.crew_id,
                             "equipment_unit_id": unit.unit_id,
                             "personnel_id": person.personnel_id,
+                            "fatigue_rule_set_id": resolved_rule_set_id,
                             "role": person.role or "Operator",
                             "planned_productive_hours": prod_hours,
                             "status": "Assigned",
@@ -953,13 +970,16 @@ class ShiftSchedulingService:
                 for rp in db.query(ResourcePeriodParameters)
                 .filter(
                     ResourcePeriodParameters.resource_id.in_(list(units_by_res.keys())),
-                    ResourcePeriodParameters.period_id.in_(period_ids),
+                    ResourcePeriodParameters.period_id.in_(shift_scale_period_ids),
                 )
                 .all()
-            }
+            } if shift_scale_period_ids else {}
 
             for res_id, res_units in units_by_res.items():
                 for t_idx, period in enumerate(periods):
+                    # SOL-F05: Never overwrite ResourcePeriodParameters on non-shift-scale (>24h) periods!
+                    if not is_shift_scale[t_idx]:
+                        continue
                     p_dur = period_hours[t_idx]
                     fleet_cap = sum(
                         max(0.0, min(float(u.rated_hours_per_shift or p_dur), p_dur))

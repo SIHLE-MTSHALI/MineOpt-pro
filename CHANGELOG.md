@@ -4,6 +4,16 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.29.0] — 2026-12-25 (Fifth Deep Audit Wave 17: Pinned Vertical Precedence, Horizon Uniqueness & Unified Shift Validator)
+
+### Fixed
+- **Original-Order Vertical Precedence (`H-08`, `#183`)**: Walked `orig_area_slice_order` in `production_optimizer.py` Constraint C so fully-pinned predecessor slices are never dropped or skipped — enforcing strict prior-period start after every pinned top/middle slice; aligned self-area `PrecedenceRule` filtering identically across pinned validation and MILP.
+- **Horizon Target Uniqueness (`SOL-F04`, `#183`)**: Added `UniqueConstraint("horizon_id", "period_id")` via Alembic `b8c2d3e4f5a6`, failed closed with `DUPLICATE_HORIZON_TARGET` in `production_optimizer.py`, and exposed/validated `period_id` (site/calendar ownership + `409` duplicate check) on `planning_horizon_router.py` `TargetUpdate`/`TargetResponse`.
+- **Persisted Fatigue Rule Set, Calendar-Day Sliding Window & Hybrid Roll-Up (`SOL-F02`, `SOL-F03`, `SOL-F05`, `SOL-MINOR`, `#183`)**: Added nullable `fatigue_rule_set_id` FK on `shift_assignments` + partial unique `(period_id, personnel_id)` index + `end_datetime > start_datetime` window check; failed closed on invalid/cross-site rule sets; enforced calendar-day sliding-window consecutive cap (`>24h` gap parity with CP-SAT), retired equipment checks, changeover loss, and `ResourcePeriodParameters` refresh on manual reassign; skipped `>24h` periods in shift delete & RPP roll-up; aligned `is_window_overlapping` naive/aware datetimes; added `"solved": False` on `NO_PERIODS`; defaulted `GET /shift-scheduling/roster/{site_id}` to the site default calendar.
+
+### Testing
+- Added `backend/tests/test_fifth_audit_wave17_prod_and_shifts.py` covering `H-08`, `SOL-F02`–`SOL-F05`, and `SOL-MINOR`.
+
 ## [2.28.0] — 2026-12-25 (Fifth Deep Audit Wave 16: Calendar Horizon Preflight, Demand FKs, DST Normalizer & Test DB Isolation)
 
 ### Fixed

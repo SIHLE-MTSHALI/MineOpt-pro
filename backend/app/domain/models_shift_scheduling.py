@@ -185,6 +185,7 @@ class LeaveAndMaintenanceWindow(Base):
     __tablename__ = "leave_maintenance_windows"
     __table_args__ = (
         CheckConstraint("target_type IN ('personnel', 'equipment')", name="ck_leave_window_target_type"),
+        CheckConstraint("end_datetime > start_datetime", name="ck_leave_window_valid_range"),
     )
 
     window_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -205,6 +206,14 @@ class ShiftAssignment(Base):
     __tablename__ = "shift_assignments"
     __table_args__ = (
         Index("ix_shift_assign_site_period_unit", "site_id", "period_id", "equipment_unit_id"),
+        Index(
+            "ix_shift_assignments_unique_person_period",
+            "period_id",
+            "personnel_id",
+            unique=True,
+            sqlite_where=(Column("personnel_id").isnot(None)),
+            postgresql_where=(Column("personnel_id").isnot(None)),
+        ),
         CheckConstraint("planned_productive_hours >= 0", name="ck_shift_assign_hours_nonneg"),
     )
 
@@ -216,6 +225,7 @@ class ShiftAssignment(Base):
         String, ForeignKey("equipment_units.unit_id"), nullable=False
     )
     personnel_id = Column(String, ForeignKey("personnel.personnel_id"), nullable=True)
+    fatigue_rule_set_id = Column(String, ForeignKey("fatigue_rule_sets.rule_set_id"), nullable=True)
     role = Column(String, nullable=False, default="Operator")
     planned_productive_hours = Column(Float, nullable=False, default=0.0)
     status = Column(String, nullable=False, default="Assigned")  # Assigned, Unmanned, Maintenance
