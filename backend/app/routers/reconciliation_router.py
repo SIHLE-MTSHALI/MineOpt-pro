@@ -2,6 +2,7 @@
 Operational Reconciliation & Auto-Depletion Router (Phase 7).
 """
 
+from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
@@ -73,14 +74,23 @@ def get_reconciliation_kpis(
     site_id: str,
     schedule_version_id: Optional[str] = Query(default=None),
     save_snapshot: bool = Query(default=False),
+    start_date: Optional[datetime] = Query(default=None),
+    end_date: Optional[datetime] = Query(default=None),
     db: Session = Depends(get_db),
 ):
     """Return F1 (Model-to-Mine), F2 (Mine-to-Plant), F3, spatial compliance & quality variances."""
-    return ReconciliationService(db).compute_kpis(
-        site_id=site_id,
-        schedule_version_id=schedule_version_id,
-        save_snapshot=save_snapshot,
-    )
+    try:
+        return ReconciliationService(db).compute_kpis(
+            site_id=site_id,
+            schedule_version_id=schedule_version_id,
+            save_snapshot=save_snapshot,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 404 if "SCHEDULE_VERSION_NOT_FOUND" in msg else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.post("/stockpile-adjust")

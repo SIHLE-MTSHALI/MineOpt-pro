@@ -332,14 +332,43 @@ class ComplianceReportService:
         roof_d = mod_factors.get("roof_dilution_m", 0.05)
         floor_d = mod_factors.get("floor_dilution_m", 0.05)
         coal_rd = mod_factors.get("coal_density", 1.38)
+        waste_rd = mod_factors.get("waste_density", 2.30)
+        dilution_rd = mod_factors.get("dilution_density", 2.35)
+        dilution_ash_val = mod_factors.get("dilution_ash", 75.0)
         min_thk = mod_factors.get("min_mining_thickness_m", 0.8)
-        # FIN-R4 / FIN-08: 'derived' ONLY when ALL modifying factors are explicit user overrides!
+        # FIN-R4 / FIN-F02: Canonical per-factor provenance (value + source); never drop dilution_ash/waste_density/bow_depth.
         mod_factors_src_map = (strat or {}).get("modifying_factors_source") or {}
+        strat_prov_map = (strat or {}).get("modifying_factors_provenance") or {}
+        canonical_mod_values = {
+            "min_mining_thickness_m": min_thk,
+            "bow_depth_m": bow_m,
+            "roof_loss_m": roof_l,
+            "floor_loss_m": floor_l,
+            "roof_dilution_m": roof_d,
+            "floor_dilution_m": floor_d,
+            "coal_density": coal_rd,
+            "waste_density": waste_rd,
+            "dilution_density": dilution_rd,
+            "dilution_ash": dilution_ash_val,
+            "measured_radius_m": meas_r,
+            "indicated_radius_m": ind_r,
+        }
+        mod_factors_prov_detail = {
+            k: {
+                "value": v,
+                "source": (
+                    strat_prov_map[k]["source"]
+                    if isinstance(strat_prov_map.get(k), dict) and "source" in strat_prov_map[k]
+                    else mod_factors_src_map.get(k, "default")
+                ),
+            }
+            for k, v in canonical_mod_values.items()
+        }
         default_mod_factors = sorted(
-            k for k, v in mod_factors_src_map.items() if v != "user_override"
+            k for k, meta in mod_factors_prov_detail.items() if meta["source"] != "user_override"
         )
         override_mod_factors = sorted(
-            k for k, v in mod_factors_src_map.items() if v == "user_override"
+            k for k, meta in mod_factors_prov_detail.items() if meta["source"] == "user_override"
         )
         if mod_factors_src_map and len(default_mod_factors) == 0:
             mod_factors_provenance = "derived"
@@ -353,7 +382,6 @@ class ComplianceReportService:
         else:
             mod_factors_provenance = "default_unverified"
             mod_factors_source_label = "unverified default assumptions"
-        has_verified_mod_override = mod_factors_provenance == "derived"
         rpeee_text = (mod_in.get("rpeee_statement") or "").strip()
 
         quality_fields_display = (
@@ -522,7 +550,7 @@ class ComplianceReportService:
                             (
                                 f"{len(pit_surfaces)} 3D pit shell surface(s) designed with {len(areas)} geological strip/panel mining blocks. "
                                 f"Modifying factors ({mod_factors_source_label}): roof loss {roof_l} m, floor loss {floor_l} m, roof dilution {roof_d} m, "
-                                f"floor dilution {floor_d} m (dilution RD {mod_factors.get('dilution_density', 2.35)} t/m3, Ash {mod_factors.get('dilution_ash', 75.0)}%). "
+                                f"floor dilution {floor_d} m (dilution RD {dilution_rd} t/m3, Ash {dilution_ash_val}% [{mod_factors_prov_detail['dilution_ash']['source']}]). "
                                 f"Active schedule ({sv.name if sv else 'None'}) plans {round(sched_coal_t, 1):,.1f} t coal and "
                                 f"{round(sched_waste_t, 1):,.1f} t waste ({len(tasks)} tasks)."
                             )
@@ -540,8 +568,10 @@ class ComplianceReportService:
                                 f"(cutpoint RD {', '.join(str(x) for x in rd_cutpoints) or 'Not Set'}); "
                                 f"effective yield {f'{round(chpp_yield_frac * 100, 1)}%' if chpp_yield_frac is not None else 'Not Available'} "
                                 f"(source: {yield_source or 'not_assessed'}; scheduled plant product {round(prod_sum, 1):,.1f} t, reject {round(rej_sum, 1):,.1f} t). "
-                                f"Actuals reconciliation: F1={recon.get('f1_model_to_mine') or 'N/A'}, F2={recon.get('f2_mine_to_plant') or 'N/A'}, "
-                                f"F3={recon.get('f3_model_to_plant') or 'N/A'}, Spatial Compliance={recon.get('spatial_compliance_pct') or 'N/A'}%."
+                                f"Actuals reconciliation: F1={recon.get('f1_model_to_mine') if recon.get('f1_model_to_mine') is not None else 'N/A'}, "
+                                f"F2={recon.get('f2_mine_to_plant') if recon.get('f2_mine_to_plant') is not None else 'N/A'}, "
+                                f"F3={recon.get('f3_model_to_plant') if recon.get('f3_model_to_plant') is not None else 'N/A'}, "
+                                f"Spatial Compliance={recon.get('spatial_compliance_pct') if recon.get('spatial_compliance_pct') is not None else 'N/A'}%."
                             )
                             if (wp_ops or wash_tables)
                             else "No washability tables or CHPP operating points configured; metallurgical processing has not been assessed."
@@ -653,11 +683,15 @@ class ComplianceReportService:
                 "roof_dilution_m": roof_d,
                 "floor_dilution_m": floor_d,
                 "coal_density_t_m3": coal_rd,
+                "waste_density_t_m3": waste_rd,
+                "dilution_density_t_m3": dilution_rd,
+                "dilution_ash": dilution_ash_val,
                 "chpp_yield_pct": yield_pct_out,
                 "measured_radius_m": meas_r,
                 "indicated_radius_m": ind_r,
                 "moisture_basis": mod_in.get("moisture_basis", "ADB / ARB Reporting Basis"),
             },
+            "modifying_factors_provenance": mod_factors_prov_detail,
             "qaqc_summary": qaqc_summary,
             "schedule_summary": {
                 "version_id": sv.version_id if sv else None,
@@ -868,9 +902,9 @@ class ComplianceReportService:
   <table>
     <tbody>
       <tr><th>Geological Loss Discount</th><td>{mod['geological_loss_pct']:.1f}% <span class="badge">{esc(str(prov.get('geological_loss_pct', 'default')))}</span></td><th>Mining Loss (Roof + Floor)</th><td>{mod['roof_loss_m'] + mod['floor_loss_m']:.2f} m <span class="badge">{esc(str(prov.get('modifying_factors', 'default')))}</span></td></tr>
-      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m'] + mod['floor_dilution_m']:.2f} m <span class="badge">{esc(str(prov.get('modifying_factors', 'default')))}</span></td><th>Effective CHPP Yield</th><td>{f"{mod['chpp_yield_pct']:.2f}%" if mod['chpp_yield_pct'] is not None else 'Not Available'} ({esc(str(mod['moisture_basis']))}) <span class="badge">{esc(str(prov.get('chpp_yield_pct', 'not_assessed')))}</span></td></tr>
+      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m'] + mod['floor_dilution_m']:.2f} m · Ash {mod.get('dilution_ash', 75.0):.1f}% <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('dilution_ash', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Effective CHPP Yield</th><td>{f"{mod['chpp_yield_pct']:.2f}%" if mod['chpp_yield_pct'] is not None else 'Not Available'} ({esc(str(mod['moisture_basis']))}) <span class="badge">{esc(str(prov.get('chpp_yield_pct', 'not_assessed')))}</span></td></tr>
       <tr><th>Drillhole QA/QC Population</th><td>{q['total_holes']} holes / {q['total_intervals']} intervals ({q['coal_intercepts']} coal)</td><th>QA/QC Flagged Issues</th><td>Dups: {q['duplicate_collars']} · Overlaps: {q['interval_overlaps']} · Gaps: {q['interval_gaps']}</td></tr>
-      <tr><th>Reconciliation Factors</th><td>F1={rec.get('f1_model_to_mine') or '—'} · F2={rec.get('f2_mine_to_plant') or '—'} · F3={rec.get('f3_model_to_plant') or '—'}</td><th>Spatial Compliance</th><td>{rec.get('spatial_compliance_pct') or '—'}%</td></tr>
+      <tr><th>Reconciliation Factors</th><td>F1={rec.get('f1_model_to_mine') if rec.get('f1_model_to_mine') is not None else '—'} · F2={rec.get('f2_mine_to_plant') if rec.get('f2_mine_to_plant') is not None else '—'} · F3={rec.get('f3_model_to_plant') if rec.get('f3_model_to_plant') is not None else '—'}</td><th>Spatial Compliance</th><td>{rec.get('spatial_compliance_pct') if rec.get('spatial_compliance_pct') is not None else '—'}%</td></tr>
     </tbody>
   </table>
 

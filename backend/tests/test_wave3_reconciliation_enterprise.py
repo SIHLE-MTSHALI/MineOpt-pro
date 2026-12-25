@@ -162,6 +162,7 @@ def wave3_env(tmp_path):
 
         env_ids = {
             "site_id": site_id,
+            "period_id": period1.period_id,
             "area_id": area.area_id,
             "stockpile_node_id": sp_node.node_id,
             "assignment1_id": a1.assignment_id,
@@ -195,6 +196,7 @@ def test_reconciliation_auto_deplete_actuals_and_stockpile_adjust(wave3_env):
         "/reconciliation/survey-deplete",
         json={
             "site_id": ids["site_id"],
+            "period_id": ids["period_id"],
             "survey_points": [[100.0, 100.0, 99.5], [150.0, 150.0, 99.5]],
             "density_t_m3": 1.45,
         },
