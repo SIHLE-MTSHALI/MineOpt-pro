@@ -4,6 +4,18 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.39.0 — 2026-12-28 — Wave 28: Reconciliation, Budgeting, Compliance & Frontend Async Stability
+
+- **GitHub Issue:** `#202`
+- **Audit Scope:** `SIX-13`, `SIX-14`, `SIX-15`, `SIX-17`, `SIX-26`, plus Y/Z swap, CSV TZ, date-matched actuals, multi-root IRR, `0.0%` IRR HTML, compliance per-factor provenance, Axios abort retry/refresh lock, `lazyWithRetry`, and `ShiftRosterPanel` XSS.
+- **Key Changes:**
+  - `backend/app/services/reconciliation_service.py`, `backend/app/routers/reconciliation_router.py`: window validation/proration, `source_coverage_dates` + `STALE_SURVEY_COVERAGE`, strict mutual exclusivity for `area_id`/`node_id`, UTC TZ conversion, and Y/Z axis fix.
+  - `backend/app/services/budget_service.py`, `backend/app/services/compliance_report_service.py`: `is_bankable` gates excluded actuals/shifts/unassigned actuals, date-matching for `period_id=None` actuals, multi-root IRR detection, `0.0%` IRR HTML fix, and per-factor HTML provenance badges.
+  - `frontend/src/components/workspace/panels/BudgetingPanel.jsx`, `frontend/src/services/api.js`, `frontend/src/utils/lazyWithRetry.js`, `frontend/src/components/workspace/panels/ShiftRosterPanel.jsx`: token-Set busy tracking + non-sticking print abort, no retry on canceled GETs + shared refresh lock, previous-epoch cleanup in `lazyWithRetry`, and HTML escaping on handover sheet export.
+  - Tests: `backend/tests/test_sixth_audit_wave28_reconciliation_budget_compliance.py` and `frontend/src/__tests__/Wave28Stability.test.jsx`.
+
+---
+
 ## v2.38.0 — 2026-12-28 — Wave 27: Pit Safety, Terrain Conformance, Surface & Kriging Parity
 
 - **GitHub Issue:** `#201`

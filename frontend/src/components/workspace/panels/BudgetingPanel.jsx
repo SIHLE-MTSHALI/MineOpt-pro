@@ -40,10 +40,23 @@ export default function BudgetingPanel() {
   const [selectedId, setSelectedId] = useState('');
   const [draft, setDraft] = useState(null);
   const [evalRes, setEvalRes] = useState(null);
-  const [busyCount, setBusyCount] = useState(0);
-  const busy = busyCount > 0;
-  const beginBusy = () => setBusyCount((c) => c + 1);
-  const endBusy = () => setBusyCount((c) => Math.max(0, c - 1));
+  const [busy, setBusy] = useState(false);
+  const activeOpsRef = useRef(new Set());
+  const nextOpIdRef = useRef(1);
+  const beginBusy = () => {
+    const token = nextOpIdRef.current++;
+    activeOpsRef.current.add(token);
+    setBusy(true);
+    return token;
+  };
+  const endBusy = (token) => {
+    activeOpsRef.current.delete(token);
+    setBusy(activeOpsRef.current.size > 0);
+  };
+  const resetBusyOps = () => {
+    activeOpsRef.current = new Set();
+    setBusy(false);
+  };
   const [mcRes, setMcRes] = useState(null);
   const [mcBusy, setMcBusy] = useState(false);
   const [compareRes, setCompareRes] = useState(null);
@@ -107,10 +120,10 @@ export default function BudgetingPanel() {
       setEvalRes(null);
       setMcRes(null);
       setCompareRes(null);
-      setBusyCount(0);
+      resetBusyOps();
       return;
     }
-    beginBusy();
+    const opToken = beginBusy();
     try {
       const [list, calsRes, versRes] = await Promise.all([
         budgetAPI.listScenarios(reqSite, { signal: controller.signal }),
@@ -149,7 +162,7 @@ export default function BudgetingPanel() {
       setMcRes(null);
       showToast(err?.response?.data?.detail || 'Failed to load budget scenarios', 'error');
     } finally {
-      endBusy();
+      endBusy(opToken);
     }
   };
 
@@ -168,7 +181,7 @@ export default function BudgetingPanel() {
     setEvalRes(null);
     setMcRes(null);
     setCompareRes(null);
-    setBusyCount(0);
+    resetBusyOps();
     setMcBusy(false);
     setCompareBusy(false);
     setPrintState({ open: false, loading: false, error: null, htmlContent: '' });
@@ -199,7 +212,7 @@ export default function BudgetingPanel() {
     if (!id || !reqSite) {
       return;
     }
-    beginBusy();
+    const opToken = beginBusy();
     try {
       const ev = await budgetAPI.evaluate(id, evalConfig(controller));
       if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
@@ -209,7 +222,7 @@ export default function BudgetingPanel() {
       setEvalRes(null);
       showToast(err?.response?.data?.detail || 'Failed to evaluate budget scenario', 'error');
     } finally {
-      endBusy();
+      endBusy(opToken);
     }
   };
 
@@ -221,7 +234,7 @@ export default function BudgetingPanel() {
     abortScenarioOps();
     const controller = new AbortController();
     loadAbortRef.current = controller;
-    beginBusy();
+    const opToken = beginBusy();
     try {
       const ev = await budgetAPI.evaluate(selectedId, evalConfig(controller, calId));
       if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
@@ -230,7 +243,7 @@ export default function BudgetingPanel() {
       if (isAbortErr(err) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
       showToast(err?.response?.data?.detail || 'Failed to evaluate budget with selected calendar', 'error');
     } finally {
-      endBusy();
+      endBusy(opToken);
     }
   };
 
@@ -245,7 +258,7 @@ export default function BudgetingPanel() {
     abortScenarioOps();
     const controller = new AbortController();
     loadAbortRef.current = controller;
-    beginBusy();
+    const opToken = beginBusy();
     try {
       const updated = await budgetAPI.updateScenario(
         draft.scenario_id,
@@ -266,7 +279,7 @@ export default function BudgetingPanel() {
       if (isAbortErr(err) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
       showToast(err?.response?.data?.detail || 'Failed to update budget', 'error');
     } finally {
-      endBusy();
+      endBusy(opToken);
     }
   };
 
@@ -277,7 +290,7 @@ export default function BudgetingPanel() {
     abortScenarioOps();
     const controller = new AbortController();
     forkAbortRef.current = controller;
-    beginBusy();
+    const opToken = beginBusy();
     try {
       const created = await budgetAPI.createScenario(
         reqSite,
@@ -303,7 +316,7 @@ export default function BudgetingPanel() {
       if (isAbortErr(err) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
       showToast(err?.response?.data?.detail || 'Scenario fork failed', 'error');
     } finally {
-      endBusy();
+      endBusy(opToken);
     }
   };
 
@@ -330,10 +343,17 @@ export default function BudgetingPanel() {
       setPrintState({ open: true, loading: true, error: null, htmlContent: '' });
       try {
         const content = await budgetAPI.exportReport(selectedId, 'html', evalConfig(controller));
-        if (activeSiteRef.current !== reqSite || reqSeq !== scenarioOpSeqRef.current) return;
+        if (activeSiteRef.current !== reqSite || reqSeq !== scenarioOpSeqRef.current) {
+          setPrintState({ open: false, loading: false, error: null, htmlContent: '' });
+          return;
+        }
         setPrintState({ open: true, loading: false, error: null, htmlContent: content });
       } catch (err) {
-        if (isAbortErr(err) || activeSiteRef.current !== reqSite || reqSeq !== scenarioOpSeqRef.current) return;
+        if (isAbortErr(err) || activeSiteRef.current !== reqSite || reqSeq !== scenarioOpSeqRef.current) {
+          // SIX-26: Never leave print modal stuck in loading spinner on abort/sequence change.
+          setPrintState((prev) => (prev.loading ? { open: false, loading: false, error: null, htmlContent: '' } : prev));
+          return;
+        }
         const msg = err?.response?.data?.detail || err?.message || 'Failed to prepare printable budget report.';
         setPrintState({ open: true, loading: false, error: msg, htmlContent: '' });
         showToast(msg, 'error');

@@ -186,7 +186,10 @@ def _compute_irr_detailed(
 
     cf_scale = max(1.0, sum(abs(c) for c in cashflows))
     tol = max(1e-6, 1e-9 * cf_scale)
-    grid = [-0.9999, -0.99, -0.95, -0.90, -0.75, -0.5, -0.2, 0.0, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0]
+    grid = [
+        -0.9999, -0.99, -0.95, -0.90, -0.75, -0.5, -0.3, -0.2, -0.15, -0.1,
+        -0.05, 0.0, 0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0,
+    ]
 
     use_dated = (
         elapsed_years is not None
@@ -223,51 +226,54 @@ def _compute_irr_detailed(
                     return math.copysign(float("inf"), cf)
             return total
 
-    # Scan multi-segment bracket grid to detect exact roots (incl. deep negative like -95%)
-    sign_changes: List[Tuple[float, float, float, float]] = []
+    # Scan multi-segment bracket grid to collect ALL distinct roots (incl. deep negative & multiple roots)
+    def _to_annual_pct(r_rate: float) -> Optional[float]:
+        ann = (
+            r_rate * 100.0
+            if use_dated
+            else (((1.0 + r_rate) ** max(1.0, float(periods_per_year)) - 1.0) * 100.0)
+        )
+        return round(ann, 2) if math.isfinite(ann) else None
+
+    found_roots: List[float] = []
+
+    def _record_root(r_val: float) -> None:
+        if all(abs(r_val - prev) > 1e-4 for prev in found_roots):
+            found_roots.append(r_val)
+
     vals = [npv_fn(g) for g in grid]
+    for i in range(len(grid)):
+        if math.isfinite(vals[i]) and abs(vals[i]) <= tol:
+            _record_root(grid[i])
     for i in range(len(grid) - 1):
         fa, fb = vals[i], vals[i + 1]
-        if math.isfinite(fa) and abs(fa) <= tol:
-            r_hit = grid[i]
-            annual_hit = (
-                r_hit * 100.0
-                if use_dated
-                else (((1.0 + r_hit) ** max(1.0, float(periods_per_year)) - 1.0) * 100.0)
-            )
-            if math.isfinite(annual_hit):
-                return round(annual_hit, 2), "converged"
         if math.isfinite(fa) and math.isfinite(fb) and fa * fb < 0:
-            sign_changes.append((grid[i], grid[i + 1], fa, fb))
+            lo, hi, f_lo = grid[i], grid[i + 1], fa
+            for _ in range(100):
+                mid = 0.5 * (lo + hi)
+                f_mid = npv_fn(mid)
+                if not math.isfinite(f_mid):
+                    break
+                if abs(f_mid) <= tol or abs(hi - lo) <= 1e-10:
+                    lo = hi = mid
+                    break
+                if f_lo * f_mid <= 0:
+                    hi = mid
+                else:
+                    lo = mid
+                    f_lo = f_mid
+            _record_root(0.5 * (lo + hi))
 
-    if not sign_changes:
+    if not found_roots:
         return None, "no_root_in_bracket"
 
-    lo, hi, f_lo, _f_hi = sign_changes[0]
-    for _ in range(100):
-        mid = 0.5 * (lo + hi)
-        f_mid = npv_fn(mid)
-        if not math.isfinite(f_mid):
-            break
-        if abs(f_mid) <= tol or abs(hi - lo) <= 1e-10:
-            lo = hi = mid
-            break
-        if f_lo * f_mid <= 0:
-            hi = mid
-        else:
-            lo = mid
-            f_lo = f_mid
-
-    r_root = 0.5 * (lo + hi)
-    annual = (
-        r_root * 100.0
-        if use_dated
-        else (((1.0 + r_root) ** max(1.0, float(periods_per_year)) - 1.0) * 100.0)
-    )
-    if not math.isfinite(annual):
+    found_roots.sort()
+    annual_roots = [_to_annual_pct(rv) for rv in found_roots]
+    annual_roots = [a for a in annual_roots if a is not None]
+    if not annual_roots:
         return None, "no_root_in_bracket"
-    status = "multiple_roots" if len(sign_changes) > 1 else "converged"
-    return round(annual, 2), status
+    status = "multiple_roots" if len(annual_roots) > 1 else "converged"
+    return annual_roots[0], status
 
 
 def _compute_irr(
@@ -503,7 +509,24 @@ class BudgetService:
                 actuals_excluded_count += 1
                 continue
             if not act.period_id:
-                actuals_unassigned_period_count += 1
+                # Date-match period_id=None actuals into the enclosing period [start, end)
+                matched_pid = None
+                r_dt = getattr(act, "record_date", None)
+                if r_dt is not None and periods:
+                    r_naive = r_dt.astimezone(datetime.timezone.utc).replace(tzinfo=None) if r_dt.tzinfo is not None else r_dt
+                    for p_cand in periods:
+                        if (
+                            p_cand.start_datetime is not None
+                            and p_cand.end_datetime is not None
+                            and p_cand.start_datetime <= r_naive < p_cand.end_datetime
+                        ):
+                            matched_pid = p_cand.period_id
+                            break
+                if matched_pid is not None:
+                    actual_by_period[matched_pid] = actual_by_period.get(matched_pid, 0.0) + float(act.actual_tonnes or 0.0)
+                    actuals_included_count += 1
+                else:
+                    actuals_unassigned_period_count += 1
                 continue
             if act.period_id in period_map:
                 actual_by_period[act.period_id] = actual_by_period.get(act.period_id, 0.0) + float(act.actual_tonnes or 0.0)
@@ -999,11 +1022,20 @@ class BudgetService:
                 f"DEPRECIATION_HORIZON_TAIL: {undep_tail:,.2f} of remaining CAPEX basis extends beyond "
                 "the evaluated horizon (truncated_at_horizon_end; terminal tax shield not recognized)."
             )
+        unassigned_act_cnt = int(provenance.get("actuals_unassigned_period_count") or 0)
+        if unassigned_act_cnt > 0:
+            warnings.append(
+                f"UNASSIGNED_PERIOD_ACTUALS: {unassigned_act_cnt} actual record(s) have no matching "
+                "period_id or enclosing calendar date and were excluded from variance tracking."
+            )
         is_bankable = (
             data_source == "schedule_tasks"
             and bool(provenance.get("labor_modeled"))
             and unk_t <= 0.0
             and excl_cnt == 0
+            and excl_act_cnt == 0
+            and excl_shift_cnt == 0
+            and unassigned_act_cnt == 0
             and len(base["unallocated_capex_items"]) == 0
         )
         return is_bankable, warnings
@@ -1462,7 +1494,7 @@ class BudgetService:
   <div class="card"><div class="lbl">LOM OPEX ({cur})</div><div class="val">{k['lom_opex']/1e6:,.2f} M</div></div>
   <div class="card"><div class="lbl">LOM EBITDA</div><div class="val">{k['lom_ebitda']/1e6:,.2f} M ({k['ebitda_margin_pct']}%)</div></div>
   <div class="card"><div class="lbl">NPV @ {rep['discount_rate_pct']}%</div><div class="val">{k['npv']/1e6:,.2f} M</div></div>
-  <div class="card"><div class="lbl">Annual IRR / Payback</div><div class="val">{k['irr_pct'] or 'N/A'}% · {html.escape(str(k['payback_period']))}</div></div>
+  <div class="card"><div class="lbl">Annual IRR / Payback</div><div class="val">{f"{k['irr_pct']}%" if k['irr_pct'] is not None else 'N/A'} · {html.escape(str(k['payback_period']))}</div></div>
   <div class="card"><div class="lbl">AISC / Breakeven</div><div class="val">{cur} {k['aisc_per_saleable_t']:.2f}/t · SR {k['breakeven_strip_ratio']}</div></div>
 </div>
 <table>

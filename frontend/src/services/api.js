@@ -59,6 +59,17 @@ export const api = axios.create({
 
 let refreshPromise = null;
 
+function _runRefresh() {
+  if (!refreshPromise) {
+    refreshPromise = axios
+      .post(`${API_BASE_URL}/auth/token/refresh`, {}, { withCredentials: true })
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+  return refreshPromise;
+}
+
 api.interceptors.request.use(
   (config) => {
     const token = getAccessToken();
@@ -83,14 +94,7 @@ api.interceptors.response.use(
     if (status === 401 && !isAuthCredentialRoute && !config._authRetried) {
       config._authRetried = true;
       try {
-        if (!refreshPromise) {
-          refreshPromise = axios
-            .post(`${API_BASE_URL}/auth/token/refresh`, {}, { withCredentials: true })
-            .finally(() => {
-              refreshPromise = null;
-            });
-        }
-        const res = await refreshPromise;
+        const res = await _runRefresh();
         const newAccess = res.data?.access_token;
         if (newAccess) {
           setAccessToken(newAccess);
@@ -112,8 +116,14 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
+    const isAborted =
+      axios.isCancel(error) ||
+      error.code === 'ERR_CANCELED' ||
+      error.name === 'AbortError' ||
+      error.name === 'CanceledError';
     const retryCount = config._retryCount || 0;
     const shouldRetry =
+      !isAborted &&
       retryCount < MAX_RETRIES &&
       (!error.response || status >= 500) &&
       (config.method || '').toLowerCase() === 'get';
@@ -162,8 +172,7 @@ export const authAPI = {
     });
     return res.data;
   },
-  refresh: async () =>
-    (await axios.post(`${API_BASE_URL}/auth/token/refresh`, {}, { withCredentials: true })).data,
+  refresh: async () => (await _runRefresh()).data,
   getCurrentUser: async () => (await api.get('/auth/users/me')).data,
   logout: async () => {
     try {

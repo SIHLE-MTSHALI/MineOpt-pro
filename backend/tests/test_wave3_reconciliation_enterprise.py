@@ -100,7 +100,7 @@ def wave3_env(tmp_path):
             name="PitA-B100",
             activity_id=act.activity_id,
             elevation_rl=100.0,
-            geometry={"position": [100.0, 100.0, 100.0], "size": [100.0, 100.0, 10.0]},
+            geometry={"position": [100.0, 100.0, 100.0], "size": [100.0, 10.0, 100.0]},
             slice_count=1,
             slice_states=[
                 {

@@ -225,6 +225,13 @@ export default function ShiftRosterPanel() {
   };
 
   const handleExportHandoverSheet = () => {
+    const esc = (v) =>
+      String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     const unitMap = {};
     for (const u of equipmentUnits) unitMap[u.unit_id] = `${u.unit_code} (${u.name})`;
     const perMap = {};
@@ -233,7 +240,7 @@ export default function ShiftRosterPanel() {
     const rowsHtml = assignments
       .map((a) => {
         const op = personnelById[a.personnel_id]?.full_name || a.status || 'Unmanned';
-        return `<tr><td>${perMap[a.period_id] || a.period_id}</td><td>${unitMap[a.equipment_unit_id] || a.equipment_unit_id}</td><td>${op}</td><td>${a.planned_productive_hours || 0}h</td><td>${a.status}</td></tr>`;
+        return `<tr><td>${esc(perMap[a.period_id] || a.period_id)}</td><td>${esc(unitMap[a.equipment_unit_id] || a.equipment_unit_id)}</td><td>${esc(op)}</td><td>${esc(a.planned_productive_hours || 0)}h</td><td>${esc(a.status)}</td></tr>`;
       })
       .join('');
     const html = renderBrandedPrintDocument({

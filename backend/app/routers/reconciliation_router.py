@@ -41,7 +41,9 @@ def survey_deplete(req: SurveyDepleteRequest, db: Session = Depends(get_db)):
             density_t_m3=req.density_t_m3,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 422 if ("DUAL_TAGGED_LOCATION" in msg or "INVALID_HORIZON" in msg) else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.post("/actuals-import")
@@ -66,7 +68,9 @@ async def import_actuals_csv(
     try:
         return ReconciliationService(db).import_actuals_csv(site_id=site_id, csv_bytes=raw)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 422 if ("DUAL_TAGGED_LOCATION" in msg or "INVALID_HORIZON" in msg) else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.get("/site/{site_id}/kpis")
@@ -89,7 +93,12 @@ def get_reconciliation_kpis(
         )
     except ValueError as exc:
         msg = str(exc)
-        status_code = 404 if "SCHEDULE_VERSION_NOT_FOUND" in msg else 400
+        if "SCHEDULE_VERSION_NOT_FOUND" in msg:
+            status_code = 404
+        elif "INVALID_HORIZON" in msg:
+            status_code = 422
+        else:
+            status_code = 400
         raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
