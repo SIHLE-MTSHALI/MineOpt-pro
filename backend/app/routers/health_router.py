@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from ..database import SessionLocal, get_db
 from ..services.observability import get_metrics_snapshot, render_prometheus_metrics
+from ..services.auth_service import get_jwt_secret_key
 from ..services.security import UserContext, get_current_user, require_role
 
 from ..version import APP_VERSION as _REPO_VERSION
@@ -54,8 +55,15 @@ def readiness_check():
     except Exception:
         checks["solver"] = "error"
 
+    try:
+        get_jwt_secret_key()
+        checks["auth_config"] = "ok"
+    except Exception:
+        checks["auth_config"] = "error"
+
     redis_url = os.environ.get("REDIS_URL", "").strip()
     if redis_url:
+        client = None
         try:
             import redis  # type: ignore[import-untyped]
             client = redis.from_url(redis_url, socket_connect_timeout=1.5, socket_timeout=1.5)
@@ -63,6 +71,12 @@ def readiness_check():
             checks["redis"] = "ok"
         except Exception:
             checks["redis"] = "error"
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
     else:
         checks["redis"] = "not_configured"
 

@@ -12,11 +12,15 @@ Fifth Deep Audit Wave 16 (v2.28.0):
   nullable so failed preflight runs never persist empty-string foreign keys.
 """
 
+import logging
+import os
 from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
 
+
+_logger = logging.getLogger("alembic.migration.wave16")
 
 revision: str = "a7b1c2d3e4f5"
 down_revision: Union[str, None] = "f6a0d1e5b4c7"
@@ -26,20 +30,60 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     bind = op.get_bind()
-    # Null/clean any pre-existing orphaned demand period references before enforcing FKs.
-    bind.execute(
-        sa.text(
-            "UPDATE demand_schedules SET period_id = NULL "
-            "WHERE period_id IS NOT NULL AND period_id NOT IN (SELECT period_id FROM periods)"
-        )
-    )
-    bind.execute(
-        sa.text(
-            "DELETE FROM demand_fulfillments "
-            "WHERE period_id NOT IN (SELECT period_id FROM periods) "
-            "OR schedule_version_id NOT IN (SELECT version_id FROM schedule_versions)"
-        )
-    )
+    strict = os.environ.get("MINEOPT_MIGRATION_STRICT", "false").lower() == "true"
+
+    if not op.get_context().as_sql:
+        orphan_schedules = [
+            r[0]
+            for r in bind.execute(
+                sa.text(
+                    "SELECT demand_id FROM demand_schedules "
+                    "WHERE period_id IS NOT NULL AND period_id NOT IN (SELECT period_id FROM periods)"
+                )
+            ).fetchall()
+        ]
+        if orphan_schedules:
+            sample = orphan_schedules[:10]
+            msg = (
+                f"Wave 16 preflight: found {len(orphan_schedules)} demand_schedules row(s) "
+                f"with orphaned period_id (sample: {sample})."
+            )
+            if strict:
+                raise RuntimeError(f"{msg} Set MINEOPT_MIGRATION_STRICT=false or clean rows before upgrading.")
+            _logger.warning("%s Nulling period_id to preserve rows as global rules.", msg)
+            bind.execute(
+                sa.text(
+                    "UPDATE demand_schedules SET period_id = NULL "
+                    "WHERE period_id IS NOT NULL AND period_id NOT IN (SELECT period_id FROM periods)"
+                )
+            )
+
+        orphan_fulfillments = [
+            r[0]
+            for r in bind.execute(
+                sa.text(
+                    "SELECT fulfillment_id FROM demand_fulfillments "
+                    "WHERE period_id NOT IN (SELECT period_id FROM periods) "
+                    "OR schedule_version_id NOT IN (SELECT version_id FROM schedule_versions)"
+                )
+            ).fetchall()
+        ]
+        if orphan_fulfillments:
+            sample = orphan_fulfillments[:10]
+            msg = (
+                f"Wave 16 preflight: found {len(orphan_fulfillments)} orphaned demand_fulfillments "
+                f"row(s) (sample: {sample})."
+            )
+            if strict:
+                raise RuntimeError(f"{msg} Set MINEOPT_MIGRATION_STRICT=false or clean rows before upgrading.")
+            _logger.warning("%s Deleting orphaned demand_fulfillments rows before FK enforcement.", msg)
+            bind.execute(
+                sa.text(
+                    "DELETE FROM demand_fulfillments "
+                    "WHERE period_id NOT IN (SELECT period_id FROM periods) "
+                    "OR schedule_version_id NOT IN (SELECT version_id FROM schedule_versions)"
+                )
+            )
 
     with op.batch_alter_table("demand_schedules") as batch_op:
         batch_op.create_foreign_key(
@@ -63,6 +107,26 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    null_req_count = bind.execute(
+        sa.text(
+            "SELECT COUNT(*) FROM schedule_run_requests "
+            "WHERE horizon_start_period IS NULL OR horizon_end_period IS NULL"
+        )
+    ).scalar() or 0
+    if null_req_count:
+        _logger.warning(
+            "Wave 16 downgrade: deleting %d schedule_run_requests row(s) with NULL horizon bounds "
+            "before restoring NOT NULL constraint.",
+            null_req_count,
+        )
+        bind.execute(
+            sa.text(
+                "DELETE FROM schedule_run_requests "
+                "WHERE horizon_start_period IS NULL OR horizon_end_period IS NULL"
+            )
+        )
+
     with op.batch_alter_table("schedule_run_requests") as batch_op:
         batch_op.alter_column("horizon_start_period", existing_type=sa.String(), nullable=False)
         batch_op.alter_column("horizon_end_period", existing_type=sa.String(), nullable=False)

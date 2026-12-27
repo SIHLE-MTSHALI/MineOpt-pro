@@ -56,12 +56,23 @@ from .services.observability import (
     increment_metric,
     set_correlation_id,
 )
+from .services.auth_service import get_jwt_secret_key
 from .services.security import enforce_site_scope, get_current_user, require_role
 from .services.tenant_guard import register_tenant_guard, verify_all_tables_mapped
 
 register_tenant_guard()
 
 _logger = logging.getLogger("mineopt.app")
+
+
+def _cookie_secure_enabled() -> bool:
+    """Return True when secure cookies / HSTS should be enforced (default True in production)."""
+    override = os.environ.get("COOKIE_SECURE", "").strip().lower()
+    if override in {"false", "0", "no"}:
+        return False
+    if override in {"true", "1", "yes"}:
+        return True
+    return os.environ.get("ENVIRONMENT", "development").lower() == "production"
 
 
 def _run_database_setup() -> None:
@@ -98,6 +109,8 @@ def _run_database_setup() -> None:
 async def lifespan(_app: FastAPI):
     """Startup and shutdown hooks."""
     _run_database_setup()
+    # NEW-18: Fail fast at startup if SECRET_KEY is missing/weak instead of passing /health/ready.
+    get_jwt_secret_key()
     unmapped = verify_all_tables_mapped()
     if unmapped:
         raise RuntimeError(
@@ -133,7 +146,12 @@ app.add_middleware(
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     """Attach correlation ID and baseline defensive HTTP response headers."""
-    cid = set_correlation_id(request.headers.get("X-Correlation-ID"))
+    # NEW-19: Set correlation_id_var once so finally resets cleanly back to "".
+    import uuid as _uuid
+    from .services.observability import _SAFE_CORR_RE
+
+    raw_cid = (request.headers.get("X-Correlation-ID") or "").strip()
+    cid = raw_cid if (raw_cid and _SAFE_CORR_RE.match(raw_cid)) else str(_uuid.uuid4())
     token = correlation_id_var.set(cid)
     try:
         response = await call_next(request)
@@ -150,7 +168,7 @@ async def add_security_headers(request: Request, call_next):
         "Content-Security-Policy",
         "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
     )
-    if os.environ.get("ENVIRONMENT", "development").lower() == "production":
+    if _cookie_secure_enabled():
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )

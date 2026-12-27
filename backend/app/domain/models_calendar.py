@@ -8,7 +8,7 @@ The calendar system provides the temporal backbone for scheduling:
 Periods support grouping for reporting (by shift, day, week, month).
 """
 
-from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, Boolean, Float, Text, JSON
+from sqlalchemy import CheckConstraint, Column, String, Integer, DateTime, ForeignKey, Boolean, Float, Text, JSON
 from sqlalchemy.orm import relationship
 import uuid
 from datetime import datetime
@@ -61,6 +61,9 @@ class Period(Base):
     The fundamental unit of time for production planning.
     """
     __tablename__ = "periods"
+    __table_args__ = (
+        CheckConstraint("end_datetime > start_datetime", name="ck_periods_valid_bounds"),
+    )
 
     period_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     calendar_id = Column(String, ForeignKey("calendars.calendar_id"), nullable=False)

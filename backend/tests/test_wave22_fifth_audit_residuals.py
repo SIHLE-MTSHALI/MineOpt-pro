@@ -113,6 +113,8 @@ def test_cal_f12_pg_overlap_exclusion_migration_sql():
     executed: list[str] = []
     fake_bind = MagicMock()
     fake_bind.dialect.name = "postgresql"
+    fake_bind.execute.return_value.scalar.return_value = None
+    fake_bind.execute.return_value.fetchall.return_value = []
     with patch.object(mod.op, "get_bind", return_value=fake_bind), patch.object(
         mod.op, "execute", side_effect=lambda sql: executed.append(str(sql))
     ):

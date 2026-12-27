@@ -7,6 +7,7 @@ Create Date: 2026-12-23 00:35:00.000000
 from typing import Sequence, Union
 
 from alembic import op
+import sqlalchemy as sa
 
 
 revision: str = "b2e5c9a1d7f3"
@@ -15,8 +16,52 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _preflight_integrity(bind: sa.Connection) -> None:
+    """Fail with actionable diagnostics before adding unique/check constraints."""
+    checks = [
+        (
+            "uq_blocks_model_ijk",
+            "SELECT model_id, i, j, k, COUNT(*) FROM blocks "
+            "GROUP BY model_id, i, j, k HAVING COUNT(*) > 1",
+        ),
+        (
+            "uq_pers_qual_pair",
+            "SELECT personnel_id, qualification_id, COUNT(*) FROM personnel_qualifications "
+            "GROUP BY personnel_id, qualification_id HAVING COUNT(*) > 1",
+        ),
+        (
+            "uq_equip_site_unit_code",
+            "SELECT site_id, unit_code, COUNT(*) FROM equipment_units "
+            "GROUP BY site_id, unit_code HAVING COUNT(*) > 1",
+        ),
+        (
+            "ck_leave_window_target_type",
+            "SELECT window_id, target_type FROM leave_maintenance_windows "
+            "WHERE target_type NOT IN ('personnel', 'equipment') OR target_type IS NULL",
+        ),
+        (
+            "ck_shift_assign_hours_nonneg",
+            "SELECT assignment_id, planned_productive_hours FROM shift_assignments "
+            "WHERE planned_productive_hours < 0",
+        ),
+    ]
+    errors = []
+    for name, sql in checks:
+        rows = bind.execute(sa.text(sql)).fetchall()
+        if rows:
+            errors.append(f"{name}: {len(rows)} offending row/group(s), sample={rows[:5]}")
+    if errors:
+        raise RuntimeError(
+            "Migration b2e5c9a1d7f3 preflight failed; clean invalid/duplicate rows first: "
+            + "; ".join(errors)
+        )
+
+
 def upgrade() -> None:
     """Add composite uniqueness constraints, lookup indexes, and integrity check constraints."""
+    if not op.get_context().as_sql:
+        _preflight_integrity(op.get_bind())
+
     with op.batch_alter_table("blocks", schema=None) as batch_op:
         batch_op.create_unique_constraint("uq_blocks_model_ijk", ["model_id", "i", "j", "k"])
         batch_op.create_index("ix_blocks_model_id", ["model_id"], unique=False)

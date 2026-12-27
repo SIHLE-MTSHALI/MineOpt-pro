@@ -95,7 +95,7 @@ jobs:
         run: |
           rm -f /tmp/ci_alembic_check.db
           DATABASE_URL=sqlite:////tmp/ci_alembic_check.db alembic upgrade head
-          DATABASE_URL=sqlite:////tmp/ci_alembic_check.db alembic downgrade -1
+          DATABASE_URL=sqlite:////tmp/ci_alembic_check.db alembic downgrade base
           DATABASE_URL=sqlite:////tmp/ci_alembic_check.db alembic upgrade head
           DATABASE_URL=sqlite:////tmp/ci_alembic_check.db python -c "
           import sqlite3
@@ -105,7 +105,14 @@ jobs:
           db_tables = {r[0] for r in conn.execute(\"SELECT name FROM sqlite_master WHERE type='table'\").fetchall()} - {'alembic_version', 'sqlite_sequence'}
           model_tables = set(Base.metadata.tables.keys())
           assert db_tables == model_tables, f'Missing: {model_tables - db_tables}, Extra: {db_tables - model_tables}'
-          print(f'Alembic parity OK: {len(model_tables)} tables')
+          col_diffs = []
+          for tbl_name, tbl in sorted(Base.metadata.tables.items()):
+              db_cols = {r[1] for r in conn.execute(f'PRAGMA table_info(\"{tbl_name}\")').fetchall()}
+              model_cols = {c.name for c in tbl.columns}
+              if db_cols != model_cols:
+                  col_diffs.append((tbl_name, sorted(model_cols - db_cols), sorted(db_cols - model_cols)))
+          assert not col_diffs, f'Column parity diffs: {col_diffs}'
+          print(f'Alembic SQLite parity OK: {len(model_tables)} tables & all columns match')
           "
       - name: Verify unique OpenAPI operationIds and API docs freshness
         run: |
@@ -129,6 +136,159 @@ jobs:
       - name: Run root module resolution test
         working-directory: .
         run: python -m pytest tests/test_root_app_module_resolution.py
+
+  postgres-migrations:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: mineopt_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d mineopt_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql+psycopg2://postgres@127.0.0.1:5432/mineopt_ci
+      ENVIRONMENT: development
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Install system and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev shared-mime-info
+          python -m pip install --upgrade pip
+          pip install --require-hashes -r requirements.lock
+      - name: Fresh PostgreSQL 16 upgrade, full downgrade/re-upgrade & ORM parity
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+          python - <<'PY'
+          import os
+          import sqlalchemy as sa
+          from app.database import Base
+          import app.domain  # noqa: F401
+
+          eng = sa.create_engine(os.environ["DATABASE_URL"])
+          insp = sa.inspect(eng)
+          db_tables = set(insp.get_table_names()) - {"alembic_version", "spatial_ref_sys"}
+          model_tables = set(Base.metadata.tables.keys())
+          assert model_tables.issubset(db_tables), f"Missing PG tables: {model_tables - db_tables}"
+          col_diffs = []
+          for tbl_name, tbl in sorted(Base.metadata.tables.items()):
+              db_cols = {c["name"] for c in insp.get_columns(tbl_name)}
+              model_cols = {c.name for c in tbl.columns}
+              if db_cols != model_cols:
+                  col_diffs.append((tbl_name, sorted(model_cols - db_cols), sorted(db_cols - model_cols)))
+          assert not col_diffs, f"PG column parity diffs: {col_diffs}"
+
+          # Verify Wave 23 TZ-aware auth_rate_limit_events.created_at
+          with eng.connect() as conn:
+              dtype = conn.execute(sa.text(
+                  "SELECT data_type FROM information_schema.columns "
+                  "WHERE table_name = 'auth_rate_limit_events' AND column_name = 'created_at'"
+              )).scalar()
+              assert dtype == "timestamp with time zone", f"Expected TIMESTAMPTZ, got {dtype}"
+              # Verify Wave 22 exclusion constraint exists
+              has_excl = conn.execute(sa.text(
+                  "SELECT 1 FROM pg_constraint WHERE conname = 'excl_periods_no_overlap'"
+              )).scalar()
+              assert has_excl == 1, "Missing excl_periods_no_overlap constraint on PG"
+              # Verify Wave 23 period bounds check exists
+              has_ck = conn.execute(sa.text(
+                  "SELECT 1 FROM pg_constraint WHERE conname = 'ck_periods_valid_bounds'"
+              )).scalar()
+              assert has_ck == 1, "Missing ck_periods_valid_bounds constraint on PG"
+          print(f"PostgreSQL 16 parity OK: {len(model_tables)} tables, TIMESTAMPTZ, exclusion & check constraints verified")
+          PY
+      - name: Verify pre-Wave-17 upgrade with duplicate horizon_targets & dirty period guards (SIX-01/08)
+        run: |
+          alembic downgrade f6a0d1e5b4c7
+          python - <<'PY'
+          import os, uuid
+          from datetime import datetime
+          import sqlalchemy as sa
+
+          eng = sa.create_engine(os.environ["DATABASE_URL"])
+          site_id = str(uuid.uuid4())
+          cal_id = str(uuid.uuid4())
+          p1 = str(uuid.uuid4())
+          h_id = str(uuid.uuid4())
+          with eng.begin() as conn:
+              conn.execute(sa.text(
+                  "INSERT INTO sites (site_id, name, time_zone) VALUES (:s, 'PG Test Site', 'UTC')"
+              ), {"s": site_id})
+              conn.execute(sa.text(
+                  "INSERT INTO calendars (calendar_id, site_id, name, is_default, fiscal_year_start_month, week_start_day, timezone) "
+                  "VALUES (:c, :s, 'PG Cal', false, 1, 0, 'UTC')"
+              ), {"c": cal_id, "s": site_id})
+              conn.execute(sa.text(
+                  "INSERT INTO periods (period_id, calendar_id, name, start_datetime, end_datetime) "
+                  "VALUES (:p, :c, 'P1', :st, :en)"
+              ), {"p": p1, "c": cal_id, "st": datetime(2026, 1, 1), "en": datetime(2026, 1, 2)})
+              conn.execute(sa.text(
+                  "INSERT INTO planning_horizons (horizon_id, site_id, name, granularity, start_date, end_date) "
+                  "VALUES (:h, :s, 'H1', 'month', :st, :en)"
+              ), {"h": h_id, "s": site_id, "st": datetime(2026, 1, 1), "en": datetime(2026, 12, 31)})
+              # Seed TWO duplicate (horizon_id, period_id) rows to prove SIX-01 portable dedupe works on PG16
+              conn.execute(sa.text(
+                  "INSERT INTO horizon_targets (target_id, horizon_id, period_id, target_ore_tonnes) "
+                  "VALUES ('t-001', :h, :p, 100.0), ('t-002', :h, :p, 200.0)"
+              ), {"h": h_id, "p": p1})
+          PY
+          alembic upgrade head
+          python - <<'PY'
+          import os
+          from datetime import datetime
+          import sqlalchemy as sa
+
+          eng = sa.create_engine(os.environ["DATABASE_URL"])
+          with eng.connect() as conn:
+              rows = conn.execute(sa.text(
+                  "SELECT target_id FROM horizon_targets WHERE target_id IN ('t-001', 't-002')"
+              )).fetchall()
+              assert [r[0] for r in rows] == ["t-002"], f"Expected portable dedupe to keep t-002, got {rows}"
+
+              cal_id = conn.execute(sa.text("SELECT calendar_id FROM calendars LIMIT 1")).scalar()
+              # Verify zero-duration period is rejected by ck_periods_valid_bounds
+              zero_rejected = False
+              try:
+                  with eng.begin() as tx:
+                      tx.execute(sa.text(
+                          "INSERT INTO periods (period_id, calendar_id, name, start_datetime, end_datetime) "
+                          "VALUES ('p-zero', :c, 'Zero', :t, :t)"
+                      ), {"c": cal_id, "t": datetime(2026, 2, 1)})
+              except sa.exc.IntegrityError:
+                  zero_rejected = True
+              assert zero_rejected, "Zero-duration period must be rejected by ck_periods_valid_bounds"
+
+              # Verify overlapping period is rejected by excl_periods_no_overlap
+              overlap_rejected = False
+              try:
+                  with eng.begin() as tx:
+                      tx.execute(sa.text(
+                          "INSERT INTO periods (period_id, calendar_id, name, start_datetime, end_datetime) "
+                          "VALUES ('p-ov', :c, 'Overlap', :st, :en)"
+                      ), {"c": cal_id, "st": datetime(2026, 1, 1, 12), "en": datetime(2026, 1, 2, 12)})
+              except sa.exc.IntegrityError:
+                  overlap_rejected = True
+              assert overlap_rejected, "Overlapping period must be rejected by excl_periods_no_overlap"
+          print("PostgreSQL 16 SIX-01 dedupe + zero-duration + overlap exclusion probes PASSED")
+          PY
+      - name: Verify CLI migrate --with-lock works on PostgreSQL 16
+        run: python -m app.cli migrate --with-lock
 
   frontend:
     runs-on: ubuntu-latest

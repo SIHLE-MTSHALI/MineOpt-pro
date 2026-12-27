@@ -48,6 +48,32 @@ def cmd_create_admin(args: argparse.Namespace) -> int:
         db.close()
 
 
+def cmd_migrate(args: argparse.Namespace) -> int:
+    """Run Alembic migrations to head, serialized with a PostgreSQL advisory lock when requested."""
+    import os
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    alembic_cfg = Config(os.path.join(backend_dir, "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", os.path.join(backend_dir, "migrations"))
+
+    if args.with_lock and engine.dialect.name == "postgresql":
+        lock_id = 74829103
+        with engine.connect() as conn:
+            conn.execute(text("SELECT pg_advisory_lock(:lid)"), {"lid": lock_id})
+            try:
+                command.upgrade(alembic_cfg, "head")
+            finally:
+                conn.execute(text("SELECT pg_advisory_unlock(:lid)"), {"lid": lock_id})
+                conn.commit()
+    else:
+        command.upgrade(alembic_cfg, "head")
+    print("Database migrations applied to head.")
+    return 0
+
+
 def cmd_seed(_args: argparse.Namespace) -> int:
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
@@ -72,6 +98,14 @@ def main(argv=None) -> int:
 
     p_seed = sub.add_parser("seed", help="Seed baseline enterprise demo mine site")
     p_seed.set_defaults(func=cmd_seed)
+
+    p_mig = sub.add_parser("migrate", help="Run Alembic migrations to head")
+    p_mig.add_argument(
+        "--with-lock",
+        action="store_true",
+        help="Acquire a PostgreSQL advisory lock before migrating (multi-replica safe)",
+    )
+    p_mig.set_defaults(func=cmd_migrate)
 
     args = parser.parse_args(argv)
     return args.func(args)

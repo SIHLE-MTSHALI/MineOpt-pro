@@ -11,11 +11,15 @@ Fifth Deep Audit Wave 17 (v2.29.0):
   and end_datetime > start_datetime check on leave_maintenance_windows.
 """
 
+import logging
+import os
 from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
 
+
+_logger = logging.getLogger("alembic.migration.wave17")
 
 revision: str = "b8c2d3e4f5a6"
 down_revision: Union[str, None] = "a7b1c2d3e4f5"
@@ -23,27 +27,122 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _dedupe_horizon_targets_portable(bind: sa.Connection) -> int:
+    """Portable deduplication of (horizon_id, period_id) rows with no SQLite-only rowid."""
+    rows = bind.execute(
+        sa.text(
+            "SELECT target_id, horizon_id, period_id FROM horizon_targets "
+            "WHERE period_id IS NOT NULL "
+            "ORDER BY horizon_id, period_id, target_id"
+        )
+    ).fetchall()
+    groups: dict[tuple[str, str], list[str]] = {}
+    for target_id, horizon_id, period_id in rows:
+        groups.setdefault((horizon_id, period_id), []).append(target_id)
+
+    delete_ids: list[str] = []
+    for _key, ids in groups.items():
+        if len(ids) > 1:
+            # Keep the deterministically highest target_id (mirrors prior MAX retention intent).
+            delete_ids.extend(ids[:-1])
+
+    if delete_ids:
+        _logger.warning(
+            "Wave 17 preflight: deduplicating %d duplicate horizon_targets row(s) "
+            "(sample removed target_ids: %s).",
+            len(delete_ids),
+            delete_ids[:10],
+        )
+        for tid in delete_ids:
+            bind.execute(
+                sa.text("DELETE FROM horizon_targets WHERE target_id = :tid"),
+                {"tid": tid},
+            )
+    return len(delete_ids)
+
+
 def upgrade() -> None:
     bind = op.get_bind()
-    # Deduplicate any pre-existing duplicate (horizon_id, period_id) rows (keep latest rowid).
-    bind.execute(
-        sa.text(
-            "DELETE FROM horizon_targets WHERE period_id IS NOT NULL AND rowid NOT IN ("
-            "SELECT MAX(rowid) FROM horizon_targets WHERE period_id IS NOT NULL GROUP BY horizon_id, period_id"
-            ") AND target_id NOT IN ("
-            "SELECT target_id FROM horizon_targets WHERE period_id IS NULL"
-            ")"
-        )
-    )
+    quarantine = os.environ.get("MINEOPT_MIGRATION_QUARANTINE", "false").lower() == "true"
+
+    if not op.get_context().as_sql:
+        # SIX-01: Portable deduplication (works identically on PostgreSQL & SQLite).
+        _dedupe_horizon_targets_portable(bind)
+
     with op.batch_alter_table("horizon_targets") as batch_op:
         batch_op.create_unique_constraint(
             "uq_horizon_target_horizon_period", ["horizon_id", "period_id"]
         )
 
+    if not op.get_context().as_sql:
+        # SIX-08: Preflight invalid leave_maintenance_windows before adding check constraint.
+        bad_windows = [
+            r[0]
+            for r in bind.execute(
+                sa.text(
+                    "SELECT window_id FROM leave_maintenance_windows "
+                    "WHERE end_datetime <= start_datetime"
+                )
+            ).fetchall()
+        ]
+        if bad_windows:
+            msg = (
+                f"Wave 17 preflight: found {len(bad_windows)} leave_maintenance_windows row(s) "
+                f"with end_datetime <= start_datetime (sample: {bad_windows[:10]})."
+            )
+            if not quarantine:
+                raise RuntimeError(
+                    f"{msg} Fix invalid rows or set MINEOPT_MIGRATION_QUARANTINE=true to remove them."
+                )
+            _logger.warning("%s Removing invalid rows under MINEOPT_MIGRATION_QUARANTINE=true.", msg)
+            for wid in bad_windows:
+                bind.execute(
+                    sa.text("DELETE FROM leave_maintenance_windows WHERE window_id = :wid"),
+                    {"wid": wid},
+                )
+
     with op.batch_alter_table("leave_maintenance_windows") as batch_op:
         batch_op.create_check_constraint(
             "ck_leave_window_valid_range", "end_datetime > start_datetime"
         )
+
+    if not op.get_context().as_sql:
+        # SIX-08: Preflight duplicate shift_assignments(period_id, personnel_id).
+        dup_pairs = bind.execute(
+            sa.text(
+                "SELECT period_id, personnel_id, COUNT(*) AS cnt FROM shift_assignments "
+                "WHERE personnel_id IS NOT NULL "
+                "GROUP BY period_id, personnel_id HAVING COUNT(*) > 1"
+            )
+        ).fetchall()
+        if dup_pairs:
+            sample = [(r[0], r[1], r[2]) for r in dup_pairs[:10]]
+            msg = (
+                f"Wave 17 preflight: found {len(dup_pairs)} duplicate (period_id, personnel_id) "
+                f"group(s) in shift_assignments (sample: {sample})."
+            )
+            if not quarantine:
+                raise RuntimeError(
+                    f"{msg} Resolve duplicate assignments or set MINEOPT_MIGRATION_QUARANTINE=true."
+                )
+            _logger.warning("%s Deduplicating shift_assignments under MINEOPT_MIGRATION_QUARANTINE=true.", msg)
+            for pid, pers_id, _cnt in dup_pairs:
+                aids = [
+                    r[0]
+                    for r in bind.execute(
+                        sa.text(
+                            "SELECT assignment_id FROM shift_assignments "
+                            "WHERE period_id = :pid AND personnel_id = :pers_id "
+                            "ORDER BY assignment_id"
+                        ),
+                        {"pid": pid, "pers_id": pers_id},
+                    ).fetchall()
+                ]
+                for aid in aids[:-1]:
+                    bind.execute(
+                        sa.text("DELETE FROM shift_assignments WHERE assignment_id = :aid"),
+                        {"aid": aid},
+                    )
 
     with op.batch_alter_table("shift_assignments") as batch_op:
         batch_op.add_column(sa.Column("fatigue_rule_set_id", sa.String(), nullable=True))
