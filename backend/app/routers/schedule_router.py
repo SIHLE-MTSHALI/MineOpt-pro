@@ -52,6 +52,7 @@ class TaskUpdate(BaseModel):
 class ScheduleOptimizeRequest(BaseModel):
     schedule_version_id: str
     mode: str = "full"  # "full" or "fast"
+    calendar_id: Optional[str] = None
     horizon_start_period_id: Optional[str] = None
     horizon_end_period_id: Optional[str] = None
     time_limit_seconds: int = 300
@@ -313,12 +314,17 @@ def _execute_db_backed_run(
     config = ScheduleRunConfig(
         site_id=version.site_id,
         schedule_version_id=request.schedule_version_id,
+        calendar_id=request.calendar_id,
         horizon_start_period_id=request.horizon_start_period_id,
         horizon_end_period_id=request.horizon_end_period_id,
+        time_limit_seconds=request.time_limit_seconds,
     )
     engine = ScheduleEngine(db)
     schedule_type = "FastPass" if mode == "fast" else "FullPass"
-    run_req = engine.create_run_request(config, schedule_type=schedule_type)
+    try:
+        run_req = engine.create_run_request(config, schedule_type=schedule_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     result = engine.run_fast_pass(config) if mode == "fast" else engine.run_full_pass(config)
     stats = {

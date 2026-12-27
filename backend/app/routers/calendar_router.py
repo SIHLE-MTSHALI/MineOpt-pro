@@ -300,14 +300,25 @@ def get_periods(
     end_date: Optional[datetime] = None,
     db: Session = Depends(get_db),
 ):
-    """Get periods for a calendar, optionally filtered by date range."""
+    """Get periods for a calendar, optionally filtered by date range (TZ-normalized)."""
+    cal = (
+        db.query(models_calendar.Calendar)
+        .filter(models_calendar.Calendar.calendar_id == calendar_id)
+        .first()
+    )
+    tz_name = cal.timezone if cal else "UTC"
     query = db.query(models_calendar.Period).filter(
         models_calendar.Period.calendar_id == calendar_id
     )
-    if start_date:
-        query = query.filter(models_calendar.Period.end_datetime > start_date)
-    if end_date:
-        query = query.filter(models_calendar.Period.start_datetime < end_date)
+    try:
+        if start_date:
+            sd_norm = calendar_service.normalize_calendar_datetime(start_date, tz_name)
+            query = query.filter(models_calendar.Period.end_datetime > sd_norm)
+        if end_date:
+            ed_norm = calendar_service.normalize_calendar_datetime(end_date, tz_name)
+            query = query.filter(models_calendar.Period.start_datetime < ed_norm)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return query.order_by(models_calendar.Period.start_datetime).all()
 
 
@@ -356,6 +367,7 @@ def add_period(
         start_datetime=ps,
         end_datetime=pe,
         duration_hours=dur_h,
+        working_hours=dur_h if (payload.is_working_period and not payload.is_maintenance_window) else 0.0,
         group_shift="Custom",
         group_day=ps.strftime("%Y-%m-%d"),
         group_week=calendar_service.week_bucket_label(ps, week_start_day=cal.week_start_day or 0),
@@ -442,9 +454,29 @@ def update_period(
         )
     except calendar_service.PeriodOverlapError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    prev_work = bool(period.is_working_period)
+    prev_maint = bool(period.is_maintenance_window)
     period.start_datetime = new_start
     period.end_datetime = new_end
     period.duration_hours = dur_h
+    if bounds_changed or new_work != prev_work or new_maint != prev_maint:
+        if not new_work or new_maint:
+            period.working_hours = 0.0
+        elif cal and isinstance(cal.calendar_config, dict) and (
+            cal.calendar_config.get("non_working_dates")
+            or cal.calendar_config.get("maintenance_dates")
+            or len(cal.calendar_config.get("working_days_of_week") or [0, 1, 2, 3, 4, 5, 6]) < 7
+        ):
+            cfg = cal.calendar_config
+            work_dow = {int(d) for d in (cfg.get("working_days_of_week") if cfg.get("working_days_of_week") is not None else [0, 1, 2, 3, 4, 5, 6])}
+            off_dates = {str(d)[:10] for d in (cfg.get("non_working_dates") or []) if d}
+            maint_dates = {str(d)[:10] for d in (cfg.get("maintenance_dates") or []) if d}
+            _cw, _cm, calc_wh = calendar_service._compute_interval_capacity(
+                new_start, new_end, period.period_granularity, work_dow, off_dates, maint_dates, tz_name=tz_name
+            )
+            period.working_hours = min(calc_wh, dur_h)
+        else:
+            period.working_hours = dur_h
     if cal:
         grp_year, grp_q = calendar_service.fiscal_year_and_quarter(
             new_start, cal.fiscal_year_start_month or 1

@@ -837,9 +837,9 @@ export const budgetAPI = {
   exportReport: async (scenarioId, format = 'csv', config = {}) =>
     (
       await api.get(`/budget/scenarios/${scenarioId}/export`, {
-        params: { format },
         responseType: 'text',
         ...config,
+        params: { format, ...(config?.params || {}) },
       })
     ).data,
   runMonteCarlo: async (scenarioId, payload = { iterations: 1000 }, config = {}) =>

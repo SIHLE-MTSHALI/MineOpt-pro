@@ -231,8 +231,10 @@ def test_cal_f04_coarse_flags_and_independent_child_split():
             is_default=True,
         )
         wk = db.query(Period).filter(Period.calendar_id == cal["calendar_id"]).one()
+        # SIX-16: Coarse week keeps working=True, maintenance=False (never both!) and tracks exact working_hours.
         assert wk.is_working_period is True
-        assert wk.is_maintenance_window is True
+        assert wk.is_maintenance_window is False
+        assert wk.working_hours == pytest.approx(120.0)
 
         children = calendar_service.split_period(db, cal["calendar_id"], wk.period_id, "Day")
         by_day = {p.start_datetime.strftime("%Y-%m-%d"): p for p in children}

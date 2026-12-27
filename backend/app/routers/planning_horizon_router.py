@@ -159,7 +159,12 @@ def update_target(
         raise HTTPException(status_code=404, detail="Target not found")
 
     updates = body.dict(exclude_unset=True)
-    if "period_id" in updates and updates["period_id"] is not None:
+    if "period_id" in updates:
+        if updates["period_id"] is None:
+            raise HTTPException(
+                status_code=422,
+                detail="period_id cannot be cleared to null on an existing horizon target.",
+            )
         new_pid = updates["period_id"]
         hz = db.query(PlanningHorizon).filter(PlanningHorizon.horizon_id == t.horizon_id).first()
         per = db.query(Period).filter(Period.period_id == new_pid).first()

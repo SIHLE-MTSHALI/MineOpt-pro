@@ -28,6 +28,7 @@ class JobState:
     progress_pct: float = 0.0
     message: str = "Queued"
     cancelled: bool = False
+    effective_params: Optional[Dict[str, Any]] = None
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -42,6 +43,7 @@ class JobState:
             "status": self.status,
             "progress_pct": self.progress_pct,
             "message": self.message,
+            "effective_params": self.effective_params,
             "result": self.result,
             "error": self.error,
             "created_at": self.created_at,
@@ -73,13 +75,28 @@ class OptimizationJobManager:
         waste_value_per_tonne: Optional[float] = None,
         discount_rate_per_period: Optional[float] = None,
         enforce_full_extraction: bool = False,
+        user_ctx: Any = None,
     ) -> JobState:
         job_id = str(uuid.uuid4())
+        eff_params = {
+            "mode": mode,
+            "calendar_id": calendar_id,
+            "horizon_start_period_id": horizon_start_period_id,
+            "horizon_end_period_id": horizon_end_period_id,
+            "planning_horizon_id": planning_horizon_id,
+            "objective_profile_id": objective_profile_id,
+            "time_limit_seconds": time_limit_seconds,
+            "coal_value_per_tonne": coal_value_per_tonne,
+            "waste_value_per_tonne": waste_value_per_tonne,
+            "discount_rate_per_period": discount_rate_per_period,
+            "enforce_full_extraction": enforce_full_extraction,
+        }
         state = JobState(
             job_id=job_id,
             job_type=f"production_{mode}",
             site_id=site_id,
             schedule_version_id=schedule_version_id,
+            effective_params=eff_params,
         )
         with self._lock:
             self._jobs[job_id] = state
@@ -96,6 +113,10 @@ class OptimizationJobManager:
 
             db = session_factory()
             try:
+                from .tenant_guard import bind_tenant_session, unbind_tenant_session
+
+                if user_ctx is not None:
+                    bind_tenant_session(db, user_ctx)
                 from .production_optimizer import ProductionScheduleConfig, production_optimizer
 
                 res = production_optimizer.optimize(
@@ -112,16 +133,16 @@ class OptimizationJobManager:
                         time_limit_seconds=time_limit_seconds,
                         coal_value_per_tonne=coal_value_per_tonne,
                         waste_value_per_tonne=waste_value_per_tonne,
-                        discount_rate_per_period=(
-                            discount_rate_per_period
-                            if discount_rate_per_period is not None
-                            else 0.015
-                        ),
+                        discount_rate_per_period=discount_rate_per_period,
                         enforce_full_extraction=enforce_full_extraction,
                     ),
                 )
                 with self._lock:
                     if state.cancelled:
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
                         state.status = "cancelled"
                         state.message = "Cancelled by user"
                     elif res.success:
@@ -140,6 +161,7 @@ class OptimizationJobManager:
                             "unmined_closing_tonnes": res.unmined_closing_tonnes,
                             "mass_conservation_verified": res.mass_conservation_verified,
                             "valuation_source": res.valuation_source,
+                            "effective_params": eff_params,
                         }
                     else:
                         state.status = "failed"
@@ -153,6 +175,12 @@ class OptimizationJobManager:
                     state.message = str(exc)
                     state.completed_at = datetime.now(timezone.utc).isoformat()
             finally:
+                try:
+                    from .tenant_guard import unbind_tenant_session
+
+                    unbind_tenant_session(db)
+                except Exception:
+                    pass
                 db.close()
 
         self._executor.submit(_worker)

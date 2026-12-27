@@ -13,7 +13,7 @@ import {
   Layers,
   Activity,
 } from 'lucide-react';
-import { budgetAPI } from '../../../services/api';
+import { budgetAPI, calendarAPI, scheduleAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
@@ -34,6 +34,9 @@ export default function BudgetingPanel() {
 
   const [subTab, setSubTab] = useState('cashflow');
   const [scenarios, setScenarios] = useState([]);
+  const [calendars, setCalendars] = useState([]);
+  const [selectedCalendarId, setSelectedCalendarId] = useState('');
+  const [scheduleVersions, setScheduleVersions] = useState([]);
   const [selectedId, setSelectedId] = useState('');
   const [draft, setDraft] = useState(null);
   const [evalRes, setEvalRes] = useState(null);
@@ -79,6 +82,14 @@ export default function BudgetingPanel() {
   const isAbortErr = (err) =>
     err?.name === 'AbortError' || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED';
 
+  const evalConfig = (controller, calOverride = undefined) => {
+    const calId = calOverride !== undefined ? calOverride : selectedCalendarId;
+    return {
+      signal: controller.signal,
+      ...(calId ? { params: { calendar_id: calId } } : {}),
+    };
+  };
+
   const loadScenarios = async () => {
     const reqSite = currentSiteId;
     const reqSeq = ++scenarioOpSeqRef.current;
@@ -88,6 +99,9 @@ export default function BudgetingPanel() {
 
     if (!reqSite || !budgetAPI?.listScenarios) {
       setScenarios([]);
+      setCalendars([]);
+      setSelectedCalendarId('');
+      setScheduleVersions([]);
       setSelectedId('');
       setDraft(null);
       setEvalRes(null);
@@ -98,8 +112,18 @@ export default function BudgetingPanel() {
     }
     beginBusy();
     try {
-      const list = await budgetAPI.listScenarios(reqSite, { signal: controller.signal });
+      const [list, calsRes, versRes] = await Promise.all([
+        budgetAPI.listScenarios(reqSite, { signal: controller.signal }),
+        calendarAPI?.getCalendars ? calendarAPI.getCalendars(reqSite).catch(() => []) : Promise.resolve([]),
+        scheduleAPI?.listVersions ? scheduleAPI.listVersions(reqSite).catch(() => []) : Promise.resolve([]),
+      ]);
       if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
+      const calsArr = Array.isArray(calsRes) ? calsRes : [];
+      setCalendars(calsArr);
+      const activeCalId =
+        calsArr.some((c) => c.calendar_id === selectedCalendarId) ? selectedCalendarId : '';
+      if (activeCalId !== selectedCalendarId) setSelectedCalendarId(activeCalId);
+      setScheduleVersions(Array.isArray(versRes) ? versRes : []);
       const arr = Array.isArray(list) ? list : [];
       setScenarios(arr);
       if (arr.length > 0) {
@@ -107,7 +131,7 @@ export default function BudgetingPanel() {
         setSelectedId(target.scenario_id);
         setDraft({ ...target });
         setMcRes(null);
-        const ev = await budgetAPI.evaluate(target.scenario_id, { signal: controller.signal });
+        const ev = await budgetAPI.evaluate(target.scenario_id, evalConfig(controller, activeCalId));
         if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
         setEvalRes(ev);
       } else {
@@ -136,6 +160,9 @@ export default function BudgetingPanel() {
     mcSeqRef.current += 1;
     compareSeqRef.current += 1;
     setScenarios([]);
+    setCalendars([]);
+    setSelectedCalendarId('');
+    setScheduleVersions([]);
     setSelectedId('');
     setDraft(null);
     setEvalRes(null);
@@ -174,13 +201,34 @@ export default function BudgetingPanel() {
     }
     beginBusy();
     try {
-      const ev = await budgetAPI.evaluate(id, { signal: controller.signal });
+      const ev = await budgetAPI.evaluate(id, evalConfig(controller));
       if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(ev);
     } catch (err) {
       if (isAbortErr(err) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(null);
       showToast(err?.response?.data?.detail || 'Failed to evaluate budget scenario', 'error');
+    } finally {
+      endBusy();
+    }
+  };
+
+  const handleSelectCalendar = async (calId) => {
+    setSelectedCalendarId(calId);
+    if (!selectedId || !currentSiteId) return;
+    const reqSite = currentSiteId;
+    const reqSeq = ++scenarioOpSeqRef.current;
+    abortScenarioOps();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    beginBusy();
+    try {
+      const ev = await budgetAPI.evaluate(selectedId, evalConfig(controller, calId));
+      if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
+      setEvalRes(ev);
+    } catch (err) {
+      if (isAbortErr(err) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
+      showToast(err?.response?.data?.detail || 'Failed to evaluate budget with selected calendar', 'error');
     } finally {
       endBusy();
     }
@@ -210,7 +258,7 @@ export default function BudgetingPanel() {
       if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
       setDraft({ ...updated });
       setScenarios((prev) => prev.map((s) => (s.scenario_id === updated.scenario_id ? updated : s)));
-      const ev = await budgetAPI.evaluate(updated.scenario_id, { signal: controller.signal });
+      const ev = await budgetAPI.evaluate(updated.scenario_id, evalConfig(controller));
       if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(ev);
       showToast(`Budget "${updated.name}" saved · NPV $${(ev.kpis.npv / 1e6).toFixed(2)}M`, 'success');
@@ -247,7 +295,7 @@ export default function BudgetingPanel() {
       setScenarios((prev) => [...prev, created]);
       setSelectedId(created.scenario_id);
       setDraft({ ...created });
-      const ev = await budgetAPI.evaluate(created.scenario_id, { signal: controller.signal });
+      const ev = await budgetAPI.evaluate(created.scenario_id, evalConfig(controller));
       if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
       setEvalRes(ev);
       showToast(`Forked scenario "${created.name}"`, 'success');
@@ -281,7 +329,7 @@ export default function BudgetingPanel() {
     if (print && fmt === 'html') {
       setPrintState({ open: true, loading: true, error: null, htmlContent: '' });
       try {
-        const content = await budgetAPI.exportReport(selectedId, 'html', { signal: controller.signal });
+        const content = await budgetAPI.exportReport(selectedId, 'html', evalConfig(controller));
         if (activeSiteRef.current !== reqSite || reqSeq !== scenarioOpSeqRef.current) return;
         setPrintState({ open: true, loading: false, error: null, htmlContent: content });
       } catch (err) {
@@ -293,7 +341,7 @@ export default function BudgetingPanel() {
       return;
     }
     try {
-      const content = await budgetAPI.exportReport(selectedId, fmt, { signal: controller.signal });
+      const content = await budgetAPI.exportReport(selectedId, fmt, evalConfig(controller));
       if (activeSiteRef.current !== reqSite || reqSeq !== scenarioOpSeqRef.current) return;
       triggerDownload(content, fmt);
       showToast(`Exported Budget (.${fmt.toUpperCase()})`, 'success');
@@ -321,7 +369,7 @@ export default function BudgetingPanel() {
           yield_vol_pct: 4,
           capex_vol_pct: 15,
         },
-        { signal: controller.signal }
+        evalConfig(controller)
       );
       if (reqSeq !== mcSeqRef.current || activeSiteRef.current !== reqSite) return;
       setMcRes(res);
@@ -343,7 +391,7 @@ export default function BudgetingPanel() {
     compareAbortRef.current = controller;
     setCompareBusy(true);
     try {
-      const res = await budgetAPI.compareScenarios(reqSite, { signal: controller.signal });
+      const res = await budgetAPI.compareScenarios(reqSite, evalConfig(controller));
       if (reqSeq !== compareSeqRef.current || activeSiteRef.current !== reqSite) return;
       setCompareRes(res);
     } catch (err) {
@@ -420,6 +468,32 @@ export default function BudgetingPanel() {
             {scenarios.map((s) => (
               <option key={s.scenario_id} value={s.scenario_id}>
                 {s.name}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Budget calendar"
+            value={selectedCalendarId}
+            onChange={(e) => handleSelectCalendar(e.target.value)}
+            className="h-6 max-w-[150px] rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5"
+          >
+            <option value="">Calendar: Default</option>
+            {calendars.map((c) => (
+              <option key={c.calendar_id} value={c.calendar_id}>
+                {c.name}{c.is_default ? ' ★' : ''}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Budget schedule version"
+            value={draft?.schedule_version_id || ''}
+            onChange={(e) => setDraft((d) => (d ? { ...d, schedule_version_id: e.target.value || null } : d))}
+            className="h-6 max-w-[150px] rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5"
+          >
+            <option value="">Plan: Latest</option>
+            {scheduleVersions.map((v) => (
+              <option key={v.version_id} value={v.version_id}>
+                {v.name}
               </option>
             ))}
           </select>

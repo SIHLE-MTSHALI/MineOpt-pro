@@ -219,6 +219,84 @@ class ShiftSchedulingService:
             rule_set.rule_set_id,
         )
 
+    def recompute_resource_period_availability(
+        self,
+        db: Session,
+        site_id: str,
+        resource_id: str,
+        period: Period,
+        note_prefix: str = "Shift roll-up",
+    ) -> Optional[Dict]:
+        """Shared RPP availability roll-up excluding Retired units and upserting missing rows (SIX-11)."""
+        p_dur = max(0.0, float(period.calculated_duration_hours or 0.0))
+        if p_dur > 24.0 + 1e-6:
+            return None
+        res_units = (
+            db.query(EquipmentUnit)
+            .filter(
+                EquipmentUnit.site_id == site_id,
+                EquipmentUnit.resource_id == resource_id,
+                EquipmentUnit.status != "Retired",
+            )
+            .all()
+        )
+        fleet_cap = sum(
+            max(0.0, min(float(u.rated_hours_per_shift or p_dur), p_dur))
+            for u in res_units
+        )
+        unit_ids = [u.unit_id for u in res_units]
+        manned_by_unit: Dict[str, float] = {}
+        if unit_ids:
+            for sa_row in (
+                db.query(ShiftAssignment)
+                .filter(
+                    ShiftAssignment.site_id == site_id,
+                    ShiftAssignment.period_id == period.period_id,
+                    ShiftAssignment.equipment_unit_id.in_(unit_ids),
+                    ShiftAssignment.status == "Assigned",
+                )
+                .all()
+            ):
+                # Multi-operator units (min_operators_required >= 2) count unit productive hours ONCE.
+                manned_by_unit[sa_row.equipment_unit_id] = max(
+                    manned_by_unit.get(sa_row.equipment_unit_id, 0.0),
+                    float(sa_row.planned_productive_hours or 0.0),
+                )
+        manned_hrs = sum(manned_by_unit.values())
+        avail = round(min(1.0, max(0.0, manned_hrs / fleet_cap)), 4) if fleet_cap > 0 else 0.0
+        note = f"{note_prefix}: {manned_hrs:.2f}h / {fleet_cap:.2f}h manned"
+        rp = (
+            db.query(ResourcePeriodParameters)
+            .filter(
+                ResourcePeriodParameters.resource_id == resource_id,
+                ResourcePeriodParameters.period_id == period.period_id,
+            )
+            .first()
+        )
+        if rp is None:
+            rp = ResourcePeriodParameters(
+                resource_id=resource_id,
+                period_id=period.period_id,
+                availability_fraction=avail,
+                utilisation_fraction=1.0,
+                efficiency_fraction=1.0,
+                rate_factor=1.0,
+                notes=note,
+            )
+            db.add(rp)
+        else:
+            rp.availability_fraction = avail
+            rp.notes = note
+        return {
+            "resource_id": resource_id,
+            "period_id": period.period_id,
+            "period_name": period.name,
+            "manned_hours": round(manned_hrs, 2),
+            "fleet_capacity_hours": round(fleet_cap, 2),
+            "availability_fraction": avail,
+            "notes": note,
+        }
+
     def validate_assignment_candidate(
         self,
         db: Session,
@@ -244,11 +322,7 @@ class ShiftSchedulingService:
         if dup_q.first():
             errors.append(f"{person.full_name} is already assigned to another unit in this shift period.")
 
-        cur_dur_h = float(
-            period.duration_hours
-            if period.duration_hours is not None
-            else ((period.end_datetime - period.start_datetime).total_seconds() / 3600.0)
-        )
+        cur_dur_h = max(0.0, float(period.calculated_duration_hours or 0.0))
         if not bool(period.is_working_period):
             errors.append(f"Period '{period.name}' is not a working period.")
         if bool(period.is_maintenance_window):
@@ -352,19 +426,17 @@ class ShiftSchedulingService:
                 existing_q = existing_q.filter(ShiftAssignment.assignment_id != exclude_assignment_id)
             shift_periods: List[Period] = [period]
             for _ex_a, ex_p in existing_q.all():
-                ex_dur_h = float(
-                    ex_p.duration_hours
-                    if ex_p.duration_hours is not None
-                    else ((ex_p.end_datetime - ex_p.start_datetime).total_seconds() / 3600.0)
-                )
+                ex_dur_h = max(0.0, float(ex_p.calculated_duration_hours or 0.0))
                 if ex_dur_h > 24.0 + 1e-6:
                     continue
                 shift_periods.append(ex_p)
                 if min_rest_h > 0:
-                    if ex_p.end_datetime <= period.start_datetime:
-                        gap = (period.start_datetime - ex_p.end_datetime).total_seconds() / 3600.0
-                    elif period.end_datetime <= ex_p.start_datetime:
-                        gap = (ex_p.start_datetime - period.end_datetime).total_seconds() / 3600.0
+                    ex_start = self._align_dt(ex_p.start_datetime, period.start_datetime)
+                    ex_end = self._align_dt(ex_p.end_datetime, period.start_datetime)
+                    if ex_end <= period.start_datetime:
+                        gap = (period.start_datetime - ex_end).total_seconds() / 3600.0
+                    elif period.end_datetime <= ex_start:
+                        gap = (ex_start - period.end_datetime).total_seconds() / 3600.0
                     else:
                         gap = 0.0
                     if gap < min_rest_h - 1e-6:
@@ -372,18 +444,32 @@ class ShiftSchedulingService:
                             f"Fatigue rest violation: only {gap:.1f}h rest vs required {min_rest_h:.1f}h."
                         )
 
-            # SOL-F03: Enforce BOTH contiguous-gap run AND calendar-day sliding window (matching CP-SAT 2a!)
-            shift_periods.sort(key=lambda p: p.start_datetime)
+            # SOL-F03 / SIX-12: Enforce EXACT same rules as CP-SAT:
+            # (a) contiguous-gap run (gap <= 24h)
+            # (b) sliding calendar-day span of length (max_consec_shifts + 1) days, including
+            #     days bridged by off-periods (e.g. 2 shifts Jan 1 + 1 shift Jan 3 = 3 in 3-day span!)
+            shift_periods.sort(key=lambda p: self._align_dt(p.start_datetime, period.start_datetime))
             consec_run = 1
             max_run = 1
             for i in range(1, len(shift_periods)):
-                gap_h = (shift_periods[i].start_datetime - shift_periods[i - 1].end_datetime).total_seconds() / 3600.0
+                p_prev_end = self._align_dt(shift_periods[i - 1].end_datetime, period.start_datetime)
+                p_cur_start = self._align_dt(shift_periods[i].start_datetime, period.start_datetime)
+                gap_h = (p_cur_start - p_prev_end).total_seconds() / 3600.0
                 if gap_h <= 24.0 + 1e-6:
                     consec_run += 1
                     if consec_run > max_run:
                         max_run = consec_run
                 else:
                     consec_run = 1
+            span_max = 1
+            for p_anchor in shift_periods:
+                d_anchor = p_anchor.start_datetime.date()
+                in_span = sum(
+                    1 for q in shift_periods
+                    if 0 <= (q.start_datetime.date() - d_anchor).days <= max_consec_shifts
+                )
+                if in_span > span_max:
+                    span_max = in_span
             distinct_dates = sorted({p.start_datetime.date() for p in shift_periods})
             cal_day_max = 1
             cal_day_run = 1
@@ -394,15 +480,16 @@ class ShiftSchedulingService:
                         cal_day_max = cal_day_run
                 else:
                     cal_day_run = 1
-            eff_max_run = max(max_run, cal_day_max)
+            eff_max_run = max(max_run, cal_day_max, span_max)
             if eff_max_run > max_consec_shifts:
                 errors.append(
-                    f"Fatigue consecutive-shift violation: {eff_max_run} consecutive shifts/days vs max {max_consec_shifts}."
+                    f"Fatigue consecutive-shift violation: {eff_max_run} shifts in rolling window vs max {max_consec_shifts}."
                 )
 
-            # Consecutive night shifts
+            # Consecutive night shifts (calendar-day span matching CP-SAT rule 3 — SIX-12)
             if _normalize_shift_token(period.group_shift) == "night":
-                night_dates = sorted({p.start_datetime.date() for p in shift_periods if _normalize_shift_token(p.group_shift) == "night"})
+                night_periods = [p for p in shift_periods if _normalize_shift_token(p.group_shift) == "night"]
+                night_dates = sorted({p.start_datetime.date() for p in night_periods})
                 n_run = 1
                 n_max = 1
                 for i in range(1, len(night_dates)):
@@ -412,23 +499,30 @@ class ShiftSchedulingService:
                             n_max = n_run
                     else:
                         n_run = 1
-                if n_max > max_consec_nights:
+                n_span_max = 1
+                for np_anchor in night_periods:
+                    nd_anchor = np_anchor.start_datetime.date()
+                    n_in_span = sum(
+                        1 for q in night_periods
+                        if 0 <= (q.start_datetime.date() - nd_anchor).days <= max_consec_nights
+                    )
+                    if n_in_span > n_span_max:
+                        n_span_max = n_in_span
+                n_eff = max(n_max, n_span_max)
+                if n_eff > max_consec_nights:
                     errors.append(
-                        f"Fatigue consecutive-night violation: {n_max} night shifts vs max {max_consec_nights}."
+                        f"Fatigue consecutive-night violation: {n_eff} night shifts vs max {max_consec_nights}."
                     )
 
             # Rolling 7-day hours cap
             for anchor_p in shift_periods:
-                win_start = anchor_p.start_datetime
+                win_start = self._align_dt(anchor_p.start_datetime, period.start_datetime)
                 win_hrs = 0.0
                 for q in shift_periods:
-                    delta_s = (q.start_datetime - win_start).total_seconds()
+                    q_start = self._align_dt(q.start_datetime, period.start_datetime)
+                    delta_s = (q_start - win_start).total_seconds()
                     if -1e-6 <= delta_s < 7 * 86400 - 1e-6:
-                        win_hrs += float(
-                            q.duration_hours
-                            if q.duration_hours is not None
-                            else ((q.end_datetime - q.start_datetime).total_seconds() / 3600.0)
-                        )
+                        win_hrs += max(0.0, float(q.calculated_duration_hours or 0.0))
                 if win_hrs > max_weekly_hours + 1e-6:
                     errors.append(
                         f"Fatigue rolling 7-day hours violation: {win_hrs:.1f}h vs max {max_weekly_hours:.1f}h."
@@ -745,20 +839,18 @@ class ShiftSchedulingService:
                 if (p_idx, t1) in work and (p_idx, t2) in work:
                     model.Add(work[(p_idx, t1)] + work[(p_idx, t2)] <= 1)
 
-            # 2a. Max consecutive shifts by contiguous calendar days
-            if len(sorted_dates) > max_consec_shifts:
-                win_len = max_consec_shifts + 1
-                for i in range(len(sorted_dates) - win_len + 1):
-                    day_slice = sorted_dates[i : i + win_len]
-                    if (day_slice[-1] - day_slice[0]).days == max_consec_shifts:
-                        vars_win = [
-                            work[(p_idx, t_idx)]
-                            for d in day_slice
-                            for t_idx in date_to_periods[d]
-                            if (p_idx, t_idx) in work
-                        ]
-                        if len(vars_win) > max_consec_shifts:
-                            model.Add(sum(vars_win) <= max_consec_shifts)
+            # 2a. Max consecutive shifts by contiguous calendar-day span (including bridged off-days — SIX-12)
+            if len(sorted_dates) > 0:
+                for d0 in sorted_dates:
+                    day_slice = [d for d in sorted_dates if 0 <= (d - d0).days <= max_consec_shifts]
+                    vars_win = [
+                        work[(p_idx, t_idx)]
+                        for d in day_slice
+                        for t_idx in date_to_periods[d]
+                        if (p_idx, t_idx) in work
+                    ]
+                    if len(vars_win) > max_consec_shifts:
+                        model.Add(sum(vars_win) <= max_consec_shifts)
 
             # 2b. Cap contiguous shift bursts ONLY within temporally contiguous runs (SHIFT-02)
             for run in contiguous_shift_runs:
@@ -773,20 +865,18 @@ class ShiftSchedulingService:
                         if len(vars_win) > max_consec_shifts:
                             model.Add(sum(vars_win) <= max_consec_shifts)
 
-            # 3. Max consecutive night shifts
-            if len(sorted_night_dates) > max_consec_nights:
-                win_len_n = max_consec_nights + 1
-                for i in range(len(sorted_night_dates) - win_len_n + 1):
-                    night_slice = sorted_night_dates[i : i + win_len_n]
-                    if (night_slice[-1] - night_slice[0]).days == max_consec_nights:
-                        vars_n = [
-                            work[(p_idx, t_idx)]
-                            for d in night_slice
-                            for t_idx in night_date_to_periods[d]
-                            if (p_idx, t_idx) in work
-                        ]
-                        if len(vars_n) > max_consec_nights:
-                            model.Add(sum(vars_n) <= max_consec_nights)
+            # 3. Max consecutive night shifts (calendar-day span matching validator — SIX-12)
+            if len(sorted_night_dates) > 0:
+                for nd0 in sorted_night_dates:
+                    night_slice = [d for d in sorted_night_dates if 0 <= (d - nd0).days <= max_consec_nights]
+                    vars_n = [
+                        work[(p_idx, t_idx)]
+                        for d in night_slice
+                        for t_idx in night_date_to_periods[d]
+                        if (p_idx, t_idx) in work
+                    ]
+                    if len(vars_n) > max_consec_nights:
+                        model.Add(sum(vars_n) <= max_consec_nights)
 
             # 4. Rolling 7-day hours cap (always enforced over shift-scale windows — SHIFT-01)
             for win in seven_day_windows:
@@ -970,6 +1060,8 @@ class ShiftSchedulingService:
                     assignments_out.append(row_dict)
 
         capacity_rollup_out: List[Dict] = []
+        if persist:
+            db.flush()
         if roll_up_capacity and units:
             units_by_res: Dict[str, List[EquipmentUnit]] = defaultdict(list)
             for u in units:
@@ -982,64 +1074,42 @@ class ShiftSchedulingService:
                 .all()
             }
 
-            existing_params = {
-                (rp.resource_id, rp.period_id): rp
-                for rp in db.query(ResourcePeriodParameters)
-                .filter(
-                    ResourcePeriodParameters.resource_id.in_(list(units_by_res.keys())),
-                    ResourcePeriodParameters.period_id.in_(shift_scale_period_ids),
-                )
-                .all()
-            } if shift_scale_period_ids else {}
-
-            for res_id, res_units in units_by_res.items():
+            for res_id in units_by_res.keys():
+                res_obj = resources_map.get(res_id)
                 for t_idx, period in enumerate(periods):
                     # SOL-F05: Never overwrite ResourcePeriodParameters on non-shift-scale (>24h) periods!
                     if not is_shift_scale[t_idx]:
                         continue
-                    p_dur = period_hours[t_idx]
-                    fleet_cap = sum(
-                        max(0.0, min(float(u.rated_hours_per_shift or p_dur), p_dur))
-                        for u in res_units
-                    )
-                    manned_hrs = resource_manned_hours.get((res_id, period.period_id), 0.0)
-                    avail = (
-                        round(min(1.0, max(0.0, manned_hrs / fleet_cap)), 4)
-                        if fleet_cap > 0
-                        else 0.0
-                    )
-                    note = (
-                        f"Shift CP-SAT roll-up: {manned_hrs:.2f}h / {fleet_cap:.2f}h manned"
-                    )
                     if persist:
-                        rp = existing_params.get((res_id, period.period_id))
-                        if rp is None:
-                            rp = ResourcePeriodParameters(
-                                resource_id=res_id,
-                                period_id=period.period_id,
-                                availability_fraction=avail,
-                                utilisation_fraction=1.0,
-                                efficiency_fraction=1.0,
-                                rate_factor=1.0,
-                                notes=note,
-                            )
-                            db.add(rp)
-                        else:
-                            rp.availability_fraction = avail
-                            rp.notes = note
-
-                    res_obj = resources_map.get(res_id)
-                    capacity_rollup_out.append(
-                        {
-                            "resource_id": res_id,
-                            "resource_name": res_obj.name if res_obj else res_id,
-                            "period_id": period.period_id,
-                            "period_name": period.name,
-                            "manned_hours": round(manned_hrs, 2),
-                            "fleet_capacity_hours": round(fleet_cap, 2),
-                            "availability_fraction": avail,
-                        }
-                    )
+                        info = self.recompute_resource_period_availability(
+                            db=db,
+                            site_id=site_id,
+                            resource_id=res_id,
+                            period=period,
+                            note_prefix="Shift CP-SAT roll-up",
+                        )
+                        if info is not None:
+                            info["resource_name"] = res_obj.name if res_obj else res_id
+                            capacity_rollup_out.append(info)
+                    else:
+                        p_dur = period_hours[t_idx]
+                        fleet_cap = sum(
+                            max(0.0, min(float(u.rated_hours_per_shift or p_dur), p_dur))
+                            for u in units_by_res[res_id]
+                        )
+                        manned_hrs = resource_manned_hours.get((res_id, period.period_id), 0.0)
+                        avail = round(min(1.0, max(0.0, manned_hrs / fleet_cap)), 4) if fleet_cap > 0 else 0.0
+                        capacity_rollup_out.append(
+                            {
+                                "resource_id": res_id,
+                                "resource_name": res_obj.name if res_obj else res_id,
+                                "period_id": period.period_id,
+                                "period_name": period.name,
+                                "manned_hours": round(manned_hrs, 2),
+                                "fleet_capacity_hours": round(fleet_cap, 2),
+                                "availability_fraction": avail,
+                            }
+                        )
 
         if persist:
             db.commit()
