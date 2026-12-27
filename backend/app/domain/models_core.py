@@ -121,7 +121,7 @@ class AuthRateLimitEvent(Base):
 
     event_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     rate_key = Column(String, nullable=False, index=True)
-    created_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, index=True)
 
 
 # 3.2 Site

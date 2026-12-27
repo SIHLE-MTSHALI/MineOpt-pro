@@ -82,13 +82,23 @@ def _verify_cookie_origin(request: Request) -> None:
         )
 
 
+def _cookie_secure_flag() -> bool:
+    """Default Secure=True in production unless explicitly overridden via COOKIE_SECURE=false."""
+    override = os.environ.get("COOKIE_SECURE", "").strip().lower()
+    if override in {"false", "0", "no"}:
+        return False
+    if override in {"true", "1", "yes"}:
+        return True
+    return os.environ.get("ENVIRONMENT", "development").lower() == "production"
+
+
 def _set_refresh_cookie(response: Response, token: str) -> None:
     response.set_cookie(
         key=REFRESH_COOKIE_NAME,
         value=token,
         httponly=True,
         samesite="lax",
-        secure=(os.environ.get("ENVIRONMENT", "development").lower() == "production"),
+        secure=_cookie_secure_flag(),
         path=REFRESH_COOKIE_PATH,
         max_age=REFRESH_TOKEN_EXPIRE_DAYS * 86400,
     )
@@ -99,7 +109,7 @@ _DUMMY_BCRYPT_HASH = AuthService.get_password_hash("mineopt-dummy-constant-time-
 
 def _clear_refresh_cookie(response: Response) -> None:
     """Clear both current default path and legacy /auth cookie path with matching flags (SEC-F02)."""
-    is_prod = os.environ.get("ENVIRONMENT", "development").lower() == "production"
+    is_secure = _cookie_secure_flag()
     paths_to_clear = {REFRESH_COOKIE_PATH, "/", "/auth"}
     for cpath in paths_to_clear:
         response.delete_cookie(
@@ -107,7 +117,7 @@ def _clear_refresh_cookie(response: Response) -> None:
             path=cpath,
             httponly=True,
             samesite="lax",
-            secure=is_prod,
+            secure=is_secure,
         )
 
 

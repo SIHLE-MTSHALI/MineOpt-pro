@@ -386,19 +386,41 @@ def require_any_role(*roles: str):
     return check_roles
 
 
+def _is_trusted_proxy(ip_str: str, raw_entries: list[str]) -> bool:
+    """Return True if ip_str matches an exact IP or CIDR entry in TRUSTED_PROXY_IPS."""
+    import ipaddress
+
+    if ip_str in raw_entries:
+        return True
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for entry in raw_entries:
+        try:
+            if "/" in entry:
+                if addr in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif addr == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def resolve_client_ip(request: Request) -> str:
-    """Resolve client IP while honoring X-Forwarded-For only from configured trusted proxies."""
+    """Resolve client IP while honoring X-Forwarded-For only from configured trusted proxies (supports CIDR)."""
     direct_ip = request.client.host if request.client else "unknown"
     if os.environ.get("TRUST_PROXY_HEADERS", "false").lower() != "true":
         return direct_ip
     raw_proxies = os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.1,::1")
-    trusted = {ip.strip() for ip in raw_proxies.split(",") if ip.strip()}
-    if direct_ip not in trusted:
+    trusted_entries = [ip.strip() for ip in raw_proxies.split(",") if ip.strip()]
+    if not _is_trusted_proxy(direct_ip, trusted_entries):
         return direct_ip
     xff = request.headers.get("x-forwarded-for", "")
     hops = [h.strip() for h in xff.split(",") if h.strip()]
     for hop in reversed(hops):
-        if hop not in trusted:
+        if not _is_trusted_proxy(hop, trusted_entries):
             return hop
     return direct_ip
 

@@ -26,7 +26,22 @@ def validate_database_config(
 # Get database URL from environment or use SQLite for local development/tests
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
+
+def _normalize_db_url(raw_url: str) -> str:
+    """Ensure SQLAlchemy 2.1+ resolves psycopg2 when psycopg v3 is not installed."""
+    url = raw_url
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        try:
+            import psycopg  # noqa: F401
+        except ImportError:
+            url = "postgresql+psycopg2://" + url[len("postgresql://"):]
+    return url
+
+
 if DATABASE_URL:
+    DATABASE_URL = _normalize_db_url(DATABASE_URL)
     if DATABASE_URL.startswith("sqlite"):
         engine = create_engine(
             DATABASE_URL,

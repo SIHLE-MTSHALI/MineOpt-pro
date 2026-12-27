@@ -4,6 +4,19 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.34.0 — 2026-12-27 — Wave 23: PostgreSQL Migration Parity, PG 16 CI Gate & Production Runtime Hardening
+
+- **GitHub Issue:** `#197`
+- **Audit Scope:** `SIX-01` (Critical), `SIX-08`, `NEW-05`–`NEW-10`, `NEW-16`–`NEW-20`.
+- **Key Changes:**
+  - `backend/migrations/versions/b8c2d3e4f5a6_*.py`, `a7b1c2d3e4f5_*.py`, `b2e5c9a1d7f3_*.py`, `d0e4f5a6b7c8_*.py`: eliminated SQLite-only `rowid`, added deterministic portable deduplication, actionable preflight checks, `pg_extension` check for `btree_gist`, and safe Wave 16 `downgrade()`.
+  - `backend/migrations/versions/e1f5a6b7c8d9_wave23_period_bounds_tz_and_fk_indexes.py`, `backend/app/domain/models_calendar.py`, `backend/app/domain/models_core.py`: added `ck_periods_valid_bounds`, `TIMESTAMPTZ` on `auth_rate_limit_events.created_at`, and 10 high-cardinality FK indexes.
+  - `backend/app/main.py`, `backend/app/routers/auth_router.py`, `backend/app/routers/health_router.py`, `backend/app/services/security.py`, `backend/app/cli.py`, `backend/docker-entrypoint.sh`, `backend/Dockerfile`, `docker-compose.yml`, `.env.example`: fail-fast `SECRET_KEY` check, single-set `correlation_id_var`, Redis client close, CIDR `TRUSTED_PROXY_IPS`, advisory-locked `migrate --with-lock`, `exec uvicorn`, explicit `COOKIE_SECURE` flag, and optional `REDIS_PASSWORD`.
+  - `.github/workflows/ci.yml`: added real `postgres-migrations` job (PostGIS 16) covering fresh round-trip, pre-Wave-17 duplicate upgrade, zero-duration/overlap exclusion probes, and CLI advisory-locked migrate; upgraded SQLite Alembic gate to `downgrade base` + column parity.
+  - `backend/requirements.lock`: recompiled cleanly with `--no-header` and SHA-256 hashes (no local user paths).
+
+---
+
 ## v2.12.0 — 2026-12-23 — Wave 6 Re-Audit: Security, Hash-Locked Py3.12 Deps, Observability & Static Typing CI
 
 - **GitHub Issue:** `#140`

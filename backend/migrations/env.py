@@ -9,7 +9,7 @@ from sqlalchemy import engine_from_config, pool
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.database import Base
+from app.database import Base, _normalize_db_url
 import app.domain  # noqa: F401  # Registers all 16 RC domain modules explicitly
 
 config = context.config
@@ -20,6 +20,8 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 database_url = os.environ.get("DATABASE_URL")
+if database_url:
+    database_url = _normalize_db_url(database_url)
 configured_url = config.get_main_option("sqlalchemy.url") or ""
 _backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _default_sqlite_url = f"sqlite:///{os.path.join(_backend_dir, 'mineopt_pro.db')}".replace("\\", "/")

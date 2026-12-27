@@ -4,6 +4,15 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.34.0] — 2026-12-27 (Wave 23: PostgreSQL Migration Parity, PG 16 CI Gate & Production Runtime Hardening)
+
+### Fixed
+- **Critical PostgreSQL Migration Fix (`SIX-01`, `SIX-08`)**: Replaced SQLite-only `rowid` deduplication in `b8c2d3e4f5a6` (Wave 17) with deterministic portable SQLAlchemy deduplication with warning logs; added explicit preflight checks and actionable diagnostics across Waves 16 (`a7b1c2d3e4f5`), 17 (`b8c2d3e4f5a6`), `b2e5c9a1d7f3`, and 22 (`d0e4f5a6b7c8`), including `pg_extension` check for `btree_gist`, inverted/overlap period preflights, and safe Wave 16 `downgrade()` handling for NULL run horizons (`NEW-05`, `NEW-06`).
+- **Period Bounds, Timezone-Aware Rate Limiting & FK Indexes (`e1f5a6b7c8d9`)**: Added `CHECK (end_datetime > start_datetime)` (`ck_periods_valid_bounds`) on `periods` (`NEW-07`), converted `auth_rate_limit_events.created_at` to `TIMESTAMPTZ` / `DateTime(timezone=True)` (`NEW-08`), and added 10 missing lookup indexes on high-cardinality foreign keys (`NEW-10`).
+- **Real PostgreSQL 16 CI Gate (`NEW-09`)**: Added a `postgres-migrations` job (PostGIS 16) in `.github/workflows/ci.yml` testing fresh upgrade, full `downgrade base` / re-upgrade, ORM table+column parity, pre-Wave-17 upgrade with duplicate `horizon_targets`, zero-duration/overlap rejection, and `python -m app.cli migrate --with-lock`. Upgraded SQLite Alembic check to full `downgrade base` + column parity.
+- **Docker, Startup, Proxy & Observability Hardening (`NEW-16`–`NEW-20`)**: Added LF-only `backend/docker-entrypoint.sh` using `python -m app.cli migrate --with-lock` (PostgreSQL advisory lock) and `exec uvicorn` for clean `SIGTERM`; enabled `TRUST_PROXY_HEADERS` and CIDR support in `resolve_client_ip`; added `SECRET_KEY` fail-fast validation in `main.py` `lifespan` and `/health/ready`; closed Redis clients in `/health/ready`; fixed double-set `correlation_id_var` leak; added explicit `COOKIE_SECURE` override for local HTTP Docker Compose (defaulting `True` in production); added optional `REDIS_PASSWORD` support in `docker-compose.yml` and `.env.example`.
+- **Clean `requirements.lock`**: Recompiled `backend/requirements.lock` with `--no-header` and SHA-256 hashes (eliminating leaked local user path and resolving PyPI drift on `coverage`, `fastapi`, and `python-dotenv`).
+
 ## [2.33.2] — 2026-12-26 (README Alignment with Latest Release, Hardening Summary & Video Chapters)
 
 ### Documentation
