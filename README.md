@@ -36,7 +36,7 @@
 
 Play the narrated **`v2.33.2` Product Launch Trailer (`01:53` · sound included)** directly below — no external site required:
 
-https://github.com/user-attachments/assets/704edd89-2629-4d03-908a-b840ee0bd990
+https://github.com/user-attachments/assets/913fce7d-a643-4513-9a3a-14e446737642
 
 <p align="center">
   <strong>Offline 1080p MP4 (30.1 MB):</strong> <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/download/v2.33.2/mineopt-pro-trailer-v2.33.2.mp4">Release v2.33.2</a>
@@ -56,7 +56,7 @@ Every chapter below plays **inline with sound** right inside GitHub (`21` chapte
 
 Downloading the ZIP from GitHub, Release `v2.33.2` checksum manifests (`provenance.json`, `SHA256SUMS.txt`), and copying `.env.example` to `.env` (`POSTGRES_PASSWORD`, `SECRET_KEY`, `METRICS_SCRAPE_TOKEN`).
 
-https://github.com/user-attachments/assets/eb09c18f-e56f-40f5-a2f9-fe604f0dfe1d
+https://github.com/user-attachments/assets/f77c6987-5bf0-43a9-84f8-483d1f70c1c9
 
 </details>
 
@@ -65,7 +65,7 @@ https://github.com/user-attachments/assets/eb09c18f-e56f-40f5-a2f9-fe604f0dfe1d
 
 Option A (`docker compose up --build`) vs Option B (local Python/Node + `alembic upgrade head` + `create-admin`), and real `/health` verification log (`version: 2.33.2`).
 
-https://github.com/user-attachments/assets/826349db-a8a0-4580-90cc-f07006759479
+https://github.com/user-attachments/assets/9abd0a59-c8de-4513-a5ca-79c263d1009f
 
 </details>
 
@@ -74,7 +74,7 @@ https://github.com/user-attachments/assets/826349db-a8a0-4580-90cc-f07006759479
 
 Signing in (`engineer`), 7-stage engineering ribbon, `File`/`Edit`/`View`/`Workflow` menus, layout switchers, Layer Control, 3D Model Space, Properties Inspector, and CAD Status Bar.
 
-https://github.com/user-attachments/assets/39423492-74a2-4c7a-9bcc-56b0b879e22c
+https://github.com/user-attachments/assets/1e197bc2-4244-4914-92a0-0d6b4fec20ef
 
 </details>
 
@@ -83,7 +83,7 @@ https://github.com/user-attachments/assets/39423492-74a2-4c7a-9bcc-56b0b879e22c
 
 Creating `Mpumalanga North Colliery` (`EPSG:32735`, `Africa/Johannesburg`), rock densities (`Seam 4 Coal 1.45`, `Overburden Shale 2.35`), and explicit moisture-basis quality fields (`Ash % ADB Max`, `CV MJ/kg ADB Min`).
 
-https://github.com/user-attachments/assets/eb6d0fcb-0faa-4cee-9e1d-a0f8ce81f776
+https://github.com/user-attachments/assets/4cca56fa-b1e1-41d4-9de5-a24ce30c783a
 
 </details>
 
@@ -92,7 +92,7 @@ https://github.com/user-attachments/assets/eb6d0fcb-0faa-4cee-9e1d-a0f8ce81f776
 
 Generating `Year 1 Monthly Plan` (`2026-01-01`, `12` months), editing inline calendar settings (`Save Settings`), toggling Working/Maintenance flags, creating `Short-Term 14d Shifts` (`Shift`, `14 × 12h`), and adding three equipment fleets.
 
-https://github.com/user-attachments/assets/0fbed47b-8e1e-48fc-816f-bd5e814cb142
+https://github.com/user-attachments/assets/a8c074b0-bfda-4f49-a813-e44ea4f0c80d
 
 </details>
 
@@ -101,7 +101,7 @@ https://github.com/user-attachments/assets/0fbed47b-8e1e-48fc-816f-bd5e814cb142
 
 Column-by-column inspection of `topography_dtm.csv` (`X, Y, Z`), three common CSV pitfalls, Esri ASCII `.asc` 6-line header, and all 6 supported surface import formats (plus DXF/LandXML export).
 
-https://github.com/user-attachments/assets/6aa96659-4cc5-4c6c-baa2-abee7d7744bd
+https://github.com/user-attachments/assets/555a81f2-e7a8-471b-b655-8b5be8637884
 
 </details>
 
@@ -110,7 +110,7 @@ https://github.com/user-attachments/assets/6aa96659-4cc5-4c6c-baa2-abee7d7744bd
 
 Importing `topography_dtm.csv` live, inspecting vertices/triangles/area in Properties Inspector, checking Layer Control, and orbiting the 3D terrain mesh.
 
-https://github.com/user-attachments/assets/39a09c23-a1b1-48f0-a2b5-ed27df66d66f
+https://github.com/user-attachments/assets/ee569860-f57c-41b1-a01c-4ad98065a37f
 
 </details>
 
@@ -119,7 +119,7 @@ https://github.com/user-attachments/assets/39a09c23-a1b1-48f0-a2b5-ed27df66d66f
 
 Schema and QA/QC rules for `collars.csv` (required), `surveys.csv` (optional), `lithology.csv`, and `assays.csv`, explicit moisture-basis rules, `.csv`/`.txt` support (`25 MB` max), and 5 built-in presets.
 
-https://github.com/user-attachments/assets/82827818-b000-4240-901e-6306c13cffeb
+https://github.com/user-attachments/assets/704edd89-2629-4d03-908a-b840ee0bd990
 
 </details>
 
@@ -128,7 +128,7 @@ https://github.com/user-attachments/assets/82827818-b000-4240-901e-6306c13cffeb
 
 Uploading all four borehole CSVs with DTM collar validation enabled (`1,000` collars, `2,000` surveys, `10,450` intervals, `0` warnings / `0` errors), toggling borehole labels, and orbiting in 3D.
 
-https://github.com/user-attachments/assets/57469829-baed-44c7-b745-28840873e273
+https://github.com/user-attachments/assets/eb09c18f-e56f-40f5-a2f9-fe604f0dfe1d
 
 </details>
 
@@ -137,7 +137,7 @@ https://github.com/user-attachments/assets/57469829-baed-44c7-b745-28840873e273
 
 Reference plates for AutoCAD `.dxf`, ASCII `.str` (`Y, X, Z`), CSV point-table exports, GeoTIFF (`.tif`/`.tiff`), read-only `.ecw` (GDAL bridge), `.png`/`.jpg` + 6-line World Files, and `.jp2`/`.asc` overlays.
 
-https://github.com/user-attachments/assets/a52d08da-869b-45aa-ba66-d60bf1a069fa
+https://github.com/user-attachments/assets/826349db-a8a0-4580-90cc-f07006759479
 
 </details>
 
@@ -146,7 +146,7 @@ https://github.com/user-attachments/assets/a52d08da-869b-45aa-ba66-d60bf1a069fa
 
 Importing `pit_boundary_and_haul_roads.dxf`, draping `aerial_orthophoto.tif`, live `X/Y/Z` pointer HUD &amp; Status Bar tracking, `Plan`/Coordinate Cage/`Isometric`/display lenses, and synchronized `3D + Sec` split cross-section.
 
-https://github.com/user-attachments/assets/3b46837c-e3fd-40b3-a816-9c876a9108d2
+https://github.com/user-attachments/assets/39423492-74a2-4c7a-9bcc-56b0b879e22c
 
 </details>
 
@@ -155,7 +155,7 @@ https://github.com/user-attachments/assets/3b46837c-e3fd-40b3-a816-9c876a9108d2
 
 Drawing a new 3D CAD string live, measuring 3D distance &amp; slope, offsetting &amp; draping strings onto the DTM, saving &amp; recalling named viewpoints, and slicing with the interactive 3D Clip Box.
 
-https://github.com/user-attachments/assets/8432ca51-458d-49bc-9c5b-69b1975f2280
+https://github.com/user-attachments/assets/eb6d0fcb-0faa-4cee-9e1d-a0f8ce81f776
 
 </details>
 
@@ -164,7 +164,7 @@ https://github.com/user-attachments/assets/8432ca51-458d-49bc-9c5b-69b1975f2280
 
 Inspecting downhole graphic strip logs, auditing the Seam Correlation table across `1,000` holes, and loading an interactive West→East 3D Fence Diagram.
 
-https://github.com/user-attachments/assets/bec892b5-4b35-40bd-9289-79a133e3dd36
+https://github.com/user-attachments/assets/0fbed47b-8e1e-48fc-816f-bd5e814cb142
 
 </details>
 
@@ -173,7 +173,7 @@ https://github.com/user-attachments/assets/bec892b5-4b35-40bd-9289-79a133e3dd36
 
 Building multi-seam stratigraphy &amp; 3D contours, creating &amp; kriging the 3D block model, running **Grid Math** with **Overlay on 3D Terrain**, and inspecting Ash vs CV OLS regression + directional swath profiles.
 
-https://github.com/user-attachments/assets/0bab5332-9d78-4094-9955-35575b9f8b37
+https://github.com/user-attachments/assets/6aa96659-4cc5-4c6c-baa2-abee7d7744bd
 
 </details>
 
@@ -182,7 +182,7 @@ https://github.com/user-attachments/assets/0bab5332-9d78-4094-9955-35575b9f8b37
 
 Running OR-Tools Max-Flow ultimate pit optimization (`RF_40 ★`), materializing auto-carved excavation shells, projecting 4-sector slope domains &amp; haul ramps, generating nested pushbacks, and computing cut/fill volumes.
 
-https://github.com/user-attachments/assets/60600af9-3634-4346-a57f-f185ff85debf
+https://github.com/user-attachments/assets/39a09c23-a1b1-48f0-a2b5-ed27df66d66f
 
 </details>
 
@@ -191,7 +191,7 @@ https://github.com/user-attachments/assets/60600af9-3634-4346-a57f-f185ff85debf
 
 Slicing the geological model into `266` schedulable mining blocks (`260` precedence rules) and generating a Kuz-Ram drill &amp; blast pattern with `X50`/`X80`, Rosin-Rammler PSD, timing contours, USBM PPV, and 3D preview.
 
-https://github.com/user-attachments/assets/7695f61b-b63b-41e7-9b04-71f510a2ab52
+https://github.com/user-attachments/assets/82827818-b000-4240-901e-6306c13cffeb
 
 </details>
 
@@ -200,7 +200,7 @@ https://github.com/user-attachments/assets/7695f61b-b63b-41e7-9b04-71f510a2ab52
 
 Creating a draft on `Year 1 Monthly Plan`, auto-precedence, OR-Tools MILP optimization (`61` tasks, `48.18 Mt`, `Mass Balanced`), 4D playback, `Task Table`, `Quality &amp; Blending`, `Explanations &amp; Constraints`, `Fork`, `Compare`, and immutable `Published` baseline.
 
-https://github.com/user-attachments/assets/913fce7d-a643-4513-9a3a-14e446737642
+https://github.com/user-attachments/assets/57469829-baed-44c7-b745-28840873e273
 
 </details>
 
@@ -209,7 +209,7 @@ https://github.com/user-attachments/assets/913fce7d-a643-4513-9a3a-14e446737642
 
 Inspecting `seam4_float_sink_washability.csv` (`rd_cutpoint`, decimal `0.0–1.0` `cumulative_yield`, `product_ash`, `product_cv`, `reject_ash`) and energy/moisture-basis conservation rules.
 
-https://github.com/user-attachments/assets/f77c6987-5bf0-43a9-84f8-483d1f70c1c9
+https://github.com/user-attachments/assets/a52d08da-869b-45aa-ba66-d60bf1a069fa
 
 </details>
 
@@ -218,7 +218,7 @@ https://github.com/user-attachments/assets/f77c6987-5bf0-43a9-84f8-483d1f70c1c9
 
 Building the standard pit-to-loadout flowsheet, uploading `seam4_float_sink_washability.csv`, sliding live RD cutpoints (`1.40 → 1.50 → 1.60 → 1.50`), running `Simulate Circuit`, optimizing coupled flow &amp; CHPP, and checking stockpiles.
 
-https://github.com/user-attachments/assets/9abd0a59-c8de-4513-a5ca-79c263d1009f
+https://github.com/user-attachments/assets/3b46837c-e3fd-40b3-a816-9c876a9108d2
 
 </details>
 
@@ -227,7 +227,7 @@ https://github.com/user-attachments/assets/9abd0a59-c8de-4513-a5ca-79c263d1009f
 
 Evaluating rimpull cycle time across real 3D haul road grades and sizing peak and period-by-period truck fleet counts directly from scheduled tonnes.
 
-https://github.com/user-attachments/assets/1e197bc2-4244-4914-92a0-0d6b4fec20ef
+https://github.com/user-attachments/assets/8432ca51-458d-49bc-9c5b-69b1975f2280
 
 </details>
 
@@ -236,7 +236,7 @@ https://github.com/user-attachments/assets/1e197bc2-4244-4914-92a0-0d6b4fec20ef
 
 Configuring `Cost &amp; Price Deck`, reviewing LOM Cashflow/NPV/dated XIRR &amp; Unit-Cost Margin Waterfall, `±15%` Tornado sensitivity, `1,000`-trial correlated Monte Carlo (`P10`/`P50`/`P90`, `VaR 5%`), and `Compare All Scenarios`.
 
-https://github.com/user-attachments/assets/4cca56fa-b1e1-41d4-9de5-a24ce30c783a
+https://github.com/user-attachments/assets/bec892b5-4b35-40bd-9289-79a133e3dd36
 
 </details>
 
@@ -245,7 +245,7 @@ https://github.com/user-attachments/assets/4cca56fa-b1e1-41d4-9de5-a24ce30c783a
 
 Setting up rotating templates &amp; crews, registering operators &amp; units (with API-enforced dated certifications), blocking Leave &amp; PM windows, solving the `Short-Term 14d Shifts` CP-SAT roster (`15` manned / `13` unmanned), and previewing the printable **Shift Supervisor Handover Sheet**.
 
-https://github.com/user-attachments/assets/a8c074b0-bfda-4f49-a813-e44ea4f0c80d
+https://github.com/user-attachments/assets/0bab5332-9d78-4094-9955-35575b9f8b37
 
 </details>
 
@@ -254,7 +254,7 @@ https://github.com/user-attachments/assets/a8c074b0-bfda-4f49-a813-e44ea4f0c80d
 
 Column breakdown of `operational_actuals_q1.csv` (`record_date`, `source_type`, `area_or_node`, `tonnes`, `ash`, `cv`, `notes`), `2026-01-01` horizon alignment, and strict single-source `F1`/`F2`/`F3` guardrails.
 
-https://github.com/user-attachments/assets/555a81f2-e7a8-471b-b655-8b5be8637884
+https://github.com/user-attachments/assets/60600af9-3634-4346-a57f-f185ff85debf
 
 </details>
 
@@ -263,7 +263,7 @@ https://github.com/user-attachments/assets/555a81f2-e7a8-471b-b655-8b5be8637884
 
 Uploading actuals for real `F1 2.9%` / `F2 98.2%` / `F3 2.8%` reconciliation, generating &amp; previewing the Dual SAMREC/JORC Technical Drafting Memo (`Print / Save PDF`), exporting from **Diagnostics**, viewing **Admin &amp; Compliance**, opening the **Workflow Guide**, and filtering `Ctrl+K`.
 
-https://github.com/user-attachments/assets/ee569860-f57c-41b1-a01c-4ad98065a37f
+https://github.com/user-attachments/assets/7695f61b-b63b-41e7-9b04-71f510a2ab52
 
 </details>
 
