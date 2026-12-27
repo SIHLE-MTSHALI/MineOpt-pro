@@ -4,6 +4,12 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.41.0] — 2026-12-28 (Wave 30: Multi-Format Stakeholder Schedule Export Suite & Export Bugfixes)
+
+### Added & Fixed
+- **Multi-Format Stakeholder Schedule Export Suite (`schedule_export_service.py`, `schedule_export_router.py`, `ScheduleExportModal.jsx`)**: Added `GET /schedule/versions/{version_id}/export/formats` and `/export` supporting 7 formats sharing canonical `Playback4DService` data: Interactive HTML Stakeholder Deck (offline 2D SVG pit scrubber & Play/Pause), Board-Pack PDF (WeasyPrint + pure-Python PDF 1.4 fallback), 7-sheet `openpyxl` Excel `.xlsx` with native stacked bar & progress charts, 3D CAD `.dxf`, GIS `.geojson`, MS Project `.xml`, and formula-sanitized CSV/ZIP bundle, plus client-side 3D 1080p PNG Snapshot, Multi-Period Storyboard PNG, and WebM Timelapse recorder.
+- **Export, Reporting & RBAC Bugfixes**: Fixed `/csv/export/decisions/{id}` and batch `include_decisions` `AttributeError` 500s, added `/csv/export/tasks/{id}`, hardened `Content-Disposition` filenames and ZIP member names against header injection & path traversal; fixed `planned_vs_actual` `KeyError: 0` 500, used real `ActualProductionRecord` survey/weighbridge actuals and real `Period` hours in `ReportGeneratorService`; aligned `/reporting/tables` & `/reporting/query` 1:1 (including `flow_nodes`), enforced site check & explicit `0.0` formatting in `executive-pack`; enabled `viewer` role on read-only POST report/export/evaluation endpoints; fixed `csvExportAPI.listTemplates` URL (`/csv/templates`) and replaced unauthenticated surface `<a href>` links in `ImportExportModal.jsx` with authenticated blob downloads.
+
 ## [2.40.0] — 2026-12-28 (Wave 29: Next-Gen 4D Excavation Visualization)
 
 ### Added & Fixed

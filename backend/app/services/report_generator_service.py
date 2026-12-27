@@ -21,6 +21,7 @@ import uuid
 from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_calendar import Period
 from ..domain.models_flow import FlowNode, FlowNetwork
+from ..domain.models_reconciliation import ActualProductionRecord
 from ..domain.models_resource import Resource, Activity, ActivityArea
 from ..domain.models_schedule_results import FlowResult, InventoryBalance
 from ..domain.models_wash_table import WashPlantOperatingPoint
@@ -314,12 +315,26 @@ class ReportGeneratorService:
                     'total_tonnes': 0,
                     'task_count': 0
                 }
-            resource_stats[rid]['scheduled_hours'] += task.duration_hours or 0
+            resource_stats[rid]['scheduled_hours'] += float(task.duration_hours or 0.0)
             resource_stats[rid]['total_tonnes'] += task.planned_quantity or 0
             resource_stats[rid]['task_count'] += 1
         
-        # Calculate utilisation (assume 12hr shifts)
-        shift_hours = len(set(t.period_id for t in tasks)) * 12
+        # Calculate utilisation from actual Period working_hours / duration_hours
+        pids = list({t.period_id for t in tasks if t.period_id})
+        shift_hours = 0.0
+        if pids:
+            p_rows = self.db.query(Period).filter(Period.period_id.in_(pids)).all()
+            for p_row in p_rows:
+                wh = getattr(p_row, 'working_hours', None)
+                dh = getattr(p_row, 'duration_hours', None)
+                if wh is not None:
+                    shift_hours += float(wh)
+                elif dh is not None:
+                    shift_hours += float(dh)
+                elif p_row.start_datetime and p_row.end_datetime:
+                    shift_hours += max(0.0, (p_row.end_datetime - p_row.start_datetime).total_seconds() / 3600.0)
+        if shift_hours <= 0.0 and pids:
+            shift_hours = float(len(pids)) * 12.0
         resource_data = []
         for rs in resource_stats.values():
             utilisation = (rs['scheduled_hours'] / shift_hours * 100) if shift_hours > 0 else 0
@@ -603,30 +618,40 @@ class ReportGeneratorService:
             task_query = task_query.filter(Task.period_id.in_(period_ids))
         tasks = task_query.all()
         
-        # Get flow results for actuals
-        flow_query = self.db.query(FlowResult).filter(
-            FlowResult.schedule_version_id == schedule_version_id
+        # Get comparable real actuals (ActualProductionRecord), never conflating FlowResult with actuals
+        from .reconciliation_service import is_comparable_mine_survey_record
+
+        act_query = self.db.query(ActualProductionRecord).filter(
+            ActualProductionRecord.site_id == version.site_id
         )
         if period_ids:
-            flow_query = flow_query.filter(FlowResult.period_id.in_(period_ids))
-        flows = flow_query.all()
-        
+            act_query = act_query.filter(ActualProductionRecord.period_id.in_(period_ids))
+        all_actuals = act_query.all()
+        survey_actuals = [a for a in all_actuals if is_comparable_mine_survey_record(a)]
+        chosen_actuals = survey_actuals if survey_actuals else [
+            a for a in all_actuals if (getattr(a, 'source_type', None) or '').strip().lower() == 'weighbridge'
+        ]
+
         # Aggregate by period
         planned_by_period = {}
         actual_by_period = {}
         
         for task in tasks:
             pid = task.period_id
+            if not pid:
+                continue
             if pid not in planned_by_period:
-                planned_by_period[pid] = {'tonnes': 0, 'tasks': 0}
-            planned_by_period[pid]['tonnes'] += task.planned_quantity or 0
+                planned_by_period[pid] = {'tonnes': 0.0, 'tasks': 0}
+            planned_by_period[pid]['tonnes'] += float(task.planned_quantity or 0.0)
             planned_by_period[pid]['tasks'] += 1
         
-        for flow in flows:
-            pid = flow.period_id
+        for act in chosen_actuals:
+            pid = act.period_id
+            if not pid:
+                continue
             if pid not in actual_by_period:
-                actual_by_period[pid] = {'tonnes': 0, 'flows': 0}
-            actual_by_period[pid]['tonnes'] += flow.tonnes or 0
+                actual_by_period[pid] = {'tonnes': 0.0, 'flows': 0}
+            actual_by_period[pid]['tonnes'] += float(act.actual_tonnes or 0.0)
             actual_by_period[pid]['flows'] += 1
         
         # Build variance table
@@ -766,11 +791,16 @@ class ReportGeneratorService:
         writer.writerow(['Generated:', sanitize_csv_cell(report.metadata.generated_at)])
         writer.writerow([])
         
-        # Write each table section
+        # Write each table section (supports both list[dict] and {'columns', 'rows'} shapes)
         for section in report.sections:
             if section.content_type == 'table' and section.data:
                 writer.writerow([sanitize_csv_cell(f'=== {section.title} ===')])
-                if section.data:
+                if isinstance(section.data, dict) and 'columns' in section.data and 'rows' in section.data:
+                    headers = list(section.data['columns'])
+                    writer.writerow([sanitize_csv_cell(h) for h in headers])
+                    for row in section.data['rows']:
+                        writer.writerow([sanitize_csv_cell(v) for v in row])
+                elif isinstance(section.data, list) and section.data and isinstance(section.data[0], dict):
                     headers = list(section.data[0].keys())
                     writer.writerow([sanitize_csv_cell(h) for h in headers])
                     for row in section.data:
@@ -814,17 +844,30 @@ class ReportGeneratorService:
             doc += f"<h2>{_esc(section.title)}</h2>"
             if section.content_type == 'table' and section.data:
                 doc += "<table><tr>"
-                headers = list(section.data[0].keys())
-                for h in headers:
-                    doc += f"<th>{_esc(h)}</th>"
-                doc += "</tr>"
-                for row in section.data:
-                    doc += "<tr>"
+                if isinstance(section.data, dict) and 'columns' in section.data and 'rows' in section.data:
+                    headers = list(section.data['columns'])
                     for h in headers:
-                        val = row.get(h, '')
-                        if isinstance(val, dict):
-                            val = json.dumps(val)
-                        doc += f"<td>{_esc(val)}</td>"
+                        doc += f"<th>{_esc(h)}</th>"
+                    doc += "</tr>"
+                    for row in section.data['rows']:
+                        doc += "<tr>"
+                        for val in row:
+                            doc += f"<td>{_esc(val)}</td>"
+                        doc += "</tr>"
+                elif isinstance(section.data, list) and section.data and isinstance(section.data[0], dict):
+                    headers = list(section.data[0].keys())
+                    for h in headers:
+                        doc += f"<th>{_esc(h)}</th>"
+                    doc += "</tr>"
+                    for row in section.data:
+                        doc += "<tr>"
+                        for h in headers:
+                            val = row.get(h, '')
+                            if isinstance(val, dict):
+                                val = json.dumps(val)
+                            doc += f"<td>{_esc(val)}</td>"
+                        doc += "</tr>"
+                else:
                     doc += "</tr>"
                 doc += "</table>"
             elif section.content_type == 'summary':

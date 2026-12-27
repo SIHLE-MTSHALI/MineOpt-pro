@@ -416,6 +416,24 @@ export const surfaceAPI = {
     ).data,
   exportUrl: (surfaceId, format = 'dxf') =>
     `${API_BASE_URL}/surfaces/${surfaceId}/export?format=${encodeURIComponent(format)}`,
+  downloadExport: async (surfaceId, format = 'dxf') => {
+    const resp = await api.get(`/surfaces/${surfaceId}/export`, {
+      params: { format },
+      responseType: 'blob',
+    });
+    const cd = resp?.headers?.['content-disposition'] || resp?.headers?.['Content-Disposition'] || '';
+    const match = /filename="?([^";]+)"?/i.exec(cd);
+    const filename = match?.[1] || `surface_${String(surfaceId).slice(0, 8)}.${format}`;
+    const url = URL.createObjectURL(resp.data);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    return filename;
+  },
   queryElevation: async (surfaceId, x, y) =>
     (await api.get(`/surfaces/${surfaceId}/query`, { params: { x, y } })).data,
   generateContours: async (surfaceId, interval = 5) =>
@@ -862,7 +880,46 @@ export const budgetAPI = {
 };
 
 export const csvExportAPI = {
-  listTemplates: async () => (await api.get('/export/csv/templates')).data,
+  listTemplates: async () => (await api.get('/csv/templates')).data,
+};
+
+export const scheduleExportAPI = {
+  listFormats: async (versionId) =>
+    (await api.get(`/schedule/versions/${versionId}/export/formats`)).data,
+  fetchExportBlob: async (versionId, format, params = {}) =>
+    api.get(`/schedule/versions/${versionId}/export`, {
+      params: { format, ...params },
+      responseType: 'blob',
+      timeout: 120000,
+    }),
+  downloadExport: async (versionId, format, params = {}) => {
+    const resp = await api.get(`/schedule/versions/${versionId}/export`, {
+      params: { format, ...params },
+      responseType: 'blob',
+      timeout: 120000,
+    });
+    const cd = resp?.headers?.['content-disposition'] || resp?.headers?.['Content-Disposition'] || '';
+    const match = /filename="?([^";]+)"?/i.exec(cd);
+    const extMap = {
+      html_deck: 'html',
+      pdf: 'pdf',
+      xlsx: 'xlsx',
+      dxf: 'dxf',
+      geojson: 'geojson',
+      msp_xml: 'xml',
+      csv_zip: 'zip',
+    };
+    const filename = match?.[1] || `schedule_${String(versionId).slice(0, 8)}.${extMap[format] || format}`;
+    const url = URL.createObjectURL(resp.data);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    return filename;
+  },
 };
 
 export default api;

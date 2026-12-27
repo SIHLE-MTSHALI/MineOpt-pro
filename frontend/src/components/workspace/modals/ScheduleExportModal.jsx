@@ -1,0 +1,455 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Camera,
+  Download,
+  Eye,
+  FileArchive,
+  FileSpreadsheet,
+  FileText,
+  Film,
+  Grid,
+  Globe,
+  Layers,
+  Loader2,
+  Presentation,
+  X,
+} from 'lucide-react';
+import { scheduleExportAPI } from '../../../services/api';
+import { useToast } from '../../../context/ToastContext';
+import { useWorkspaceStore } from '../../../store/workspaceStore';
+
+const STAKEHOLDER_FORMATS = [
+  { id: 'html_deck', label: 'Interactive HTML Deck', desc: 'Offline 2D SVG pit scrubber, Play/Pause & charts', icon: Presentation, preview: true },
+  { id: 'pdf', label: 'Board-Pack PDF', desc: 'Executive report with snapshots & period summary', icon: FileText },
+  { id: 'xlsx', label: 'Excel Workbook (.xlsx)', desc: '7 sheets with native stacked bar & progress charts', icon: FileSpreadsheet },
+];
+
+const ENGINEERING_FORMATS = [
+  { id: 'dxf', label: '3D CAD (.dxf)', desc: 'Per-period & material layers at bench elevations', icon: Layers },
+  { id: 'geojson', label: 'GIS Polygons (.geojson)', desc: 'RFC 7946 polygons with quality & schedule metadata', icon: Globe },
+  { id: 'msp_xml', label: 'MS Project (.xml)', desc: 'MSPDI hierarchy with tasks, resources & assignments', icon: FileText },
+  { id: 'csv_zip', label: 'CSV Bundle (.zip)', desc: 'Tasks, periods, benches, flows, inventory & manifest', icon: FileArchive },
+];
+
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function getViewportCanvas() {
+  return document.querySelector('canvas');
+}
+
+export default function ScheduleExportModal({
+  open,
+  onClose,
+  versionId,
+  versionName = 'Schedule',
+  periods = [],
+}) {
+  const { showToast } = useToast();
+  const activePeriodIndex = useWorkspaceStore((s) => s.activePeriodIndex);
+  const setActivePeriodIndex = useWorkspaceStore((s) => s.setActivePeriodIndex);
+
+  const [theme, setTheme] = useState('light');
+  const [audience, setAudience] = useState('executive');
+  const [includeChpp, setIncludeChpp] = useState(true);
+  const [includeShifts, setIncludeShifts] = useState(true);
+  const [busyFmt, setBusyFmt] = useState(null);
+  const [previewHtml, setPreviewHtml] = useState('');
+  const [captureNote, setCaptureNote] = useState('');
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const params = {
+    theme,
+    audience,
+    include_chpp: includeChpp,
+    include_shifts: includeShifts,
+  };
+
+  const handleDownload = async (fmt) => {
+    if (!versionId) {
+      showToast('Select a schedule version before exporting.', 'warning');
+      return;
+    }
+    setBusyFmt(fmt);
+    try {
+      const fn = await scheduleExportAPI.downloadExport(versionId, fmt, params);
+      showToast(`Exported ${fn}`, 'success');
+    } catch (err) {
+      showToast(err?.response?.data?.detail || `Failed to export ${fmt}`, 'error');
+    } finally {
+      setBusyFmt(null);
+    }
+  };
+
+  const handlePreviewDeck = async () => {
+    if (!versionId) return;
+    setBusyFmt('preview_deck');
+    try {
+      const resp = await scheduleExportAPI.fetchExportBlob(versionId, 'html_deck', params);
+      const text = await resp.data.text();
+      setPreviewHtml(text);
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to preview HTML deck', 'error');
+    } finally {
+      setBusyFmt(null);
+    }
+  };
+
+  const handleSnapshot1080p = async () => {
+    const srcCanvas = getViewportCanvas();
+    if (!srcCanvas) {
+      showToast('Open the 3D Viewport to capture a 1080p PNG snapshot.', 'warning');
+      return;
+    }
+    setBusyFmt('png_1080');
+    try {
+      const out = document.createElement('canvas');
+      out.width = 1920;
+      out.height = 1080;
+      const ctx = out.getContext('2d');
+      ctx.fillStyle = '#0b1220';
+      ctx.fillRect(0, 0, out.width, out.height);
+      ctx.drawImage(srcCanvas, 0, 0, out.width, out.height);
+
+      // Branded footer banner
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.fillRect(0, 1020, 1920, 60);
+      ctx.fillStyle = '#d97706';
+      ctx.fillRect(0, 1020, 1920, 3);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 20px Inter, system-ui, sans-serif';
+      const pName = periods[activePeriodIndex]?.name || `P${activePeriodIndex + 1}`;
+      ctx.fillText(`MineOpt Pro  |  ${versionName}  |  ${pName}`, 28, 1058);
+
+      const blob = await new Promise((res) => out.toBlob(res, 'image/png'));
+      if (blob) {
+        triggerBlobDownload(blob, `mineopt_snapshot_${String(versionId || 'view').slice(0, 8)}.png`);
+        showToast('Captured 1080p PNG snapshot', 'success');
+      }
+    } catch {
+      showToast('Could not capture WebGL snapshot (check browser canvas permissions).', 'error');
+    } finally {
+      setBusyFmt(null);
+    }
+  };
+
+  const handleStoryboardPng = async () => {
+    const srcCanvas = getViewportCanvas();
+    if (!srcCanvas) {
+      showToast('Open the 3D Viewport to generate a Multi-Period Storyboard.', 'warning');
+      return;
+    }
+    const totalP = Math.max(1, periods.length);
+    const idxs = Array.from(new Set([0, Math.floor(totalP * 0.33), Math.floor(totalP * 0.66), totalP - 1]));
+    setBusyFmt('storyboard');
+    const prevIdx = activePeriodIndex;
+    try {
+      const cols = 2;
+      const rows = Math.ceil(idxs.length / cols);
+      const tw = 960;
+      const th = 540;
+      const out = document.createElement('canvas');
+      out.width = cols * tw;
+      out.height = rows * th + 64;
+      const ctx = out.getContext('2d');
+      ctx.fillStyle = '#0b1220';
+      ctx.fillRect(0, 0, out.width, out.height);
+      ctx.fillStyle = '#d97706';
+      ctx.fillRect(0, 60, out.width, 4);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 26px Inter, system-ui, sans-serif';
+      ctx.fillText(`MineOpt Pro — 4D Schedule Storyboard: ${versionName}`, 28, 40);
+
+      for (let i = 0; i < idxs.length; i += 1) {
+        const pIdx = idxs[i];
+        setCaptureNote(`Capturing frame ${i + 1}/${idxs.length}...`);
+        setActivePeriodIndex(pIdx);
+        await new Promise((r) => setTimeout(r, 260));
+        const gx = (i % cols) * tw;
+        const gy = 64 + Math.floor(i / cols) * th;
+        ctx.drawImage(srcCanvas, gx, gy, tw, th);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
+        ctx.fillRect(gx + 12, gy + 12, 260, 34);
+        ctx.fillStyle = '#fde68a';
+        ctx.font = 'bold 16px Inter, system-ui, sans-serif';
+        ctx.fillText(`P${pIdx + 1}/${totalP}: ${periods[pIdx]?.name || ''}`, gx + 22, gy + 35);
+      }
+
+      const blob = await new Promise((res) => out.toBlob(res, 'image/png'));
+      if (blob) {
+        triggerBlobDownload(blob, `mineopt_storyboard_${String(versionId || 'view').slice(0, 8)}.png`);
+        showToast('Exported Multi-Period Storyboard PNG', 'success');
+      }
+    } catch {
+      showToast('Failed to generate storyboard.', 'error');
+    } finally {
+      setActivePeriodIndex(prevIdx);
+      setCaptureNote('');
+      setBusyFmt(null);
+    }
+  };
+
+  const handleTimelapseWebm = async () => {
+    const srcCanvas = getViewportCanvas();
+    if (!srcCanvas || typeof srcCanvas.captureStream !== 'function' || typeof MediaRecorder === 'undefined') {
+      showToast('WebM video recording is not supported in this browser environment.', 'warning');
+      return;
+    }
+    setBusyFmt('webm');
+    const prevIdx = activePeriodIndex;
+    const totalP = Math.max(1, periods.length);
+    try {
+      const stream = srcCanvas.captureStream(30);
+      const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
+      const rec = new MediaRecorder(stream, { mimeType: mime });
+      const chunks = [];
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      const done = new Promise((resolve) => {
+        rec.onstop = resolve;
+      });
+      rec.start();
+      for (let i = 0; i < totalP; i += 1) {
+        setCaptureNote(`Recording P${i + 1}/${totalP}...`);
+        setActivePeriodIndex(i);
+        await new Promise((r) => setTimeout(r, 450));
+      }
+      rec.stop();
+      await done;
+      const blob = new Blob(chunks, { type: 'video/webm' });
+      triggerBlobDownload(blob, `mineopt_timelapse_${String(versionId || 'view').slice(0, 8)}.webm`);
+      showToast('Exported 4D Timelapse WebM video', 'success');
+    } catch {
+      showToast('4D timelapse recording failed.', 'error');
+    } finally {
+      setActivePeriodIndex(prevIdx);
+      setCaptureNote('');
+      setBusyFmt(null);
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Export Stakeholder Schedule Pack"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+    >
+      <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)] shadow-2xl">
+        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3">
+          <div>
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              Stakeholder Schedule Export Studio
+            </h2>
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              {versionName} · {periods.length || 0} period(s)
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close export studio"
+            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
+          {/* Options Strip */}
+          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] px-3 py-2 text-[11px]">
+            <label className="flex items-center gap-1.5">
+              <span className="text-[var(--text-secondary)]">Audience</span>
+              <select
+                value={audience}
+                onChange={(e) => setAudience(e.target.value)}
+                className="rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5 py-0.5"
+              >
+                <option value="executive">Executive</option>
+                <option value="operations">Operations</option>
+                <option value="technical">Technical</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5">
+              <span className="text-[var(--text-secondary)]">Deck Theme</span>
+              <select
+                value={theme}
+                onChange={(e) => setTheme(e.target.value)}
+                className="rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5 py-0.5"
+              >
+                <option value="light">Light (Print)</option>
+                <option value="dark">Dark (Boardroom)</option>
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <input type="checkbox" checked={includeChpp} onChange={(e) => setIncludeChpp(e.target.checked)} className="accent-[var(--accent-primary)]" />
+              Include CHPP
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <input type="checkbox" checked={includeShifts} onChange={(e) => setIncludeShifts(e.target.checked)} className="accent-[var(--accent-primary)]" />
+              Include Shifts
+            </label>
+          </div>
+
+          {previewHtml ? (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[var(--text-primary)]">Interactive HTML Deck Preview</span>
+                <button
+                  type="button"
+                  onClick={() => setPreviewHtml('')}
+                  className="rounded border border-[var(--border-strong)] px-2 py-0.5 text-[11px] hover:bg-[var(--surface-2)]"
+                >
+                  Back to Formats
+                </button>
+              </div>
+              <iframe
+                title="Schedule Stakeholder Deck Preview"
+                sandbox="allow-scripts"
+                srcDoc={previewHtml}
+                className="h-[52vh] w-full rounded-lg border border-[var(--border-strong)] bg-white"
+              />
+            </div>
+          ) : (
+            <>
+              <section className="space-y-2">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Stakeholder Reports &amp; Spreadsheets
+                </h3>
+                <div className="grid gap-3 md:grid-cols-3">
+                  {STAKEHOLDER_FORMATS.map((f) => {
+                    const Icon = f.icon;
+                    return (
+                      <div key={f.id} className="flex flex-col justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] p-3 gap-2">
+                        <div>
+                          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                            <Icon className="h-4 w-4 text-[var(--accent-primary)]" /> {f.label}
+                          </div>
+                          <p className="mt-1 text-[11px] text-[var(--text-secondary)]">{f.desc}</p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={!versionId || busyFmt !== null}
+                            onClick={() => handleDownload(f.id)}
+                            className="inline-flex flex-1 items-center justify-center gap-1 rounded bg-[var(--accent-primary)] px-2 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                          >
+                            {busyFmt === f.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
+                            Download
+                          </button>
+                          {f.preview && (
+                            <button
+                              type="button"
+                              disabled={!versionId || busyFmt !== null}
+                              onClick={handlePreviewDeck}
+                              className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] px-2 py-1 text-[11px] hover:bg-[var(--surface-2)] disabled:opacity-40"
+                            >
+                              <Eye className="h-3 w-3" /> Preview
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="space-y-2">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Engineering &amp; Planning Interchange
+                </h3>
+                <div className="grid gap-3 md:grid-cols-2">
+                  {ENGINEERING_FORMATS.map((f) => {
+                    const Icon = f.icon;
+                    return (
+                      <div key={f.id} className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] p-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                            <Icon className="h-3.5 w-3.5 text-sky-400" /> {f.label}
+                          </div>
+                          <p className="text-[11px] text-[var(--text-secondary)] truncate">{f.desc}</p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!versionId || busyFmt !== null}
+                          onClick={() => handleDownload(f.id)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--surface-3)] disabled:opacity-40"
+                        >
+                          {busyFmt === f.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
+                          Export
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    3D Viewport Visuals &amp; Video Capture
+                  </h3>
+                  {captureNote && <span className="text-[10px] text-amber-400 font-medium">{captureNote}</span>}
+                </div>
+                <div className="grid gap-3 md:grid-cols-3">
+                  <button
+                    type="button"
+                    disabled={busyFmt !== null}
+                    onClick={handleSnapshot1080p}
+                    className="flex flex-col items-start gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] p-3 text-left hover:border-[var(--accent-primary)] disabled:opacity-40"
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                      <Camera className="h-4 w-4 text-emerald-400" /> 1080p PNG Snapshot
+                    </span>
+                    <span className="text-[11px] text-[var(--text-secondary)]">Active 3D frame with branded footer bar</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyFmt !== null}
+                    onClick={handleStoryboardPng}
+                    className="flex flex-col items-start gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] p-3 text-left hover:border-[var(--accent-primary)] disabled:opacity-40"
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                      <Grid className="h-4 w-4 text-amber-400" /> Multi-Period Storyboard
+                    </span>
+                    <span className="text-[11px] text-[var(--text-secondary)]">2×2 sheet from Start to EOP</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyFmt !== null}
+                    onClick={handleTimelapseWebm}
+                    className="flex flex-col items-start gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] p-3 text-left hover:border-[var(--accent-primary)] disabled:opacity-40"
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                      <Film className="h-4 w-4 text-cyan-400" /> 4D Timelapse (WebM)
+                    </span>
+                    <span className="text-[11px] text-[var(--text-secondary)]">Record full schedule animation locally</span>
+                  </button>
+                </div>
+              </section>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

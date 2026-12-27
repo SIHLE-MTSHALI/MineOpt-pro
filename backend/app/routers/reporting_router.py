@@ -28,82 +28,37 @@ router = APIRouter(prefix="/reporting", tags=["Reporting"])
 # Query Builder Endpoints
 # =============================================================================
 
+_ALLOWED_QUERY_COLUMNS: Dict[str, List[str]] = {
+    "tasks": [
+        "task_id", "schedule_version_id", "period_id", "resource_id",
+        "activity_area_id", "activity_id", "material_type_id",
+        "planned_quantity", "actual_quantity", "start_datetime", "end_datetime", "task_type", "status",
+    ],
+    "schedule_versions": ["version_id", "site_id", "name", "status", "created_at", "published_at"],
+    "resources": ["resource_id", "site_id", "name", "resource_type", "base_rate", "base_rate_units", "cost_per_hour"],
+    "activity_areas": ["area_id", "site_id", "name", "bench_level", "elevation_rl", "priority", "is_locked"],
+    "periods": ["period_id", "calendar_id", "name", "start_datetime", "end_datetime", "duration_hours", "working_hours", "is_working_period"],
+    "flow_nodes": ["node_id", "network_id", "name", "node_type", "capacity_tonnes"],
+}
+
+
 @router.get("/tables")
 def get_available_tables(db: Session = Depends(get_db)):
-    """Get list of available database tables for Query Builder."""
-    return [
-        {
-            "tableName": "tasks",
-            "columnCount": 8,
-            "columns": [
-                {"columnName": "task_id", "dataType": "string"},
-                {"columnName": "resource_id", "dataType": "string"},
-                {"columnName": "planned_quantity", "dataType": "number"},
-                {"columnName": "actual_quantity", "dataType": "number"},
-                {"columnName": "period_id", "dataType": "string"},
-                {"columnName": "status", "dataType": "string"},
-                {"columnName": "created_at", "dataType": "datetime"},
-                {"columnName": "activity_area_id", "dataType": "string"}
-            ]
-        },
-        {
-            "tableName": "schedule_versions",
-            "columnCount": 5,
-            "columns": [
-                {"columnName": "version_id", "dataType": "string"},
-                {"columnName": "site_id", "dataType": "string"},
-                {"columnName": "name", "dataType": "string"},
-                {"columnName": "status", "dataType": "string"},
-                {"columnName": "created_at", "dataType": "datetime"}
-            ]
-        },
-        {
-            "tableName": "resources",
-            "columnCount": 6,
-            "columns": [
-                {"columnName": "resource_id", "dataType": "string"},
-                {"columnName": "name", "dataType": "string"},
-                {"columnName": "resource_type", "dataType": "string"},
-                {"columnName": "base_rate", "dataType": "number"},
-                {"columnName": "cost_per_hour", "dataType": "number"},
-                {"columnName": "site_id", "dataType": "string"}
-            ]
-        },
-        {
-            "tableName": "activity_areas",
-            "columnCount": 6,
-            "columns": [
-                {"columnName": "area_id", "dataType": "string"},
-                {"columnName": "name", "dataType": "string"},
-                {"columnName": "bench_level", "dataType": "string"},
-                {"columnName": "elevation_rl", "dataType": "number"},
-                {"columnName": "priority", "dataType": "number"},
-                {"columnName": "is_locked", "dataType": "boolean"}
-            ]
-        },
-        {
-            "tableName": "periods",
-            "columnCount": 5,
-            "columns": [
-                {"columnName": "period_id", "dataType": "string"},
-                {"columnName": "calendar_id", "dataType": "string"},
-                {"columnName": "start_datetime", "dataType": "datetime"},
-                {"columnName": "end_datetime", "dataType": "datetime"},
-                {"columnName": "group_shift", "dataType": "string"}
-            ]
-        },
-        {
-            "tableName": "flow_nodes",
-            "columnCount": 5,
-            "columns": [
-                {"columnName": "node_id", "dataType": "string"},
-                {"columnName": "name", "dataType": "string"},
-                {"columnName": "node_type", "dataType": "string"},
-                {"columnName": "capacity", "dataType": "number"},
-                {"columnName": "network_id", "dataType": "string"}
-            ]
-        }
-    ]
+    """Get list of available database tables for Query Builder (1:1 parity with /reporting/query)."""
+    out = []
+    for tname, cols in _ALLOWED_QUERY_COLUMNS.items():
+        col_defs = []
+        for c in cols:
+            dtype = "string"
+            if c.endswith(("_quantity", "_hours", "_rate", "_rl", "_tonnes", "priority")):
+                dtype = "number"
+            elif c.endswith(("_at", "_datetime")):
+                dtype = "datetime"
+            elif c.startswith("is_"):
+                dtype = "boolean"
+            col_defs.append({"columnName": c, "dataType": dtype})
+        out.append({"tableName": tname, "columnCount": len(cols), "columns": col_defs})
+    return out
 
 
 @router.post("/query")
@@ -123,31 +78,15 @@ def execute_query(
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="limit must be an integer between 1 and 500") from exc
 
+    from ..domain import models_flow
+
     allowed_tables = {
-        "tasks": (
-            models_scheduling.Task,
-            [
-                "task_id", "schedule_version_id", "period_id", "resource_id",
-                "activity_area_id", "activity_id", "material_type_id",
-                "planned_quantity", "planned_duration_hours", "task_type", "status",
-            ],
-        ),
-        "schedule_versions": (
-            models_scheduling.ScheduleVersion,
-            ["version_id", "site_id", "name", "status", "created_at", "published_at"],
-        ),
-        "resources": (
-            models_resource.Resource,
-            ["resource_id", "site_id", "name", "resource_type", "base_rate", "base_rate_units", "hourly_cost"],
-        ),
-        "activity_areas": (
-            models_resource.ActivityArea,
-            ["area_id", "site_id", "name", "bench_level", "phase_name", "is_active"],
-        ),
-        "periods": (
-            models_calendar.Period,
-            ["period_id", "calendar_id", "name", "start_datetime", "end_datetime", "duration_hours", "is_working_period"],
-        ),
+        "tasks": (models_scheduling.Task, _ALLOWED_QUERY_COLUMNS["tasks"]),
+        "schedule_versions": (models_scheduling.ScheduleVersion, _ALLOWED_QUERY_COLUMNS["schedule_versions"]),
+        "resources": (models_resource.Resource, _ALLOWED_QUERY_COLUMNS["resources"]),
+        "activity_areas": (models_resource.ActivityArea, _ALLOWED_QUERY_COLUMNS["activity_areas"]),
+        "periods": (models_calendar.Period, _ALLOWED_QUERY_COLUMNS["periods"]),
+        "flow_nodes": (models_flow.FlowNode, _ALLOWED_QUERY_COLUMNS["flow_nodes"]),
     }
 
     if table_name not in allowed_tables:
@@ -181,6 +120,15 @@ def execute_query(
                 models_calendar.Period.calendar_id == models_calendar.Calendar.calendar_id,
             ),
             models_calendar.Calendar.site_id,
+            current_user,
+        )
+    elif table_name == "flow_nodes":
+        q = filter_query_by_site(
+            q.join(
+                models_flow.FlowNetwork,
+                models_flow.FlowNode.network_id == models_flow.FlowNetwork.network_id,
+            ),
+            models_flow.FlowNetwork.site_id,
             current_user,
         )
     else:
@@ -616,6 +564,8 @@ def get_executive_pack(
             .filter(models_scheduling.ScheduleVersion.version_id == schedule_version_id)
             .first()
         )
+        if not sv or sv.site_id != site_id:
+            raise HTTPException(status_code=404, detail="Schedule version not found for this site")
     if not sv:
         sv = (
             db.query(models_scheduling.ScheduleVersion)
@@ -704,13 +654,13 @@ def get_executive_pack(
             ["Schedule", "Total Tonnes", pack["schedule"]["total_tonnes"]],
             ["Schedule", "Coal Tonnes", pack["schedule"]["coal_tonnes"]],
             ["Schedule", "Waste Tonnes", pack["schedule"]["waste_tonnes"]],
-            ["Schedule", "Stripping Ratio", pack["schedule"]["stripping_ratio"] or ""],
+            ["Schedule", "Stripping Ratio", pack["schedule"]["stripping_ratio"] if pack["schedule"]["stripping_ratio"] is not None else ""],
             ["Haulage", "Peak Trucks", pack["haulage"]["peak_trucks_required"]],
             ["Haulage", "Total Cost", pack["haulage"]["total_haulage_cost"]],
             ["CHPP", "Product Tonnes", pack["chpp"]["total_product_tonnes"]],
-            ["Reconciliation", "F1 Model-to-Mine", pack["reconciliation"]["f1_model_to_mine"] or ""],
-            ["Reconciliation", "F2 Mine-to-Plant", pack["reconciliation"]["f2_mine_to_plant"] or ""],
-            ["Reconciliation", "F3 Model-to-Plant", pack["reconciliation"]["f3_model_to_plant"] or ""],
+            ["Reconciliation", "F1 Model-to-Mine", pack["reconciliation"]["f1_model_to_mine"] if pack["reconciliation"]["f1_model_to_mine"] is not None else ""],
+            ["Reconciliation", "F2 Mine-to-Plant", pack["reconciliation"]["f2_mine_to_plant"] if pack["reconciliation"]["f2_mine_to_plant"] is not None else ""],
+            ["Reconciliation", "F3 Model-to-Plant", pack["reconciliation"]["f3_model_to_plant"] if pack["reconciliation"]["f3_model_to_plant"] is not None else ""],
         ]
         for rr in raw_rows:
             w.writerow([sanitize_csv_cell(c) for c in rr])
@@ -740,14 +690,14 @@ def get_executive_pack(
 <h2>2. Production Schedule & Haulage</h2>
 <table><tr><th>Total (t)</th><th>Coal (t)</th><th>Waste (t)</th><th>Stripping Ratio</th><th>Peak Haul Trucks</th></tr>
 <tr><td class="n">{pack['schedule']['total_tonnes']:,.1f}</td><td class="n">{pack['schedule']['coal_tonnes']:,.1f}</td>
-<td class="n">{pack['schedule']['waste_tonnes']:,.1f}</td><td class="n">{pack['schedule']['stripping_ratio'] or '—'}</td>
+<td class="n">{pack['schedule']['waste_tonnes']:,.1f}</td><td class="n">{f"{pack['schedule']['stripping_ratio']:.3f}" if pack['schedule']['stripping_ratio'] is not None else '—'}</td>
 <td class="n">{pack['haulage']['peak_trucks_required']}</td></tr></table>
 <h2>3. CHPP & Reconciliation (F1 / F2 / F3)</h2>
 <table><tr><th>CHPP Product (t)</th><th>CHPP Reject (t)</th><th>F1 Model-to-Mine</th><th>F2 Mine-to-Plant</th><th>F3 Overall</th></tr>
 <tr><td class="n">{pack['chpp']['total_product_tonnes']:,.1f}</td><td class="n">{pack['chpp']['total_reject_tonnes']:,.1f}</td>
-<td class="n">{pack['reconciliation']['f1_model_to_mine'] or '—'}</td>
-<td class="n">{pack['reconciliation']['f2_mine_to_plant'] or '—'}</td>
-<td class="n">{pack['reconciliation']['f3_model_to_plant'] or '—'}</td></tr></table>
+<td class="n">{f"{pack['reconciliation']['f1_model_to_mine']:.3f}" if pack['reconciliation']['f1_model_to_mine'] is not None else '—'}</td>
+<td class="n">{f"{pack['reconciliation']['f2_mine_to_plant']:.3f}" if pack['reconciliation']['f2_mine_to_plant'] is not None else '—'}</td>
+<td class="n">{f"{pack['reconciliation']['f3_model_to_plant']:.3f}" if pack['reconciliation']['f3_model_to_plant'] is not None else '—'}</td></tr></table>
 {footer_html}
 </body></html>"""
     return HTMLResponse(

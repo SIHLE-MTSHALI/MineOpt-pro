@@ -403,8 +403,30 @@ export default function ImportExportModal({ isOpen, onClose, initialTab = 'boreh
                       <strong>{s.name}</strong> · {s.surface_type} · {s.triangle_count} triangles
                     </span>
                     <div className="flex items-center gap-2">
-                      <a href={surfaceAPI.exportUrl(s.surface_id, 'dxf')} className="text-[var(--accent-primary)] hover:underline">DXF</a>
-                      <a href={surfaceAPI.exportUrl(s.surface_id, 'landxml')} className="text-[var(--accent-primary)] hover:underline">LandXML</a>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          surfaceAPI
+                            .downloadExport(s.surface_id, 'dxf')
+                            .then((fn) => showToast(`Downloaded ${fn}`, 'success'))
+                            .catch((err) => showToast(err?.response?.data?.detail || 'Surface DXF export failed', 'error'))
+                        }
+                        className="text-[var(--accent-primary)] hover:underline"
+                      >
+                        DXF
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          surfaceAPI
+                            .downloadExport(s.surface_id, 'landxml')
+                            .then((fn) => showToast(`Downloaded ${fn}`, 'success'))
+                            .catch((err) => showToast(err?.response?.data?.detail || 'Surface LandXML export failed', 'error'))
+                        }
+                        className="text-[var(--accent-primary)] hover:underline"
+                      >
+                        LandXML
+                      </button>
                     </div>
                   </div>
                 ))}

@@ -16,6 +16,8 @@ from pydantic import BaseModel
 from enum import Enum
 import csv
 import io
+import os
+import re
 import zipfile
 import logging
 
@@ -23,6 +25,7 @@ from ..database import get_db
 from ..domain.models_schedule_results import (
     FlowResult, InventoryBalance, DecisionExplanation
 )
+from ..domain.models_scheduling import Task
 from ..domain.models_surface import Surface, CADString
 
 logger = logging.getLogger(__name__)
@@ -140,13 +143,23 @@ def _rows_to_csv_stream(columns: List[str], rows: List[List[Any]]) -> io.BytesIO
     return out
 
 
+def _safe_slug(raw: Any, fallback: str = "export") -> str:
+    """Strictly sanitize filenames and ZIP member basenames (no CRLF/quotes/path traversal)."""
+    base = os.path.basename(str(raw or "").replace("\\", "/")).strip()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
+    return (slug[:80] if slug else fallback)
+
+
 def _streaming_csv(columns: List[str], rows: List[List[Any]], filename: str) -> StreamingResponse:
     """Return a StreamingResponse for a CSV file download."""
     stream = _rows_to_csv_stream(columns, rows)
+    safe_fn = _safe_slug(filename, "export.csv")
+    if not safe_fn.lower().endswith(".csv"):
+        safe_fn = f"{safe_fn}.csv"
     return StreamingResponse(
         stream,
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_fn}"'},
     )
 
 
@@ -255,12 +268,47 @@ def export_inventory(
     return _streaming_csv(columns, rows, f"inventory_{version_id[:8]}.csv")
 
 
+@router.get("/export/tasks/{version_id}")
+def export_tasks(
+    version_id: str,
+    period_id: Optional[str] = Query(None, description="Filter to specific period"),
+    db: Session = Depends(get_db),
+):
+    """Export scheduled mining tasks for a schedule version to CSV."""
+    query = db.query(Task).filter(Task.schedule_version_id == version_id)
+    if period_id:
+        query = query.filter(Task.period_id == period_id)
+
+    results = query.all()
+    if not results:
+        raise HTTPException(404, "No tasks found for this version")
+
+    columns = [
+        "task_id", "period_id", "resource_id", "activity_id", "activity_area_id",
+        "material_type_id", "task_type", "planned_quantity", "duration_hours",
+        "rate_factor_applied", "status",
+    ]
+    rows = [
+        [
+            t.task_id, t.period_id or "", t.resource_id or "", t.activity_id or "",
+            t.activity_area_id or "", t.material_type_id or "", t.task_type or "",
+            t.planned_quantity or 0.0, float(t.duration_hours or 0.0),
+            t.rate_factor_applied if t.rate_factor_applied is not None else 1.0,
+            t.status or "",
+        ]
+        for t in results
+    ]
+    return _streaming_csv(columns, rows, f"tasks_{_safe_slug(version_id[:8])}.csv")
+
+
 @router.get("/export/decisions/{version_id}")
 def export_decisions(
     version_id: str,
     db: Session = Depends(get_db),
 ):
     """Export optimizer decision explanations for a schedule version to CSV."""
+    import json as _json
+
     results = (
         db.query(DecisionExplanation)
         .filter(DecisionExplanation.schedule_version_id == version_id)
@@ -270,21 +318,29 @@ def export_decisions(
         raise HTTPException(404, "No decision explanations found for this version")
 
     columns = [
-        "explanation_id", "period_id", "decision_type", "entity_id",
-        "explanation_text", "confidence_score", "binding_constraint",
+        "explanation_id", "period_id", "decision_type",
+        "related_task_id", "related_arc_id", "related_node_id",
+        "summary_text", "binding_constraints", "total_penalty",
         "sensitivity_notes",
     ]
     rows = [
         [
-            r.explanation_id, r.period_id, r.decision_type, r.entity_id,
-            r.explanation_text or "", r.confidence_score or "",
-            r.binding_constraint or "", r.sensitivity_notes or "",
+            r.explanation_id,
+            r.period_id or "",
+            r.decision_type,
+            r.related_task_id or "",
+            r.related_arc_id or "",
+            r.related_node_id or "",
+            r.summary_text or "",
+            _json.dumps(r.binding_constraints or []),
+            r.total_penalty if r.total_penalty is not None else 0.0,
+            r.sensitivity_notes or "",
         ]
         for r in results
     ]
 
     logger.info(f"Exported {len(rows)} decision explanations for version {version_id}")
-    return _streaming_csv(columns, rows, f"decisions_{version_id[:8]}.csv")
+    return _streaming_csv(columns, rows, f"decisions_{_safe_slug(version_id[:8])}.csv")
 
 
 # =============================================================================
@@ -404,12 +460,15 @@ def batch_export(
                 if decs:
                     columns = [
                         "explanation_id", "period_id", "decision_type",
-                        "entity_id", "explanation_text",
+                        "related_task_id", "related_arc_id", "related_node_id",
+                        "summary_text", "total_penalty",
                     ]
                     stream = _rows_to_csv_stream(columns, [
                         [
-                            r.explanation_id, r.period_id, r.decision_type,
-                            r.entity_id, r.explanation_text or "",
+                            r.explanation_id, r.period_id or "", r.decision_type,
+                            r.related_task_id or "", r.related_arc_id or "",
+                            r.related_node_id or "", r.summary_text or "",
+                            r.total_penalty if r.total_penalty is not None else 0.0,
                         ]
                         for r in decs
                     ])
@@ -418,6 +477,7 @@ def batch_export(
 
         # Surface data
         if request.surface_ids:
+            used_names = set()
             for sid in request.surface_ids:
                 surface = db.query(Surface).filter(Surface.surface_id == sid).first()
                 if surface and surface.vertices:
@@ -426,8 +486,12 @@ def batch_export(
                     stream = _rows_to_csv_stream(columns, [
                         [i, v[0], v[1], v[2]] for i, v in enumerate(verts)
                     ])
-                    safe_name = (surface.name or sid[:8]).replace(" ", "_")
-                    zf.writestr(f"surface_{safe_name}.csv", stream.getvalue())
+                    safe_name = _safe_slug(surface.name or sid[:8], sid[:8])
+                    member = f"surface_{safe_name}.csv"
+                    if member in used_names:
+                        member = f"surface_{safe_name}_{_safe_slug(sid[:6])}.csv"
+                    used_names.add(member)
+                    zf.writestr(member, stream.getvalue())
                     file_count += 1
 
     if file_count == 0:

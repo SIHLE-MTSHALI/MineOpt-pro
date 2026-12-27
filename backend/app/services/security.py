@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -760,7 +761,19 @@ def scope_query_to_user_sites(
 
 
 _WRITE_ROLES = {"admin", "planner", "geologist", "operator"}
-_READ_ONLY_POST_PATHS = {"/reporting/query", "/quality/calculate-blend"}
+_READ_ONLY_POST_PATHS = {
+    "/reporting/query",
+    "/reporting/generate",
+    "/reporting/pack",
+    "/quality/calculate-blend",
+    "/csv/export/batch",
+}
+_READ_ONLY_POST_PATTERNS = (
+    re.compile(r"^/reporting/site/[^/]+/compliance-report$"),
+    re.compile(r"^/budget/scenarios/[^/]+/evaluate$"),
+    re.compile(r"^/budget/site/[^/]+/compare$"),
+    re.compile(r"^/schedule/versions/[^/]+/export"),
+)
 _SELF_SERVICE_PATHS = {"/settings/preferences"}
 
 
@@ -1374,7 +1387,13 @@ async def enforce_site_scope(
     path = request.url.path.rstrip("/")
     if (
         request.method in {"POST", "PUT", "PATCH", "DELETE"}
-        and path not in _READ_ONLY_POST_PATHS
+        and not (
+            request.method == "POST"
+            and (
+                path in _READ_ONLY_POST_PATHS
+                or any(p.match(path) for p in _READ_ONLY_POST_PATTERNS)
+            )
+        )
         and path not in _SELF_SERVICE_PATHS
         and not any(r in _WRITE_ROLES for r in current_user.roles)
     ):
