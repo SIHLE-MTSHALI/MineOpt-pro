@@ -3,6 +3,7 @@ import {
   BarChart2,
   CalendarClock,
   CheckCircle2,
+  Download,
   GitBranch,
   Lock,
   Pin,
@@ -12,6 +13,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import ScheduleExportModal from '../modals/ScheduleExportModal';
 import {
   calendarAPI,
   configAPI,
@@ -33,6 +35,7 @@ const SUB_TABS = [
 
 export default function ScheduleGanttPanel() {
   const { currentSiteId } = useSite();
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   const { showToast } = useToast();
 
   const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
@@ -659,6 +662,15 @@ export default function ScheduleGanttPanel() {
             className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-2 text-[11px] hover:bg-[var(--surface-3)] disabled:opacity-40"
           >
             <CheckCircle2 className="h-3 w-3" /> Publish
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setExportModalOpen(true)}
+            disabled={!effectiveVersionId}
+            className="inline-flex h-6 items-center gap-1 rounded border border-[var(--accent-primary)]/40 bg-[var(--accent-primary)]/12 px-2 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20 disabled:opacity-40"
+          >
+            <Download className="h-3 w-3" /> Export Pack
           </button>
 
           <button
@@ -1310,6 +1322,14 @@ export default function ScheduleGanttPanel() {
           </div>
         </div>
       )}
+
+      <ScheduleExportModal
+        open={exportModalOpen}
+        onClose={() => setExportModalOpen(false)}
+        versionId={effectiveVersionId}
+        versionName={activeVersion?.name || 'Schedule'}
+        periods={periods}
+      />
     </div>
   );
 }

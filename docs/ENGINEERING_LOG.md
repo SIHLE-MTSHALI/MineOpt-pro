@@ -4,6 +4,19 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.41.0 — 2026-12-28 — Wave 30: Multi-Format Stakeholder Schedule Export Suite & Export Bugfixes
+
+- **GitHub Issue:** `#204`
+- **Key Changes:**
+  - `backend/app/routers/csv_export_router.py`: fixed `DecisionExplanation` columns, added `/csv/export/tasks/{version_id}`, strict `_safe_slug` sanitization for filenames and ZIP members.
+  - `backend/app/services/report_generator_service.py`: real `ActualProductionRecord` in `planned_vs_actual`, real `Period` hours in `equipment_utilisation`, support both `list[dict]` and `{'columns', 'rows'}` table shapes in CSV/HTML exporters.
+  - `backend/app/routers/reporting_router.py`: 1:1 `/reporting/tables` ↔ `/reporting/query` parity (including `flow_nodes`), `executive-pack` cross-site guard & explicit `0.0` formatting.
+  - `backend/app/services/security.py`: allow `viewer` role on read-only POST report/export/evaluation endpoints while blocking mutating POSTs.
+  - `backend/app/services/schedule_export_service.py`, `backend/app/routers/schedule_export_router.py`, `backend/app/main.py`: 7-format export suite (`html_deck`, `pdf`, `xlsx`, `dxf`, `geojson`, `msp_xml`, `csv_zip`).
+  - `backend/requirements.txt`, `backend/requirements.lock`: added `openpyxl>=3.1.2,<4.0` and recompiled lockfile cleanly.
+  - `frontend/src/components/workspace/modals/ScheduleExportModal.jsx`, `ScheduleGanttPanel.jsx`, `Viewport3DPanel.jsx`, `ImportExportModal.jsx`, `api.js`: Schedule Export Studio + authenticated blob downloads + `/csv/templates` URL fix.
+  - Tests: `backend/tests/test_wave30_stakeholder_exports_and_bugfixes.py` and `frontend/src/__tests__/Wave30ExportSuite.test.jsx`.
+
 ## v2.40.0 — 2026-12-28 — Wave 29: Next-Gen 4D Excavation Visualization
 
 - **GitHub Issue:** `#203`

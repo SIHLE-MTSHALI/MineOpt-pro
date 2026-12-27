@@ -1,7 +1,7 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.40.0`.**
-> Total mounted operations: **444** across **36** router tags.
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.41.0`.**
+> Total mounted operations: **447** across **37** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 
 ## Authentication
@@ -144,6 +144,7 @@
 | `GET` | `/csv/export/inventory/{version_id}` | JWT + Site Scope | Export Inventory |
 | `GET` | `/csv/export/string/{string_id}` | JWT + Site Scope | Export String Points |
 | `GET` | `/csv/export/surface/{surface_id}` | JWT + Site Scope | Export Surface Points |
+| `GET` | `/csv/export/tasks/{version_id}` | JWT + Site Scope | Export Tasks |
 | `GET` | `/csv/templates` | JWT + Site Scope | List Templates |
 | `GET` | `/csv/templates/{template_key}` | JWT + Site Scope | Download Template |
 
@@ -467,6 +468,13 @@
 | `GET` | `/resources/maintenance` | JWT + Site Scope | Get Resources Maintenance |
 | `PUT` | `/resources/{resource_id}` | JWT + Site Scope | Update Resource |
 | `DELETE` | `/resources/{resource_id}` | JWT + Site Scope | Delete Resource |
+
+### Schedule Export Suite
+
+| Method | Path | Auth | Summary |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/schedule/versions/{version_id}/export` | JWT + Site Scope | Export Schedule Pack |
+| `GET` | `/schedule/versions/{version_id}/export/formats` | JWT + Site Scope | List Schedule Export Formats |
 
 ### Scheduling
 

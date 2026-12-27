@@ -7,6 +7,7 @@ import {
   Box,
   Calculator,
   Crosshair,
+  Download,
   Eye,
   Flame,
   Globe,
@@ -59,6 +60,7 @@ import CoordinateGridCage from '../cad/CoordinateGridCage';
 import Borehole3DPack from '../cad/Borehole3DPack';
 import Fence3DPlane from '../cad/Fence3DPlane';
 import ViewportHudOverlay, { ViewportCursorCoordsHud } from '../cad/ViewportHudOverlay';
+import ScheduleExportModal from '../modals/ScheduleExportModal';
 
 // Enable BVH accelerated raycasting once for CAD precision picking
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
@@ -1371,6 +1373,7 @@ export default function Viewport3DPanel() {
   const [polyReserveResult, setPolyReserveResult] = useState(null);
   const [playback4D, setPlayback4D] = useState(null);
   const [eopSurface, setEopSurface] = useState(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   const initSiteRef = useRef(null);
 
   // Immediately clear all local 3D viewport state when site or user/role changes
@@ -2350,6 +2353,15 @@ export default function Viewport3DPanel() {
           >
             EOP Surface
           </button>
+          <button
+            type="button"
+            onClick={() => setExportModalOpen(true)}
+            disabled={!activeScheduleVersionId}
+            title="Export schedule stakeholder pack, 3D snapshot, storyboard or timelapse"
+            className="inline-flex items-center gap-1 rounded bg-[var(--accent-primary)]/18 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/28 disabled:opacity-40"
+          >
+            <Download className="h-3 w-3" /> Export Pack
+          </button>
         </div>
 
         {/* Live 4D Period Telemetry Banner */}
@@ -2879,6 +2891,14 @@ export default function Viewport3DPanel() {
           <option value={4}>4×</option>
         </select>
       </div>
+
+      <ScheduleExportModal
+        open={exportModalOpen}
+        onClose={() => setExportModalOpen(false)}
+        versionId={activeScheduleVersionId}
+        versionName={effectivePlayback4D?.schedule_version_name || 'Schedule'}
+        periods={activePeriods}
+      />
     </div>
   );
 }
