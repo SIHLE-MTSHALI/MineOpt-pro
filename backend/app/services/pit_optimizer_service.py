@@ -849,7 +849,8 @@ class PitOptimizerService:
                     crest_top = max(crest_zs)
                     expected_depth = resolved_benches * float(bench_height_m)
                     actual_depth = crest_top - float(base_rl)
-                    if abs(actual_depth - expected_depth) > float(bench_height_m) * 0.5 + 1e-3:
+                    # Allow up to 1.0 bench for discrete Lerchs-Grossmann bench-grid rounding
+                    if abs(actual_depth - expected_depth) > float(bench_height_m) + 1e-3:
                         raise ValueError(
                             f"Inconsistent shell geometry: num_benches={resolved_benches} * "
                             f"bench_height_m={bench_height_m} ({expected_depth:.2f}m) conflicts with "
