@@ -4,6 +4,15 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.40.0 — 2026-12-28 — Wave 29: Next-Gen 4D Excavation Visualization
+
+- **GitHub Issue:** `#203`
+- **Key Changes:**
+  - `backend/app/services/playback_4d_service.py`, `backend/app/routers/schedule_router.py`: added `GET /schedule/versions/{version_id}/playback-4d` and `GET /schedule/versions/{version_id}/eop-surface/{period_id}`.
+  - `frontend/src/cad/miningGeometry.js`, `frontend/src/store/workspaceStore.js`: added canonical `ActivityArea` normalizer, 5-state visual resolver (`active_coal`, `active_waste`, `partial`, `mined` with `eop_void`/`ghost`/`sequence_wave`, `future`), 6 themes (`progress` default), `isolateActiveBench`, `showEopSurface`, and dynamic seam extractor.
+  - `frontend/src/components/workspace/panels/Viewport3DPanel.jsx`, `frontend/src/components/workspace/cad/ViewportHudOverlay.jsx`: fixed missing `periods` scrubber bug, integrated `playback-4d` & EOP surface meshes, added Live 4D Period Telemetry Banner, speed selector, dynamic stockpile scaling, site-aware seam legend, and `preserveDrawingBuffer: true`.
+  - Tests: `backend/tests/test_wave29_4d_playback_and_eop_surface.py` and `frontend/src/__tests__/Wave29Visualization4D.test.jsx`.
+
 ## v2.39.0 — 2026-12-28 — Wave 28: Reconciliation, Budgeting, Compliance & Frontend Async Stability
 
 - **GitHub Issue:** `#202`

@@ -579,3 +579,27 @@ def get_diagnostics(version_id: str, db: Session = Depends(get_db)):
             for exp in explanations
         ],
     }
+
+
+@router.get("/versions/{version_id}/playback-4d")
+def get_playback_4d(version_id: str, db: Session = Depends(get_db)):
+    """Return ordered calendar periods, canonicalized areas, and 5-state 4D excavation frames."""
+    from ..services.playback_4d_service import Playback4DService
+
+    try:
+        return Playback4DService(db).build_playback_4d(version_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/versions/{version_id}/eop-surface/{period_id}")
+def get_eop_surface(version_id: str, period_id: str, db: Session = Depends(get_db)):
+    """Compute an End-of-Period (EOP) dynamic excavated pit terrain TIN surface."""
+    from ..services.playback_4d_service import Playback4DService
+
+    try:
+        return Playback4DService(db).build_eop_surface(version_id, period_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

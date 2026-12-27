@@ -4,6 +4,13 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.40.0] — 2026-12-28 (Wave 29: Next-Gen 4D Excavation Visualization)
+
+### Added & Fixed
+- **4D Playback & Dynamic EOP Surface API (`playback_4d_service.py`, `schedule_router.py`)**: Added `GET /schedule/versions/{version_id}/playback-4d` (ordered calendar periods, canonicalized `ActivityArea` geometry, per-period 5-state excavation frames, cumulative KPIs & strip ratio, stockpile balances) and `GET /schedule/versions/{version_id}/eop-surface/{period_id}` (original non-carved terrain depressed to EOP block elevations).
+- **Fixed Broken Period Scrubber (`Viewport3DPanel.jsx`)**: Stored `periods` in `sceneData` and synchronized with `playback-4d` frames, displaying real period labels (`P{i}/{N} · {name}`), Live 4D Period Telemetry Banner, and playback speed selector (`0.5× / 1× / 2× / 4×`).
+- **5-State Visual Language & 6 Themes (`miningGeometry.js`, `Viewport3DPanel.jsx`, `ViewportHudOverlay.jsx`)**: Active Coal (amber-gold glow), Active Waste (cyan-teal glow), Partial (stepped-down solid + translucent cut-void cap), Mined-Out (`EOP Void` / `Ghost` / `Sequence Wave`), and Future bench envelopes; `Isolate Active Bench` & `EOP Surface` toggles; dynamic stockpile cone scaling from `InventoryBalance`; dynamic site-aware seam legend replacing hardcoded seam names; `preserveDrawingBuffer: true` for WebGL captures.
+
 ## [2.39.0] — 2026-12-28 (Wave 28: Reconciliation, Budgeting, Compliance & Frontend Async Stability)
 
 ### Fixed

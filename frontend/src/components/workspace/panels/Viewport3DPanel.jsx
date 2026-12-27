@@ -49,6 +49,11 @@ import {
 } from '../../../cad/worldOrigin';
 import { computeSegmentMetrics, findBestSnap } from '../../../cad/snapEngine';
 import { resolvePointerWorldPoint } from '../../../cad/pointerTracker';
+import {
+  extractSiteSeams,
+  normalizeActivityAreaGeometry,
+  resolveAreaVisualStyle,
+} from '../../../cad/miningGeometry';
 import CadCommandBar from '../CadCommandBar';
 import CoordinateGridCage from '../cad/CoordinateGridCage';
 import Borehole3DPack from '../cad/Borehole3DPack';
@@ -179,6 +184,7 @@ const EMPTY_SCENE_DATA = {
   blocks: [],
   blockModels: [],
   blockSize: { x: 10, y: 10, z: 5 },
+  periods: [],
   scheduledAreaPeriod: {},
 };
 
@@ -805,7 +811,12 @@ function MiningBlockMesh({
   idx,
   origin,
   selected,
-  playbackState,
+  areaState,
+  colorBy = 'progress',
+  minedOutStyle = 'eop_void',
+  maxPeriodIndex = 1,
+  isolateActiveBench = false,
+  activeBenchLevels = null,
   wireframe,
   shadedEdges,
   opacity,
@@ -813,68 +824,75 @@ function MiningBlockMesh({
   onSelect,
   onHoverPoint,
 }) {
-  const geom = area.geometry || {};
-  const poly = Array.isArray(geom.polygon) && geom.polygon.length >= 3 ? geom.polygon : null;
-  const pos = Array.isArray(geom.position)
-    ? geom.position
-    : [(idx % 4) * 26 - 39, 0, Math.floor(idx / 4) * 26 - 26];
-  const extrudeDepth = Array.isArray(geom.size) && typeof geom.size[1] === 'number' ? geom.size[1] : 8;
-  const size = useMemo(() => (Array.isArray(geom.size) ? geom.size : [22, 8, 22]), [geom.size]);
-  const elev = typeof area.elevation_rl === 'number' ? area.elevation_rl : pos[1];
+  const norm = useMemo(() => normalizeActivityAreaGeometry(area, idx), [area, idx]);
+  const vis = useMemo(
+    () =>
+      resolveAreaVisualStyle({
+        area,
+        areaState,
+        colorBy,
+        minedOutStyle,
+        maxPeriodIndex,
+        selected,
+        isolateActiveBench,
+        activeBenchLevels,
+        baseOpacity: opacity,
+      }),
+    [area, areaState, colorBy, minedOutStyle, maxPeriodIndex, selected, isolateActiveBench, activeBenchLevels, opacity]
+  );
 
-  const { extrudeGeom, extrudeEdges, boxEdges } = useMemo(() => {
-    if (poly) {
+  const remH = Math.max(0.4, norm.height * (vis.remainingHeightFraction || 1));
+  const voidH = Math.max(0.4, norm.height * (vis.cutVoidHeightFraction || 0));
+  const floorH = Math.max(0.25, Math.min(0.9, norm.height * 0.08));
+
+  const { remGeom, remEdges, voidGeom, voidEdges, floorGeom, floorEdges } = useMemo(() => {
+    const buildPoly = (depth) => {
       const shape = new THREE.Shape();
-      poly.forEach((pt, k) => {
+      norm.polygon.forEach((pt, k) => {
         const lx = pt[0] - origin.x;
         const lz = -(pt[1] - origin.y);
         if (k === 0) shape.moveTo(lx, lz);
         else shape.lineTo(lx, lz);
       });
       shape.closePath();
-      const g = new THREE.ExtrudeGeometry(shape, { depth: extrudeDepth, bevelEnabled: false });
+      const g = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false });
       g.rotateX(-Math.PI / 2);
-      const eg = shadedEdges ? new THREE.EdgesGeometry(g, 15) : null;
-      return { extrudeGeom: g, extrudeEdges: eg, boxEdges: null };
+      return g;
+    };
+
+    const makeGeom = (depth) =>
+      norm.polygon ? buildPoly(depth) : new THREE.BoxGeometry(norm.widthX, depth, norm.depthY);
+
+    if (vis.renderMode === 'void_floor') {
+      const fg = makeGeom(floorH);
+      const fe = new THREE.EdgesGeometry(fg, 15);
+      return { remGeom: null, remEdges: null, voidGeom: null, voidEdges: null, floorGeom: fg, floorEdges: fe };
     }
-    if (shadedEdges) {
-      const bg = new THREE.BoxGeometry(size[0], size[1], size[2]);
-      const be = new THREE.EdgesGeometry(bg, 15);
-      bg.dispose();
-      return { extrudeGeom: null, extrudeEdges: null, boxEdges: be };
+
+    if (vis.renderMode === 'partial') {
+      const rg = makeGeom(remH);
+      const re = shadedEdges ? new THREE.EdgesGeometry(rg, 15) : null;
+      const vg = makeGeom(voidH);
+      const ve = new THREE.EdgesGeometry(vg, 15);
+      return { remGeom: rg, remEdges: re, voidGeom: vg, voidEdges: ve, floorGeom: null, floorEdges: null };
     }
-    return { extrudeGeom: null, extrudeEdges: null, boxEdges: null };
-  }, [poly, origin.x, origin.y, extrudeDepth, shadedEdges, size]);
+
+    const solidH = vis.renderMode === 'ghost' ? norm.height : Math.max(0.4, norm.height);
+    const rg = makeGeom(solidH);
+    const re = shadedEdges || vis.renderMode === 'ghost' ? new THREE.EdgesGeometry(rg, 15) : null;
+    return { remGeom: rg, remEdges: re, voidGeom: null, voidEdges: null, floorGeom: null, floorEdges: null };
+  }, [norm, origin.x, origin.y, shadedEdges, vis.renderMode, remH, voidH, floorH]);
 
   useEffect(() => {
     return () => {
-      extrudeGeom?.dispose();
-      extrudeEdges?.dispose();
-      boxEdges?.dispose();
+      remGeom?.dispose();
+      remEdges?.dispose();
+      voidGeom?.dispose();
+      voidEdges?.dispose();
+      floorGeom?.dispose();
+      floorEdges?.dispose();
     };
-  }, [extrudeGeom, extrudeEdges, boxEdges]);
-
-  const isCoalBlock =
-    /seam|coal|anderson|dietz|canyon|smith|roland/i.test(area.name || '') ||
-    /seam|coal|anderson|dietz|canyon|smith|roland/i.test(area.bench_level || '') ||
-    (Array.isArray(area.slice_states) &&
-      area.slice_states.some((s) => /coal/i.test(s?.material || '') || s?.is_coal));
-
-  const meshColor = selected
-    ? '#38bdf8'
-    : playbackState === 'active'
-      ? '#22c55e'
-      : playbackState === 'mined'
-        ? '#475569'
-        : area.is_locked
-          ? '#6e7482'
-          : isCoalBlock
-            ? '#0f172a'
-            : '#b08d6a';
-
-  const edgeColor = selected ? '#ffffff' : isCoalBlock ? '#fbbf24' : '#1e293b';
-  const effectiveOpacity = playbackState === 'mined' ? opacity * 0.22 : opacity;
-  const botLocalY = (typeof geom.bottom_rl === 'number' ? geom.bottom_rl : elev - size[1] * 0.5) - origin.z;
+  }, [remGeom, remEdges, voidGeom, voidEdges, floorGeom, floorEdges]);
 
   const commonHandlers = {
     userData: { pickSource: 'block' },
@@ -885,12 +903,23 @@ function MiningBlockMesh({
         id: area.area_id,
         label: area.name,
         data: {
-          bench_level: area.bench_level,
-          elevation_rl: area.elevation_rl,
-          easting_x: pos[0],
-          northing_y: Math.abs(pos[1]) > 10000 ? pos[1] : pos[2],
-          area_m2: geom.area_m2,
-          volume_bcm: geom.volume_bcm,
+          excavation_state: vis.state,
+          mined_pct: `${Math.round(vis.minedFraction * 100)}%`,
+          material: vis.isCoal ? 'Coal' : 'Waste / Overburden',
+          bench_level: norm.benchLevel,
+          top_rl: norm.topRl,
+          bottom_rl: norm.bottomRl,
+          current_top_rl: areaState?.current_top_rl ?? norm.topRl,
+          period_tonnes: areaState?.period_tonnes ?? 0,
+          cum_mined_tonnes: areaState?.cum_mined_tonnes ?? 0,
+          total_tonnes: areaState?.total_tonnes ?? null,
+          ash_pct: areaState?.ash_pct ?? null,
+          cv_mj_kg: areaState?.cv_mj_kg ?? null,
+          resource: areaState?.resource_name ?? null,
+          easting_x: norm.easting,
+          northing_y: norm.northing,
+          area_m2: area.geometry?.area_m2,
+          volume_bcm: area.geometry?.volume_bcm,
           slices: area.slice_count,
           priority: area.priority,
           locked: area.is_locked,
@@ -903,60 +932,105 @@ function MiningBlockMesh({
     },
   };
 
-  if (extrudeGeom) {
+  const botLocalY = norm.bottomRl - origin.z;
+  const xOff = norm.polygon ? 0 : norm.easting - origin.x;
+  const zOff = norm.polygon ? 0 : norm.northing - origin.y;
+  const boxCenterY = (h) => (norm.polygon ? 0 : h * 0.5);
+
+  if (vis.renderMode === 'void_floor' && floorGeom) {
     return (
-      <group position={[0, botLocalY, 0]}>
-        <mesh geometry={extrudeGeom} {...commonHandlers}>
+      <group position={[xOff, botLocalY, zOff]}>
+        <mesh geometry={floorGeom} position={[0, boxCenterY(floorH), 0]} {...commonHandlers}>
           <meshStandardMaterial
-            color={meshColor}
-            wireframe={wireframe}
-            transparent={effectiveOpacity < 1}
-            opacity={effectiveOpacity}
-            roughness={isCoalBlock ? 0.45 : 0.72}
-            metalness={isCoalBlock ? 0.2 : 0.05}
+            color={vis.fillColor}
+            transparent
+            opacity={vis.opacity}
+            roughness={0.95}
+            metalness={0.05}
+            depthWrite={false}
             clippingPlanes={clippingPlanes}
           />
         </mesh>
-        {extrudeEdges && !wireframe && (
-          <lineSegments geometry={extrudeEdges}>
-            <lineBasicMaterial color={edgeColor} transparent opacity={selected ? 1 : 0.85} />
+        {floorEdges && (
+          <lineSegments geometry={floorEdges} position={[0, boxCenterY(floorH), 0]}>
+            <lineBasicMaterial color={vis.edgeColor} transparent opacity={selected ? 1 : 0.72} clippingPlanes={clippingPlanes} />
           </lineSegments>
         )}
       </group>
     );
   }
 
-  const worldNorthing = Math.abs(pos[1]) > 10000 ? pos[1] : pos[2];
   return (
-    <group position={[pos[0] - origin.x, elev - origin.z, worldNorthing - origin.y]}>
-      <mesh {...commonHandlers}>
-        <boxGeometry args={[size[0], size[1], size[2]]} />
-        <meshStandardMaterial
-          color={meshColor}
-          wireframe={wireframe}
-          transparent={effectiveOpacity < 1}
-          opacity={effectiveOpacity}
-          roughness={isCoalBlock ? 0.45 : 0.72}
-          metalness={isCoalBlock ? 0.2 : 0.05}
-          clippingPlanes={clippingPlanes}
-        />
-      </mesh>
-      {boxEdges && !wireframe && (
-        <lineSegments geometry={boxEdges}>
-          <lineBasicMaterial color={edgeColor} transparent opacity={selected ? 1 : 0.85} />
+    <group position={[xOff, botLocalY, zOff]}>
+      {remGeom && (
+        <mesh geometry={remGeom} position={[0, boxCenterY(vis.renderMode === 'partial' ? remH : norm.height), 0]} {...commonHandlers}>
+          <meshStandardMaterial
+            color={vis.fillColor}
+            emissive={vis.emissiveColor}
+            emissiveIntensity={vis.emissiveIntensity}
+            wireframe={wireframe || vis.wireframeOverride}
+            transparent={vis.opacity < 0.99}
+            opacity={vis.opacity}
+            depthWrite={vis.opacity > 0.55}
+            roughness={vis.isCoal ? 0.42 : 0.72}
+            metalness={vis.isCoal ? 0.18 : 0.05}
+            clippingPlanes={clippingPlanes}
+          />
+        </mesh>
+      )}
+      {remEdges && !wireframe && (
+        <lineSegments geometry={remEdges} position={[0, boxCenterY(vis.renderMode === 'partial' ? remH : norm.height), 0]}>
+          <lineBasicMaterial
+            color={vis.edgeColor}
+            transparent
+            opacity={selected ? 1 : vis.benchDimmed ? 0.18 : vis.renderMode === 'ghost' ? 0.45 : 0.88}
+            clippingPlanes={clippingPlanes}
+          />
         </lineSegments>
+      )}
+      {voidGeom && (
+        <>
+          <mesh geometry={voidGeom} position={[0, remH + boxCenterY(voidH), 0]}>
+            <meshStandardMaterial
+              color="#ef4444"
+              transparent
+              opacity={vis.benchDimmed ? 0.04 : 0.16}
+              depthWrite={false}
+              roughness={0.85}
+              clippingPlanes={clippingPlanes}
+            />
+          </mesh>
+          {voidEdges && (
+            <lineSegments geometry={voidEdges} position={[0, remH + boxCenterY(voidH), 0]}>
+              <lineBasicMaterial color="#fca5a5" transparent opacity={vis.benchDimmed ? 0.1 : 0.68} clippingPlanes={clippingPlanes} />
+            </lineSegments>
+          )}
+        </>
       )}
     </group>
   );
 }
 
-function StockpileMesh({ pile, idx, origin, sceneRadius = 120, selected, wireframe, opacity, onSelect }) {
+function StockpileMesh({ pile, balance = null, idx, origin, sceneRadius = 120, selected, wireframe, opacity, onSelect }) {
   const geomPos = pile.location_geometry?.position;
-  const scale = Math.max(1, Math.min(3.2, sceneRadius / 550));
+  const baseScale = Math.max(1, Math.min(3.2, sceneRadius / 550));
+  const cap = Number(balance?.capacity_tonnes ?? pile.capacity_tonnes) || 0;
+  const cur = Number(balance?.closing_tonnes ?? pile.current_tonnes) || 0;
+  const fillFrac = cap > 0 ? Math.max(0.18, Math.min(1.25, cur / cap)) : 0.65;
+  const r = 14 * baseScale * Math.pow(fillFrac, 0.33);
+  const h = 11 * baseScale * Math.max(0.25, fillFrac);
   const [x, y, z] =
     Array.isArray(geomPos) && geomPos.length >= 2
       ? worldToScene([geomPos[0], geomPos[1], geomPos[2] ?? origin.z + 5], origin)
-      : [-(sceneRadius * 0.42) + idx * 42 * scale, 4 * scale, sceneRadius * 0.35];
+      : [-(sceneRadius * 0.42) + idx * 42 * baseScale, h * 0.5, sceneRadius * 0.35];
+  const utilPct = balance?.utilization_pct ?? (cap > 0 ? Math.round((cur / cap) * 100) : null);
+  const spColor = selected
+    ? '#0a84ff'
+    : utilPct !== null && utilPct >= 90
+      ? '#ef4444'
+      : utilPct !== null && utilPct >= 70
+        ? '#f59e0b'
+        : '#fb923c';
   return (
     <mesh
       position={[x, y, z]}
@@ -968,15 +1042,16 @@ function StockpileMesh({ pile, idx, origin, sceneRadius = 120, selected, wirefra
           id: pile.node_id || pile.config_id || String(idx),
           label: pile.name || `Stockpile ${idx + 1}`,
           data: {
-            capacity_tonnes: pile.capacity_tonnes,
-            current_tonnes: pile.current_tonnes,
+            capacity_tonnes: cap || pile.capacity_tonnes,
+            closing_tonnes: cur,
+            utilization_pct: utilPct,
             reclaim_method: pile.reclaim_method,
           },
         });
       }}
     >
-      <coneGeometry args={[14 * scale, 10 * scale, 16]} />
-      <meshStandardMaterial color={selected ? '#0a84ff' : '#ff9f0a'} wireframe={wireframe} transparent={opacity < 1} opacity={opacity} roughness={0.8} />
+      <coneGeometry args={[r, h, 18]} />
+      <meshStandardMaterial color={spColor} wireframe={wireframe} transparent={opacity < 1} opacity={opacity} roughness={0.8} />
     </mesh>
   );
 }
@@ -1209,6 +1284,15 @@ export default function Viewport3DPanel() {
   const snapMode = useWorkspaceStore((s) => s.snapMode);
   const displayMode = useWorkspaceStore((s) => s.displayMode);
   const colorBy = useWorkspaceStore((s) => s.colorBy);
+  const setColorBy = useWorkspaceStore((s) => s.setColorBy);
+  const minedOutStyle = useWorkspaceStore((s) => s.minedOutStyle);
+  const setMinedOutStyle = useWorkspaceStore((s) => s.setMinedOutStyle);
+  const isolateActiveBench = useWorkspaceStore((s) => s.isolateActiveBench);
+  const toggleIsolateActiveBench = useWorkspaceStore((s) => s.toggleIsolateActiveBench);
+  const showEopSurface = useWorkspaceStore((s) => s.showEopSurface);
+  const toggleShowEopSurface = useWorkspaceStore((s) => s.toggleShowEopSurface);
+  const playbackSpeed = useWorkspaceStore((s) => s.playbackSpeed);
+  const setPlaybackSpeed = useWorkspaceStore((s) => s.setPlaybackSpeed);
   const cameraPreset = useWorkspaceStore((s) => s.cameraPreset);
   const setCameraPreset = useWorkspaceStore((s) => s.setCameraPreset);
   const viewMode = useWorkspaceStore((s) => s.viewMode);
@@ -1285,6 +1369,8 @@ export default function Viewport3DPanel() {
   const [heatmapData, setHeatmapData] = useState(null);
   const [fence3DData, setFence3DData] = useState(null);
   const [polyReserveResult, setPolyReserveResult] = useState(null);
+  const [playback4D, setPlayback4D] = useState(null);
+  const [eopSurface, setEopSurface] = useState(null);
   const initSiteRef = useRef(null);
 
   // Immediately clear all local 3D viewport state when site or user/role changes
@@ -1305,6 +1391,8 @@ export default function Viewport3DPanel() {
       setHeatmapData(null);
       setFence3DData(null);
       setPolyReserveResult(null);
+      setPlayback4D(null);
+      setEopSurface(null);
     });
     return () => {
       cancelled = true;
@@ -1350,9 +1438,11 @@ export default function Viewport3DPanel() {
 
         const cals = calRes.status === 'fulfilled' && Array.isArray(calRes.value) ? calRes.value : [];
         const periodIdxMap = {};
+        let perList = [];
         if (cals.length > 0) {
-          const perList = await calendarAPI.getPeriods(cals[0].calendar_id).catch(() => []);
-          if (Array.isArray(perList)) {
+          const fetchedPeriods = await calendarAPI.getPeriods(cals[0].calendar_id).catch(() => []);
+          if (Array.isArray(fetchedPeriods)) {
+            perList = fetchedPeriods;
             perList.forEach((p, i) => {
               periodIdxMap[p.period_id] = i;
             });
@@ -1388,6 +1478,7 @@ export default function Viewport3DPanel() {
           blocks: Array.isArray(blocks) ? blocks : [],
           blockModels: bmList,
           blockSize,
+          periods: perList,
           scheduledAreaPeriod,
         };
         if (cancelled) return;
@@ -1593,6 +1684,7 @@ export default function Viewport3DPanel() {
             blocks: [],
             blockModels: [],
             blockSize: { x: 10, y: 10, z: 5 },
+            periods: [],
             scheduledAreaPeriod: {},
           },
     [currentSiteId, sceneData]
@@ -1794,16 +1886,86 @@ export default function Viewport3DPanel() {
     ];
   }, [clippingBox, sceneBounds, worldOrigin, verticalExaggeration]);
 
-  const maxPeriodIndex = Math.max(0, (activeSceneData?.periods?.length || 1) - 1);
+  // Fetch structured 4D excavation playback frames whenever active schedule version changes
+  useEffect(() => {
+    if (!activeScheduleVersionId || !currentSiteId) return undefined;
+    let cancelled = false;
+    scheduleAPI
+      .getPlayback4D(activeScheduleVersionId)
+      .then((res) => {
+        if (!cancelled && res && Array.isArray(res.period_frames)) {
+          setPlayback4D(res);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPlayback4D(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeScheduleVersionId, currentSiteId, sceneRevision]);
+
+  const effectivePlayback4D =
+    activeScheduleVersionId && currentSiteId && playback4D?.schedule_version_id === activeScheduleVersionId
+      ? playback4D
+      : null;
+
+  const activePeriods = useMemo(() => {
+    if (Array.isArray(effectivePlayback4D?.periods) && effectivePlayback4D.periods.length > 0) {
+      return effectivePlayback4D.periods;
+    }
+    return Array.isArray(activeSceneData.periods) ? activeSceneData.periods : [];
+  }, [effectivePlayback4D, activeSceneData.periods]);
+
+  const maxPeriodIndex = Math.max(0, activePeriods.length - 1);
+  const clampedPeriodIndex = Math.max(0, Math.min(activePeriodIndex, maxPeriodIndex));
+  const activePeriodObj = activePeriods[clampedPeriodIndex] || null;
+  const activeFrame = useMemo(() => {
+    if (!effectivePlayback4D?.period_frames?.length) return null;
+    return effectivePlayback4D.period_frames[Math.min(clampedPeriodIndex, effectivePlayback4D.period_frames.length - 1)] || null;
+  }, [effectivePlayback4D, clampedPeriodIndex]);
+
+  const activeBenchLevels = useMemo(() => {
+    const benches = activeFrame?.kpis?.active_benches;
+    return Array.isArray(benches) ? new Set(benches) : new Set();
+  }, [activeFrame]);
+
+  const siteSeams = useMemo(
+    () => extractSiteSeams(activeSceneData.surfaces, activeSceneData.boreholePack),
+    [activeSceneData.surfaces, activeSceneData.boreholePack]
+  );
+
+  // Fetch EOP excavated pit surface when toggle is active
+  useEffect(() => {
+    if (!showEopSurface || !activeScheduleVersionId || !activePeriodObj?.period_id) return undefined;
+    let cancelled = false;
+    scheduleAPI
+      .getEopSurface(activeScheduleVersionId, activePeriodObj.period_id)
+      .then((res) => {
+        if (!cancelled) setEopSurface(res);
+      })
+      .catch(() => {
+        if (!cancelled) setEopSurface(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showEopSurface, activeScheduleVersionId, activePeriodObj?.period_id]);
+
+  const effectiveEopSurface =
+    showEopSurface && activePeriodObj?.period_id && eopSurface?.period_id === activePeriodObj.period_id
+      ? eopSurface
+      : null;
 
   useEffect(() => {
     if (!isPlaying) return undefined;
-    const periodCount = Math.max(1, activeSceneData?.periods?.length || 1);
+    const periodCount = Math.max(1, activePeriods.length || 1);
+    const delayMs = Math.max(200, Math.round(1100 / Math.max(0.25, Number(playbackSpeed) || 1)));
     const timer = setInterval(() => {
       setActivePeriodIndex((activePeriodIndex + 1) % periodCount);
-    }, 1000);
+    }, delayMs);
     return () => clearInterval(timer);
-  }, [isPlaying, activePeriodIndex, activeSceneData?.periods?.length, setActivePeriodIndex]);
+  }, [isPlaying, activePeriodIndex, activePeriods.length, playbackSpeed, setActivePeriodIndex]);
 
   const handleCommitDraft = useCallback(async () => {
     if (!currentSiteId || draftStringPoints.length < 2) return;
@@ -2140,7 +2302,88 @@ export default function Viewport3DPanel() {
           >
             <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
           </button>
+          <div className="h-3.5 w-px bg-[var(--border-hairline)] mx-0.5" />
+          <select
+            aria-label="4D color theme"
+            value={colorBy}
+            onChange={(e) => setColorBy(e.target.value)}
+            className="h-5 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[10px] font-medium text-[var(--text-primary)]"
+          >
+            <option value="progress">Theme: 4D Progress</option>
+            <option value="material">Theme: Material</option>
+            <option value="period">Theme: Period Wave</option>
+            <option value="ash">Theme: Ash %</option>
+            <option value="cv">Theme: CV (MJ/kg)</option>
+            <option value="resource">Theme: Fleet/Resource</option>
+          </select>
+          <select
+            aria-label="Mined-out display style"
+            value={minedOutStyle}
+            onChange={(e) => setMinedOutStyle(e.target.value)}
+            className="h-5 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[10px] font-medium text-[var(--text-primary)]"
+          >
+            <option value="eop_void">Mined: EOP Void</option>
+            <option value="ghost">Mined: Ghost</option>
+            <option value="sequence_wave">Mined: Seq Wave</option>
+          </select>
+          <button
+            type="button"
+            onClick={toggleIsolateActiveBench}
+            title="Dim non-active benches to inspect current excavation face"
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              isolateActiveBench
+                ? 'bg-amber-500/20 text-amber-300'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            Isolate Bench
+          </button>
+          <button
+            type="button"
+            onClick={toggleShowEopSurface}
+            title="Toggle dynamic End-of-Period excavated pit terrain"
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              showEopSurface
+                ? 'bg-cyan-500/20 text-cyan-300'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            EOP Surface
+          </button>
         </div>
+
+        {/* Live 4D Period Telemetry Banner */}
+        {activeFrame?.kpis && (
+          <div
+            data-testid="telemetry-4d-banner"
+            className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-[10px] shadow-md tabular-nums"
+          >
+            <span className="font-semibold text-[var(--accent-primary)]">
+              P{clampedPeriodIndex + 1}/{activePeriods.length} · {activePeriodObj?.name || 'Period'}
+            </span>
+            <span>
+              Coal: <strong className="text-amber-400">{(activeFrame.kpis.period_coal_t / 1000).toFixed(1)} kt</strong>
+            </span>
+            <span>
+              Waste: <strong className="text-cyan-400">{(activeFrame.kpis.period_waste_t / 1000).toFixed(1)} kt</strong>
+            </span>
+            <span>
+              SR: <strong>{activeFrame.kpis.period_strip_ratio != null ? activeFrame.kpis.period_strip_ratio.toFixed(2) : '—'}</strong>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span>{activeFrame.kpis.pct_complete.toFixed(0)}%</span>
+              <span className="h-1.5 w-16 overflow-hidden rounded-full bg-[var(--surface-3)]">
+                <span
+                  className="block h-full bg-emerald-400 transition-all duration-300"
+                  style={{ width: `${Math.max(0, Math.min(100, activeFrame.kpis.pct_complete))}%` }}
+                />
+              </span>
+            </span>
+            <span className="text-[var(--text-muted)]">
+              A:{activeFrame.kpis.active_area_count} · P:{activeFrame.kpis.partial_area_count} · M:{activeFrame.kpis.mined_area_count}
+            </span>
+          </div>
+        )}
 
         {/* Selected Closed Polygon Quick Stratigraphic Reserve Evaluator */}
         {selectedEntity?.type === 'CAD String' &&
@@ -2296,7 +2539,7 @@ export default function Viewport3DPanel() {
       {/* 3D WebGL Canvas */}
       <div className="flex-1 min-h-0">
         <Canvas
-          gl={{ localClippingEnabled: true, antialias: true }}
+          gl={{ localClippingEnabled: true, antialias: true, preserveDrawingBuffer: true }}
           camera={{ position: [1400, 1000, 1400], fov: 45, near: 1.0, far: 120000 }}
           onPointerMissed={() => setSelectedEntity(null)}
         >
@@ -2447,15 +2690,50 @@ export default function Viewport3DPanel() {
               />
             )}
 
+            {effectiveEopSurface?.vertices?.length >= 3 && (
+              <TinSurfaceMesh
+                surface={{
+                  ...effectiveEopSurface,
+                  surface_id: `eop_${effectiveEopSurface.period_id}`,
+                  surface_type: 'pit_design',
+                  name: `EOP Surface — ${effectiveEopSurface.period_name}`,
+                }}
+                origin={worldOrigin}
+                wireframe={wireframe}
+                shadedEdges={shadedEdges}
+                opacity={0.78}
+                clippingPlanes={clippingPlanes}
+                onSelect={setSelectedEntity}
+                onSceneClick={handleScenePointClick}
+              />
+            )}
+
             {layers.miningBlocks?.visible &&
               activeSceneData.areas.map((area, idx) => {
-                const pSet = activeSceneData.scheduledAreaPeriod?.[area.area_id];
-                let playbackState = 'future';
-                if (pSet && pSet.size > 0) {
-                  if (pSet.has(activePeriodIndex)) {
-                    playbackState = 'active';
-                  } else if (Math.max(...pSet) < activePeriodIndex) {
-                    playbackState = 'mined';
+                let areaState = activeFrame?.area_states?.[area.area_id] || null;
+                if (!areaState) {
+                  const pSet = activeSceneData.scheduledAreaPeriod?.[area.area_id];
+                  const isCoalHint = normalizeActivityAreaGeometry(area, idx).isCoal;
+                  let fallbackState = 'future';
+                  let frac = 0;
+                  if (pSet && pSet.size > 0) {
+                    const maxP = Math.max(...pSet);
+                    const minP = Math.min(...pSet);
+                    if (pSet.has(clampedPeriodIndex)) {
+                      fallbackState = isCoalHint ? 'active_coal' : 'active_waste';
+                      frac = minP < maxP ? Math.min(0.95, Math.max(0.15, (clampedPeriodIndex - minP + 1) / (maxP - minP + 1))) : 0.6;
+                      if (minP < maxP && frac < 0.98) fallbackState = 'partial';
+                    } else if (maxP < clampedPeriodIndex) {
+                      fallbackState = 'mined';
+                      frac = 1;
+                    }
+                    areaState = {
+                      state: fallbackState,
+                      mined_fraction: frac,
+                      first_mined_period_idx: minP,
+                      last_mined_period_idx: maxP,
+                      is_coal: isCoalHint,
+                    };
                   }
                 }
                 return (
@@ -2465,7 +2743,12 @@ export default function Viewport3DPanel() {
                     idx={idx}
                     origin={worldOrigin}
                     selected={selectedEntity?.id === area.area_id}
-                    playbackState={playbackState}
+                    areaState={areaState}
+                    colorBy={colorBy}
+                    minedOutStyle={minedOutStyle}
+                    maxPeriodIndex={maxPeriodIndex}
+                    isolateActiveBench={isolateActiveBench}
+                    activeBenchLevels={activeBenchLevels}
                     wireframe={wireframe}
                     shadedEdges={shadedEdges}
                     opacity={layers.miningBlocks.opacity}
@@ -2497,6 +2780,7 @@ export default function Viewport3DPanel() {
                 <StockpileMesh
                   key={sp.node_id || sp.config_id || idx}
                   pile={sp}
+                  balance={activeFrame?.stockpile_balances?.[sp.node_id] || null}
                   idx={idx}
                   origin={worldOrigin}
                   sceneRadius={sceneRadius}
@@ -2544,10 +2828,13 @@ export default function Viewport3DPanel() {
         azimuthDeg={hudTelemetry.azimuthDeg}
         pxPerMeter={hudTelemetry.pxPerMeter}
         colorBy={colorBy}
+        minedOutStyle={minedOutStyle}
         viewMode={viewMode}
         heatmapMeta={viewMode === 'heatmap' ? heatmapData : null}
         terrainBounds={terrainElevRange}
         activeContours={activeContours}
+        siteSeams={siteSeams}
+        periodLabel={activePeriodObj ? `P${clampedPeriodIndex + 1}/${activePeriods.length} · ${activePeriodObj.name}` : null}
         vex={verticalExaggeration}
         onSetVex={setVerticalExaggeration}
         onSnapCamera={setCameraPreset}
@@ -2557,14 +2844,14 @@ export default function Viewport3DPanel() {
       />
 
       {/* Bottom Floating Period Playback Scrubber */}
-      <div className="pointer-events-auto absolute bottom-3 left-1/2 z-10 -translate-x-1/2 flex items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-xs shadow-lg">
-        <button type="button" onClick={() => setActivePeriodIndex(Math.max(0, activePeriodIndex - 1))} aria-label="Previous period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+      <div className="pointer-events-auto absolute bottom-3 left-1/2 z-10 -translate-x-1/2 flex items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-xs shadow-lg max-w-[92vw]">
+        <button type="button" onClick={() => setActivePeriodIndex(Math.max(0, clampedPeriodIndex - 1))} aria-label="Previous period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
           <SkipBack className="h-3.5 w-3.5" />
         </button>
         <button type="button" onClick={() => setIsPlaying(!isPlaying)} aria-label={isPlaying ? 'Pause schedule playback' : 'Play schedule playback'} className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-primary)] text-white hover:bg-[var(--accent-hover)]">
           {isPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
         </button>
-        <button type="button" onClick={() => setActivePeriodIndex(Math.min(maxPeriodIndex, activePeriodIndex + 1))} aria-label="Next period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+        <button type="button" onClick={() => setActivePeriodIndex(Math.min(maxPeriodIndex, clampedPeriodIndex + 1))} aria-label="Next period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
           <SkipForward className="h-3.5 w-3.5" />
         </button>
         <input
@@ -2572,13 +2859,25 @@ export default function Viewport3DPanel() {
           aria-label="Schedule period scrubber"
           min={0}
           max={Math.max(1, maxPeriodIndex)}
-          value={Math.min(activePeriodIndex, maxPeriodIndex)}
+          value={clampedPeriodIndex}
           onChange={(e) => setActivePeriodIndex(Math.min(maxPeriodIndex, Number(e.target.value)))}
-          className="w-28 accent-[var(--accent-primary)]"
+          className="w-32 accent-[var(--accent-primary)]"
         />
-        <span className="tabular-nums text-[11px] font-medium text-[var(--text-secondary)]">
-          P{Math.min(activePeriodIndex, maxPeriodIndex) + 1}/{maxPeriodIndex + 1}
+        <span data-testid="scrubber-period-label" className="tabular-nums text-[11px] font-medium text-[var(--text-secondary)] whitespace-nowrap">
+          P{clampedPeriodIndex + 1}/{Math.max(1, activePeriods.length)}
+          {activePeriodObj?.name ? ` · ${activePeriodObj.name}` : ''}
         </span>
+        <select
+          aria-label="Playback speed"
+          value={playbackSpeed}
+          onChange={(e) => setPlaybackSpeed(Number(e.target.value))}
+          className="h-5 rounded-full border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[10px] font-medium text-[var(--text-primary)]"
+        >
+          <option value={0.5}>0.5×</option>
+          <option value={1}>1×</option>
+          <option value={2}>2×</option>
+          <option value={4}>4×</option>
+        </select>
       </div>
     </div>
   );
