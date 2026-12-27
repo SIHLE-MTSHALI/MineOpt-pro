@@ -99,6 +99,52 @@ def elapsed_hours(start_dt: datetime, end_dt: datetime, tz_name: Optional[str] =
     return round((e_utc - s_utc).total_seconds() / 3600.0, 4)
 
 
+def _compute_interval_capacity(
+    p_start: datetime,
+    p_end: datetime,
+    gran: Optional[str],
+    work_dow: set[int],
+    off_dates: set[str],
+    maint_dates: set[str],
+    tz_name: str = "UTC",
+) -> Tuple[bool, bool, float]:
+    """Compute (is_working_period, is_maintenance_window, working_hours) over [p_start, p_end) (SIX-16)."""
+    last_moment = p_end - timedelta(microseconds=1) if p_end > p_start else p_start
+    d_cur = p_start.date()
+    d_end = last_moment.date()
+    has_maint = False
+    has_work = False
+    working_hours = 0.0
+    steps = 0
+    while d_cur <= d_end and steps < 4000:
+        ds = d_cur.strftime("%Y-%m-%d")
+        day_start = max(p_start, datetime(d_cur.year, d_cur.month, d_cur.day, 0, 0, 0))
+        next_day = d_cur + timedelta(days=1)
+        day_end = min(p_end, datetime(next_day.year, next_day.month, next_day.day, 0, 0, 0))
+        day_maint = ds in maint_dates
+        if day_maint:
+            has_maint = True
+        if not day_maint and ds not in off_dates and d_cur.weekday() in work_dow:
+            has_work = True
+            if day_end > day_start:
+                try:
+                    working_hours += max(0.0, elapsed_hours(day_start, day_end, tz_name))
+                except ValueError:
+                    working_hours += max(0.0, (day_end - day_start).total_seconds() / 3600.0)
+        d_cur = next_day
+        steps += 1
+    working_hours = round(working_hours, 4)
+    if gran in ("Shift", "Day"):
+        if has_maint:
+            return False, True, 0.0
+        return has_work, False, working_hours
+    # Coarse periods: avoid marking working=True AND maintenance=True (which PUT rejects)
+    # and never zero a full month/week because of a single maintenance day (SIX-16).
+    if working_hours > 0:
+        return True, False, working_hours
+    return False, has_maint, 0.0
+
+
 def _compute_interval_flags(
     p_start: datetime,
     p_end: datetime,
@@ -108,25 +154,10 @@ def _compute_interval_flags(
     maint_dates: set[str],
 ) -> Tuple[bool, bool]:
     """Compute (is_working_period, is_maintenance_window) over the full [p_start, p_end) interval."""
-    last_moment = p_end - timedelta(microseconds=1) if p_end > p_start else p_start
-    d_cur = p_start.date()
-    d_end = last_moment.date()
-    has_maint = False
-    has_work = False
-    # Cap iteration defensively on huge multi-decade custom periods
-    steps = 0
-    while d_cur <= d_end and steps < 4000:
-        ds = d_cur.strftime("%Y-%m-%d")
-        day_maint = ds in maint_dates
-        if day_maint:
-            has_maint = True
-        if not day_maint and ds not in off_dates and d_cur.weekday() in work_dow:
-            has_work = True
-        d_cur += timedelta(days=1)
-        steps += 1
-    if gran in ("Shift", "Day"):
-        return (False, True) if has_maint else (has_work, False)
-    return has_work, has_maint
+    is_work, is_maint, _wh = _compute_interval_capacity(
+        p_start, p_end, gran, work_dow, off_dates, maint_dates
+    )
+    return is_work, is_maint
 
 
 def recompute_calendar_periods(db: Session, cal: models_calendar.Calendar) -> int:
@@ -140,6 +171,14 @@ def recompute_calendar_periods(db: Session, cal: models_calendar.Calendar) -> in
         .order_by(models_calendar.Period.start_datetime.asc())
         .all()
     )
+    cfg = dict(cal.calendar_config) if isinstance(cal.calendar_config, dict) else {}
+    work_dow = (
+        {int(d) for d in cfg["working_days_of_week"]}
+        if "working_days_of_week" in cfg and cfg["working_days_of_week"] is not None
+        else {0, 1, 2, 3, 4, 5, 6}
+    )
+    off_dates = {str(d)[:10] for d in (cfg.get("non_working_dates") or []) if d}
+    maint_dates = {str(d)[:10] for d in (cfg.get("maintenance_dates") or []) if d}
     for p in periods:
         dur = elapsed_hours(p.start_datetime, p.end_datetime, tz_name)
         if dur <= 0:
@@ -147,6 +186,13 @@ def recompute_calendar_periods(db: Session, cal: models_calendar.Calendar) -> in
                 f"INVALID_PERIOD_DURATION: period '{p.name}' has non-positive duration ({dur}h) in '{tz_name}'"
             )
         p.duration_hours = dur
+        if p.is_working_period and not p.is_maintenance_window:
+            _cw, _cm, calc_wh = _compute_interval_capacity(
+                p.start_datetime, p.end_datetime, p.period_granularity, work_dow, off_dates, maint_dates, tz_name=tz_name
+            )
+            p.working_hours = calc_wh if (off_dates or maint_dates or len(work_dow) < 7) else dur
+        else:
+            p.working_hours = 0.0
         grp_year, grp_q = fiscal_year_and_quarter(p.start_datetime, fy_start)
         p.group_day = p.start_datetime.strftime("%Y-%m-%d")
         p.group_week = week_bucket_label(p.start_datetime, week_start_day=wsd)
@@ -154,7 +200,6 @@ def recompute_calendar_periods(db: Session, cal: models_calendar.Calendar) -> in
         p.group_quarter = grp_q
         p.group_year = grp_year
 
-    cfg = dict(cal.calendar_config) if isinstance(cal.calendar_config, dict) else {}
     cfg["fiscal_year_start_month"] = fy_start
     cfg["week_start_day"] = wsd
     cfg["timezone"] = tz_name
@@ -577,8 +622,8 @@ def generate_flexible_calendar(
         dur_h = elapsed_hours(p_start, p_end, tz_name)
         if dur_h <= 0:
             raise ValueError(f"Period '{p_name}' has non-positive DST duration ({dur_h}h)")
-        calc_work, calc_maint = _compute_interval_flags(
-            p_start, p_end, grps.get("period_granularity"), work_dow, off_dates, maint_dates
+        calc_work, calc_maint, calc_work_hrs = _compute_interval_capacity(
+            p_start, p_end, grps.get("period_granularity"), work_dow, off_dates, maint_dates, tz_name=tz_name
         )
         is_maint = bool(maint_override) if maint_override is not None else calc_maint
         if working_override is not None:
@@ -589,6 +634,7 @@ def generate_flexible_calendar(
                 )
         else:
             is_work = calc_work
+        eff_work_hrs = calc_work_hrs if (working_override is None and maint_override is None) else (dur_h if is_work else 0.0)
 
         periods.append(
             models_calendar.Period(
@@ -597,6 +643,7 @@ def generate_flexible_calendar(
                 start_datetime=p_start,
                 end_datetime=p_end,
                 duration_hours=dur_h,
+                working_hours=eff_work_hrs,
                 group_shift=grps.get("group_shift"),
                 group_day=grps.get("group_day"),
                 group_week=grps.get("group_week"),
@@ -766,10 +813,10 @@ def split_period(
             cur, sub_gran, idx, shifts_per_day, cal.fiscal_year_start_month or 1,
             week_start_day=wsd,
         )
-        # CAL-F04: Always recompute child working/maintenance flags independently across child interval
-        # rather than inheriting a coarse parent's False flag.
-        child_work, child_maint = _compute_interval_flags(
-            cur, nxt, sub_gran, work_dow, off_dates, maint_dates
+        # CAL-F04 / SIX-16: Always recompute child working/maintenance flags and working_hours
+        # independently across child interval rather than inheriting a coarse parent's flag.
+        child_work, child_maint, child_work_hrs = _compute_interval_capacity(
+            cur, nxt, sub_gran, work_dow, off_dates, maint_dates, tz_name=tz_name
         )
 
         new_periods.append(
@@ -779,6 +826,7 @@ def split_period(
                 start_datetime=cur,
                 end_datetime=nxt,
                 duration_hours=elapsed_hours(cur, nxt, tz_name),
+                working_hours=child_work_hrs,
                 group_shift=grps["group_shift"],
                 group_day=grps["group_day"],
                 group_week=grps["group_week"],
@@ -845,10 +893,12 @@ def merge_periods(
                 f"(detected {abs(diff):.3f}s {kind} between '{rows[i].name}' and '{rows[i + 1].name}')."
             )
 
-    # CAL-F05: Never destroy working/maintenance flags via any()/all() merges.
+    # CAL-F05: Reject heterogeneous merges unconditionally (even with allow_heterogeneous=True)
+    # because merging collapses distinct interval semantics.
     work_flags = {bool(r.is_working_period) for r in rows}
     maint_flags = {bool(r.is_maintenance_window) for r in rows}
-    if len(work_flags) > 1 or len(maint_flags) > 1:
+    is_hetero = len(work_flags) > 1 or len(maint_flags) > 1
+    if is_hetero:
         raise HeterogeneousMergeError(
             "HETEROGENEOUS_MERGE_FORBIDDEN: Cannot merge periods with differing is_working_period or "
             "is_maintenance_window flags because merging collapses interval semantics."
@@ -871,6 +921,13 @@ def merge_periods(
         raise ValueError(
             f"Merged duration ({merged_dur}h) does not equal union of component durations ({union_dur}h)."
         )
+    merged_work_hrs = round(sum(float(r.effective_working_hours) for r in rows), 4)
+    if is_hetero:
+        merged_is_work = merged_work_hrs > 0
+        merged_is_maint = (not merged_is_work) and any(bool(r.is_maintenance_window) for r in rows)
+    else:
+        merged_is_work = bool(rows[0].is_working_period)
+        merged_is_maint = bool(rows[0].is_maintenance_window)
 
     merged = models_calendar.Period(
         calendar_id=calendar_id,
@@ -878,6 +935,7 @@ def merge_periods(
         start_datetime=m_start,
         end_datetime=m_end,
         duration_hours=merged_dur,
+        working_hours=merged_work_hrs,
         group_shift="Merged",
         group_day=m_start.strftime("%Y-%m-%d"),
         group_week=week_bucket_label(m_start, week_start_day=wsd),
@@ -885,8 +943,8 @@ def merge_periods(
         group_quarter=grp_q,
         group_year=grp_year,
         period_granularity="Custom",
-        is_working_period=bool(rows[0].is_working_period),
-        is_maintenance_window=bool(rows[0].is_maintenance_window),
+        is_working_period=merged_is_work,
+        is_maintenance_window=merged_is_maint,
     )
     for r in rows:
         db.delete(r)

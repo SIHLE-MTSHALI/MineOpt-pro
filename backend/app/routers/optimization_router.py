@@ -83,6 +83,24 @@ class AsyncJobRequest(BaseModel):
     enforce_full_extraction: bool = False
 
 
+def _validate_version_for_site(db: Session, version_id: str, site_id: str) -> ScheduleVersion:
+    version = (
+        db.query(ScheduleVersion)
+        .filter(ScheduleVersion.version_id == version_id)
+        .first()
+    )
+    if not version:
+        raise HTTPException(status_code=404, detail="Schedule version not found")
+    if version.site_id != site_id:
+        raise HTTPException(status_code=422, detail="Schedule version does not belong to site_id")
+    if (version.status or "").strip().lower() == "published":
+        raise HTTPException(
+            status_code=409,
+            detail="Published schedule versions are immutable. Fork a Draft version instead.",
+        )
+    return version
+
+
 # Legacy endpoint for backwards compatibility
 @router.post("/run")
 def run_optimization_legacy(request: OptimizationRequest, db: Session = Depends(get_db)):
@@ -90,8 +108,11 @@ def run_optimization_legacy(request: OptimizationRequest, db: Session = Depends(
     [LEGACY] Run basic greedy optimization.
     Use /run-fast or /run-full for new implementations.
     """
-    result = optimizer.run_greedy(db, request.site_id, request.schedule_version_id)
-    return result
+    _validate_version_for_site(db, request.schedule_version_id, request.site_id)
+    try:
+        return optimizer.run_greedy(db, request.site_id, request.schedule_version_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/run-fast", response_model=OptimizationResponse)
@@ -99,18 +120,7 @@ def run_fast_pass(request: OptimizationRequest, db: Session = Depends(get_db)):
     """
     Quick schedule generation for interactive editing (<5s time limit).
     """
-    version = (
-        db.query(ScheduleVersion)
-        .filter(ScheduleVersion.version_id == request.schedule_version_id)
-        .first()
-    )
-    if not version:
-        raise HTTPException(status_code=404, detail="Schedule version not found")
-    if (version.status or "").strip().lower() == "published":
-        raise HTTPException(
-            status_code=409,
-            detail="Published schedule versions are immutable. Fork a Draft version instead.",
-        )
+    _validate_version_for_site(db, request.schedule_version_id, request.site_id)
 
     config = ScheduleRunConfig(
         site_id=request.site_id,
@@ -196,18 +206,7 @@ def run_full_pass(
     db: Session = Depends(get_db)
 ):
     """Full OR-Tools MILP optimization run with all constraints."""
-    version = (
-        db.query(ScheduleVersion)
-        .filter(ScheduleVersion.version_id == request.schedule_version_id)
-        .first()
-    )
-    if not version:
-        raise HTTPException(status_code=404, detail="Schedule version not found")
-    if (version.status or "").strip().lower() == "published":
-        raise HTTPException(
-            status_code=409,
-            detail="Published schedule versions are immutable. Fork a Draft version instead.",
-        )
+    _validate_version_for_site(db, request.schedule_version_id, request.site_id)
 
     config = ScheduleRunConfig(
         site_id=request.site_id,
@@ -353,20 +352,36 @@ def get_explanations(
 
 @router.post("/jobs")
 def submit_optimization_job(request: AsyncJobRequest, db: Session = Depends(get_db)):
-    """Submit a non-blocking OR-Tools optimization job to the background worker pool."""
-    version = (
-        db.query(ScheduleVersion)
-        .filter(ScheduleVersion.version_id == request.schedule_version_id)
-        .first()
-    )
-    if not version:
-        raise HTTPException(status_code=404, detail="Schedule version not found")
-    if (version.status or "").strip().lower() == "published":
-        raise HTTPException(
-            status_code=409,
-            detail="Published schedule versions are immutable. Fork a Draft version instead.",
-        )
+    """Submit a non-blocking OR-Tools optimization job with full preflight and parameter forwarding (SIX-02)."""
+    _validate_version_for_site(db, request.schedule_version_id, request.site_id)
 
+    config = ScheduleRunConfig(
+        site_id=request.site_id,
+        schedule_version_id=request.schedule_version_id,
+        horizon_start_period_id=request.horizon_start_period_id,
+        horizon_end_period_id=request.horizon_end_period_id,
+        calendar_id=request.calendar_id,
+        planning_horizon_id=request.planning_horizon_id,
+        objective_profile_id=request.objective_profile_id,
+        time_limit_seconds=request.time_limit_seconds,
+        coal_value_per_tonne=request.coal_value_per_tonne,
+        waste_value_per_tonne=request.waste_value_per_tonne,
+        discount_rate_per_period=request.discount_rate_per_period,
+        enforce_full_extraction=request.enforce_full_extraction,
+    )
+    engine = ScheduleEngine(db)
+    try:
+        # Preflight validate calendar & horizon BEFORE queueing so invalid requests return 422 immediately.
+        engine.validate_calendar_and_horizon(config)
+    except AttributeError:
+        try:
+            engine.create_run_request(config, "FastPass" if request.mode == "fast" else "FullPass")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    user_ctx = db.info.get("tenant_user")
     bound_factory = sessionmaker(autocommit=False, autoflush=False, bind=db.get_bind())
     state = job_manager.submit_production_job(
         site_id=request.site_id,
@@ -374,11 +389,16 @@ def submit_optimization_job(request: AsyncJobRequest, db: Session = Depends(get_
         mode=request.mode if request.mode in ("fast", "full") else "full",
         session_factory=bound_factory,
         calendar_id=request.calendar_id,
+        horizon_start_period_id=request.horizon_start_period_id,
+        horizon_end_period_id=request.horizon_end_period_id,
         planning_horizon_id=request.planning_horizon_id,
         objective_profile_id=request.objective_profile_id,
+        time_limit_seconds=request.time_limit_seconds,
         coal_value_per_tonne=request.coal_value_per_tonne,
         waste_value_per_tonne=request.waste_value_per_tonne,
+        discount_rate_per_period=request.discount_rate_per_period,
         enforce_full_extraction=request.enforce_full_extraction,
+        user_ctx=user_ctx,
     )
     return state.to_dict()
 

@@ -77,6 +77,8 @@ class Period(Base):
     
     # Duration (calculated or specified)
     duration_hours = Column(Float, nullable=True)
+    # Effective working non-maintenance hours inside [start_datetime, end_datetime) (SIX-16)
+    working_hours = Column(Float, nullable=True)
     
     # Grouping Metadata for Reporting
     group_shift = Column(String, nullable=True)  # "Day", "Night"
@@ -109,12 +111,22 @@ class Period(Base):
     @property
     def calculated_duration_hours(self) -> float:
         """Calculate duration from datetime bounds if not explicitly set."""
-        if self.duration_hours:
-            return self.duration_hours
+        if self.duration_hours is not None and self.duration_hours > 0:
+            return float(self.duration_hours)
         if self.start_datetime and self.end_datetime:
             delta = self.end_datetime - self.start_datetime
             return delta.total_seconds() / 3600
         return 0.0
+
+    @property
+    def effective_working_hours(self) -> float:
+        """Exact working capacity hours inside the period (SIX-16)."""
+        if not self.is_working_period or self.is_maintenance_window:
+            return 0.0
+        dur = max(0.0, float(self.calculated_duration_hours))
+        if self.working_hours is not None:
+            return max(0.0, min(float(self.working_hours), dur))
+        return dur
 
     def __init__(self, **kwargs):
         # Legacy aliases used by older tests/workflows

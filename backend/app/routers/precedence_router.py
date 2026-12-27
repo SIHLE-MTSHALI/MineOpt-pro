@@ -20,15 +20,15 @@ router = APIRouter(prefix="/precedence", tags=["Precedence"])
 
 class RuleCreate(BaseModel):
     site_id: str
-    rule_type: str = Field("activity_sequence", pattern="^(activity_sequence|bench_sequence|custom)$")
+    rule_type: str = Field("activity_sequence", pattern="^(activity_sequence|bench_sequence|start_start|custom)$")
     name: Optional[str] = None
     description: Optional[str] = None
     predecessor_activity_id: Optional[str] = None
     predecessor_area_id: Optional[str] = None
     successor_activity_id: Optional[str] = None
     successor_area_id: Optional[str] = None
-    lag_periods: int = 0
-    min_completion_pct: float = 100.0
+    lag_periods: int = Field(0, ge=0)
+    min_completion_pct: float = Field(100.0, ge=0.0, le=100.0)
 
 
 class RuleResponse(BaseModel):
@@ -72,7 +72,26 @@ class AutoPrecedenceRequest(BaseModel):
 
 @router.post("/rules", response_model=RuleResponse)
 def create_rule(req: RuleCreate, db: Session = Depends(get_db)):
-    """Create a precedence rule."""
+    """Create a precedence rule (rejecting self-area loops and empty rules)."""
+    if (
+        not req.predecessor_area_id
+        and not req.successor_area_id
+        and not req.predecessor_activity_id
+        and not req.successor_activity_id
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Precedence rule must specify at least one predecessor/successor area or activity.",
+        )
+    if (
+        req.predecessor_area_id
+        and req.successor_area_id
+        and req.predecessor_area_id == req.successor_area_id
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Self-area precedence rules (predecessor_area_id == successor_area_id) are not supported.",
+        )
     rule = PrecedenceRule(
         site_id=req.site_id,
         rule_type=req.rule_type,

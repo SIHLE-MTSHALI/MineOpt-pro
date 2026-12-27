@@ -162,6 +162,8 @@ def test_h08_fully_pinned_middle_slice_blocks_bottom_slice():
         tasks = db.query(Task).filter(Task.schedule_version_id == sv.version_id).all()
         s0_tasks = [t for t in tasks if (t.kpi_tags or {}).get("slice_index") == 0]
         s2_tasks = [t for t in tasks if (t.kpi_tags or {}).get("slice_index") == 2]
+        assert s0_tasks, "Expected slice 0 to be scheduled"
+        assert s2_tasks, "Expected slice 2 to be scheduled"
         assert all(p_idx_map[t.period_id] < 2 for t in s0_tasks)
         assert all(p_idx_map[t.period_id] > 2 for t in s2_tasks)
     finally:

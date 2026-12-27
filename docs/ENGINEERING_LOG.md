@@ -4,6 +4,19 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.36.0 — 2026-12-28 — Wave 25: Schedule, Calendar, Shift & Haulage Parity
+
+- **GitHub Issue:** `#199`
+- **Audit Scope:** `SIX-02`, `SIX-07`, `SIX-11`, `SIX-12`, `SIX-16`, `SIX-18`, plus Schedule/Calendar/Shift/Haulage parity gaps.
+- **Key Changes:**
+  - `backend/migrations/versions/f2a6b7c8d9e0_wave25_period_working_hours.py`, `backend/app/domain/models_calendar.py`, `backend/app/services/calendar_service.py`, `backend/app/routers/calendar_router.py`: added `periods.working_hours` and `effective_working_hours`, `_compute_interval_capacity()`, TZ-normalized query params with `422` handling, and `working_hours` maintenance across generate/split/merge/recompute/CRUD.
+  - `backend/app/routers/optimization_router.py`, `backend/app/services/job_manager.py`, `backend/app/routers/schedule_router.py`, `backend/app/services/schedule_engine.py`, `backend/app/routers/precedence_router.py`, `backend/app/routers/planning_horizon_router.py`: async param propagation + preflight + tenant context + cancel rollback + `effective_params`; legacy `/schedule` `calendar_id` & `422` mapping; `start_start` & validation rules.
+  - `backend/app/services/production_optimizer.py`, `backend/app/services/shift_scheduling_service.py`, `backend/app/routers/shift_scheduling_router.py`, `backend/app/services/haulage_service.py`: `effective_working_hours`, preserved explicit `discount_rate_per_period`, elapsed-time discounting, shared `recompute_resource_period_availability()` with `db.flush()`, unified off-period-bridged fatigue span rules, finite/non-zero haulage checks, and single-calendar truck sizing.
+  - `frontend/src/components/workspace/panels/ScheduleGanttPanel.jsx`, `frontend/src/components/workspace/panels/BudgetingPanel.jsx`, `frontend/src/services/api.js`: Calendar + Horizon Start/End selectors and Calendar + Schedule Version selectors.
+  - Tests: `backend/tests/test_sixth_audit_wave25_schedule_calendar_shifts.py`, `frontend/src/__tests__/Wave25Selectors.test.jsx`, and non-empty assertions in `test_fifth_audit_wave17_prod_and_shifts.py`.
+
+---
+
 ## v2.35.0 — 2026-12-27 — Wave 24: Tenant Guard Expansion, Auth Hardening, Observability Idempotency, OIDC Provenance & Dev Audit
 
 - **GitHub Issue:** `#198`

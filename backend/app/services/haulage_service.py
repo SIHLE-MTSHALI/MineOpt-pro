@@ -124,6 +124,20 @@ class HaulageService:
             raise ValueError(
                 f"Unknown truck model '{truck_model}'. Available models: {sorted(TRUCK_LIBRARY.keys())}"
             )
+        for idx, pt in enumerate(vertices_3d):
+            if len(pt) < 2:
+                raise ValueError(f"Haul vertex {idx + 1} must have at least X and Y coordinates")
+            for coord in pt[:3]:
+                if not math.isfinite(float(coord)):
+                    raise ValueError(f"Haul vertex {idx + 1} contains non-finite coordinate: {coord}")
+        for name_p, val_p in (
+            ("rolling_resistance_pct", rolling_resistance_pct),
+            ("fixed_load_min", fixed_load_min),
+            ("fixed_spot_turn_dump_min", fixed_spot_turn_dump_min),
+            ("efficiency_factor", efficiency_factor),
+        ):
+            if not math.isfinite(float(val_p)):
+                raise ValueError(f"{name_p} must be finite, got {val_p}")
         if not (0.1 <= float(efficiency_factor) <= 1.0):
             raise ValueError(f"efficiency_factor must be in [0.1, 1.0], got {efficiency_factor}")
         if float(rolling_resistance_pct) < 0.0:
@@ -187,6 +201,8 @@ class HaulageService:
                 }
             )
 
+        if total_3d_m < 0.01:
+            raise ValueError("Haul route has zero total length (all vertices coincide).")
         fixed_min = float(fixed_load_min) + float(fixed_spot_turn_dump_min)
         raw_cycle = fixed_min + loaded_min + empty_min
         eff_cycle = raw_cycle / float(efficiency_factor)
@@ -222,6 +238,7 @@ class HaulageService:
         shift_hours: float = 11.5,
         availability: float = 0.85,
         utilization: float = 0.82,
+        calendar_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Compute period-by-period truck requirements across a scheduled version."""
         haul_strings = (
@@ -234,6 +251,7 @@ class HaulageService:
         )
         route_pts = None
         route_name = "Standard Pit-to-ROM (1.8km @ 8%)"
+        is_synthetic_fallback = False
         for hs in haul_strings:
             verts = hs.vertices
             if len(verts) >= 2:
@@ -243,6 +261,7 @@ class HaulageService:
         if not route_pts:
             # Default representative pit ramp + flat haul profile when no road string exists yet
             route_pts = [[0, 0, 0], [300, 0, 24], [1800, 0, 24]]
+            is_synthetic_fallback = True
 
         route_metrics = self.evaluate_haul_route(
             route_pts,
@@ -271,19 +290,43 @@ class HaulageService:
 
         period_rows: List[Dict[str, Any]] = []
         if sv:
+            from .calendar_service import get_default_calendar
+
             tasks = (
                 self.db.query(Task)
                 .filter(Task.schedule_version_id == sv.version_id)
                 .all()
             )
-            cals = self.db.query(Calendar).filter(Calendar.site_id == site_id).all()
-            cal_ids = [c.calendar_id for c in cals]
+            resolved_cal = None
+            if calendar_id:
+                resolved_cal = (
+                    self.db.query(Calendar)
+                    .filter(Calendar.calendar_id == calendar_id, Calendar.site_id == site_id)
+                    .first()
+                )
+            if resolved_cal is None:
+                task_pids = {t.period_id for t in tasks if t.period_id}
+                if task_pids:
+                    task_cals = (
+                        self.db.query(Calendar)
+                        .join(Period, Period.calendar_id == Calendar.calendar_id)
+                        .filter(
+                            Calendar.site_id == site_id,
+                            Period.period_id.in_(list(task_pids)),
+                        )
+                        .distinct()
+                        .all()
+                    )
+                    if len(task_cals) == 1:
+                        resolved_cal = task_cals[0]
+            if resolved_cal is None:
+                resolved_cal = get_default_calendar(self.db, site_id)
             periods = (
                 self.db.query(Period)
-                .filter(Period.calendar_id.in_(cal_ids))
+                .filter(Period.calendar_id == resolved_cal.calendar_id)
                 .order_by(Period.start_datetime.asc())
                 .all()
-                if cal_ids
+                if resolved_cal is not None
                 else []
             )
             by_pid: Dict[str, float] = {}
@@ -295,7 +338,9 @@ class HaulageService:
                 qty = by_pid.get(p.period_id, 0.0)
                 if qty <= 0 and len(periods) > 14:
                     continue
-                p_dur = float(getattr(p, "duration_hours", None) or shift_hours)
+                p_dur = max(0.0, float(p.effective_working_hours or 0.0))
+                if p_dur <= 0.0:
+                    p_dur = max(0.0, float(p.calculated_duration_hours or shift_hours))
                 shifts_in_period = max(1.0, p_dur / max(1.0, float(shift_hours)))
                 cap_per_truck_period = max(tonnes_per_truck_shift * shifts_in_period, 1.0)
                 req_trucks = math.ceil(qty / cap_per_truck_period) if qty > 0 else 0
@@ -304,6 +349,7 @@ class HaulageService:
                         "period_id": p.period_id,
                         "period_name": p.name,
                         "scheduled_tonnes": round(qty, 1),
+                        "effective_hours": round(p_dur, 2),
                         "required_trucks": req_trucks,
                         "exact_trucks": round(qty / cap_per_truck_period, 2),
                         "haul_cost": round(qty * route_metrics["haul_cost_per_tonne"], 2),
@@ -314,6 +360,7 @@ class HaulageService:
         total_cost = sum(r["haul_cost"] for r in period_rows)
         return {
             "route_name": route_name,
+            "is_synthetic_fallback": is_synthetic_fallback,
             "route_metrics": route_metrics,
             "effective_hours_per_shift": round(eff_shift_hrs, 2),
             "tonnes_per_truck_shift": round(tonnes_per_truck_shift, 1),

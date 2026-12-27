@@ -4,6 +4,16 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.36.0] — 2026-12-28 (Wave 25: Schedule, Calendar, Shift & Haulage Parity)
+
+### Fixed
+- **Async Optimization Parity (`SIX-02`)**: Forwarded `horizon_start_period_id`, `horizon_end_period_id`, `time_limit_seconds`, and `discount_rate_per_period` into `/optimization/jobs`, added preflight validation before enqueueing, bound/unbound tenant `user_ctx`, rolled back DB on cancellation, and returned `effective_params` in job status/results.
+- **Legacy Schedule Endpoints (`SIX-07`)**: Added `calendar_id` support to `/schedule/optimize` and `/schedule/run/fast-pass`, forwarded `calendar_id` + `time_limit_seconds`, and mapped `ValueError` validation errors to HTTP `422` instead of `500`.
+- **Coarse Period Working Capacity (`SIX-16`)**: Added nullable `periods.working_hours` column (migration `f2a6b7c8d9e0`), computed effective working hours across holidays/weekends/maintenance windows without marking coarse periods simultaneously working and maintenance, updated `split_period` / `recompute_calendar_periods` / period CRUD, and wired `production_optimizer` to `effective_working_hours`.
+- **Shift Roll-up & Fatigue Validator Parity (`SIX-11`, `SIX-12`)**: Shared `recompute_resource_period_availability()` between `solve_roster` and manual reassign (excluding `Retired` units, counting multi-operator hours once, upserting missing RPP rows, flushing assignments before roll-up); aligned validator and CP-SAT consecutive-shift/consecutive-night calendar-day span windows including off-period-bridged spans and `_align_dt`.
+- **Optimizer, Precedence & Haulage Parity**: Preserved explicit `discount_rate_per_period` over `MineBudgetScenario`, honored `sl.get("is_coal")`, added elapsed-time discounting on variable/hybrid calendars, warned on self-area `PrecedenceRule`s, added `start_start` support and rejected empty/self-area rules (`422`), rejected `{"period_id": null}` on target updates (`422`), validated finite/non-zero haul routes, inferred single calendar + `effective_working_hours` (fixing ~60× monthly truck over-estimation), and flagged synthetic haul fallbacks.
+- **UI Calendar & Horizon Selectors (`SIX-18`)**: Added Calendar + Horizon Start/End selectors in `ScheduleGanttPanel` (removed `.slice(0, 14)` truncation, forwarded IDs to sync & async optimization, displayed `effective_params`) and Calendar + Schedule Version selectors in `BudgetingPanel` (forwarded `calendar_id` across evaluate, Monte Carlo, compare, and export).
+
 ## [2.35.0] — 2026-12-27 (Wave 24: Tenant Guard Expansion, Auth Hardening, Observability Idempotency, OIDC Provenance & Dev Toolchain Audit)
 
 ### Security & Fixed

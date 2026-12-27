@@ -230,11 +230,7 @@ class ScheduleEngine:
             time_limit_seconds=config.time_limit_seconds,
             coal_value_per_tonne=config.coal_value_per_tonne,
             waste_value_per_tonne=config.waste_value_per_tonne,
-            discount_rate_per_period=(
-                config.discount_rate_per_period
-                if config.discount_rate_per_period is not None
-                else 0.015
-            ),
+            discount_rate_per_period=config.discount_rate_per_period,
             enforce_full_extraction=config.enforce_full_extraction,
         )
         res = production_optimizer.optimize(self.db, opt_cfg)

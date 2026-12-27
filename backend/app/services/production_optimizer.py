@@ -63,7 +63,7 @@ class ProductionScheduleConfig:
     time_limit_seconds: Optional[float] = None
     coal_value_per_tonne: Optional[float] = None
     waste_value_per_tonne: Optional[float] = None
-    discount_rate_per_period: float = 0.015
+    discount_rate_per_period: Optional[float] = None
     enforce_full_extraction: bool = False
 
 
@@ -135,6 +135,14 @@ class ProductionOptimizer:
         material_types: Dict[str, MaterialType],
         quality_vector: Dict[str, Any],
     ) -> bool:
+        from .material_classification import parse_strict_bool
+
+        explicit_flag = sl.get("is_coal")
+        if explicit_flag is not None:
+            parsed = parse_strict_bool(explicit_flag)
+            if parsed is not None:
+                return parsed
+
         mat_id = sl.get("material_type_id")
         if mat_id and mat_id in material_types:
             cat = (material_types[mat_id].category or "").strip().lower()
@@ -312,7 +320,7 @@ class ProductionOptimizer:
                 if not period.is_working_period or period.is_maintenance_window:
                     cap[(r_idx, t_idx)] = 0.0
                     continue
-                p_hrs = max(0.0, float(period.calculated_duration_hours or 0.0))
+                p_hrs = max(0.0, float(period.effective_working_hours or 0.0))
                 rp = rp_map.get((res.resource_id, period.period_id))
                 avail = float(rp.availability_fraction) if rp and rp.availability_fraction is not None else 1.0
                 util = float(rp.utilisation_fraction) if rp and rp.utilisation_fraction is not None else 1.0
@@ -436,7 +444,11 @@ class ProductionOptimizer:
                 # Waste is a cost, never a positive revenue reward (Re-Audit C-03)
                 waste_val = 0.0
                 ppy = max(1.0, float(budget_sc.periods_per_year or 4.0))
-                discount_rate = max(0.0, (1.0 + float(budget_sc.discount_rate_pct or 0.0) / 100.0) ** (1.0 / ppy) - 1.0)
+                if config.discount_rate_per_period is None:
+                    discount_rate = max(
+                        0.0,
+                        (1.0 + float(budget_sc.discount_rate_pct or 0.0) / 100.0) ** (1.0 / ppy) - 1.0,
+                    )
                 valuation_source = f"budget_scenario:{budget_sc.scenario_id}"
 
         priority_weight = 0.5
@@ -1191,6 +1203,23 @@ class ProductionOptimizer:
             target_penalties = target_penalties + shortfall_penalty_rate * sf + excess_penalty_rate * ex
 
         # Objective: maximize discounted net cashflow - target deviation penalties (PROD-01, PROD-02)
+        # Use elapsed-time exponents on variable/hybrid calendars so a 1-day period is not discounted
+        # identically to a 1-year period.
+        p_durs = [max(0.0, float(p.calculated_duration_hours or 0.0)) for p in periods]
+        pos_durs = [d for d in p_durs if d > 1e-6]
+        use_elapsed_discount = (
+            len(pos_durs) > 1 and (max(pos_durs) / min(pos_durs)) > 1.2
+        )
+        base_dur_h = (sum(pos_durs) / len(pos_durs)) if pos_durs else 24.0
+        t0_dt = periods[0].start_datetime
+        period_exponents: List[float] = []
+        for idx_p, per_p in enumerate(periods):
+            if use_elapsed_discount and per_p.start_datetime is not None and t0_dt is not None:
+                elapsed_h = max(0.0, (per_p.start_datetime - t0_dt).total_seconds() / 3600.0)
+                period_exponents.append(elapsed_h / max(base_dur_h, 1.0))
+            else:
+                period_exponents.append(float(idx_p))
+
         obj = solver.Objective()
         res_cost_by_idx = [float(r.cost_per_tonne or 0.0) for r in mining_resources]
         for (s_idx, r_idx, t_idx), var in x.items():
@@ -1198,7 +1227,7 @@ class ProductionOptimizer:
             base_val = coal_val if s_item.is_coal else waste_val
             # Zero monetary priority bonus on waste! Coal priority is a small tie-breaker only.
             priority_bonus = (min(max(s_item.priority, 0), 20) * priority_weight) if s_item.is_coal else 0.0
-            discount = 1.0 / ((1.0 + max(0.0, discount_rate)) ** t_idx)
+            discount = 1.0 / ((1.0 + max(0.0, discount_rate)) ** period_exponents[t_idx])
             net_coeff = (base_val - res_cost_by_idx[r_idx] + priority_bonus) * discount
             obj.SetCoefficient(var, net_coeff)
         for sf in shortfall_vars.values():
@@ -1424,6 +1453,10 @@ class ProductionOptimizer:
         if unsupported_prec_rules:
             diagnostics_list.append(
                 f"{len(unsupported_prec_rules)} active activity-only PrecedenceRule(s) were not enforced (area IDs required)."
+            )
+        if self_area_prec_rules:
+            diagnostics_list.append(
+                f"{len(self_area_prec_rules)} self-referencing PrecedenceRule(s) (same predecessor and successor area) were ignored."
             )
         if unschedulable_tonnes > 1e-2:
             diagnostics_list.append(
