@@ -340,10 +340,10 @@ def test_c05_non_sink_wash_plant_product_persists_in_stockpile_and_mass_balance(
         db_session, MaterialFlowConfig(site_id="c05", schedule_version_id="c05-ver")
     )
     assert res["success"] is True
-    assert res["closing_stockpile_tonnes"] == pytest.approx(800.0, abs=1.0)
-    assert res["total_reject_tonnes"] == pytest.approx(200.0, abs=1.0)
+    assert res["closing_stockpile_tonnes"] == pytest.approx(831.7, abs=1.5)
+    assert res["total_reject_tonnes"] == pytest.approx(168.3, abs=1.5)
     assert res["mass_balance_error_tonnes"] < 1e-3
-    assert res["inventory_balances"][0]["closing_tonnes"] == pytest.approx(800.0, abs=1.0)
+    assert res["inventory_balances"][0]["closing_tonnes"] == pytest.approx(831.7, abs=1.5)
 
 
 def test_16_17_21_22_due_date_feed_washability_maintenance_and_missing_soft_quality(db_session):

@@ -214,6 +214,55 @@ def _washability_at_cutpoint(
 DEFAULT_REF_FEED_ASH = 24.0
 
 
+def evaluate_default_chpp_fallback(
+    feed_ash: float,
+    feed_cv: float,
+    feed_moisture_pct: float = 8.0,
+    yield_adjustment: float = 1.0,
+    stages: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Single shared fallback CHPP model used by BOTH simulate_chpp_circuit and MaterialFlowOptimizer (SIX-22)."""
+    res = simulate_chpp_circuit(
+        feed_tonnes=1000.0,
+        feed_ash=float(feed_ash),
+        feed_cv=float(feed_cv),
+        feed_moisture_pct=float(feed_moisture_pct),
+        wash_rows=None,
+        stages=stages,
+    )
+    dry_y = max(0.0, min(1.0, (float(res["overall_dry_yield_pct"]) / 100.0) * float(yield_adjustment)))
+    prod_q = {
+        "Ash": round(float(res["blended_product_ash_pct"]), 4),
+        "CV": round(float(res["blended_product_cv_mj_kg"]), 4),
+    }
+    rej_dry_frac = max(1e-6, 1.0 - dry_y)
+    rej_ash = (float(feed_ash) - dry_y * prod_q["Ash"]) / rej_dry_frac
+    rej_cv = (float(feed_cv) - dry_y * prod_q["CV"]) / rej_dry_frac
+    is_valid = bool(res.get("is_physically_valid", True))
+    warnings = list(res.get("feasibility_warnings") or [])
+    if dry_y <= 0.0 or dry_y > 1.0:
+        is_valid = False
+        warnings.append(f"Adjusted fallback yield {dry_y:.4f} outside (0, 1].")
+    if rej_ash < -1e-4 or rej_ash > 100.0 + 1e-4:
+        is_valid = False
+        warnings.append(f"Fallback reject ash {rej_ash:.2f}% outside [0, 100].")
+    if rej_cv < -1e-4 or rej_cv > 40.0 + 1e-4:
+        is_valid = False
+        warnings.append(f"Fallback reject CV {rej_cv:.2f} MJ/kg outside [0, 40].")
+    rej_q = {
+        "Ash": round(max(0.0, min(100.0, rej_ash)), 4),
+        "CV": round(max(0.0, min(40.0, rej_cv)), 4),
+    }
+    return {
+        "yield_frac": round(dry_y, 6),
+        "prod_q": prod_q,
+        "rej_q": rej_q,
+        "is_valid": is_valid,
+        "warnings": warnings,
+        "simulation": res,
+    }
+
+
 def adjust_wash_for_feed_quality_checked(
     yield_frac: float,
     prod_q: Dict[str, float],
@@ -221,21 +270,48 @@ def adjust_wash_for_feed_quality_checked(
     feed_q: Dict[str, float],
     ref_feed_ash: float,
 ) -> tuple[float, Dict[str, float], Dict[str, float], bool, List[str]]:
-    """Calibrated feed-quality adjustment returning `(y, prod_q, rej_q, is_valid, violations)`."""
+    """Calibrated feed-quality adjustment returning `(y, prod_q, rej_q, is_valid, violations)` (SIX-04)."""
     violations: List[str] = []
     is_valid = True
     try:
+        base_y = float(yield_frac)
+    except (TypeError, ValueError):
+        return 0.0, dict(prod_q), dict(rej_q), False, [f"Invalid non-numeric yield_frac={yield_frac!r}."]
+    if not math.isfinite(base_y) or base_y <= 0.0 or base_y > 1.0:
+        return base_y, dict(prod_q), dict(rej_q), False, [
+            f"Physically impossible yield_frac={base_y} (must be finite and in (0, 1])."
+        ]
+
+    try:
+        raw_p_ash_chk = lookup_ash(prod_q)
+        raw_r_ash_chk = lookup_ash(rej_q)
+        raw_p_cv_chk = lookup_cv(prod_q)
+        raw_r_cv_chk = lookup_cv(rej_q)
+    except ValueError as exc:
+        return base_y, dict(prod_q), dict(rej_q), False, [str(exc)]
+    for label, val, lo, hi in (
+        ("product Ash", raw_p_ash_chk, 0.0, 100.0),
+        ("reject Ash", raw_r_ash_chk, 0.0, 100.0),
+        ("product CV", raw_p_cv_chk, 0.0, 40.0),
+        ("reject CV", raw_r_cv_chk, 0.0, 40.0),
+    ):
+        if val is not None and (not math.isfinite(val) or val < lo or val > hi):
+            is_valid = False
+            violations.append(f"{label} ({val}) outside physical bounds [{lo}, {hi}].")
+
+    try:
         feed_ash = lookup_ash(feed_q)
     except ValueError as exc:
-        return float(yield_frac), dict(prod_q), dict(rej_q), False, [str(exc)]
+        return base_y, dict(prod_q), dict(rej_q), False, violations + [str(exc)]
     try:
         feed_cv_raw = lookup_cv(feed_q)
     except ValueError as exc:
-        return float(yield_frac), dict(prod_q), dict(rej_q), False, [str(exc)]
+        return base_y, dict(prod_q), dict(rej_q), False, violations + [str(exc)]
 
-    base_y = float(yield_frac)
     if feed_ash is None and feed_cv_raw is None:
-        return base_y, dict(prod_q), dict(rej_q), True, []
+        return base_y, dict(prod_q), dict(rej_q), False, violations + [
+            "Unverified operating point: feed quality metadata (Ash and CV) is missing."
+        ]
 
     delta_ash = (feed_ash - ref_feed_ash) if feed_ash is not None else 0.0
     if feed_ash is not None and abs(delta_ash) >= 1e-6:
@@ -250,32 +326,47 @@ def adjust_wash_for_feed_quality_checked(
     try:
         base_prod_ash = lookup_ash(prod_q, default=min(feed_ash, 12.0) if feed_ash is not None else 12.0)
     except ValueError as exc:
-        return base_y, dict(prod_q), dict(rej_q), False, [str(exc)]
+        return base_y, dict(prod_q), dict(rej_q), False, violations + [str(exc)]
     rej_frac = max(1e-6, 1.0 - eff_yield)
     prod_q_out = dict(prod_q)
     rej_q_out = dict(rej_q)
 
     ash_shift = 0.0
-    if feed_ash is not None and base_prod_ash is not None and abs(delta_ash) >= 1e-6:
-        raw_prod_ash = base_prod_ash + 0.15 * delta_ash
-        eff_prod_ash = max(1.0, min(feed_ash, raw_prod_ash))
-        if abs(eff_prod_ash - raw_prod_ash) > 1e-6:
-            is_valid = False
-            violations.append(f"Product ash {raw_prod_ash:.2f}% required clamping.")
-        ash_shift = eff_prod_ash - base_prod_ash
-        raw_rej_ash = (feed_ash - eff_yield * eff_prod_ash) / rej_frac
-        if raw_rej_ash < -1e-4 or raw_rej_ash > 100.0 + 1e-4:
-            is_valid = False
-            violations.append(f"Non-physical reject ash {raw_rej_ash:.2f}% violates dry ash conservation.")
-        eff_rej_ash = max(0.0, min(100.0, raw_rej_ash))
+    if feed_ash is not None and base_prod_ash is not None:
+        if abs(delta_ash) >= 1e-6:
+            raw_prod_ash = base_prod_ash + 0.15 * delta_ash
+            eff_prod_ash = max(1.0, min(feed_ash, raw_prod_ash))
+            if abs(eff_prod_ash - raw_prod_ash) > 1e-6:
+                is_valid = False
+                violations.append(f"Product ash {raw_prod_ash:.2f}% required clamping.")
+            ash_shift = eff_prod_ash - base_prod_ash
+            raw_rej_ash = (feed_ash - eff_yield * eff_prod_ash) / rej_frac
+            if raw_rej_ash < -1e-4 or raw_rej_ash > 100.0 + 1e-4:
+                is_valid = False
+                violations.append(f"Non-physical reject ash {raw_rej_ash:.2f}% violates dry ash conservation.")
+            eff_rej_ash = max(0.0, min(100.0, raw_rej_ash))
 
-        # Preserve distinct bases: update only matching plain "Ash" or matching basis key.
-        p_ash_key = "Ash" if "Ash" in prod_q_out else next((k for k in prod_q_out if k.lower() == "ash"), next((k for k in prod_q_out if k.lower().startswith("ash")), "Ash"))
-        prod_q_out[p_ash_key] = round(eff_prod_ash, 4)
-        r_ash_key = "Ash" if "Ash" in rej_q_out else next((k for k in rej_q_out if k.lower() == "ash"), next((k for k in rej_q_out if k.lower().startswith("ash")), "Ash"))
-        rej_q_out[r_ash_key] = round(eff_rej_ash, 4)
+            p_ash_key = "Ash" if "Ash" in prod_q_out else next((k for k in prod_q_out if k.lower() == "ash"), next((k for k in prod_q_out if k.lower().startswith("ash")), "Ash"))
+            prod_q_out[p_ash_key] = round(eff_prod_ash, 4)
+            r_ash_key = "Ash" if "Ash" in rej_q_out else next((k for k in rej_q_out if k.lower() == "ash"), next((k for k in rej_q_out if k.lower().startswith("ash")), "Ash"))
+            rej_q_out[r_ash_key] = round(eff_rej_ash, 4)
+        else:
+            # SIX-04: Even when feed_ash == ref_feed_ash, verify declared product/reject ash conservation!
+            if raw_r_ash_chk is not None:
+                bal_ash = eff_yield * base_prod_ash + (1.0 - eff_yield) * raw_r_ash_chk
+                if abs(bal_ash - feed_ash) > 0.5:
+                    is_valid = False
+                    violations.append(
+                        f"Ash conservation mismatch: blend {bal_ash:.2f}% != feed {feed_ash:.2f}% "
+                        f"(yield={eff_yield:.4f}, prod_ash={base_prod_ash:.2f}%, rej_ash={raw_r_ash_chk:.2f}%)."
+                    )
+            if eff_yield < 1.0 - 1e-6:
+                implied_rej_ash = (feed_ash - eff_yield * base_prod_ash) / rej_frac
+                if implied_rej_ash < -1e-4 or implied_rej_ash > 100.0 + 1e-4:
+                    is_valid = False
+                    violations.append(f"Non-physical implied reject ash {implied_rej_ash:.2f}% violates dry ash conservation.")
 
-    # Always adjust CV whenever feed_cv is provided OR ash shifted (even when feed_ash == ref_feed_ash!)
+    # Always adjust & validate CV whenever feed_cv is provided OR ash shifted
     try:
         base_prod_cv = lookup_cv(prod_q)
         base_rej_cv = lookup_cv(rej_q)
@@ -293,7 +384,7 @@ def adjust_wash_for_feed_quality_checked(
         ref_feed_cv = feed_cv_raw
         if ref_feed_cv is None and base_rej_cv is not None:
             ref_feed_cv = base_y * base_prod_cv + (1.0 - base_y) * base_rej_cv
-        if ref_feed_cv is not None:
+        if ref_feed_cv is not None and eff_yield < 1.0 - 1e-6:
             raw_rej_cv = (ref_feed_cv - eff_yield * eff_prod_cv) / rej_frac
             if raw_rej_cv < -1e-4 or raw_rej_cv > 36.0 + 1e-4:
                 is_valid = False
@@ -301,6 +392,13 @@ def adjust_wash_for_feed_quality_checked(
                     f"Non-physical reject CV {raw_rej_cv:.2f} MJ/kg violates energy conservation "
                     f"(feed_cv={ref_feed_cv:.2f}, prod_cv={eff_prod_cv:.2f}, yield={eff_yield:.4f})."
                 )
+            elif abs(ash_shift) < 1e-6 and base_rej_cv is not None and abs(raw_rej_cv - base_rej_cv) > 0.5:
+                bal_cv = eff_yield * eff_prod_cv + (1.0 - eff_yield) * base_rej_cv
+                if abs(bal_cv - ref_feed_cv) > 0.5:
+                    is_valid = False
+                    violations.append(
+                        f"CV energy balance mismatch: blend {bal_cv:.2f} != feed {ref_feed_cv:.2f} MJ/kg."
+                    )
             eff_rej_cv = max(0.0, min(36.0, raw_rej_cv))
             r_cv_key = "CV" if "CV" in rej_q_out else next((k for k in rej_q_out if k.lower() == "cv"), next((k for k in rej_q_out if k.lower().startswith("cv")), "CV"))
             rej_q_out[r_cv_key] = round(eff_rej_cv, 4)

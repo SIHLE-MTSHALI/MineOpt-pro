@@ -34,7 +34,11 @@ from ..domain.models_schedule_results import (
 from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_wash_table import WashPlantOperatingPoint, WashTable
 from .canonical_quality import lookup_ash, lookup_cv, resolve_quality_field_value
-from .chpp_circuit_service import DEFAULT_REF_FEED_ASH, adjust_wash_for_feed_quality_checked
+from .chpp_circuit_service import (
+    DEFAULT_REF_FEED_ASH,
+    adjust_wash_for_feed_quality_checked,
+    evaluate_default_chpp_fallback,
+)
 from .material_classification import parse_strict_bool
 from .wash_plant_service import WashPlantService
 
@@ -327,10 +331,20 @@ class MaterialFlowOptimizer:
                     prev_close_val = max(0.0, float(prev_last.closing_tonnes or 0.0))
                     if abs(open_t - prev_close_val) <= 1e-2:
                         # No intervening reclaim/dump since this version last synced StockpileConfig:
-                        # restore period-0 opening baseline so repeated optimizes are idempotent.
+                        # restore period-0 opening baseline & exact opening_quality_coverage (SIX-03).
                         open_t = max(0.0, float(prev_first.opening_tonnes or 0.0))
                         open_q = _normalize_quality(prev_first.opening_quality_vector)
-                        open_cov = {k: 1.0 for k in open_q} if open_t > 1e-6 else {}
+                        if open_t <= 1e-6:
+                            open_cov = {}
+                        elif isinstance(prev_first.opening_quality_coverage, dict):
+                            open_cov = {
+                                str(k): max(0.0, min(1.0, float(v)))
+                                for k, v in prev_first.opening_quality_coverage.items()
+                                if isinstance(v, (int, float)) and not isinstance(v, bool)
+                            }
+                        else:
+                            # Legacy balance row without persisted opening coverage: never synthesize 1.0!
+                            open_cov = {}
                 sp_baseline_open[sp.node_id] = (open_t, open_q, open_cov)
                 if open_t > 1e-6:
                     opening_total_tonnes += open_t
@@ -353,11 +367,35 @@ class MaterialFlowOptimizer:
             prod_q: Dict[str, float]
             rej_q: Dict[str, float]
             is_synthetic: bool = False
+            yield_adjustment: float = 1.0
 
         def _adjust_cut_option_for_feed(
             opt: _CutOption, feed_q: Dict[str, float], ref_feed_ash: float
         ) -> Tuple[float, Dict[str, float], Dict[str, float], bool, List[str]]:
-            """Delegate feed-quality adjustment & physical validity checks to shared CHPP model (FLOW-R3)."""
+            """Delegate feed-quality adjustment & fallback plant generation to shared CHPP model (FLOW-R3, SIX-22)."""
+            if opt.is_synthetic:
+                try:
+                    f_ash = lookup_ash(feed_q)
+                    f_cv = lookup_cv(feed_q)
+                except ValueError as exc:
+                    return opt.yield_frac, dict(opt.prod_q), dict(opt.rej_q), False, [str(exc)]
+                if f_ash is None or f_cv is None:
+                    missing = [lbl for lbl, v in (("Ash", f_ash), ("CV", f_cv)) if v is None]
+                    return (
+                        opt.yield_frac,
+                        dict(opt.prod_q),
+                        dict(opt.rej_q),
+                        False,
+                        [
+                            f"Unverified synthetic CHPP operating point: missing feed {' and '.join(missing)}."
+                        ],
+                    )
+                fb = evaluate_default_chpp_fallback(
+                    feed_ash=f_ash,
+                    feed_cv=f_cv,
+                    yield_adjustment=opt.yield_adjustment,
+                )
+                return fb["yield_frac"], fb["prod_q"], fb["rej_q"], fb["is_valid"], fb["warnings"]
             return adjust_wash_for_feed_quality_checked(
                 opt.yield_frac, opt.prod_q, opt.rej_q, feed_q, ref_feed_ash
             )
@@ -401,13 +439,20 @@ class MaterialFlowOptimizer:
                 solver_diagnostics.append(
                     f"WashPlant '{wp.name}' has no linked washability table; SyntheticFallback placeholder curves applied."
                 )
+                # SIX-22: Baseline derived from the same shared CHPP circuit fallback simulator.
+                fb_base = evaluate_default_chpp_fallback(
+                    feed_ash=DEFAULT_REF_FEED_ASH,
+                    feed_cv=22.5,
+                    yield_adjustment=y_adj,
+                )
                 opts.append(
                     _CutOption(
                         rd=float(wpc.default_rd_cutpoint or 1.50) if wpc and wpc.default_rd_cutpoint else 1.50,
-                        yield_frac=max(0.0, min(1.0, 0.80 * y_adj)),
-                        prod_q={"Ash": 10.0, "CV": 27.0},
-                        rej_q={"Ash": 55.0, "CV": 6.0},
+                        yield_frac=fb_base["yield_frac"],
+                        prod_q=fb_base["prod_q"],
+                        rej_q=fb_base["rej_q"],
                         is_synthetic=True,
+                        yield_adjustment=y_adj,
                     )
                 )
                 ref_ash_samples.append(DEFAULT_REF_FEED_ASH)
@@ -1543,6 +1588,7 @@ class MaterialFlowOptimizer:
                     opening_quality_vector=prev_q,
                     additions_quality_vector=add_q,
                     closing_quality_vector=close_q,
+                    opening_quality_coverage=prev_cov,
                     additions_quality_coverage=add_cov,
                     closing_quality_coverage=close_cov,
                     capacity_tonnes=cap_sp,
@@ -1561,6 +1607,7 @@ class MaterialFlowOptimizer:
                         "reclaim_tonnes": ib.reclaim_tonnes,
                         "closing_tonnes": ib.closing_tonnes,
                         "opening_quality_vector": prev_q,
+                        "opening_quality_coverage": prev_cov,
                         "additions_quality_vector": add_q,
                         "reclaim_quality_vector": rec_q,
                         "closing_quality_vector": close_q,

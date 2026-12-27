@@ -189,18 +189,27 @@ class StagedStockpileService:
                 reason="Staged stockpile config not found"
             )
         
-        # Find building pile; auto-assign any delayed Pending BuildSpec if none Building (FLOW-R1)
+        # SIX-20: Resolve candidate building pile / pending BuildSpec READ-ONLY first;
+        # validate quantity & capacity BEFORE any DB mutation or flush!
         building_pile = self.db.query(StagedPileState)\
             .filter(StagedPileState.staged_config_id == config.config_id)\
             .filter(StagedPileState.state == "Building")\
             .first()
+        pending_spec = None
         if not building_pile:
-            self._assign_next_build_spec(config)
-            self.db.flush()
-            building_pile = self.db.query(StagedPileState)\
+            candidate_empty = self.db.query(StagedPileState)\
                 .filter(StagedPileState.staged_config_id == config.config_id)\
-                .filter(StagedPileState.state == "Building")\
+                .filter(StagedPileState.state == "Empty")\
+                .order_by(StagedPileState.pile_index.asc())\
                 .first()
+            if candidate_empty:
+                pending_spec = self.db.query(BuildSpec)\
+                    .filter(BuildSpec.staged_config_id == config.config_id)\
+                    .filter(BuildSpec.status == "Pending")\
+                    .order_by(BuildSpec.sequence)\
+                    .first()
+            if candidate_empty and pending_spec:
+                building_pile = candidate_empty
         
         if not building_pile:
             return MaterialAcceptResult(
@@ -210,9 +219,9 @@ class StagedStockpileService:
                 reason="No pile in Building state"
             )
         
-        # Get build spec for capacity check
-        build_spec = None
-        if building_pile.current_build_spec_id:
+        # Get build spec for capacity check (use candidate pending_spec if not yet assigned)
+        build_spec = pending_spec
+        if build_spec is None and building_pile.current_build_spec_id:
             build_spec = self.db.query(BuildSpec)\
                 .filter(BuildSpec.spec_id == building_pile.current_build_spec_id)\
                 .first()
@@ -250,6 +259,12 @@ class StagedStockpileService:
                     tonnes_accepted=0,
                     reason=f"Exceeds available pile capacity ({available:.2f}t)"
                 )
+
+        # All validations passed — NOW mutate pile state & assign pending BuildSpec atomically!
+        if pending_spec is not None:
+            building_pile.current_build_spec_id = pending_spec.spec_id
+            pending_spec.status = "Active"
+            self._transition_pile(building_pile, "Building", f"Assigned to {pending_spec.build_name}")
 
         # Compute cumulative field assay coverage strictly within the CURRENT build cycle (FLOW-R2)
         all_txs = (
@@ -411,12 +426,12 @@ class StagedStockpileService:
         if not config:
             return 0, {}, "Config not found"
         
-        # Find depleting pile
+        # SIX-20: Resolve depleting or candidate Full pile READ-ONLY first; validate before mutating!
         depleting_pile = self.db.query(StagedPileState)\
             .filter(StagedPileState.staged_config_id == config.config_id)\
             .filter(StagedPileState.state == "Depleting")\
             .first()
-        
+        transition_from_full = False
         if not depleting_pile:
             # Check for Full pile to transition (FIFO order — FLOW-R1)
             full_pile = self.db.query(StagedPileState)\
@@ -426,12 +441,12 @@ class StagedStockpileService:
                 .first()
             
             if full_pile:
-                self._transition_pile(full_pile, "Depleting", "Reclaim started")
                 depleting_pile = full_pile
+                transition_from_full = True
             else:
                 return 0, {}, "No pile available for reclaim"
         
-        # Validate reclaim quantity (reject non-positive or over-reclaim)
+        # Validate reclaim quantity (reject non-positive or over-reclaim BEFORE state transition!)
         if quantity_tonnes <= 0:
             raise ValueError("Reclaim quantity must be positive.")
         available = depleting_pile.current_tonnes
@@ -439,6 +454,8 @@ class StagedStockpileService:
             raise ValueError(
                 f"Over-reclaim rejected: requested {quantity_tonnes:.2f}t exceeds available {available:.2f}t."
             )
+        if transition_from_full:
+            self._transition_pile(depleting_pile, "Depleting", "Reclaim started")
         reclaim = min(quantity_tonnes, available)
         
         reclaim_quality = depleting_pile.current_quality_vector or {}

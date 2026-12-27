@@ -4,6 +4,16 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.37.0] — 2026-12-28 (Wave 26: Material Flow, CHPP & Stockpile Fidelity)
+
+### Fixed
+- **Idempotent Opening Quality Coverage (`SIX-03`)**: Added nullable `inventory_balances.opening_quality_coverage` (migration `g3b7c8d9e0f1`) and restored persisted coverage on repeated material-flow optimizations instead of synthesizing `1.0` (legacy NULL rows fail closed to `{}`).
+- **Fail-Closed CHPP Validation (`SIX-04`)**: Hardened `chpp_circuit_service.adjust_wash_for_feed_quality_checked()` to unconditionally validate finite `yield_frac` in `(0, 1]` and product/reject bounds, reject missing feed metadata as unverified, and verify ash/CV conservation even when `feed_ash == ref_feed_ash`.
+- **Unified Fallback CHPP Plant (`SIX-22`)**: Extracted shared `evaluate_default_chpp_fallback()` used by both `simulate_chpp_circuit(wash_rows=None)` and `material_flow_optimizer` synthetic fallbacks so dry yield, product Ash/CV, and reject Ash/CV agree identically.
+- **`ParcelTracked` Coverage Recomputation (`SIX-19`)**: Recomputed exact tonnage-weighted assay coverage across remaining positive-tonne parcels on both deposit and FIFO/LIFO/BlendedProportional reclaim, clearing coverage to `{}` when empty.
+- **Staged Stockpile Atomicity (`SIX-20`)**: Resolved candidate `Building`/`Full` piles and pending `BuildSpec`s read-only and validated quantity/capacity/reclaim bounds before mutating status or flushing.
+- **Canonical Basis-Aware Coverage & Strict Alias Hygiene (`SIX-21`)**: Added `resolve_coverage_field_value()` to `canonical_quality.py` and wired `quality_service.check_compliance()` to it; rejected all duplicate normalized keys (even equal values) and stopped `required_basis` lookups from accepting sole different-basis entries.
+
 ## [2.36.0] — 2026-12-28 (Wave 25: Schedule, Calendar, Shift & Haulage Parity)
 
 ### Fixed
