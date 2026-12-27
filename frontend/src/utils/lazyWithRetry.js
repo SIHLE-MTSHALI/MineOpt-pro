@@ -13,21 +13,26 @@ export function createReloadableLazy(loader) {
   let epoch = 0;
   const instances = new Map();
 
-  function getTarget(nonce) {
-    if (!instances.has(nonce)) {
-      instances.set(nonce, lazy(loader));
+  function getTarget(key) {
+    if (!instances.has(key)) {
+      instances.set(key, lazy(loader));
     }
-    return instances.get(nonce);
+    return instances.get(key);
   }
 
   function ReloadableLazy({ reloadNonce = 0, ...props }) {
-    const Target = getTarget(reloadNonce || epoch);
+    const Target = getTarget(`${epoch}:${reloadNonce}`);
     return React.createElement(Target, props);
   }
 
   ReloadableLazy.reset = () => {
+    const prev = epoch;
     epoch += 1;
-    instances.delete(epoch);
+    for (const k of Array.from(instances.keys())) {
+      if (k === prev || String(k).startsWith(`${prev}:`)) {
+        instances.delete(k);
+      }
+    }
     return epoch;
   };
 

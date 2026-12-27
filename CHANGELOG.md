@@ -4,6 +4,14 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.39.0] — 2026-12-28 (Wave 28: Reconciliation, Budgeting, Compliance & Frontend Async Stability)
+
+### Fixed
+- **Reconciliation Windowing, Vintage Alignment & Exclusivity (`SIX-13`, `SIX-14`, `SIX-15`)**: Rejected reversed/zero-length horizons (`422`) and filtered/prorated planned `Task` tonnages to the evaluated window; exposed `source_coverage_dates` and emitted `STALE_SURVEY_COVERAGE` when surveys lag weighbridge/plant_feed by >14 days or cover <50% of their span; enforced mutually exclusive `area_id`/`node_id` on mine surveys (rejecting dual-tagged CSV rows with `422`); fixed CSV timezone-aware UTC conversion; fixed Three.js Y/Z axis swap in `_area_centroid_footprint()`.
+- **Budgeting Bankability, Actuals Date-Matching & IRR (`SIX-17`)**: Gated `is_bankable` on zero excluded other-calendar actuals, zero excluded shifts, and zero unassigned-period actuals; date-matched `period_id=None` actuals into enclosing `[start, end)` calendar periods; upgraded `_compute_irr_detailed()` to denser grid with full distinct-root detection (`multiple_roots`); fixed `0.0%` IRR rendering as `"N/A%"` in HTML export.
+- **Compliance HTML Per-Factor Provenance**: Rendered individual provenance badges for every modifying factor (`geological_loss_pct`, `roof_loss_m`, `floor_loss_m`, `roof_dilution_m`, `floor_dilution_m`, `dilution_ash`, `chpp_yield_pct`) in `ComplianceReportService.export_html()`.
+- **Frontend Async Stability & XSS (`SIX-26`)**: Replaced numeric `busyCount` reset with a token-Set (`activeOpsRef`) in `BudgetingPanel` so late-aborting Site A requests cannot re-enable Site B Save/Fork during pending evaluation, and cleared stuck Print/PDF loading state on abort/sequence change; stopped Axios from retrying aborted GET requests and shared `_runRefresh()` (`refreshPromise`) with `authAPI.refresh()`; fixed `lazyWithRetry.reset()` to delete the previous epoch; escaped HTML entities in `ShiftRosterPanel.handleExportHandoverSheet()`.
+
 ## [2.38.0] — 2026-12-28 (Wave 27: Pit Safety, Terrain Conformance, Surface & Kriging Parity)
 
 ### Fixed

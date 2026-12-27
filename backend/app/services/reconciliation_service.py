@@ -62,12 +62,16 @@ def _area_centroid_footprint(area: ActivityArea) -> Dict[str, float]:
                         top_z = sum(zs) / len(zs)
         elif isinstance(geom.get("position"), (list, tuple)) and len(geom["position"]) >= 2:
             pos = geom["position"]
-            size = geom.get("size") or [100.0, 100.0, 10.0]
+            size = geom.get("size") or [100.0, 10.0, 100.0]
+            # Three.js world coordinates use [X_east, Y_elev, Z_north] (Y-up!).
             cx = float(pos[0])
-            cy = float(pos[1])
-            footprint = max(1.0, float(size[0] or 100.0) * float(size[1] or 100.0))
-            if area.elevation_rl is None and len(pos) > 2:
-                top_z = float(pos[2])
+            cy = float(pos[2]) if len(pos) > 2 else float(pos[1])
+            footprint = max(
+                1.0,
+                float(size[0] or 100.0) * float((size[2] if len(size) > 2 else size[1]) or 100.0),
+            )
+            if area.elevation_rl is None:
+                top_z = float(pos[1]) if len(pos) > 2 else 0.0
     return {"cx": cx, "cy": cy, "footprint_m2": footprint, "top_z": top_z}
 
 
@@ -91,11 +95,11 @@ def _idw_elevation(points: List[List[float]], x: float, y: float) -> Optional[fl
 
 
 def is_comparable_mine_survey_record(rec: ActualProductionRecord) -> bool:
-    """Shared basis helper (FIN-04): exclude stockpile/rehandle node entries from mine survey actuals."""
+    """Shared basis helper (FIN-04, SIX-15): strictly exclude stockpile/rehandle & dual-tagged records."""
     src = (getattr(rec, "source_type", None) or "").strip().lower()
     if src != "survey":
         return False
-    return getattr(rec, "area_id", None) is not None or getattr(rec, "node_id", None) is None
+    return getattr(rec, "node_id", None) is None
 
 
 class ReconciliationService:
@@ -267,13 +271,32 @@ class ReconciliationService:
             rdate = datetime.now(timezone.utc).replace(tzinfo=None)
             if date_str:
                 try:
-                    rdate = datetime.fromisoformat(date_str.replace("Z", "+00:00")).replace(tzinfo=None)
+                    parsed_dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+                    rdate = (
+                        parsed_dt.astimezone(timezone.utc).replace(tzinfo=None)
+                        if parsed_dt.tzinfo is not None
+                        else parsed_dt
+                    )
                 except ValueError:
                     pass
 
             loc_name = (norm.get("area_or_node") or norm.get("area_name") or norm.get("node_name") or "").lower()
-            area_id = norm.get("area_id") or areas.get(loc_name)
-            node_id = norm.get("node_id") or nodes.get(loc_name)
+            explicit_area = norm.get("area_id") or None
+            explicit_node = norm.get("node_id") or None
+            if explicit_area and explicit_node:
+                raise ValueError(
+                    f"DUAL_TAGGED_LOCATION: Row cannot specify both area_id='{explicit_area}' "
+                    f"and node_id='{explicit_node}' (SIX-15)."
+                )
+            if explicit_area or explicit_node:
+                area_id = explicit_area
+                node_id = explicit_node
+            elif src == "survey":
+                area_id = areas.get(loc_name)
+                node_id = None if area_id else nodes.get(loc_name)
+            else:
+                node_id = nodes.get(loc_name)
+                area_id = None if node_id else areas.get(loc_name)
 
             qvec: Dict[str, float] = {}
             for qk, alias in (("Ash", "ash"), ("CV", "cv"), ("Moisture", "moisture"), ("Sulphur", "sulphur")):
@@ -348,34 +371,84 @@ class ReconciliationService:
         horizon_end: Optional[datetime] = end_date
         warnings: List[str] = []
 
+        def _naive_utc(d: Optional[datetime]) -> Optional[datetime]:
+            if d is None:
+                return None
+            if d.tzinfo is not None:
+                return d.astimezone(timezone.utc).replace(tzinfo=None)
+            return d
+
+        # SIX-13: Strictly reject reversed or zero-length reconciliation windows!
+        if start_date is not None and end_date is not None:
+            sd_chk = _naive_utc(start_date)
+            ed_chk = _naive_utc(end_date)
+            if sd_chk is not None and ed_chk is not None and sd_chk >= ed_chk:
+                raise ValueError(
+                    f"INVALID_HORIZON: start_date ({sd_chk.isoformat()}) must be strictly before "
+                    f"end_date ({ed_chk.isoformat()})."
+                )
+
         if sv:
             tasks = self.db.query(Task).filter(Task.schedule_version_id == sv.version_id).all()
             period_ids = [t.period_id for t in tasks if t.period_id]
-            if period_ids and (horizon_start is None or horizon_end is None):
+            period_map: Dict[str, Period] = {}
+            if period_ids:
                 periods = (
                     self.db.query(Period)
                     .filter(Period.period_id.in_(period_ids))
                     .all()
                 )
+                period_map = {p.period_id: p for p in periods}
                 starts = [p.start_datetime for p in periods if p.start_datetime is not None]
                 ends = [p.end_datetime for p in periods if p.end_datetime is not None]
                 if horizon_start is None and starts:
                     horizon_start = min(starts)
                 if horizon_end is None and ends:
                     horizon_end = max(ends)
+
+            hs_plan = _naive_utc(horizon_start)
+            he_plan = _naive_utc(horizon_end)
+            prorated_tasks = 0
             for t in tasks:
                 qty = float(t.planned_quantity or 0.0)
-                planned_tonnes += qty
+                if qty <= 0.0:
+                    continue
+                p_obj = period_map.get(t.period_id) if t.period_id else None
+                t_s = _naive_utc(p_obj.start_datetime if p_obj else t.start_datetime)
+                t_e = _naive_utc(p_obj.end_datetime if p_obj else t.end_datetime)
+                frac = 1.0
+                if (hs_plan is not None or he_plan is not None) and t_s is not None and t_e is not None and t_e > t_s:
+                    ov_s = max(t_s, hs_plan) if hs_plan is not None else t_s
+                    ov_e = min(t_e, he_plan) if he_plan is not None else t_e
+                    if ov_e <= ov_s:
+                        continue
+                    total_s = (t_e - t_s).total_seconds()
+                    ov_sec = (ov_e - ov_s).total_seconds()
+                    frac = max(0.0, min(1.0, ov_sec / total_s))
+                    if 0.0 < frac < 1.0 - 1e-6:
+                        prorated_tasks += 1
+                elif (hs_plan is not None or he_plan is not None) and t_s is not None:
+                    if hs_plan is not None and t_s < hs_plan:
+                        continue
+                    if he_plan is not None and t_s >= he_plan:
+                        continue
+                eff_qty = qty * frac
+                planned_tonnes += eff_qty
                 if t.activity_area_id:
-                    planned_by_area[t.activity_area_id] = planned_by_area.get(t.activity_area_id, 0.0) + qty
+                    planned_by_area[t.activity_area_id] = planned_by_area.get(t.activity_area_id, 0.0) + eff_qty
                 qv = t.expected_quality_vector or {}
                 if isinstance(qv, dict):
                     if qv.get("Ash") is not None:
-                        planned_ash_num += qty * float(qv["Ash"])
-                        planned_ash_den += qty
+                        planned_ash_num += eff_qty * float(qv["Ash"])
+                        planned_ash_den += eff_qty
                     if qv.get("CV") is not None:
-                        planned_cv_num += qty * float(qv["CV"])
-                        planned_cv_den += qty
+                        planned_cv_num += eff_qty * float(qv["CV"])
+                        planned_cv_den += eff_qty
+            if prorated_tasks > 0:
+                warnings.append(
+                    f"PARTIAL_PLAN_PERIOD_PRORATED: {prorated_tasks} task(s) straddled the evaluation "
+                    "horizon boundary and were prorated proportionally by elapsed overlap."
+                )
 
         all_records = (
             self.db.query(ActualProductionRecord)
@@ -383,13 +456,6 @@ class ReconciliationService:
             .order_by(ActualProductionRecord.record_date.desc())
             .all()
         )
-
-        def _naive_utc(d: Optional[datetime]) -> Optional[datetime]:
-            if d is None:
-                return None
-            if d.tzinfo is not None:
-                return d.astimezone(timezone.utc).replace(tzinfo=None)
-            return d
 
         hs = _naive_utc(horizon_start)
         he = _naive_utc(horizon_end)
@@ -425,11 +491,40 @@ class ReconciliationService:
         weigh_t = sum(float(r.actual_tonnes or 0.0) for r in weigh_records)
         plant_t = sum(float(r.actual_tonnes or 0.0) for r in plant_records)
 
+        # SIX-14: Compute per-source date coverage & flag stale/partial survey vintages!
+        def _cov_span(recs: List[ActualProductionRecord]) -> Optional[List[str]]:
+            ds = sorted(_naive_utc(r.record_date) for r in recs if r.record_date is not None)
+            if not ds:
+                return None
+            return [ds[0].isoformat(), ds[-1].isoformat()]
+
+        source_coverage_dates = {
+            "survey": _cov_span(survey_records),
+            "weighbridge": _cov_span(weigh_records),
+            "plant_feed": _cov_span(plant_records),
+        }
+
         # H-09: Use ONE comparable source for mine actual tonnage, quality, and spatial comparison.
         if survey_t > 0:
             mine_source = "survey"
             mine_source_records = survey_records
             mine_actual_t = survey_t
+            # Detect stale survey compared against fresher weighbridge / plant_feed records (SIX-14)
+            surv_ds = sorted(_naive_utc(r.record_date) for r in survey_records if r.record_date is not None)
+            other_ds = sorted(
+                _naive_utc(r.record_date)
+                for r in (weigh_records + plant_records)
+                if r.record_date is not None
+            )
+            if surv_ds and other_ds:
+                lag_days = (other_ds[-1] - surv_ds[-1]).total_seconds() / 86400.0
+                surv_span = max(0.0, (surv_ds[-1] - surv_ds[0]).total_seconds())
+                other_span = max(0.0, (other_ds[-1] - other_ds[0]).total_seconds())
+                if lag_days > 14.0 or (other_span > 86400.0 and surv_span < 0.5 * other_span):
+                    warnings.append(
+                        f"STALE_SURVEY_COVERAGE: Latest survey ({surv_ds[-1].date().isoformat()}) lags "
+                        f"weighbridge/plant_feed ({other_ds[-1].date().isoformat()}) by {lag_days:.1f} day(s)."
+                    )
         else:
             mine_source = "weighbridge" if weigh_t > 0 else "none"
             mine_source_records = weigh_records
@@ -523,6 +618,7 @@ class ReconciliationService:
             "areas_compared": compared,
             "excluded_out_of_horizon_records": excluded_out_of_horizon_records,
             "excluded_out_of_horizon_tonnes": round(excluded_out_of_horizon_tonnes, 2),
+            "source_coverage_dates": source_coverage_dates,
             "warnings": warnings,
             "quality_comparison": {
                 "source": mine_source,
