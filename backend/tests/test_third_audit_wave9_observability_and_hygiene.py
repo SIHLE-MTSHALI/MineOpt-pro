@@ -49,7 +49,7 @@ def test_sec08_ci_release_compose_and_version_hygiene():
     rel_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "contents: read" in rel_text
     assert "check-runs" in rel_text
-    assert "Required CI check runs" in rel_text
+    assert "Required ci.yml workflow and check runs" in rel_text
 
     compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "POSTGRES_PASSWORD:-" not in compose_text

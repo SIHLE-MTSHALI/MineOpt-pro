@@ -312,3 +312,5 @@ jobs:
         run: npm test -- --watchAll=false
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=moderate
+      - name: Audit full dependency tree (high/critical gate)
+        run: npm audit --audit-level=high

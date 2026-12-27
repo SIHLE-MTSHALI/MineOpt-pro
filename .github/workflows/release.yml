@@ -22,6 +22,8 @@ jobs:
       contents: write
       checks: read
       actions: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository with explicit tag ref and full history
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -59,28 +61,44 @@ jobs:
             exit 1
           fi
           TARGET_SHA="$(git rev-list -n 1 "refs/tags/$TAG")"
-          echo "Verifying green GitHub Actions CI checks for commit $TARGET_SHA..."
+          echo "Verifying green ci.yml workflow run and check runs for commit $TARGET_SHA..."
           CI_STATUS="missing"
           for attempt in $(seq 1 36); do
-            CI_STATUS="$(gh api --paginate "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '
-              [(.check_runs // [])[]
+            WF_STATUS="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&per_page=20" | jq -r '
+              [.workflow_runs[]? | select(.head_sha == "'"$TARGET_SHA"'")]
+              | sort_by(.run_started_at // .created_at // "") | last as $run |
+              if $run == null then "missing"
+              elif $run.status != "completed" then "pending"
+              elif $run.conclusion == "success" then "ok"
+              else "failed" end
+            ')"
+            CHK_STATUS="$(gh api --paginate "repos/$REPO/commits/$TARGET_SHA/check-runs" | jq -rs '
+              [.[].check_runs[]?
                 | select(.app.slug == "github-actions")
-                | select(.name == "backend" or .name == "frontend")]
+                | select(.name == "backend" or .name == "frontend" or .name == "postgres-migrations")]
               | group_by(.name)
               | map(sort_by(.started_at // .created_at // "") | last) as $latest |
-              if ([$latest[] | .name] | sort) != ["backend", "frontend"] then "missing"
+              if ([$latest[] | .name] | sort) != ["backend", "frontend", "postgres-migrations"] then "missing"
               elif any($latest[]; .status != "completed") then "pending"
               elif all($latest[]; .conclusion == "success") then "ok"
               else "failed" end
             ')"
-            if [[ "$CI_STATUS" == "ok" || "$CI_STATUS" == "failed" ]]; then
+            if [[ "$WF_STATUS" == "failed" || "$CHK_STATUS" == "failed" ]]; then
+              CI_STATUS="failed"
               break
+            elif [[ "$WF_STATUS" == "ok" && "$CHK_STATUS" == "ok" ]]; then
+              CI_STATUS="ok"
+              break
+            elif [[ "$WF_STATUS" == "pending" || "$CHK_STATUS" == "pending" ]]; then
+              CI_STATUS="pending"
+            else
+              CI_STATUS="missing"
             fi
-            echo "Attempt $attempt/36: CI status=$CI_STATUS — waiting 15s..."
+            echo "Attempt $attempt/36: workflow=$WF_STATUS checks=$CHK_STATUS — waiting 15s..."
             sleep 15
           done
           if [[ "$CI_STATUS" != "ok" ]]; then
-            echo "Required CI check runs (backend, frontend) from github-actions are not green for $TARGET_SHA (status=$CI_STATUS)." >&2
+            echo "Required ci.yml workflow and check runs (backend, postgres-migrations, frontend) are not green for $TARGET_SHA (status=$CI_STATUS)." >&2
             exit 1
           fi
 
@@ -122,25 +140,44 @@ jobs:
             "version": "$VERSION",
             "commit_sha": "$TARGET_SHA",
             "tag_signature_verified": $TAG_SIGNED,
+            "required_workflow": ".github/workflows/ci.yml",
             "required_checks_app": "github-actions",
-            "required_checks": ["backend", "frontend"],
+            "required_checks": ["backend", "postgres-migrations", "frontend"],
+            "oidc_attestation": "actions/attest-build-provenance",
             "workflow_run_id": "${GITHUB_RUN_ID:-}",
             "generated_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
           EOF
-          (cd "$MANIFEST_DIR" && sha256sum provenance.json > SHA256SUMS.txt)
+          cp VERSION "$MANIFEST_DIR/VERSION"
+          (cd "$MANIFEST_DIR" && sha256sum provenance.json VERSION > SHA256SUMS.txt)
+          echo "MANIFEST_DIR=$MANIFEST_DIR" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_TITLE=$TITLE" >> "$GITHUB_ENV"
+          echo "NOTES_FILE=$NOTES_FILE" >> "$GITHUB_ENV"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+      - name: Generate verifiable GitHub OIDC Build Provenance Attestation
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            ${{ env.MANIFEST_DIR }}/provenance.json
+            ${{ env.MANIFEST_DIR }}/SHA256SUMS.txt
+
+      - name: Publish or update GitHub Release with attested manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             # Edit in place to preserve any attached binary/video assets
-            gh release edit "$TAG" \
-              --title "$TITLE" \
+            gh release edit "$RELEASE_TAG" \
+              --title "$RELEASE_TITLE" \
               --notes-file "$NOTES_FILE"
-            gh release upload "$TAG" "$MANIFEST_DIR/provenance.json" "$MANIFEST_DIR/SHA256SUMS.txt" --clobber
+            gh release upload "$RELEASE_TAG" "$MANIFEST_DIR/provenance.json" "$MANIFEST_DIR/SHA256SUMS.txt" --clobber
           else
-            gh release create "$TAG" \
+            gh release create "$RELEASE_TAG" \
               "$MANIFEST_DIR/provenance.json" \
               "$MANIFEST_DIR/SHA256SUMS.txt" \
-              --title "$TITLE" \
+              --title "$RELEASE_TITLE" \
               --notes-file "$NOTES_FILE" \
               --verify-tag
           fi

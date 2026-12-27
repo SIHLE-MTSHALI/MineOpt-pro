@@ -1,6 +1,6 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.34.0`.**
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.35.0`.**
 > Total mounted operations: **442** across **36** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 
@@ -53,14 +53,14 @@
 | Method | Path | Auth | Summary |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/auth/audit` | JWT + Admin | Get Audit Log |
-| `POST` | `/auth/logout` | JWT + Site Scope | Logout |
-| `POST` | `/auth/logout/all` | JWT + Site Scope | Logout All Sessions |
+| `POST` | `/auth/logout` | Public / Optional JWT | Logout |
+| `POST` | `/auth/logout/all` | JWT (User Scope) | Logout All Sessions |
 | `POST` | `/auth/register` | Public | Register User |
-| `GET` | `/auth/sessions` | JWT + Site Scope | Get User Sessions |
-| `DELETE` | `/auth/sessions/{session_id}` | JWT + Site Scope | Invalidate Session |
+| `GET` | `/auth/sessions` | JWT (User Scope) | Get User Sessions |
+| `DELETE` | `/auth/sessions/{session_id}` | JWT (User Scope) | Invalidate Session |
 | `POST` | `/auth/token` | Public | Login For Access Token |
 | `POST` | `/auth/token/refresh` | Public | Refresh Token |
-| `GET` | `/auth/users/me` | JWT + Site Scope | Read Users Me |
+| `GET` | `/auth/users/me` | JWT (User Scope) | Read Users Me |
 
 ### Block Models
 
@@ -304,7 +304,7 @@
 | Method | Path | Auth | Summary |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | Public | Health Check |
-| `GET` | `/health/` | JWT + Site Scope | Health Check |
+| `GET` | `/health/` | Public | Health Check |
 | `GET` | `/health/detailed` | JWT + Admin | Detailed Health |
 | `GET` | `/health/metrics` | Metrics Token / JWT + Admin | Prometheus Metrics |
 | `GET` | `/health/ready` | Public | Readiness Check |

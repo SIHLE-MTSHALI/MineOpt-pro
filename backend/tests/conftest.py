@@ -36,6 +36,12 @@ def _configure_isolated_test_db() -> None:
         os.environ["DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
 
         def _cleanup_tmp_db() -> None:
+            try:
+                from app.database import engine as _eng
+
+                _eng.dispose()
+            except Exception:
+                pass
             for suffix in ("", "-wal", "-shm", "-journal", ".ratelimit.lock"):
                 p = Path(f"{db_file}{suffix}")
                 try:

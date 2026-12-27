@@ -38,7 +38,11 @@ def render_markdown() -> str:
                 auth = "JWT + Admin"
             elif path.startswith("/admin"):
                 auth = "JWT + Admin"
-            elif path in {"/", "/health", "/health/live", "/health/ready", "/auth/token", "/auth/register", "/auth/token/refresh"}:
+            elif path == "/auth/logout":
+                auth = "Public / Optional JWT"
+            elif path in {"/auth/logout/all", "/auth/sessions", "/auth/sessions/{session_id}", "/auth/users/me"}:
+                auth = "JWT (User Scope)"
+            elif path in {"/", "/health", "/health/", "/health/ready", "/auth/token", "/auth/register", "/auth/token/refresh"}:
                 auth = "Public"
             else:
                 auth = "JWT + Site Scope"

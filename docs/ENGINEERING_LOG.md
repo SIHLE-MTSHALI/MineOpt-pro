@@ -4,6 +4,20 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.35.0 — 2026-12-27 — Wave 24: Tenant Guard Expansion, Auth Hardening, Observability Idempotency, OIDC Provenance & Dev Audit
+
+- **GitHub Issue:** `#198`
+- **Audit Scope:** `SIX-09`, `SIX-10`, `SIX-24`, `SIX-25`, `NEW-01`–`NEW-04`, Auth/Docs/Test-DB Low items.
+- **Key Changes:**
+  - `backend/app/services/tenant_guard.py`: bulk `UPDATE SET` ownership protection, Core `insert()` / `bulk_insert_mappings()` / `insert().from_select()` guards, top-level Core `select(Table)` filter, nested subquery filter inside `UPDATE`/`DELETE`, and `Alias` FROM unwrapping.
+  - `backend/app/routers/auth_router.py`: origin-before-ratelimit/cookie on refresh & logout, no `Set-Cookie` on cookie-less calls, no logout IP lockout, and removal of cross-IP global username lockout.
+  - `backend/app/services/observability.py`: idempotent Lua path for `increment_metric`, flush-return check in `get_metrics_snapshot()`, and locked marker cleanup in `reset_metrics()`.
+  - `.github/workflows/release.yml`: `jq -rs` slurped pagination, `ci.yml` + `postgres-migrations` workflow binding, advisory GPG signature check, and SHA-pinned `actions/attest-build-provenance@v2.4.0`.
+  - `backend/scripts/generate_api_docs.py`, `docs/API_DOCUMENTATION.md`, `backend/tests/conftest.py`: fixed `/health/` and auth scope docs, disposed engine before temp DB unlink.
+  - `frontend/package*.json`, `.github/workflows/ci.yml`: remediated dev-toolchain npm audit advisories and added full-tree `npm audit --audit-level=high` gate.
+
+---
+
 ## v2.34.0 — 2026-12-27 — Wave 23: PostgreSQL Migration Parity, PG 16 CI Gate & Production Runtime Hardening
 
 - **GitHub Issue:** `#197`
