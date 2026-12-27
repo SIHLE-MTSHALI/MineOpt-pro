@@ -4,6 +4,14 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.38.0] — 2026-12-28 (Wave 27: Pit Safety, Terrain Conformance, Surface & Kriging Parity)
+
+### Fixed
+- **Terrain-Conforming Pit Floor & Interior Clearance Audit (`SIX-05`)**: Added `_tessellate_floor_terrain_conforming()` using interior Steiner points + Delaunay triangulation clamped to the terrain TIN so concave funnel pits no longer penetrate terrain between ring vertices; strengthened the clearance audit oracle to sample triangle centroids, edge midpoints, and quarter-barycentric points, reporting `interior_samples_above_terrain` and `worst_clearance_point`.
+- **Safe Repeated Pit Materialization (`SIX-06`)**: Excluded `source_type="pit_carved"` from automatic terrain selection in `pit_optimizer_service.materialize_pit_shell`, validated consistency when both `num_benches` and `base_rl` are supplied, returned `effective_base_rl`, and updated `MineDesignPanel` to default to non-carved terrain and send `top_surface_id` explicitly.
+- **Kriging Fallback Parity (`SIX-23`)**: Unified `allow_idw_fallback` acceptance between the PyKrige-installed and missing-dependency (`_kriging_simple`) branches so both return identical `idw_fallback` values, methods, and `num_samples`.
+- **Pinched Polygons, Cut/Fill Edges, Blast PPV & `SurfaceResponse`**: Handled zero-bench pinched-out polygons cleanly before TIN stitching; integrated cut/fill remainder edge strips with exact per-cell `dx_i * dy_j` area; computed 8ms MIC & USBM PPV from the true designed burden × spacing grid even when `>900` holes are downsampled for rendering; exposed `source_type`/`source_reference` on `SurfaceResponse` and fixed falsy-zero extent handling (`is not None`); sanitized non-finite `cv_rmse` in `BlockModelService`.
+
 ## [2.37.0] — 2026-12-28 (Wave 26: Material Flow, CHPP & Stockpile Fidelity)
 
 ### Fixed

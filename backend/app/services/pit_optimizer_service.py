@@ -843,6 +843,19 @@ class PitOptimizerService:
             resolved_benches = int(num_benches)
             if resolved_benches < 1 or resolved_benches > 40:
                 raise ValueError("num_benches must be between 1 and 40")
+            if base_rl is not None:
+                crest_zs = [float(v[2]) for v in crest_vertices if len(v) >= 3]
+                if crest_zs:
+                    crest_top = max(crest_zs)
+                    expected_depth = resolved_benches * float(bench_height_m)
+                    actual_depth = crest_top - float(base_rl)
+                    # Allow up to 1.0 bench for discrete Lerchs-Grossmann bench-grid rounding
+                    if abs(actual_depth - expected_depth) > float(bench_height_m) + 1e-3:
+                        raise ValueError(
+                            f"Inconsistent shell geometry: num_benches={resolved_benches} * "
+                            f"bench_height_m={bench_height_m} ({expected_depth:.2f}m) conflicts with "
+                            f"crest ({crest_top:.2f}m) - base_rl ({base_rl}) = {actual_depth:.2f}m."
+                        )
         elif base_rl is not None:
             crest_zs = [float(v[2]) for v in crest_vertices if len(v) >= 3]
             if not crest_zs:
@@ -867,9 +880,16 @@ class PitOptimizerService:
             if topo_surf is None:
                 raise ValueError(f"Terrain surface '{top_surface_id}' not found for site '{site_id}'")
         else:
+            from sqlalchemy import or_
+
+            # SIX-06: Exclude previously carved synthetic terrain surfaces from auto selection!
             topo_surf = (
                 self.db.query(Surface)
-                .filter(Surface.site_id == site_id, Surface.surface_type == SurfaceType.TERRAIN.value)
+                .filter(
+                    Surface.site_id == site_id,
+                    Surface.surface_type == SurfaceType.TERRAIN.value,
+                    or_(Surface.source_type.is_(None), Surface.source_type != "pit_carved"),
+                )
                 .order_by(Surface.created_at.desc())
                 .first()
             )
@@ -907,6 +927,7 @@ class PitOptimizerService:
             "num_benches": resolved_benches,
             "bench_height_m": bench_height_m,
             "base_rl": base_rl,
+            "effective_base_rl": (pit_res.get("geometry_audit") or {}).get("min_z"),
             "carved_from_surface_id": topo_surf.surface_id if topo_surf else None,
             "carved_surface_id": pit_res.get("carved_surface_id"),
             "pit_shell": pit_res,

@@ -310,6 +310,92 @@ class PitDesignService:
         }
 
     @classmethod
+    def _tessellate_floor_terrain_conforming(
+        cls,
+        ring_3d: List[Tuple[float, float, float]],
+        query_z_fn: Optional[Any] = None,
+        terrain_verts_2d: Optional[List[Tuple[float, float]]] = None,
+    ) -> Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]]]:
+        """Build a terrain-conforming floor cap using terrain interior vertices + Steiner Delaunay (SIX-05).
+
+        Returns `(extra_interior_verts, cap_tris)` where indices `0..len(ring_3d)-1` refer to
+        the boundary ring vertices and `len(ring_3d)..` refer to `extra_interior_verts`.
+        """
+        ring_2d = [(float(p[0]), float(p[1])) for p in ring_3d]
+        n_ring = len(ring_2d)
+        if query_z_fn is None or n_ring < 3:
+            return [], cls._triangulate_polygon_2d(ring_2d)
+
+        poly = ShapelyPolygon(ring_2d)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if poly.is_empty or poly.area <= 1e-6:
+            return [], cls._triangulate_polygon_2d(ring_2d)
+
+        from shapely.prepared import prep
+
+        min_x, min_y, max_x, max_y = poly.bounds
+        span_x = max(1e-3, max_x - min_x)
+        span_y = max(1e-3, max_y - min_y)
+        step = max(2.0, min(span_x, span_y) / 14.0)
+        step = max(step, math.sqrt((span_x * span_y) / 225.0))
+        pp = prep(poly)
+        floor_z_ref = float(sum(p[2] for p in ring_3d) / n_ring)
+
+        extra_verts: List[Tuple[float, float, float]] = []
+        all_2d: List[Tuple[float, float]] = list(ring_2d)
+        seen_xy: set[Tuple[int, int]] = {(int(round(px * 1000)), int(round(py * 1000))) for px, py in ring_2d}
+
+        def _add_interior(px: float, py: float) -> None:
+            key = (int(round(px * 1000)), int(round(py * 1000)))
+            if key in seen_xy:
+                return
+            if not pp.contains(ShapelyPoint(px, py)):
+                return
+            seen_xy.add(key)
+            tz = query_z_fn(px, py)
+            vz = min(floor_z_ref, float(tz)) if tz is not None else floor_z_ref
+            extra_verts.append((px, py, vz))
+            all_2d.append((px, py))
+
+        # 1. Include exact terrain TIN vertices (ridges, valleys, funnel apexes) inside the floor!
+        if terrain_verts_2d:
+            for tx, ty in terrain_verts_2d:
+                if min_x < tx < max_x and min_y < ty < max_y:
+                    _add_interior(float(tx), float(ty))
+
+        # 2. Add regular interior Steiner grid points to capture curved walls/slopes smoothly.
+        x = min_x + 0.5 * step
+        while x < max_x:
+            y = min_y + 0.5 * step
+            while y < max_y:
+                _add_interior(x, y)
+                y += step
+            x += step
+
+        if not extra_verts:
+            return [], cls._triangulate_polygon_2d(ring_2d)
+
+        try:
+            import numpy as _np
+            from scipy.spatial import Delaunay as _Delaunay
+
+            tri_obj = _Delaunay(_np.array(all_2d, dtype=float))
+            cap_tris: List[Tuple[int, int, int]] = []
+            for s0, s1, s2 in tri_obj.simplices:
+                i0, i1, i2 = int(s0), int(s1), int(s2)
+                cx = (all_2d[i0][0] + all_2d[i1][0] + all_2d[i2][0]) / 3.0
+                cy = (all_2d[i0][1] + all_2d[i1][1] + all_2d[i2][1]) / 3.0
+                if not pp.contains(ShapelyPoint(cx, cy)):
+                    continue
+                cap_tris.append((i0, i1, i2))
+            if cap_tris:
+                return extra_verts, cap_tris
+        except Exception:
+            pass
+        return [], cls._triangulate_polygon_2d(ring_2d)
+
+    @classmethod
     def _stitch_rings_to_tin(
         cls,
         rings_3d: List[List[Tuple[float, float, float]]],
@@ -318,6 +404,8 @@ class PitDesignService:
         cap_base: bool = False,
         cap_floor_ring: bool = False,
         subdivide_max_segments: Optional[int] = None,
+        query_z_fn: Optional[Any] = None,
+        terrain_verts_2d: Optional[List[Tuple[float, float]]] = None,
     ) -> TINSurface:
         """Stitch concentric closed 3D bench/lift rings into a corner-preserving TIN (H-05)."""
         if len(rings_3d) < 2:
@@ -386,27 +474,47 @@ class PitDesignService:
                 triangles.append(Triangle(i=a, j=d, k=c))
 
         # Only cap ring 0 when explicitly requested (e.g., upward dump base), NEVER a downward crest!
-        # Use 2D ear-clipping so concave simple polygons (e.g. L-shaped pits) never place triangles
-        # outside the ring via a centroid fan, and guarantee positive upward normals (nz > 0).
+        # Use terrain-conforming interior Steiner Delaunay when query_z_fn is supplied (SIX-05),
+        # otherwise 2D ear-clipping for concave simple polygons, guaranteeing positive upward normals.
         if cap_base and aligned_rings:
             base_ring = aligned_rings[0]
-            cap_tris = cls._triangulate_polygon_2d([(p[0], p[1]) for p in base_ring])
+            extra_v, cap_tris = cls._tessellate_floor_terrain_conforming(
+                base_ring, query_z_fn=query_z_fn, terrain_verts_2d=terrain_verts_2d
+            )
+            extra_off = len(vertices)
+            for vx, vy, vz in extra_v:
+                vertices.append(Point3D(x=vx, y=vy, z=vz))
+
+            def _map_b(idx: int) -> int:
+                return idx if idx < n_pts else extra_off + (idx - n_pts)
+
             for i0, i1, i2 in cap_tris:
-                p0, p1, p2 = base_ring[i0], base_ring[i1], base_ring[i2]
-                nz = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+                gi0, gi1, gi2 = _map_b(i0), _map_b(i1), _map_b(i2)
+                p0, p1, p2 = vertices[gi0], vertices[gi1], vertices[gi2]
+                nz = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
                 if nz < 0.0:
-                    i1, i2 = i2, i1
-                triangles.append(Triangle(i=i0, j=i1, k=i2))
+                    gi1, gi2 = gi2, gi1
+                triangles.append(Triangle(i=gi0, j=gi1, k=gi2))
         elif cap_floor_ring and aligned_rings:
             floor_ring = aligned_rings[-1]
             base_off = (len(aligned_rings) - 1) * n_pts
-            cap_tris = cls._triangulate_polygon_2d([(p[0], p[1]) for p in floor_ring])
+            extra_v, cap_tris = cls._tessellate_floor_terrain_conforming(
+                floor_ring, query_z_fn=query_z_fn, terrain_verts_2d=terrain_verts_2d
+            )
+            extra_off = len(vertices)
+            for vx, vy, vz in extra_v:
+                vertices.append(Point3D(x=vx, y=vy, z=vz))
+
+            def _map_f(idx: int) -> int:
+                return (base_off + idx) if idx < n_pts else extra_off + (idx - n_pts)
+
             for i0, i1, i2 in cap_tris:
-                p0, p1, p2 = floor_ring[i0], floor_ring[i1], floor_ring[i2]
-                nz = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+                gi0, gi1, gi2 = _map_f(i0), _map_f(i1), _map_f(i2)
+                p0, p1, p2 = vertices[gi0], vertices[gi1], vertices[gi2]
+                nz = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
                 if nz < 0.0:
-                    i1, i2 = i2, i1
-                triangles.append(Triangle(i=base_off + i0, j=base_off + i1, k=base_off + i2))
+                    gi1, gi2 = gi2, gi1
+                triangles.append(Triangle(i=gi0, j=gi1, k=gi2))
 
         return TINSurface(
             name=name,
@@ -985,15 +1093,63 @@ class PitDesignService:
                     "Ramp geometry non-compliant: " + "; ".join(reasons) + "."
                 )
 
-        # H-05: Never cap the top/crest ring on downward excavation shells!
-        # For upward pushbacks, ring 0 is the floor/toe (not a top lid).
+        # Pinched narrow polygon before first bench: return structured 0-bench result cleanly (Geology Low).
+        if actual_benches_projected == 0 or len(rings_3d) < 2:
+            return {
+                "surface_id": None,
+                "surface_name": f"{name_prefix}_PinchedOut",
+                "carved_surface_id": None,
+                "strings_created": len(created_strings),
+                "direction": dir_norm,
+                "requested_benches": num_benches,
+                "benches_projected": 0,
+                "pinched_out": True,
+                "triangle_count": 0,
+                "string_ids": [s.string_id for s in created_strings],
+                "overall_slope_angle_deg": batter_angle_deg,
+                "ramp_audit": None,
+                "geometry_audit": {
+                    "direction": dir_norm,
+                    "requested_benches": num_benches,
+                    "benches_projected": 0,
+                    "pinched_out": True,
+                    "daylight_reached": daylight_reached,
+                    "vertices_above_terrain": 0,
+                    "interior_samples_above_terrain": 0,
+                    "max_z_above_terrain_m": 0.0,
+                    "worst_clearance_point": None,
+                },
+                "pit_depth_m": 0.0,
+                "top_area_ha": 0.0,
+                "base_area_ha": 0.0,
+                "excavation_volume_bcm": 0.0,
+                "ramp_length_m": 0.0,
+                "ramp_gradient_pct": 0.0,
+                "slope_domains_applied": len(domains),
+                "warnings": ["Polygon pinched out before projecting a full bench; no pit shell generated."],
+            }
+
+        # H-05 / SIX-05: Never cap the top/crest ring on downward excavation shells!
+        # Pass terrain query function so floor/base caps tessellate conformingly on concave terrains.
+        _clip_query_fn = (
+            (lambda qx, qy: surf_svc.query_elevation(clip_tin, qx, qy))
+            if clip_tin is not None
+            else None
+        )
+        _terrain_verts_2d = (
+            [(float(v.x), float(v.y)) for v in clip_tin.vertices]
+            if clip_tin is not None
+            else None
+        )
         tin = self._stitch_rings_to_tin(
             rings_3d,
             name=f"{name_prefix}_PitShell_{actual_benches_projected}B",
             surface_type=SurfaceType.PIT_DESIGN.value,
             cap_base=(dir_norm == "up"),
             cap_floor_ring=(dir_norm == "down"),
-            subdivide_max_segments=32 if clip_tin is not None else None,
+            subdivide_max_segments=48 if clip_tin is not None else None,
+            query_z_fn=_clip_query_fn,
+            terrain_verts_2d=_terrain_verts_2d,
         )
 
         # Clamp any subdivided interior edge vertices strictly onto/below terrain so
@@ -1004,10 +1160,12 @@ class PitDesignService:
                 if tz is not None and v.z > float(tz):
                     tin.vertices[idx_v] = Point3D(x=v.x, y=v.y, z=float(tz))
 
-        # Triangle-level terrain footprint clip & geometry audit.
+        # Triangle-level terrain footprint clip & vertex+interior clearance audit (SIX-05).
         triangles_dropped_outside = 0
         vertices_above_terrain = 0
+        interior_samples_above_terrain = 0
         max_z_above_terrain_m = 0.0
+        worst_clearance_point: Optional[List[float]] = None
         if clip_tin is not None and tin.triangles:
             kept_tris = []
             used_vids = set()
@@ -1045,13 +1203,146 @@ class PitDesignService:
                 if hasattr(tin, "_compute_bounds"):
                     tin._compute_bounds()
 
+            # SIX-05: Shared-edge 1-to-4 midpoint subdivision & clamp pass on any triangle
+            # whose interior penetrates terrain (fixes both edge-midpoint and centroid bridging).
+            _bary_samples = (
+                (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+                (0.5, 0.5, 0.0),
+                (0.0, 0.5, 0.5),
+                (0.5, 0.0, 0.5),
+                (0.5, 0.25, 0.25),
+                (0.25, 0.5, 0.25),
+                (0.25, 0.25, 0.5),
+            )
+            from .surface_service import Triangle as _RefTri
+
+            for _pass in range(4):
+                # Identify penetrating triangles and edges first so adjacent triangles stay crack-free.
+                split_edges: Dict[Tuple[int, int], int] = {}
+                pen_flags: List[bool] = []
+                for tri in tin.triangles:
+                    a, b, c = tin.vertices[tri.i], tin.vertices[tri.j], tin.vertices[tri.k]
+                    is_pen = False
+                    for w0, w1, w2 in _bary_samples:
+                        sx = w0 * a.x + w1 * b.x + w2 * c.x
+                        sy = w0 * a.y + w1 * b.y + w2 * c.y
+                        sz = w0 * a.z + w1 * b.z + w2 * c.z
+                        tz = surf_svc.query_elevation(clip_tin, sx, sy)
+                        if tz is not None and sz - float(tz) > 5e-4:
+                            is_pen = True
+                            break
+                    pen_flags.append(is_pen)
+
+                if not any(pen_flags):
+                    break
+
+                def _get_mid(u: int, v: int) -> int:
+                    key = (u, v) if u < v else (v, u)
+                    if key in split_edges:
+                        return split_edges[key]
+                    pu, pv = tin.vertices[u], tin.vertices[v]
+                    mx, my, mz = 0.5 * (pu.x + pv.x), 0.5 * (pu.y + pv.y), 0.5 * (pu.z + pv.z)
+                    tz_m = surf_svc.query_elevation(clip_tin, mx, my)
+                    if tz_m is not None and mz > float(tz_m):
+                        mz = float(tz_m)
+                    idx_m = len(tin.vertices)
+                    tin.vertices.append(Point3D(x=mx, y=my, z=mz))
+                    split_edges[key] = idx_m
+                    return idx_m
+
+                if len(tin.triangles) < 6000:
+                    for is_pen, tri in zip(pen_flags, tin.triangles):
+                        if is_pen:
+                            _get_mid(tri.i, tri.j)
+                            _get_mid(tri.j, tri.k)
+                            _get_mid(tri.k, tri.i)
+
+                refined_tris = []
+                for tri in tin.triangles:
+                    i0, i1, i2 = tri.i, tri.j, tri.k
+                    e01 = split_edges.get((i0, i1) if i0 < i1 else (i1, i0))
+                    e12 = split_edges.get((i1, i2) if i1 < i2 else (i2, i1))
+                    e20 = split_edges.get((i2, i0) if i2 < i0 else (i0, i2))
+                    cnt = int(e01 is not None) + int(e12 is not None) + int(e20 is not None)
+                    if cnt == 3:
+                        refined_tris.append(_RefTri(i=i0, j=e01, k=e20))
+                        refined_tris.append(_RefTri(i=e01, j=i1, k=e12))
+                        refined_tris.append(_RefTri(i=e20, j=e12, k=i2))
+                        refined_tris.append(_RefTri(i=e01, j=e12, k=e20))
+                    elif cnt == 2:
+                        # Rotate so missing edge is (a, b)
+                        if e01 is None:
+                            a, b, c, mbc, mca = i0, i1, i2, e12, e20
+                        elif e12 is None:
+                            a, b, c, mbc, mca = i1, i2, i0, e20, e01
+                        else:
+                            a, b, c, mbc, mca = i2, i0, i1, e01, e12
+                        refined_tris.append(_RefTri(i=a, j=b, k=mbc))
+                        refined_tris.append(_RefTri(i=a, j=mbc, k=mca))
+                        refined_tris.append(_RefTri(i=mca, j=mbc, k=c))
+                    elif cnt == 1:
+                        if e01 is not None:
+                            a, b, c, m = i0, i1, i2, e01
+                        elif e12 is not None:
+                            a, b, c, m = i1, i2, i0, e12
+                        else:
+                            a, b, c, m = i2, i0, i1, e20
+                        refined_tris.append(_RefTri(i=a, j=m, k=c))
+                        refined_tris.append(_RefTri(i=m, j=b, k=c))
+                    else:
+                        refined_tris.append(tri)
+                tin.triangles = refined_tris
+                if not split_edges:
+                    break
+            # Final strict clearance clamp: if any triangle still bridges a sharp ridge/apex
+            # below tolerance after subdivision, depress its highest vertex by the tiny residual.
+            for _clamp_pass in range(2):
+                vert_drop: Dict[int, float] = {}
+                for tri in tin.triangles:
+                    a, b, c = tin.vertices[tri.i], tin.vertices[tri.j], tin.vertices[tri.k]
+                    for w0, w1, w2 in _bary_samples:
+                        sx = w0 * a.x + w1 * b.x + w2 * c.x
+                        sy = w0 * a.y + w1 * b.y + w2 * c.y
+                        sz = w0 * a.z + w1 * b.z + w2 * c.z
+                        tz = surf_svc.query_elevation(clip_tin, sx, sy)
+                        if tz is not None:
+                            diff = sz - float(tz)
+                            if diff > 5e-4:
+                                for vi in (tri.i, tri.j, tri.k):
+                                    vert_drop[vi] = max(vert_drop.get(vi, 0.0), diff + 1e-4)
+                if not vert_drop:
+                    break
+                for vi, drop_m in vert_drop.items():
+                    pv = tin.vertices[vi]
+                    tin.vertices[vi] = Point3D(x=pv.x, y=pv.y, z=pv.z - drop_m)
+            if hasattr(tin, "_compute_bounds"):
+                tin._compute_bounds()
+
             for v in tin.vertices:
                 tz = surf_svc.query_elevation(clip_tin, v.x, v.y)
                 if tz is not None:
                     diff = v.z - float(tz)
                     if diff > 1e-3:
                         vertices_above_terrain += 1
-                        max_z_above_terrain_m = max(max_z_above_terrain_m, diff)
+                        if diff > max_z_above_terrain_m:
+                            max_z_above_terrain_m = diff
+                            worst_clearance_point = [round(v.x, 3), round(v.y, 3), round(v.z, 3), round(float(tz), 3)]
+
+            # SIX-05: Audit triangle interiors (centroid + edge midpoints + quarter-barycentric points)!
+            for tri in tin.triangles:
+                a, b, c = tin.vertices[tri.i], tin.vertices[tri.j], tin.vertices[tri.k]
+                for w0, w1, w2 in _bary_samples:
+                    sx = w0 * a.x + w1 * b.x + w2 * c.x
+                    sy = w0 * a.y + w1 * b.y + w2 * c.y
+                    sz = w0 * a.z + w1 * b.z + w2 * c.z
+                    tz = surf_svc.query_elevation(clip_tin, sx, sy)
+                    if tz is not None:
+                        diff = sz - float(tz)
+                        if diff > 1e-3:
+                            interior_samples_above_terrain += 1
+                            if diff > max_z_above_terrain_m:
+                                max_z_above_terrain_m = diff
+                                worst_clearance_point = [round(sx, 3), round(sy, 3), round(sz, 3), round(float(tz), 3)]
 
         surf_id = surf_svc.save_surface(tin, site_id, source_type="pit_design")
         self.db.commit()
@@ -1105,7 +1396,9 @@ class PitDesignService:
             "pinched_out": pinched_out,
             "daylight_reached": daylight_reached,
             "vertices_above_terrain": vertices_above_terrain,
+            "interior_samples_above_terrain": interior_samples_above_terrain,
             "max_z_above_terrain_m": round(max_z_above_terrain_m, 4),
+            "worst_clearance_point": worst_clearance_point,
             "outside_terrain_vertices": outside_terrain_vertices,
             "triangles_dropped_outside_terrain": triangles_dropped_outside,
             "base_terrain_mismatch_m": round(base_mismatch_max, 3),
@@ -1641,15 +1934,25 @@ class PitDesignService:
                 "sample_cells": 0,
             }
 
+        # Integrate full footprint including edge remainder strips via exact per-cell dx_i * dy_j.
         step = max(5.0, float(grid_spacing_m))
-        xs = [min_x + (k + 0.5) * step for k in range(max(1, int((max_x - min_x) / step)))]
-        ys = [min_y + (k + 0.5) * step for k in range(max(1, int((max_y - min_y) / step)))]
-        cell_area = step * step
+        x_cells: List[Tuple[float, float]] = []
+        xc = min_x
+        while xc < max_x - 1e-9:
+            xn = min(max_x, xc + step)
+            x_cells.append((0.5 * (xc + xn), xn - xc))
+            xc = xn
+        y_cells: List[Tuple[float, float]] = []
+        yc = min_y
+        while yc < max_y - 1e-9:
+            yn = min(max_y, yc + step)
+            y_cells.append((0.5 * (yc + yn), yn - yc))
+            yc = yn
 
-        cut_vol = fill_vol = max_cut = max_fill = 0.0
+        cut_vol = fill_vol = max_cut = max_fill = area_m2 = 0.0
         cells = 0
-        for px in xs:
-            for py in ys:
+        for px, dx_i in x_cells:
+            for py, dy_j in y_cells:
                 if pp is not None and not pp.covers(ShapelyPoint(px, py)):
                     continue
                 zb = surf_svc.query_elevation(base_tin, px, py)
@@ -1657,6 +1960,8 @@ class PitDesignService:
                 if zb is None or zd is None:
                     continue
                 cells += 1
+                cell_area = dx_i * dy_j
+                area_m2 += cell_area
                 dz = float(zb) - float(zd)
                 if dz > 0:
                     cut_vol += dz * cell_area
@@ -1664,8 +1969,6 @@ class PitDesignService:
                 elif dz < 0:
                     fill_vol += (-dz) * cell_area
                     max_fill = max(max_fill, -dz)
-
-        area_m2 = cells * cell_area
         return {
             "base_surface": base_tin.name,
             "design_surface": des_tin.name,
@@ -2370,8 +2673,37 @@ class PitDesignService:
         pct_fines_50 = (1.0 - math.exp(-((50.0 / max(1.0, xc_mm)) ** n_idx))) * 100.0
         pct_oversize_800 = math.exp(-((800.0 / max(1.0, xc_mm)) ** n_idx)) * 100.0
 
-        # Detonation Timing: 8ms Max Instantaneous Charge (MIC) & USBM Vibration PPV
-        times_sorted = sorted(h["fire_time_ms"] for h in holes)
+        # Detonation Timing: compute 8ms Max Instantaneous Charge (MIC) & USBM PPV from the TRUE
+        # designed burden x spacing grid (never from downsampled visual holes when nx*ny > 900!).
+        if nx_est * ny_est > 900 and nx_est * ny_est <= 250000:
+            phys_times: List[float] = []
+            r_p = 0
+            v_p = vmin + 0.5 * design_burden
+            phys_rc: List[Tuple[int, int]] = []
+            while v_p <= vmax:
+                r_p += 1
+                u_off = (0.5 * design_spacing) if (is_stag and r_p % 2 == 0) else 0.0
+                u_p = umin + 0.5 * design_spacing + u_off
+                c_p = 0
+                while u_p <= umax:
+                    c_p += 1
+                    wx_p, wy_p = to_world(u_p, v_p)
+                    if pp.covers(ShapelyPoint(wx_p, wy_p)):
+                        phys_rc.append((r_p, c_p))
+                    u_p += design_spacing
+                v_p += design_burden
+            max_col_p = max((rc[1] for rc in phys_rc), default=1)
+            mid_col_p = (1.0 + max_col_p) * 0.5
+            for r_i, c_i in phys_rc:
+                if tie_mode == "row_by_row":
+                    phys_times.append((r_i - 1) * r_del)
+                elif tie_mode == "echelon":
+                    phys_times.append((r_i - 1) * r_del + (c_i - 1) * h_del)
+                else:
+                    phys_times.append((r_i - 1) * r_del + abs(c_i - mid_col_p) * h_del)
+            times_sorted = sorted(phys_times) if phys_times else sorted(h["fire_time_ms"] for h in holes)
+        else:
+            times_sorted = sorted(h["fire_time_ms"] for h in holes)
         max_win_holes = 1
         j_ptr = 0
         for i_ptr, t_val in enumerate(times_sorted):
