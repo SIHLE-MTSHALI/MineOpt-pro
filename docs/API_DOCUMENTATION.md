@@ -1,7 +1,7 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.39.0`.**
-> Total mounted operations: **442** across **36** router tags.
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.40.0`.**
+> Total mounted operations: **444** across **36** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 
 ## Authentication
@@ -484,7 +484,9 @@
 | `GET` | `/schedule/versions/compare` | JWT + Site Scope | Compare Versions |
 | `GET` | `/schedule/versions/{version_id}` | JWT + Site Scope | Get Version By Id |
 | `GET` | `/schedule/versions/{version_id}/diagnostics` | JWT + Site Scope | Get Diagnostics |
+| `GET` | `/schedule/versions/{version_id}/eop-surface/{period_id}` | JWT + Site Scope | Get Eop Surface |
 | `POST` | `/schedule/versions/{version_id}/fork` | JWT + Site Scope | Fork Version |
+| `GET` | `/schedule/versions/{version_id}/playback-4d` | JWT + Site Scope | Get Playback 4D |
 | `POST` | `/schedule/versions/{version_id}/publish` | JWT + Site Scope | Publish Version |
 | `GET` | `/schedule/versions/{version_id}/runs` | JWT + Site Scope | Get Version Runs |
 | `GET` | `/schedule/versions/{version_id}/tasks` | JWT + Site Scope | Get Tasks |

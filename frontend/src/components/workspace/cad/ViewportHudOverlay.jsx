@@ -2,6 +2,7 @@ import React from 'react';
 import { SlidersHorizontal } from 'lucide-react';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
 import { SOURCE_LABELS } from '../../../cad/pointerTracker';
+import { EXCAVATION_PALETTE } from '../../../cad/miningGeometry';
 
 function formatCoord(n, hasDisplayValue) {
   if (!hasDisplayValue) return '—';
@@ -84,11 +85,14 @@ function chooseBarLengthMeters(worldWidthEstimate) {
 export default function ViewportHudOverlay({
   azimuthDeg = 45,
   pxPerMeter = 0.08,
-  colorBy = 'material',
+  colorBy = 'progress',
+  minedOutStyle = 'eop_void',
   viewMode = 'pit',
   heatmapMeta = null,
   terrainBounds = null,
   activeContours = null,
+  siteSeams = [],
+  periodLabel = null,
   vex = 3,
   onSetVex,
   onSnapCamera,
@@ -156,6 +160,55 @@ export default function ViewportHudOverlay({
                 <span>24+</span>
               </div>
             </div>
+          ) : colorBy === 'progress' ? (
+            <div className="flex flex-col gap-1 min-w-[186px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">4D Excavation State</span>
+                <span className="text-[9px] text-[var(--text-muted)] uppercase">
+                  {minedOutStyle === 'eop_void' ? 'EOP Void' : minedOutStyle === 'ghost' ? 'Ghost' : 'Seq Wave'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-sm" style={{ background: EXCAVATION_PALETTE.activeCoalFill }} /> Active Coal
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-sm" style={{ background: EXCAVATION_PALETTE.activeWasteFill }} /> Active Waste
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-sm border border-[#fca5a5]" style={{ background: 'linear-gradient(180deg, rgba(239,68,68,0.4) 45%, #f59e0b 45%)' }} /> Partial Cut
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-sm border border-[#64748b]" style={{ background: minedOutStyle === 'sequence_wave' ? '#2563eb' : EXCAVATION_PALETTE.minedVoidFloor }} /> Mined Out
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-sm border border-[#475569] opacity-60" style={{ background: EXCAVATION_PALETTE.futureWasteFill }} /> Future Bench
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-sm bg-[#f59e0b]" /> Haul Ramp
+                </span>
+              </div>
+              {periodLabel && (
+                <div className="mt-0.5 border-t border-[var(--border-hairline)] pt-0.5 text-[9px] text-[var(--accent-primary)] tabular-nums truncate max-w-[210px]">
+                  Period: {periodLabel}
+                </div>
+              )}
+            </div>
+          ) : colorBy === 'period' ? (
+            <div className="flex flex-col gap-1 min-w-[168px]">
+              <span className="font-semibold text-[var(--text-primary)]">Mining Period Sequence</span>
+              <div className="h-2.5 w-full rounded bg-gradient-to-r from-[#312e81] via-[#2563eb] to-[#14b8a6]" />
+              <div className="flex justify-between tabular-nums text-[9px]">
+                <span>Early</span>
+                <span>Mid-Life</span>
+                <span>Late</span>
+              </div>
+            </div>
+          ) : colorBy === 'resource' ? (
+            <div className="flex flex-col gap-1">
+              <span className="font-semibold text-[var(--text-primary)]">Assigned Fleet / Resource</span>
+              <span className="text-[9px] text-[var(--text-muted)]">Unique color per excavator / equipment unit</span>
+            </div>
           ) : (
             <div className="flex flex-col gap-1">
               <div className="flex items-center justify-between gap-3">
@@ -165,13 +218,21 @@ export default function ViewportHudOverlay({
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
-                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#f59e0b]" /> Anderson</span>
-                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#fb923c]" /> Dietz 2</span>
-                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#ef4444]" /> Dietz 3</span>
-                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-[#ec4899]" /> Canyon</span>
+                {Array.isArray(siteSeams) && siteSeams.length > 0 ? (
+                  siteSeams.slice(0, 4).map((sm) => (
+                    <span key={sm.name} className="inline-flex items-center gap-1 truncate max-w-[100px]">
+                      <span className="h-2 w-2 rounded-full shrink-0" style={{ background: sm.color }} />
+                      <span className="truncate">{sm.name}</span>
+                    </span>
+                  ))
+                ) : (
+                  <span className="inline-flex items-center gap-1 col-span-2 text-[var(--text-muted)]">
+                    No seam horizons loaded yet
+                  </span>
+                )}
                 <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#b08d6a]" /> Overburden</span>
                 <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#38bdf8]" /> Pit Shell</span>
-                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#0f172a] border border-[#fbbf24]" /> Coal Block</span>
+                <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#1e293b] border border-[#fbbf24]" /> Coal Block</span>
                 <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-[#f59e0b]" /> Haul Ramp</span>
               </div>
               {activeContours?.contour_count > 0 && (

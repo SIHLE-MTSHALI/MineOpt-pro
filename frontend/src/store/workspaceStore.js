@@ -66,6 +66,9 @@ export const createSiteScopedDefaults = () => ({
   activeCalendarId: null,
   activePeriodIndex: 0,
   isPlaying: false,
+  minedOutStyle: 'eop_void', // 'eop_void' | 'ghost' | 'sequence_wave'
+  isolateActiveBench: false,
+  showEopSurface: false,
 });
 
 export const SITE_SCOPED_RESET_KEYS = Object.freeze(Object.keys(createSiteScopedDefaults()));
@@ -81,7 +84,7 @@ export const useWorkspaceStore = create((set) => ({
   layoutPreset: 'split', // 'split' | 'split-section' | 'cad-focus' | 'workbench-focus'
   displayMode: 'shaded-edges', // 'solid' | 'wireframe' | 'shaded-edges'
   snapMode: 'vertex', // 'vertex' | 'edge' | 'grid' | 'off'
-  colorBy: 'material', // 'material' | 'period' | 'ash' | 'cv' | 'resource'
+  colorBy: 'progress', // 'progress' | 'material' | 'period' | 'ash' | 'cv' | 'resource'
   cameraPreset: 'iso', // 'iso' | 'plan' | 'north' | 'east'
   heatmapAttribute: 'strip_ratio', // 'strip_ratio' | 'overburden_m' | 'thickness_m' | 'ash_pct' | 'cv_mj_kg'
   verticalExaggeration: 3, // 1..10x Z exaggeration
@@ -204,6 +207,11 @@ export const useWorkspaceStore = create((set) => ({
   setDisplayMode: (displayMode) => set({ displayMode }),
   setSnapMode: (snapMode) => set({ snapMode }),
   setColorBy: (colorBy) => set({ colorBy }),
+  setMinedOutStyle: (minedOutStyle) => set({ minedOutStyle }),
+  setIsolateActiveBench: (isolateActiveBench) => set({ isolateActiveBench: Boolean(isolateActiveBench) }),
+  toggleIsolateActiveBench: () => set((s) => ({ isolateActiveBench: !s.isolateActiveBench })),
+  setShowEopSurface: (showEopSurface) => set({ showEopSurface: Boolean(showEopSurface) }),
+  toggleShowEopSurface: () => set((s) => ({ showEopSurface: !s.showEopSurface })),
   setCameraPreset: (cameraPreset) => set({ cameraPreset }),
   setViewMode: (viewMode) =>
     set((state) => {

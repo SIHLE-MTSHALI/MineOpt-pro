@@ -646,6 +646,10 @@ export const scheduleAPI = {
     ).data,
   getDiagnostics: async (versionId) =>
     (await api.get(`/schedule/versions/${versionId}/diagnostics`)).data,
+  getPlayback4D: async (versionId, config = {}) =>
+    (await api.get(`/schedule/versions/${versionId}/playback-4d`, config)).data,
+  getEopSurface: async (versionId, periodId, config = {}) =>
+    (await api.get(`/schedule/versions/${versionId}/eop-surface/${periodId}`, config)).data,
 };
 
 export const haulageAPI = {
