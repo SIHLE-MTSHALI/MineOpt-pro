@@ -4,6 +4,19 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.37.0 — 2026-12-28 — Wave 26: Material Flow, CHPP & Stockpile Fidelity
+
+- **GitHub Issue:** `#200`
+- **Audit Scope:** `SIX-03`, `SIX-04`, `SIX-19`, `SIX-20`, `SIX-21`, `SIX-22`, plus `canonical_quality` Flow Low items.
+- **Key Changes:**
+  - `backend/migrations/versions/g3b7c8d9e0f1_wave26_opening_quality_coverage.py`, `backend/app/domain/models_schedule_results.py`, `backend/app/services/material_flow_optimizer.py`: persisted/restored `opening_quality_coverage` (never synthesizing `1.0`) and wired synthetic fallback CHPP plants to `evaluate_default_chpp_fallback()`.
+  - `backend/app/services/chpp_circuit_service.py`: added `evaluate_default_chpp_fallback()` and hardened `adjust_wash_for_feed_quality_checked()` (`yield in (0, 1]`, bounds, missing feed rejection, ash/CV balance checks at `ref_feed_ash`).
+  - `backend/app/services/stockpile_service.py`, `backend/app/services/staged_stockpile_service.py`: added `_recompute_parcel_coverage()` for `ParcelTracked` deposit/reclaim and validate-first atomicity in staged accept/reclaim.
+  - `backend/app/services/canonical_quality.py`, `backend/app/services/quality_service.py`: added `resolve_coverage_field_value()`, rejected equal-value duplicate normalized keys, and fixed `required_basis` cross-basis fallback.
+  - Tests: `backend/tests/test_sixth_audit_wave26_flow_chpp_stockpiles.py`.
+
+---
+
 ## v2.36.0 — 2026-12-28 — Wave 25: Schedule, Calendar, Shift & Haulage Parity
 
 - **GitHub Issue:** `#199`

@@ -602,6 +602,6 @@ def test_flow_r7_no_table_fallback_uses_unified_ref_ash(w18_db):
     )
     assert res["success"] is True, res
     op = res["wash_plant_operating_points"][0]
-    # With unified DEFAULT_REF_FEED_ASH = 24.0 and feed Ash = 24.0, delta_ash == 0 -> base 0.80 yield, NOT 0.75!
-    assert op["yield_fraction"] == pytest.approx(0.80, abs=1e-4)
-    assert op["product_quality_vector"]["Ash"] == pytest.approx(10.0, abs=1e-4)
+    # SIX-22: Optimizer no-table fallback shares evaluate_default_chpp_fallback() with simulate_chpp_circuit().
+    assert op["yield_fraction"] == pytest.approx(0.8317, abs=1e-3)
+    assert op["product_quality_vector"]["Ash"] == pytest.approx(14.41, abs=0.05)

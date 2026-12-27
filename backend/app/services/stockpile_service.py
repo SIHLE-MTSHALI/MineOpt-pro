@@ -248,6 +248,14 @@ class StockpileService:
             parcel_ids.append(parcel.parcel_id)
             config.parcel_ids = parcel_ids
             flag_modified(config, "parcel_ids")
+            self.db.flush()
+            active_parcels = (
+                self.db.query(Parcel)
+                .filter(Parcel.parcel_id.in_(parcel_ids))
+                .all()
+            )
+            config.current_quality_coverage = self._recompute_parcel_coverage(active_parcels)
+            flag_modified(config, "current_quality_coverage")
         
         self.db.commit()
         
@@ -364,6 +372,29 @@ class StockpileService:
             warnings=[]
         )
     
+    @staticmethod
+    def _recompute_parcel_coverage(parcels: List[Parcel]) -> Dict[str, float]:
+        """Compute exact tonnage-weighted assay coverage across remaining positive-tonne parcels (SIX-19)."""
+        import math as _math
+
+        active = [p for p in parcels if float(p.quantity_tonnes or 0.0) > 1e-9]
+        total_t = sum(float(p.quantity_tonnes or 0.0) for p in active)
+        if total_t <= 1e-9:
+            return {}
+        assayed_t: Dict[str, float] = {}
+        for p in active:
+            qty = float(p.quantity_tonnes or 0.0)
+            qv = p.quality_vector if isinstance(p.quality_vector, dict) else {}
+            for k, v in qv.items():
+                if (
+                    v is not None
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and _math.isfinite(float(v))
+                ):
+                    assayed_t[k] = assayed_t.get(k, 0.0) + qty
+        return {k: round(min(1.0, max(0.0, t / total_t)), 6) for k, t in assayed_t.items()}
+
     def _reclaim_parcel_tracked(
         self,
         config: StockpileConfig,
@@ -473,7 +504,7 @@ class StockpileService:
             p.quantity_tonnes for p in parcels if p.parcel_id in parcel_ids
         )
         
-        # Recalculate remaining quality
+        # Recalculate remaining quality AND coverage (SIX-19)
         remaining_parcels = [p for p in parcels if p.parcel_id in parcel_ids]
         if remaining_parcels:
             remaining_sources = [{
@@ -482,8 +513,12 @@ class StockpileService:
             } for p in remaining_parcels]
             remaining_blend = quality_service.calculate_blend_quality(remaining_sources)
             config.current_grade_vector = remaining_blend.quality_vector
+            config.current_quality_coverage = self._recompute_parcel_coverage(remaining_parcels)
         else:
             config.current_grade_vector = {}
+            config.current_quality_coverage = {}
+        flag_modified(config, "current_grade_vector")
+        flag_modified(config, "current_quality_coverage")
         
         return ReclaimResult(
             reclaimed_tonnes=reclaimed_tonnes,

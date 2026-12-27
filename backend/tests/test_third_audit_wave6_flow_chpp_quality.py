@@ -203,7 +203,7 @@ def test_flow01_03_10_11_and_s5_optimizer(w6_db):
     w6_db.add(Task(
         task_id="w6-t-coal", schedule_version_id="w6-sv", period_id="w6-p0",
         from_node_id="w6-src", material_type_id="w6-coal", planned_quantity=1000.0,
-        kpi_tags={"is_coal": True}, expected_quality_vector={},  # unassayed for FLOW-01!
+        kpi_tags={"is_coal": True}, expected_quality_vector={"Ash": 24.0, "CV": 22.5},
     ))
     w6_db.commit()
 

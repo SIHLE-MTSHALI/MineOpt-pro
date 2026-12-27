@@ -72,20 +72,13 @@ def _base_analyte(field_name: str) -> str:
 
 
 def _normalize_quality_map(quality_vector: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[str]]:
-    """Normalize keys via strip().lower() while detecting duplicate normalized collisions."""
+    """Normalize keys via strip().lower() while rejecting ANY duplicate normalized key."""
     lower_map: Dict[str, Any] = {}
     for raw_k, raw_v in quality_vector.items():
         k_low = str(raw_k).strip().lower()
         if k_low in lower_map:
-            prev_v = lower_map[k_low]
-            if prev_v is None:
-                lower_map[k_low] = raw_v
-            elif raw_v is None:
-                continue
-            elif not is_finite_number(prev_v) or not is_finite_number(raw_v) or abs(float(prev_v) - float(raw_v)) > 1e-6:
-                return {}, f"duplicate_key:{k_low}"
-        else:
-            lower_map[k_low] = raw_v
+            return {}, f"duplicate_key:{k_low}"
+        lower_map[k_low] = raw_v
     return lower_map, None
 
 
@@ -254,11 +247,17 @@ def _strict_lookup_group(
             raise ValueError(f"QUALITY_ALIAS_CONFLICT: {err}")
         if val is not None:
             return val
-        # Fall back to unqualified key only when no matching explicit-basis key exists.
-        raw_val, raw_err = resolve_quality_field_value(quality_vector, target_field)
-        if raw_err is not None:
-            raise ValueError(f"QUALITY_ALIAS_CONFLICT: {raw_err}")
-        return raw_val if raw_val is not None else default
+        # Fall back ONLY to exact unqualified key (never accept a sole different-basis key).
+        lower_map, norm_err = _normalize_quality_map(quality_vector)
+        if norm_err is not None:
+            raise ValueError(f"QUALITY_ALIAS_CONFLICT: {norm_err}")
+        unqual_k = target_field.strip().lower()
+        if unqual_k in lower_map and lower_map[unqual_k] is not None:
+            raw_u = lower_map[unqual_k]
+            if not is_finite_number(raw_u):
+                raise ValueError(f"QUALITY_ALIAS_CONFLICT: non_finite:{target_field}")
+            return float(raw_u)
+        return default
     val, err = resolve_quality_field_value(quality_vector, target_field)
     if err is not None:
         raise ValueError(f"QUALITY_ALIAS_CONFLICT: {err}")
@@ -307,3 +306,20 @@ def lookup_moisture(
     return _strict_lookup_group(
         quality_vector, "TM", TM_KEYS, default=default, required_basis=required_basis
     )
+
+
+def resolve_coverage_field_value(
+    field_coverage: Optional[Dict[str, Any]],
+    target_field: str,
+) -> Tuple[Optional[float], Optional[str]]:
+    """Resolve assay coverage fraction via the same canonical basis-aware key map as values (SIX-21)."""
+    if not isinstance(field_coverage, dict) or not field_coverage or not target_field:
+        return None, None
+    val, err = resolve_quality_field_value(field_coverage, target_field)
+    if err is not None:
+        return None, err
+    if val is None:
+        return None, None
+    if not is_finite_number(val) or not (0.0 <= float(val) <= 1.0):
+        return None, f"invalid_coverage:{target_field}={val!r}"
+    return float(val), None

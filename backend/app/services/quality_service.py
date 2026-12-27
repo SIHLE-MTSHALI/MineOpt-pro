@@ -667,7 +667,11 @@ class QualityService:
         checks_failed = 0
         total_checks = 0
         
-        from .canonical_quality import is_finite_number, resolve_quality_field_value
+        from .canonical_quality import (
+            is_finite_number,
+            resolve_coverage_field_value,
+            resolve_quality_field_value,
+        )
 
         tol_val = float(tolerance) if is_finite_number(tolerance) and float(tolerance) >= 0.0 else 0.0
         for constraint in constraints:
@@ -694,24 +698,22 @@ class QualityService:
                     hard_violated = True
                 continue
 
-            # FLOW-R5: Validate finite [0, 1] coverage; reject NaN/Inf/out-of-range; support mandatory mode.
-            cov_key = field_name if (field_coverage and field_name in field_coverage) else (
-                next((k for k in (field_coverage or {}) if k.strip().lower() == field_name.strip().lower()), None)
-            )
-            if field_coverage is not None and cov_key is not None:
-                raw_cov = field_coverage[cov_key]
-                if not is_finite_number(raw_cov) or not (0.0 <= float(raw_cov) <= 1.0):
-                    checks_unknown += 1
-                    missing_fields.append(field_name)
-                    violations.append(f"{field_name}: invalid field_coverage ({raw_cov!r})")
-                    if is_hard:
-                        hard_violated = True
-                    continue
-                if float(raw_cov) < 1.0 - 1e-6:
+            # FLOW-R5 / SIX-21: Resolve coverage via canonical basis-aware alias map; fail closed on
+            # missing, partial, non-finite, out-of-range, or conflicting-basis coverage.
+            cov_val, cov_err = resolve_coverage_field_value(field_coverage, field_name)
+            if cov_err is not None:
+                checks_unknown += 1
+                missing_fields.append(field_name)
+                violations.append(f"{field_name}: invalid field_coverage ({cov_err})")
+                if is_hard:
+                    hard_violated = True
+                continue
+            if cov_val is not None:
+                if cov_val < 1.0 - 1e-6:
                     checks_unknown += 1
                     missing_fields.append(field_name)
                     violations.append(
-                        f"{field_name}: partial_assay_coverage ({float(raw_cov) * 100.0:.1f}% measured; cannot confirm compliance)"
+                        f"{field_name}: partial_assay_coverage ({cov_val * 100.0:.1f}% measured; cannot confirm compliance)"
                     )
                     if is_hard:
                         hard_violated = True
