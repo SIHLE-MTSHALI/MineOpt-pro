@@ -230,10 +230,9 @@ def login_for_access_token(
     username_lower = form_data.username.lower()
     login_ip_key = f"login:ip:{ip_address}"
     login_acct_key = f"login:acct:{ip_address}:{username_lower}"
-    login_user_key = f"login:user:{username_lower}"
+    # Scoped per-IP and per-(IP, username) throttling avoids cross-IP global account-lockout DoS.
     auth_rate_limiter.check_and_record(login_ip_key, max_events=30, window_seconds=300, db=db)
     auth_rate_limiter.check_and_record(login_acct_key, max_events=10, window_seconds=300, db=db)
-    auth_rate_limiter.check_and_record(login_user_key, max_events=20, window_seconds=300, db=db)
 
     user = (
         db.query(models_core.User)
@@ -326,9 +325,17 @@ def refresh_token(
     db: Session = Depends(get_db),
 ):
     """Issue a new access + refresh token pair using ONLY the httpOnly refresh cookie (SEC-05)."""
-    ip_address = resolve_client_ip(request)
-    auth_rate_limiter.check_and_record(f"refresh:ip:{ip_address}", max_events=60, window_seconds=300, db=db)
+    # Verify Origin before any rate-limit or cookie handling so cross-origin cookie-less POSTs 403 cleanly.
+    _verify_cookie_origin(request)
     raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+
+    if not raw_refresh:
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": "Refresh token cookie required"},
+        )
+
+    ip_address = resolve_client_ip(request)
 
     def _unauth_clear(detail: str) -> JSONResponse:
         err_resp = JSONResponse(
@@ -338,16 +345,18 @@ def refresh_token(
         _clear_refresh_cookie(err_resp)
         return err_resp
 
-    if not raw_refresh:
-        return _unauth_clear("Refresh token cookie required")
-
-    _verify_cookie_origin(request)
-
     payload = AuthService.decode_token(raw_refresh, expected_type="refresh")
     if not payload:
+        auth_rate_limiter.check_and_record(f"refresh:ip:{ip_address}", max_events=60, window_seconds=300, db=db)
         return _unauth_clear("Invalid or expired refresh token")
 
     session_id = payload.get("session_id")
+    auth_rate_limiter.check_and_record(
+        f"refresh:acct:{session_id}" if session_id else f"refresh:ip:{ip_address}",
+        max_events=60,
+        window_seconds=300,
+        db=db,
+    )
     jti = payload.get("jti")
     session = session_manager.validate_session(db, session_id)
     if not session:
@@ -439,27 +448,37 @@ def logout(
 ):
     """Invalidate current session via access token OR httpOnly refresh cookie, and clear cookie (SEC-05)."""
     ip_address = resolve_client_ip(request)
-    auth_rate_limiter.check_and_record(f"logout:ip:{ip_address}", max_events=60, window_seconds=300, db=db)
     session_id = None
     username = "anonymous"
     user_id = None
     auth_hdr = request.headers.get("Authorization") or ""
+    has_bearer = False
     if auth_hdr.lower().startswith("bearer "):
         tok = auth_hdr.split(" ", 1)[1].strip()
         payload = AuthService.decode_token(tok, expected_type="access")
         if payload:
+            has_bearer = True
             session_id = payload.get("session_id")
             username = payload.get("sub") or username
             user_id = payload.get("user_id")
-    if not session_id:
-        raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
-        if raw_refresh:
-            _verify_cookie_origin(request)
-            payload = AuthService.decode_token(raw_refresh, expected_type="refresh")
-            if payload:
-                session_id = payload.get("session_id")
-                username = payload.get("sub") or username
-                user_id = payload.get("user_id")
+
+    raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+    has_origin_hdr = bool(request.headers.get("origin") or request.headers.get("referer"))
+    # Verify Origin before any cookie clearing or audit logging on non-bearer / origin-bearing requests.
+    if has_origin_hdr or (not has_bearer):
+        _verify_cookie_origin(request)
+
+    if not session_id and raw_refresh:
+        payload = AuthService.decode_token(raw_refresh, expected_type="refresh")
+        if payload:
+            session_id = payload.get("session_id")
+            username = payload.get("sub") or username
+            user_id = payload.get("user_id")
+
+    # Cookie-less & bearer-less requests emit no cookie-clearing headers and do not spam audit logs.
+    if not has_bearer and not raw_refresh and not session_id:
+        return {"message": "Logged out"}
+
     if session_id:
         session_manager.invalidate_session(db, session_id)
     _clear_refresh_cookie(response)

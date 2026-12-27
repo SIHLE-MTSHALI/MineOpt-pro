@@ -4,6 +4,15 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.35.0] — 2026-12-27 (Wave 24: Tenant Guard Expansion, Auth Hardening, Observability Idempotency, OIDC Provenance & Dev Toolchain Audit)
+
+### Security & Fixed
+- **Tenant Isolation Expansion (`SIX-10`, `NEW-01`–`NEW-04`)**: Hardened `backend/app/services/tenant_guard.py` to reject cross-site ownership/FK reassignment in bulk `UPDATE SET` clauses, guard Core `insert()` / `bulk_insert_mappings()` / `insert().from_select()`, tenant-filter top-level Core `select(Table)`, filter nested subqueries inside bulk `UPDATE`/`DELETE`, and unwrap `Alias` FROM clauses.
+- **Auth CSRF & Rate-Limit Hardening**: Enforced `_verify_cookie_origin` before cookie/rate-limit handling on `/auth/token/refresh` and `/auth/logout`, stopped emitting `Set-Cookie` deletion headers on cookie-less requests, stopped spamming anonymous logout audit logs, removed pre-auth IP rate limits that blocked cookie clearing on logout, and replaced cross-IP global username lockout (`login:user:<name>`) with scoped per-IP and per-`(IP, username)` throttling.
+- **Observability Idempotency (`SIX-24`)**: Routed direct `increment_metric` Redis writes through the idempotent Lua flush path (eliminating non-idempotent `hincrby` commit-then-timeout double-counting), respected `_flush_pending_redis_deltas` return value in `get_metrics_snapshot()`, and serialized + cleaned `applied:*` markers in `reset_metrics()`.
+- **Release Workflow Trust & OIDC Attestations (`SIX-25`)**: Fixed `gh api --paginate` multi-page jq bug with `jq -rs`, bound release verification to `.github/workflows/ci.yml` + `postgres-migrations` check run on the exact commit SHA, kept GPG tag check advisory-recorded, and added SHA-pinned `actions/attest-build-provenance@v2.4.0` for `provenance.json` and `SHA256SUMS.txt`.
+- **Docs Generator & Test DB Hygiene**: Fixed `generate_api_docs.py` (`GET /health/` → `Public`, `/auth/logout` → `Public / Optional JWT`, `/auth/users/me` & session routes → `JWT (User Scope)`), removed nonexistent `/health/live`, and disposed SQLAlchemy `engine` before unlinking temp SQLite files in `conftest.py`.
+
 ## [2.34.0] — 2026-12-27 (Wave 23: PostgreSQL Migration Parity, PG 16 CI Gate & Production Runtime Hardening)
 
 ### Fixed

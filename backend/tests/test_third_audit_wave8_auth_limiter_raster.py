@@ -62,7 +62,8 @@ def test_sec05_cookie_only_refresh_and_expired_access_logout(w8_client):
     client_no_cookie = TestClient(app)
     no_cookie_ref = client_no_cookie.post("/auth/token/refresh", json={"refresh_token": cookie_val})
     assert no_cookie_ref.status_code == 401
-    assert "mineopt_refresh_token=" in no_cookie_ref.headers.get("set-cookie", "")
+    # Sixth Audit Wave 24: cookie-less refresh must return 401 without emitting Set-Cookie deletion headers.
+    assert "set-cookie" not in {k.lower() for k in no_cookie_ref.headers.keys()}
 
     # Expired/invalid access token logout with valid cookie MUST still revoke the session & clear cookie!
     out = client.post(

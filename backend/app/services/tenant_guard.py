@@ -23,7 +23,8 @@ from fastapi import HTTPException, status
 from sqlalchemy import Table, event, inspect as sa_inspect, select
 from sqlalchemy.orm import Session, with_loader_criteria
 from sqlalchemy.sql import visitors
-from sqlalchemy.sql.selectable import Select
+from sqlalchemy.sql.elements import BindParameter
+from sqlalchemy.sql.selectable import Alias, Select
 
 from ..database import Base
 
@@ -600,13 +601,132 @@ def _build_table_site_filter_expr(
     return tbl.c[first_fk].in_(sub_expr)
 
 
+def _extract_ownership_col_values(stmt: Any, parameters: Any, col_name: str) -> Tuple[bool, List[Any], bool]:
+    """Extract literal/bound values assigned to col_name on INSERT/UPDATE.
+
+    Returns (found, values, has_unverifiable_expr).
+    """
+    found = False
+    values: List[Any] = []
+    unverifiable = False
+
+    stmt_vals = getattr(stmt, "_values", None)
+    if stmt_vals:
+        for k, v in stmt_vals.items():
+            kname = getattr(k, "name", None) or (k if isinstance(k, str) else None)
+            if kname != col_name:
+                continue
+            found = True
+            if isinstance(v, BindParameter):
+                if v.value is not None or not v.expanding:
+                    values.append(v.value)
+            elif hasattr(v, "__clause_element__") or hasattr(v, "_compiler_dispatch"):
+                # Non-literal SQL expression (e.g. subquery/func) cannot be statically proven safe.
+                unverifiable = True
+            else:
+                values.append(v)
+
+    multi_vals = getattr(stmt, "_multi_values", None)
+    if multi_vals:
+        for row_list in multi_vals:
+            for row_dict in row_list:
+                for k, v in row_dict.items():
+                    kname = getattr(k, "name", None) or (k if isinstance(k, str) else None)
+                    if kname != col_name:
+                        continue
+                    found = True
+                    if isinstance(v, BindParameter):
+                        values.append(v.value)
+                    elif hasattr(v, "__clause_element__") or hasattr(v, "_compiler_dispatch"):
+                        unverifiable = True
+                    else:
+                        values.append(v)
+
+    if isinstance(parameters, dict):
+        if col_name in parameters:
+            found = True
+            values.append(parameters[col_name])
+    elif isinstance(parameters, (list, tuple)):
+        for row in parameters:
+            if isinstance(row, dict) and col_name in row:
+                found = True
+                values.append(row[col_name])
+
+    return found, values, unverifiable
+
+
+def _verify_parent_fk_ids_in_sites(
+    session: Session,
+    path: List[Tuple[str, str, str]],
+    fk_values: List[Any],
+    authorized_sites: FrozenSet[str],
+    table_name: str,
+) -> None:
+    """Verify all non-null first-hop FK values resolve to rows inside authorized_sites."""
+    tables = Base.metadata.tables
+    non_null_ids = {v for v in fk_values if v is not None}
+    if not non_null_ids:
+        if table_name not in _OPTIONAL_SITE_TABLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied: missing tenant ownership FK for '{table_name}'",
+            )
+        return
+    if any(v is None for v in fk_values) and table_name not in _OPTIONAL_SITE_TABLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: NULL tenant ownership FK for '{table_name}'",
+        )
+
+    _first_fk, first_parent_tbl_name, first_parent_pk = path[0]
+    first_parent_tbl = tables[first_parent_tbl_name]
+    with tenant_bypass(session):
+        if len(path) == 1:
+            rows = session.execute(
+                select(first_parent_tbl.c[first_parent_pk], first_parent_tbl.c.site_id).where(
+                    first_parent_tbl.c[first_parent_pk].in_(non_null_ids)
+                )
+            ).fetchall()
+            allowed_ids = {r[0] for r in rows if r[1] in authorized_sites}
+        else:
+            # Build nested subquery checking parent ownership chain down to site_id.
+            sub_expr = None
+            for idx in range(len(path) - 1, 0, -1):
+                _fk_col, parent_tbl_name, parent_pk_col = path[idx]
+                p_tbl = tables[parent_tbl_name]
+                if idx == len(path) - 1:
+                    sub_expr = select(p_tbl.c[parent_pk_col]).where(
+                        p_tbl.c.site_id.in_(authorized_sites)
+                    )
+                else:
+                    next_fk_col, _, _ = path[idx + 1]
+                    sub_expr = select(p_tbl.c[parent_pk_col]).where(
+                        p_tbl.c[next_fk_col].in_(sub_expr)
+                    )
+            next_fk_col = path[1][0]
+            rows = session.execute(
+                select(first_parent_tbl.c[first_parent_pk]).where(
+                    first_parent_tbl.c[first_parent_pk].in_(non_null_ids),
+                    first_parent_tbl.c[next_fk_col].in_(sub_expr),
+                )
+            ).fetchall()
+            allowed_ids = {r[0] for r in rows}
+
+    unauthorized = non_null_ids - allowed_ids
+    if unauthorized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Cross-site ownership assignment forbidden for '{table_name}'",
+        )
+
+
 def _apply_nested_select_site_filters(
     stmt: Any,
     model_map: Dict[str, Any],
     paths: Dict[str, List[Tuple[str, str, str]]],
     authorized_sites: FrozenSet[str],
 ) -> Any:
-    """Inject tenant WHERE predicates inside subqueries/CTEs/joins (closes Query.count() bypass, SEC-F01)."""
+    """Inject tenant WHERE predicates inside subqueries/CTEs/joins/aliases (closes SEC-F01, NEW-02/03/04)."""
 
     def _inject(elem: Any) -> Any:
         if not isinstance(elem, Select):
@@ -614,14 +734,22 @@ def _apply_nested_select_site_filters(
         froms = elem.get_final_froms()
         extra_preds = []
         for fobj in froms:
-            if isinstance(fobj, Table):
+            # NEW-04: Unwrap Alias(Table) so aliased tables inside subqueries/CTEs are also filtered.
+            if isinstance(fobj, Alias) and isinstance(fobj.element, Table):
+                tname = fobj.element.name
+                col_holder = fobj
+            elif isinstance(fobj, Table):
                 tname = fobj.name
-                if tname == "sites":
-                    extra_preds.append(fobj.c.site_id.in_(authorized_sites))
-                elif tname not in GLOBAL_TABLES and tname in paths:
-                    expr = _build_table_site_filter_expr(tname, fobj, authorized_sites)
-                    if expr is not None:
-                        extra_preds.append(expr)
+                col_holder = fobj
+            else:
+                continue
+
+            if tname == "sites":
+                extra_preds.append(col_holder.c.site_id.in_(authorized_sites))
+            elif tname not in GLOBAL_TABLES and tname in paths:
+                expr = _build_table_site_filter_expr(tname, col_holder, authorized_sites)
+                if expr is not None:
+                    extra_preds.append(expr)
         if not extra_preds:
             return None
         return elem.where(*extra_preds)
@@ -630,7 +758,7 @@ def _apply_nested_select_site_filters(
 
 
 def _do_orm_execute_tenant_guard(execute_state: Any) -> None:
-    """Attach tenant-isolation predicates to ORM SELECT, COUNT/subquery, UPDATE, and DELETE queries (SEC-F01)."""
+    """Attach tenant-isolation predicates to ORM SELECT, Core SELECT, INSERT, UPDATE, and DELETE queries."""
     if execute_state.execution_options.get("tenant_bypass"):
         return
     session = execute_state.session
@@ -641,25 +769,147 @@ def _do_orm_execute_tenant_guard(execute_state: Any) -> None:
     model_map = get_table_to_model()
     paths = get_ownership_paths()
 
-    # SEC-F01: Enforce tenant WHERE predicate on bulk ORM UPDATE / DELETE statements!
+    # NEW-01: Guard Core insert() / bulk_insert_mappings() / insert().from_select().
+    if execute_state.is_insert:
+        stmt = execute_state.statement
+        target_tbl = getattr(stmt, "table", None)
+        if isinstance(target_tbl, Table):
+            tname = target_tbl.name
+            if tname in GLOBAL_TABLES:
+                return
+            if tname != "sites" and tname not in paths:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Tenant ownership undefined for table '{tname}'",
+                )
+            sel_src = getattr(stmt, "select", None)
+            if sel_src is not None:
+                filtered_sel = _apply_nested_select_site_filters(
+                    sel_src, model_map, paths, authorized_sites
+                )
+                execute_state.statement = stmt.from_select(
+                    getattr(stmt, "_select_names", []), filtered_sel
+                )
+                return
+            path = [] if tname == "sites" else paths[tname]
+            if not path:
+                found, vals, unverifiable = _extract_ownership_col_values(
+                    stmt, execute_state.parameters, "site_id"
+                )
+                if unverifiable:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Unverifiable site_id expression in INSERT into '{tname}'",
+                    )
+                if not found:
+                    if tname not in _OPTIONAL_SITE_TABLES:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=f"Access denied: missing site_id in INSERT into '{tname}'",
+                        )
+                else:
+                    for v in vals:
+                        if v is None:
+                            if tname not in _OPTIONAL_SITE_TABLES:
+                                raise HTTPException(
+                                    status_code=status.HTTP_403_FORBIDDEN,
+                                    detail=f"Access denied: NULL site_id in INSERT into '{tname}'",
+                                )
+                        elif v not in authorized_sites:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail=f"Access denied to site {v}",
+                            )
+            else:
+                first_fk = path[0][0]
+                found, vals, unverifiable = _extract_ownership_col_values(
+                    stmt, execute_state.parameters, first_fk
+                )
+                if unverifiable:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Unverifiable ownership FK expression in INSERT into '{tname}'",
+                    )
+                if found:
+                    _verify_parent_fk_ids_in_sites(session, path, vals, authorized_sites, tname)
+                elif tname not in _OPTIONAL_SITE_TABLES:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Access denied: missing ownership FK '{first_fk}' in INSERT into '{tname}'",
+                    )
+        return
+
+    # SEC-F01 / SIX-10 / NEW-03: Enforce tenant WHERE predicate AND validate SET ownership on bulk UPDATE/DELETE.
     if execute_state.is_update or execute_state.is_delete:
         stmt = execute_state.statement
         target_tbl = getattr(stmt, "table", None)
         if isinstance(target_tbl, Table):
             tname = target_tbl.name
             if tname == "sites":
-                execute_state.statement = stmt.where(target_tbl.c.site_id.in_(authorized_sites))
+                if execute_state.is_update:
+                    found, vals, unverifiable = _extract_ownership_col_values(
+                        stmt, execute_state.parameters, "site_id"
+                    )
+                    if unverifiable or (found and any(v not in authorized_sites for v in vals)):
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Cross-site ownership reassignment forbidden",
+                        )
+                stmt = stmt.where(target_tbl.c.site_id.in_(authorized_sites))
             elif tname in GLOBAL_TABLES:
                 return
             elif tname in paths:
+                if execute_state.is_update:
+                    path = paths[tname]
+                    if not path:
+                        found, vals, unverifiable = _extract_ownership_col_values(
+                            stmt, execute_state.parameters, "site_id"
+                        )
+                        if unverifiable:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail=f"Cross-site ownership reassignment forbidden on '{tname}'",
+                            )
+                        if found:
+                            for v in vals:
+                                if v is None:
+                                    if tname not in _OPTIONAL_SITE_TABLES:
+                                        raise HTTPException(
+                                            status_code=status.HTTP_403_FORBIDDEN,
+                                            detail=f"NULL site_id assignment forbidden on '{tname}'",
+                                        )
+                                elif v not in authorized_sites:
+                                    raise HTTPException(
+                                        status_code=status.HTTP_403_FORBIDDEN,
+                                        detail=f"Cross-site ownership reassignment forbidden on '{tname}'",
+                                    )
+                    else:
+                        first_fk = path[0][0]
+                        found, vals, unverifiable = _extract_ownership_col_values(
+                            stmt, execute_state.parameters, first_fk
+                        )
+                        if unverifiable:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail=f"Unverifiable ownership FK reassignment forbidden on '{tname}'",
+                            )
+                        if found:
+                            _verify_parent_fk_ids_in_sites(session, path, vals, authorized_sites, tname)
                 expr = _build_table_site_filter_expr(tname, target_tbl, authorized_sites)
                 if expr is not None:
-                    execute_state.statement = stmt.where(expr)
+                    stmt = stmt.where(expr)
             else:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=f"Tenant ownership undefined for table '{tname}'",
                 )
+        # NEW-03: Also tenant-filter any nested subqueries/CTEs inside UPDATE/DELETE.
+        has_nested = any(
+            isinstance(node, Select) for node in visitors.iterate(stmt)
+        )
+        if has_nested:
+            stmt = _apply_nested_select_site_filters(stmt, model_map, paths, authorized_sites)
+        execute_state.statement = stmt
         return
 
     if not execute_state.is_select:
@@ -667,8 +917,11 @@ def _do_orm_execute_tenant_guard(execute_state: Any) -> None:
 
     # Inspect ALL tables across column descriptions, joins, aliases, subqueries, and CTEs.
     target_tables: Set[str] = set()
+    has_orm_entity = False
     for desc in execute_state.statement.column_descriptions or ():
         entity = desc.get("entity")
+        if entity is not None:
+            has_orm_entity = True
         tbl = getattr(entity, "__table__", None) if entity is not None else None
         if tbl is not None:
             target_tables.add(tbl.name)
@@ -704,24 +957,67 @@ def _do_orm_execute_tenant_guard(execute_state: Any) -> None:
             )
 
     stmt = execute_state.statement
-    # Apply explicit subquery/CTE/aggregate tenant filters so Query.count() cannot drop criteria!
+    # Apply explicit subquery/CTE/aggregate tenant filters AND top-level Core select(Table) filters (NEW-02).
     has_nested_select = any(
         isinstance(node, Select) and node is not stmt
         for node in visitors.iterate(stmt)
     )
-    if has_nested_select and target_tables:
+    if (has_nested_select or not has_orm_entity) and target_tables:
         stmt = _apply_nested_select_site_filters(stmt, model_map, paths, authorized_sites)
     if criteria_opts:
         stmt = stmt.options(*criteria_opts)
     execute_state.statement = stmt
 
 
+_ORIG_BULK_INSERT_MAPPINGS = Session.bulk_insert_mappings
+
+
+def _guarded_bulk_insert_mappings(self: Session, mapper: Any, mappings: Any, *args: Any, **kwargs: Any):
+    """NEW-01: Enforce tenant site/FK ownership on Session.bulk_insert_mappings()."""
+    guarded, authorized_sites = _is_guarded(self)
+    if guarded and authorized_sites is not None:
+        mapped_cls = mapper if hasattr(mapper, "__table__") else getattr(mapper, "class_", None)
+        tbl = getattr(mapped_cls, "__table__", None) if mapped_cls is not None else None
+        if isinstance(tbl, Table):
+            tname = tbl.name
+            if tname not in GLOBAL_TABLES:
+                paths = get_ownership_paths()
+                if tname != "sites" and tname not in paths:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Tenant ownership undefined for table '{tname}'",
+                    )
+                path = [] if tname == "sites" else paths[tname]
+                rows = list(mappings) if not isinstance(mappings, list) else mappings
+                if not path:
+                    for row in rows:
+                        sid = row.get("site_id") if isinstance(row, dict) else None
+                        if sid is None:
+                            if tname not in _OPTIONAL_SITE_TABLES:
+                                raise HTTPException(
+                                    status_code=status.HTTP_403_FORBIDDEN,
+                                    detail=f"Access denied: missing site_id in bulk insert into '{tname}'",
+                                )
+                        elif sid not in authorized_sites:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail=f"Access denied to site {sid}",
+                            )
+                else:
+                    first_fk = path[0][0]
+                    fk_vals = [row.get(first_fk) if isinstance(row, dict) else None for row in rows]
+                    _verify_parent_fk_ids_in_sites(self, path, fk_vals, authorized_sites, tname)
+        mappings = rows if "rows" in locals() else mappings
+    return _ORIG_BULK_INSERT_MAPPINGS(self, mapper, mappings, *args, **kwargs)
+
+
 def register_tenant_guard() -> None:
-    """Idempotently register SQLAlchemy Session tenant listeners."""
+    """Idempotently register SQLAlchemy Session tenant listeners and bulk-insert guard."""
     global _GUARD_REGISTERED
     if _GUARD_REGISTERED:
         return
     event.listen(Session, "before_flush", _before_flush_tenant_guard)
     event.listen(Session, "after_flush", _after_flush_tenant_guard)
     event.listen(Session, "do_orm_execute", _do_orm_execute_tenant_guard)
+    Session.bulk_insert_mappings = _guarded_bulk_insert_mappings  # type: ignore[method-assign]
     _GUARD_REGISTERED = True

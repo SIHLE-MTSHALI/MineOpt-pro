@@ -167,7 +167,7 @@ def _mark_redis_metrics_down() -> None:
 
 
 def increment_metric(name: str, amount: int = 1) -> int:
-    """Thread-safely increment a metric counter (buffering outage deltas for Redis)."""
+    """Thread-safely increment a metric counter via idempotent Lua flush (SIX-24)."""
     delta = int(amount)
     with _METRICS_LOCK:
         next_val = _METRICS.get(name, 0) + delta
@@ -175,39 +175,34 @@ def increment_metric(name: str, amount: int = 1) -> int:
     redis_configured = bool(os.environ.get("REDIS_URL", "").strip())
     r_client = _get_metrics_redis()
     if r_client is not None:
+        if delta != 0:
+            with _METRICS_LOCK:
+                _PENDING_REDIS_DELTAS[name] = _PENDING_REDIS_DELTAS.get(name, 0) + delta
         if not _flush_pending_redis_deltas(r_client):
             _mark_redis_metrics_down()
-            with _METRICS_LOCK:
-                _PENDING_REDIS_DELTAS[name] = _PENDING_REDIS_DELTAS.get(name, 0) + delta
-            return next_val
-        try:
-            return int(r_client.hincrby(_REDIS_METRICS_PREFIX, name, delta))
-        except Exception:
-            _mark_redis_metrics_down()
-            with _METRICS_LOCK:
-                _PENDING_REDIS_DELTAS[name] = _PENDING_REDIS_DELTAS.get(name, 0) + delta
-    elif redis_configured:
+        return next_val
+    if redis_configured and delta != 0:
         with _METRICS_LOCK:
             _PENDING_REDIS_DELTAS[name] = _PENDING_REDIS_DELTAS.get(name, 0) + delta
     return next_val
 
 
 def get_metrics_snapshot() -> Dict[str, int]:
-    """Return merged multi-worker Redis snapshot (flushing buffered outage deltas first)."""
+    """Return merged multi-worker Redis snapshot without double-counting ambiguous inflights (SIX-24)."""
     r_client = _get_metrics_redis()
     if r_client is not None:
+        flushed = _flush_pending_redis_deltas(r_client)
+        if not flushed:
+            _mark_redis_metrics_down()
+            with _METRICS_LOCK:
+                return dict(_METRICS)
         try:
-            _flush_pending_redis_deltas(r_client)
             raw = r_client.hgetall(_REDIS_METRICS_PREFIX) or {}
             merged = {
                 (k.decode("utf-8") if isinstance(k, bytes) else str(k)): int(v)
                 for k, v in raw.items()
             }
             with _METRICS_LOCK:
-                if _INFLIGHT_BATCH is not None:
-                    for k, v in _INFLIGHT_BATCH[1].items():
-                        if v != 0:
-                            merged[k] = merged.get(k, 0) + v
                 for k, v in _PENDING_REDIS_DELTAS.items():
                     if v != 0:
                         merged[k] = merged.get(k, 0) + v
@@ -234,18 +229,28 @@ def render_prometheus_metrics() -> str:
 
 
 def reset_metrics() -> None:
-    """Clear in-process counters, pending Redis deltas, and Redis metrics hash (for tests)."""
+    """Clear in-process counters, pending Redis deltas, marker keys, and Redis metrics hash (for tests)."""
     global _INFLIGHT_BATCH
-    with _METRICS_LOCK:
-        _METRICS.clear()
-        _PENDING_REDIS_DELTAS.clear()
-        _INFLIGHT_BATCH = None
-    r_client = _get_metrics_redis()
-    if r_client is not None:
-        try:
-            r_client.delete(_REDIS_METRICS_PREFIX)
-        except Exception:
-            pass
+    with _FLUSH_LOCK:
+        with _METRICS_LOCK:
+            _METRICS.clear()
+            _PENDING_REDIS_DELTAS.clear()
+            _INFLIGHT_BATCH = None
+        r_client = _get_metrics_redis()
+        if r_client is not None:
+            try:
+                r_client.delete(_REDIS_METRICS_PREFIX)
+                marker_pattern = f"{_REDIS_METRICS_PREFIX}:applied:*"
+                if hasattr(r_client, "scan_iter"):
+                    marker_keys = list(r_client.scan_iter(match=marker_pattern))
+                    if marker_keys:
+                        r_client.delete(*marker_keys)
+                elif hasattr(r_client, "keys"):
+                    marker_keys = list(r_client.keys(marker_pattern))
+                    if marker_keys:
+                        r_client.delete(*marker_keys)
+            except Exception:
+                pass
 
 
 def _hash_ref(value: Any) -> str:
