@@ -366,7 +366,8 @@ class KrigingService:
         if allow_idw_fallback:
             return self._kriging_simple(
                 samples, target_points, variogram_params,
-                max_samples, min_samples, search_radius
+                max_samples, min_samples, search_radius,
+                allow_idw_fallback=True,
             )
         raise RuntimeError("PyKrige is required for ordinary kriging when allow_idw_fallback=False.")
     
@@ -597,9 +598,10 @@ class KrigingService:
         params: VariogramParams,
         max_samples: int,
         min_samples: int,
-        search_radius: Optional[float]
+        search_radius: Optional[float],
+        allow_idw_fallback: bool = True,
     ) -> List[BlockEstimate]:
-        """Fallback IDW sharing exact anisotropy & azimuth transform with PyKrige path (GEO-R6)."""
+        """Fallback IDW sharing exact anisotropy, azimuth & fallback contract with PyKrige path (GEO-R6, SIX-23)."""
         transform_fn = self._build_aniso_transform(params)
         estimates: List[BlockEstimate] = []
         for i, (tx, ty, tz) in enumerate(target_points):
@@ -613,7 +615,7 @@ class KrigingService:
                 search_radius=search_radius,
                 transform_fn=transform_fn,
             )
-            if used_count >= min_samples and math.isfinite(est_val):
+            if allow_idw_fallback and used_count > 0 and math.isfinite(est_val):
                 estimates.append(BlockEstimate(
                     block_id=f"block_{i}",
                     x=tx,

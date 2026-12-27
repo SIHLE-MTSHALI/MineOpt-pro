@@ -153,7 +153,9 @@ export default function MineDesignPanel() {
 
       const surfs = surfRes.status === 'fulfilled' && Array.isArray(surfRes.value) ? surfRes.value : [];
       setSurfaces(surfs);
-      const topo = surfs.find((s) => s.surface_type === 'terrain');
+      const topo =
+        surfs.find((s) => s.surface_type === 'terrain' && s.source_type !== 'pit_carved') ||
+        surfs.find((s) => s.surface_type === 'terrain');
       const pit = surfs.find((s) => s.surface_type === 'pit_design') || surfs[1];
       if (topo) {
         setTopoSurfaceId((prev) => prev || topo.surface_id);
@@ -432,6 +434,7 @@ export default function MineDesignPanel() {
         batter_angle_deg: Number(batterAngle),
         berm_width_m: Number(bermWidth),
         ramp_width_m: Number(rampWidth),
+        top_surface_id: topoSurfaceId || undefined,
         three_phase_pushbacks: threePhase,
       });
       const carvedId = res?.carved_surface_id || res?.pit_shell?.carved_surface_id;

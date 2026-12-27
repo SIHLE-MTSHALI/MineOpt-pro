@@ -4,6 +4,18 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.38.0 — 2026-12-28 — Wave 27: Pit Safety, Terrain Conformance, Surface & Kriging Parity
+
+- **GitHub Issue:** `#201`
+- **Audit Scope:** `SIX-05`, `SIX-06`, `SIX-23`, plus Pit/Surface/Cut-Fill/Blast PPV/Block Model gaps.
+- **Key Changes:**
+  - `backend/app/services/pit_design_service.py`: added `_tessellate_floor_terrain_conforming()`, interior triangle clearance audit oracle, structured zero-bench pinched-out return, full-grid blast PPV timing computation (`>900` holes), and exact edge-strip cut/fill integration.
+  - `backend/app/services/pit_optimizer_service.py`, `frontend/src/components/workspace/panels/MineDesignPanel.jsx`: excluded `pit_carved` from auto terrain selection, validated `num_benches` vs `base_rl`, returned `effective_base_rl`, and sent explicit `top_surface_id` from UI.
+  - `backend/app/services/kriging_service.py`, `backend/app/routers/surface_router.py`, `backend/app/services/block_model_service.py`: unified `allow_idw_fallback` parity, added `source_type`/`source_reference` + falsy-zero extent fix on `SurfaceResponse`, and sanitized non-finite `cv_rmse`.
+  - Tests: `backend/tests/test_sixth_audit_wave27_pit_safety_and_geology.py`.
+
+---
+
 ## v2.37.0 — 2026-12-28 — Wave 26: Material Flow, CHPP & Stockpile Fidelity
 
 - **GitHub Issue:** `#200`

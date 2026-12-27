@@ -14,6 +14,7 @@ Integrates with KrigingService for grade estimation.
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple, Any
 from datetime import datetime
+import math
 import uuid
 from sqlalchemy.orm import Session
 
@@ -386,14 +387,14 @@ class BlockModelService:
                     variogram_params.azimuth = az_v
                 result.variogram_params = variogram_params
             
-            # Cross-validation
+            # Cross-validation (sanitize non-finite RMSE before DB persistence)
             if config.run_cross_validation:
                 cv_rmse = self.kriging.cross_validate(
                     samples, 
                     variogram_params,
                     config.method
                 )
-                result.cv_rmse = cv_rmse
+                result.cv_rmse = float(cv_rmse) if (cv_rmse is not None and math.isfinite(float(cv_rmse))) else None
             
             # Get blocks
             blocks = self.db.query(Block).filter(

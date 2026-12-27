@@ -78,6 +78,8 @@ class SurfaceResponse(BaseModel):
     name: str
     surface_type: str
     seam_name: Optional[str]
+    source_type: Optional[str] = None
+    source_reference: Optional[str] = None
     vertex_count: int
     triangle_count: int
     area_m2: Optional[float]
@@ -266,11 +268,13 @@ def get_surface(
         name=surface.name,
         surface_type=surface.surface_type,
         seam_name=surface.seam_name,
+        source_type=surface.source_type,
+        source_reference=surface.source_reference,
         vertex_count=surface.vertex_count,
         triangle_count=surface.triangle_count,
         area_m2=surface.area_m2,
-        extent_min=[surface.min_x, surface.min_y, surface.min_z] if surface.min_x else None,
-        extent_max=[surface.max_x, surface.max_y, surface.max_z] if surface.max_x else None,
+        extent_min=[surface.min_x, surface.min_y, surface.min_z] if surface.min_x is not None else None,
+        extent_max=[surface.max_x, surface.max_y, surface.max_z] if surface.max_x is not None else None,
         vertices=surface.vertex_data or [],
         triangles=surface.triangle_data or [],
         created_at=surface.created_at
@@ -299,11 +303,13 @@ def list_surfaces_for_site(
             name=s.name,
             surface_type=s.surface_type,
             seam_name=s.seam_name,
+            source_type=s.source_type,
+            source_reference=s.source_reference,
             vertex_count=s.vertex_count,
             triangle_count=s.triangle_count,
             area_m2=s.area_m2,
-            extent_min=[s.min_x, s.min_y, s.min_z] if s.min_x else None,
-            extent_max=[s.max_x, s.max_y, s.max_z] if s.max_x else None,
+            extent_min=[s.min_x, s.min_y, s.min_z] if s.min_x is not None else None,
+            extent_max=[s.max_x, s.max_y, s.max_z] if s.max_x is not None else None,
             created_at=s.created_at
         )
         for s in surfaces
