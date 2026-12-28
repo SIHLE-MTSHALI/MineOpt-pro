@@ -136,6 +136,41 @@ jobs:
       - name: Run root module resolution test
         working-directory: .
         run: python -m pytest tests/test_root_app_module_resolution.py
+      - name: Validate Docker Compose dev and production overlays
+        working-directory: .
+        run: |
+          PG_TEST_VAL="$(python -c "import secrets; print(secrets.token_hex(16))")"
+          REDIS_TEST_VAL="$(python -c "import secrets; print(secrets.token_hex(16))")"
+          SK_TEST_VAL="$(python -c "import secrets; print(secrets.token_urlsafe(48))")"
+          POSTGRES_PASSWORD="$PG_TEST_VAL" SECRET_KEY="$SK_TEST_VAL" \
+            docker compose config --format json > /tmp/compose_dev.json
+          POSTGRES_PASSWORD="$PG_TEST_VAL" REDIS_PASSWORD="$REDIS_TEST_VAL" \
+            SECRET_KEY="$SK_TEST_VAL" \
+            CORS_ORIGINS=https://mineopt.example.com \
+            TRUSTED_PROXY_IPS=172.18.0.10 \
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml config --format json > /tmp/compose_prod.json
+          REDIS_TEST_VAL="$REDIS_TEST_VAL" python - <<'PY'
+          import json, os
+          dev = json.load(open("/tmp/compose_dev.json", encoding="utf-8"))
+          prod = json.load(open("/tmp/compose_prod.json", encoding="utf-8"))
+          assert dev["services"]["backend"]["environment"]["ENVIRONMENT"] == "development"
+          assert "REDIS_PASSWORD" in dev["services"]["backend"]["environment"]
+          prod_be = prod["services"]["backend"]
+          assert prod_be["environment"]["ENVIRONMENT"] == "production"
+          assert prod_be["environment"]["COOKIE_SECURE"] == "true"
+          assert prod_be["environment"]["REDIS_PASSWORD"] == os.environ["REDIS_TEST_VAL"]
+          assert not prod_be.get("ports"), f"Prod backend must not publish ports: {prod_be.get('ports')}"
+          assert not prod["services"]["postgres"].get("ports"), "Prod postgres must not publish ports"
+          assert not prod["services"]["redis"].get("ports"), "Prod redis must not publish ports"
+          cmd = prod_be.get("command") or []
+          cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+          assert "alembic upgrade head" not in cmd_str, f"Prod command must not duplicate migration: {cmd_str}"
+          fe_ports = prod["services"]["frontend"].get("ports") or []
+          assert fe_ports and all(p.get("host_ip") == "127.0.0.1" for p in fe_ports), (
+              f"Prod frontend must bind loopback only behind TLS terminator: {fe_ports}"
+          )
+          print("Docker Compose dev & prod overlay validation OK")
+          PY
 
   postgres-migrations:
     runs-on: ubuntu-latest
@@ -248,7 +283,12 @@ jobs:
                   "VALUES ('t-001', :h, :p, 100.0), ('t-002', :h, :p, 200.0)"
               ), {"h": h_id, "p": p1})
           PY
-          alembic upgrade head
+          if alembic upgrade head 2>/tmp/w17_strict_err.log; then
+            echo "ERROR: Wave 17 must fail closed on duplicate horizon_targets without explicit destructive opt-in" >&2
+            exit 1
+          fi
+          grep -q "horizon_targets" /tmp/w17_strict_err.log
+          MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true alembic upgrade head
           python - <<'PY'
           import os
           from datetime import datetime

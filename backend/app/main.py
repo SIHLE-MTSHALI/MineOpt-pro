@@ -82,9 +82,9 @@ def _run_database_setup() -> None:
 
     env = os.environ.get("ENVIRONMENT", "development").lower()
     validate_database_config(env=env)
-    if env == "production":
-        if os.environ.get("RUN_MIGRATIONS_ON_STARTUP", "false").lower() != "true":
-            return
+    default_migrate = "false" if env == "production" else "true"
+    if os.environ.get("RUN_MIGRATIONS_ON_STARTUP", default_migrate).strip().lower() != "true":
+        return
     backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     alembic_ini = os.path.join(backend_dir, "alembic.ini")
 

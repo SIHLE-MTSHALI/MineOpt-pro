@@ -30,7 +30,11 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     bind = op.get_bind()
-    strict = os.environ.get("MINEOPT_MIGRATION_STRICT", "false").lower() == "true"
+    allow_destructive = (
+        os.environ.get("MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE", "false").lower() == "true"
+        or os.environ.get("MINEOPT_MIGRATION_STRICT", "true").lower() == "false"
+    )
+    strict = not allow_destructive
 
     if not op.get_context().as_sql:
         orphan_schedules = [
@@ -49,7 +53,10 @@ def upgrade() -> None:
                 f"with orphaned period_id (sample: {sample})."
             )
             if strict:
-                raise RuntimeError(f"{msg} Set MINEOPT_MIGRATION_STRICT=false or clean rows before upgrading.")
+                raise RuntimeError(
+                    f"{msg} Clean orphan rows or set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
+                    "(or MINEOPT_MIGRATION_STRICT=false) before upgrading."
+                )
             _logger.warning("%s Nulling period_id to preserve rows as global rules.", msg)
             bind.execute(
                 sa.text(
@@ -75,7 +82,10 @@ def upgrade() -> None:
                 f"row(s) (sample: {sample})."
             )
             if strict:
-                raise RuntimeError(f"{msg} Set MINEOPT_MIGRATION_STRICT=false or clean rows before upgrading.")
+                raise RuntimeError(
+                    f"{msg} Clean orphan rows or set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
+                    "(or MINEOPT_MIGRATION_STRICT=false) before upgrading."
+                )
             _logger.warning("%s Deleting orphaned demand_fulfillments rows before FK enforcement.", msg)
             bind.execute(
                 sa.text(
@@ -107,25 +117,38 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-    null_req_count = bind.execute(
-        sa.text(
-            "SELECT COUNT(*) FROM schedule_run_requests "
-            "WHERE horizon_start_period IS NULL OR horizon_end_period IS NULL"
+    if not op.get_context().as_sql:
+        bind = op.get_bind()
+        allow_destructive = (
+            os.environ.get("MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE", "false").lower() == "true"
+            or os.environ.get("MINEOPT_MIGRATION_STRICT", "true").lower() == "false"
         )
-    ).scalar() or 0
-    if null_req_count:
-        _logger.warning(
-            "Wave 16 downgrade: deleting %d schedule_run_requests row(s) with NULL horizon bounds "
-            "before restoring NOT NULL constraint.",
-            null_req_count,
+        null_req_count = (
+            bind.execute(
+                sa.text(
+                    "SELECT COUNT(*) FROM schedule_run_requests "
+                    "WHERE horizon_start_period IS NULL OR horizon_end_period IS NULL"
+                )
+            ).scalar()
+            or 0
         )
-        bind.execute(
-            sa.text(
-                "DELETE FROM schedule_run_requests "
-                "WHERE horizon_start_period IS NULL OR horizon_end_period IS NULL"
+        if null_req_count:
+            msg = (
+                f"Wave 16 downgrade: found {null_req_count} schedule_run_requests row(s) with NULL "
+                "horizon bounds that violate NOT NULL."
             )
-        )
+            if not allow_destructive:
+                raise RuntimeError(
+                    f"{msg} Clean or backfill rows, or explicitly set "
+                    "MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true before downgrading."
+                )
+            _logger.warning("%s Deleting rows under explicit destructive migration opt-in.", msg)
+            bind.execute(
+                sa.text(
+                    "DELETE FROM schedule_run_requests "
+                    "WHERE horizon_start_period IS NULL OR horizon_end_period IS NULL"
+                )
+            )
 
     with op.batch_alter_table("schedule_run_requests") as batch_op:
         batch_op.alter_column("horizon_start_period", existing_type=sa.String(), nullable=False)

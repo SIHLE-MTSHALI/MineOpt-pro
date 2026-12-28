@@ -27,7 +27,7 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-def _dedupe_horizon_targets_portable(bind: sa.Connection) -> int:
+def _dedupe_horizon_targets_portable(bind: sa.Connection, allow_destructive: bool = False) -> int:
     """Portable deduplication of (horizon_id, period_id) rows with no SQLite-only rowid."""
     rows = bind.execute(
         sa.text(
@@ -41,12 +41,21 @@ def _dedupe_horizon_targets_portable(bind: sa.Connection) -> int:
         groups.setdefault((horizon_id, period_id), []).append(target_id)
 
     delete_ids: list[str] = []
-    for _key, ids in groups.items():
+    dup_keys: list[tuple[str, str, int]] = []
+    for key, ids in groups.items():
         if len(ids) > 1:
             # Keep the deterministically highest target_id (mirrors prior MAX retention intent).
             delete_ids.extend(ids[:-1])
+            dup_keys.append((key[0], key[1], len(ids)))
 
     if delete_ids:
+        if not allow_destructive:
+            raise RuntimeError(
+                f"Wave 17 preflight: found {len(dup_keys)} duplicate (horizon_id, period_id) group(s) "
+                f"in horizon_targets ({len(delete_ids)} row(s) would be deleted; sample keys: {dup_keys[:10]}, "
+                f"sample target_ids: {delete_ids[:10]}). Deduplicate manually or explicitly set "
+                "MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true (or MINEOPT_MIGRATION_QUARANTINE=true)."
+            )
         _logger.warning(
             "Wave 17 preflight: deduplicating %d duplicate horizon_targets row(s) "
             "(sample removed target_ids: %s).",
@@ -63,11 +72,15 @@ def _dedupe_horizon_targets_portable(bind: sa.Connection) -> int:
 
 def upgrade() -> None:
     bind = op.get_bind()
-    quarantine = os.environ.get("MINEOPT_MIGRATION_QUARANTINE", "false").lower() == "true"
+    allow_destructive = (
+        os.environ.get("MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE", "false").lower() == "true"
+        or os.environ.get("MINEOPT_MIGRATION_QUARANTINE", "false").lower() == "true"
+        or os.environ.get("MINEOPT_MIGRATION_STRICT", "true").lower() == "false"
+    )
 
     if not op.get_context().as_sql:
-        # SIX-01: Portable deduplication (works identically on PostgreSQL & SQLite).
-        _dedupe_horizon_targets_portable(bind)
+        # SIX-01/SIX-08: Fail closed by default; portable dedupe requires explicit opt-in.
+        _dedupe_horizon_targets_portable(bind, allow_destructive=allow_destructive)
 
     with op.batch_alter_table("horizon_targets") as batch_op:
         batch_op.create_unique_constraint(
@@ -90,11 +103,12 @@ def upgrade() -> None:
                 f"Wave 17 preflight: found {len(bad_windows)} leave_maintenance_windows row(s) "
                 f"with end_datetime <= start_datetime (sample: {bad_windows[:10]})."
             )
-            if not quarantine:
+            if not allow_destructive:
                 raise RuntimeError(
-                    f"{msg} Fix invalid rows or set MINEOPT_MIGRATION_QUARANTINE=true to remove them."
+                    f"{msg} Fix invalid rows or set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
+                    "(or MINEOPT_MIGRATION_QUARANTINE=true) to remove them."
                 )
-            _logger.warning("%s Removing invalid rows under MINEOPT_MIGRATION_QUARANTINE=true.", msg)
+            _logger.warning("%s Removing invalid rows under explicit destructive migration opt-in.", msg)
             for wid in bad_windows:
                 bind.execute(
                     sa.text("DELETE FROM leave_maintenance_windows WHERE window_id = :wid"),
@@ -121,11 +135,12 @@ def upgrade() -> None:
                 f"Wave 17 preflight: found {len(dup_pairs)} duplicate (period_id, personnel_id) "
                 f"group(s) in shift_assignments (sample: {sample})."
             )
-            if not quarantine:
+            if not allow_destructive:
                 raise RuntimeError(
-                    f"{msg} Resolve duplicate assignments or set MINEOPT_MIGRATION_QUARANTINE=true."
+                    f"{msg} Resolve duplicate assignments or set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
+                    "(or MINEOPT_MIGRATION_QUARANTINE=true)."
                 )
-            _logger.warning("%s Deduplicating shift_assignments under MINEOPT_MIGRATION_QUARANTINE=true.", msg)
+            _logger.warning("%s Deduplicating shift_assignments under explicit destructive migration opt-in.", msg)
             for pid, pers_id, _cnt in dup_pairs:
                 aids = [
                     r[0]

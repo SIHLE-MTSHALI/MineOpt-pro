@@ -4,6 +4,17 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.49.0 — 2026-12-28 — Wave 38: Production Deploy Hardening, Strict Migrations, Bound Provenance, Property Tests & Ops Runbook
+
+- **GitHub Issue:** `#220`
+- **Key Changes:**
+  - `backend/docker-entrypoint.sh`, `backend/app/main.py`, `docker-compose.yml`, `docker-compose.prod.yml`, `frontend/Dockerfile`, `frontend/nginx.conf`: `DEP-7-01..04` LF entrypoint with URL-encoded `REDIS_PASSWORD` injection, single locked migration + `RUN_MIGRATIONS_ON_STARTUP=false`, `exec "$@"`, `RUN_MIGRATIONS_ON_STARTUP` honored in all envs, `ENVIRONMENT=development` default, `REDISCLI_AUTH` healthcheck, `127.0.0.1:3000:8080`, prod `ports: !reset []` + `COOKIE_SECURE=true` + required `CORS_ORIGINS`/`TRUSTED_PROXY_IPS`/`REDIS_PASSWORD`/`SECRET_KEY`, pinned non-root Nginx `1.27-alpine` on `:8080`, edge `X-Forwarded-For $remote_addr`, and CSP `frame-src 'self' blob:` re-emitted in child blocks.
+  - `backend/migrations/versions/a7b1c2d3e4f5_wave16_demand_fks_and_nullable_run_horizons.py`, `backend/migrations/versions/b8c2d3e4f5a6_wave17_horizon_unique_and_shift_constraints.py`: `SIX-08` fail-closed non-destructive defaults across `upgrade()` and Wave 16 offline-safe `downgrade()`.
+  - `.github/workflows/release.yml`, `.github/workflows/ci.yml`: `DEP-7-06` Option A `ci.yml` `run_id`/`attempt`/`event`/job-ID binding, paginated `check-runs` cross-check, opt-in `REQUIRE_SIGNED_TAGS`, `jq -n` `provenance.json`, Compose dev/prod/loopback CI gate, and strict Wave 17 CI check.
+  - `backend/requirements.txt`, `backend/requirements.lock`, `backend/tests/test_seventh_audit_wave38_deploy_migrations_properties.py`, `backend/tests/test_sixth_audit_wave23_migrations_and_runtime.py`: added `hypothesis>=6.100.0`, recompiled 75-package hash-locked Linux Python 3.12 lockfile, 15 Wave 38 tests (5 Hypothesis property tests + 500-block 4D/EOP benchmark).
+  - `docs/OPERATIONS_RUNBOOK.md`, `SECURITY.md`, `README.md`: `DEP-7-05` ops runbook, cookie `Path=/`, `Python 3.12+`, exact verified test counts.
+  - Self-audit rounds: Round 1 caught 4 Medium + Low items (all fixed); Round 2 returned `CLEAN` (0 Critical / 0 High / 0 Medium).
+
 ## v2.48.0 — 2026-12-28 — Wave 37: Frontend 4D/Gantt Sync, EOP Rendering, CAD Pagination & Export Modal A11y
 
 - **GitHub Issue:** `#219`

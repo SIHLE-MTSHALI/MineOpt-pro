@@ -129,6 +129,13 @@ def test_wave17_portable_dedupe_and_wave23_round_trip_sqlite(tmp_path, monkeypat
             {"h": h_id, "p": p1},
         )
 
+    monkeypatch.delenv("MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE", raising=False)
+    monkeypatch.delenv("MINEOPT_MIGRATION_QUARANTINE", raising=False)
+    monkeypatch.delenv("MINEOPT_MIGRATION_STRICT", raising=False)
+    with pytest.raises(RuntimeError, match="horizon_targets"):
+        command.upgrade(cfg, "head")
+
+    monkeypatch.setenv("MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE", "true")
     command.upgrade(cfg, "head")
     with eng.connect() as conn:
         kept = conn.execute(

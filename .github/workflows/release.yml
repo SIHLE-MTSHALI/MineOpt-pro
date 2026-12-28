@@ -42,6 +42,7 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          REQUIRE_SIGNED_TAGS: ${{ vars.REQUIRE_SIGNED_TAGS || 'false' }}
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-$REF_NAME}"
@@ -63,26 +64,73 @@ jobs:
           TARGET_SHA="$(git rev-list -n 1 "refs/tags/$TAG")"
           echo "Verifying green ci.yml workflow run and check runs for commit $TARGET_SHA..."
           CI_STATUS="missing"
+          CI_RUN_ID=""
+          CI_RUN_ATTEMPT=""
+          CI_EVENT=""
+          CI_RUN_URL=""
+          CI_JOB_IDS_JSON="{}"
           for attempt in $(seq 1 36); do
-            WF_STATUS="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&per_page=20" | jq -r '
-              [.workflow_runs[]? | select(.head_sha == "'"$TARGET_SHA"'")]
-              | sort_by(.run_started_at // .created_at // "") | last as $run |
-              if $run == null then "missing"
-              elif $run.status != "completed" then "pending"
-              elif $run.conclusion == "success" then "ok"
-              else "failed" end
-            ')"
-            CHK_STATUS="$(gh api --paginate "repos/$REPO/commits/$TARGET_SHA/check-runs" | jq -rs '
-              [.[].check_runs[]?
-                | select(.app.slug == "github-actions")
-                | select(.name == "backend" or .name == "frontend" or .name == "postgres-migrations")]
-              | group_by(.name)
-              | map(sort_by(.started_at // .created_at // "") | last) as $latest |
-              if ([$latest[] | .name] | sort) != ["backend", "frontend", "postgres-migrations"] then "missing"
-              elif any($latest[]; .status != "completed") then "pending"
-              elif all($latest[]; .conclusion == "success") then "ok"
-              else "failed" end
-            ')"
+            RUN_JSON="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&per_page=100" 2>/dev/null | jq -c --arg sha "$TARGET_SHA" '
+              [.workflow_runs[]?
+                | select(.head_sha == $sha)
+                | select(.path == ".github/workflows/ci.yml")
+                | select(.event == "push" or .event == "workflow_dispatch")]
+              | sort_by(.run_started_at // .created_at // "") | last // empty
+            ' || true)"
+            if [[ -z "$RUN_JSON" ]]; then
+              WF_STATUS="missing"
+              CHK_STATUS="missing"
+            else
+              CI_RUN_ID="$(jq -r '.id' <<< "$RUN_JSON")"
+              CI_RUN_ATTEMPT="$(jq -r '.run_attempt // 1' <<< "$RUN_JSON")"
+              CI_EVENT="$(jq -r '.event' <<< "$RUN_JSON")"
+              CI_RUN_URL="$(jq -r '.html_url' <<< "$RUN_JSON")"
+              WF_STATUS="$(jq -r '
+                if .status != "completed" then "pending"
+                elif .conclusion == "success" then "ok"
+                else "failed" end
+              ' <<< "$RUN_JSON")"
+              JOBS_PAYLOAD="$(gh api "repos/$REPO/actions/runs/$CI_RUN_ID/attempts/$CI_RUN_ATTEMPT/jobs?per_page=100")"
+              JOB_RESULT="$(jq -c '
+                [.jobs[]?
+                  | select(.name == "backend" or .name == "frontend" or .name == "postgres-migrations")] as $req |
+                if ([$req[] | .name] | sort) != ["backend", "frontend", "postgres-migrations"] then
+                  {status: "missing", ids: {}}
+                elif any($req[]; .status != "completed") then
+                  {status: "pending", ids: {}}
+                elif all($req[]; .conclusion == "success") then
+                  {status: "ok", ids: (reduce $req[] as $j ({}; .[$j.name] = $j.id))}
+                else
+                  {status: "failed", ids: {}}
+                end
+              ' <<< "$JOBS_PAYLOAD")"
+              JOB_STATUS="$(jq -r '.status' <<< "$JOB_RESULT")"
+              CI_JOB_IDS_JSON="$(jq -c '.ids' <<< "$JOB_RESULT")"
+              # Cross-verify check-runs on TARGET_SHA match exact job IDs from this ci.yml run attempt
+              CHK_STATUS="$(gh api --paginate "repos/$REPO/commits/$TARGET_SHA/check-runs" | jq -rs --argjson ids "$CI_JOB_IDS_JSON" '
+                [.[].check_runs[]?
+                  | select(.app.slug == "github-actions")
+                  | select(.name == "backend" or .name == "frontend" or .name == "postgres-migrations")] as $all |
+                if ($ids | length) != 3 then
+                  "pending"
+                else
+                  (["backend", "frontend", "postgres-migrations"] | map(
+                    . as $name |
+                    ($ids[$name] | tonumber) as $jid |
+                    ($all | map(select(.id == $jid and .name == $name)) | first)
+                  )) as $matched |
+                  if any($matched[]; . == null) then "missing"
+                  elif any($matched[]; .status != "completed") then "pending"
+                  elif all($matched[]; .conclusion == "success") then "ok"
+                  else "failed" end
+                end
+              ')"
+              if [[ "$JOB_STATUS" == "failed" ]]; then
+                WF_STATUS="failed"
+              elif [[ "$JOB_STATUS" != "ok" && "$WF_STATUS" == "ok" ]]; then
+                WF_STATUS="$JOB_STATUS"
+              fi
+            fi
             if [[ "$WF_STATUS" == "failed" || "$CHK_STATUS" == "failed" ]]; then
               CI_STATUS="failed"
               break
@@ -102,10 +150,27 @@ jobs:
             exit 1
           fi
 
-          # Record tag signature status honestly (enforcing GPG/Sigstore requires maintainer signing key secret).
+          # Verify tag signature via local git trust store or GitHub annotated tag verification API
           TAG_SIGNED="false"
+          TAG_VERIFY_METHOD="none"
           if git verify-tag "$TAG" >/dev/null 2>&1; then
             TAG_SIGNED="true"
+            TAG_VERIFY_METHOD="git-verify-tag"
+          else
+            TAG_REF_JSON="$(gh api "repos/$REPO/git/ref/tags/$TAG" 2>/dev/null || true)"
+            TAG_OBJ_TYPE="$(jq -r '.object.type // empty' <<< "$TAG_REF_JSON")"
+            TAG_OBJ_SHA="$(jq -r '.object.sha // empty' <<< "$TAG_REF_JSON")"
+            if [[ "$TAG_OBJ_TYPE" == "tag" && -n "$TAG_OBJ_SHA" ]]; then
+              GH_VERIFIED="$(gh api "repos/$REPO/git/tags/$TAG_OBJ_SHA" 2>/dev/null | jq -r '.verification.verified // false' 2>/dev/null || echo "false")"
+              if [[ "$GH_VERIFIED" == "true" ]]; then
+                TAG_SIGNED="true"
+                TAG_VERIFY_METHOD="github-tag-api"
+              fi
+            fi
+          fi
+          if [[ "$REQUIRE_SIGNED_TAGS" == "true" && "$TAG_SIGNED" != "true" ]]; then
+            echo "REQUIRE_SIGNED_TAGS=true but tag $TAG is not cryptographically verified — refusing to publish release." >&2
+            exit 1
           fi
 
           # Determine previous semantic version tag strictly smaller than TAG
@@ -133,21 +198,41 @@ jobs:
           fi
 
           MANIFEST_DIR="$(mktemp -d)"
-          cat > "$MANIFEST_DIR/provenance.json" <<EOF
-          {
-            "repository": "$REPO",
-            "tag": "$TAG",
-            "version": "$VERSION",
-            "commit_sha": "$TARGET_SHA",
-            "tag_signature_verified": $TAG_SIGNED,
-            "required_workflow": ".github/workflows/ci.yml",
-            "required_checks_app": "github-actions",
-            "required_checks": ["backend", "postgres-migrations", "frontend"],
-            "oidc_attestation": "actions/attest-build-provenance",
-            "workflow_run_id": "${GITHUB_RUN_ID:-}",
-            "generated_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          }
-          EOF
+          jq -n \
+            --arg repository "$REPO" \
+            --arg tag "$TAG" \
+            --arg version "$VERSION" \
+            --arg commit_sha "$TARGET_SHA" \
+            --argjson tag_signature_verified "$TAG_SIGNED" \
+            --arg tag_verification_method "$TAG_VERIFY_METHOD" \
+            --argjson require_signed_tags "$([[ "$REQUIRE_SIGNED_TAGS" == "true" ]] && echo true || echo false)" \
+            --arg ci_workflow_run_id "$CI_RUN_ID" \
+            --argjson ci_workflow_run_attempt "${CI_RUN_ATTEMPT:-1}" \
+            --arg ci_workflow_event "$CI_EVENT" \
+            --arg ci_workflow_url "$CI_RUN_URL" \
+            --argjson ci_job_ids "$CI_JOB_IDS_JSON" \
+            --arg workflow_run_id "${GITHUB_RUN_ID:-}" \
+            --arg generated_at_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{
+              repository: $repository,
+              tag: $tag,
+              version: $version,
+              commit_sha: $commit_sha,
+              tag_signature_verified: $tag_signature_verified,
+              tag_verification_method: $tag_verification_method,
+              require_signed_tags: $require_signed_tags,
+              required_workflow: ".github/workflows/ci.yml",
+              required_checks_app: "github-actions",
+              required_checks: ["backend", "postgres-migrations", "frontend"],
+              ci_workflow_run_id: $ci_workflow_run_id,
+              ci_workflow_run_attempt: $ci_workflow_run_attempt,
+              ci_workflow_event: $ci_workflow_event,
+              ci_workflow_url: $ci_workflow_url,
+              ci_job_ids: $ci_job_ids,
+              oidc_attestation: "actions/attest-build-provenance",
+              workflow_run_id: $workflow_run_id,
+              generated_at_utc: $generated_at_utc
+            }' > "$MANIFEST_DIR/provenance.json"
           cp VERSION "$MANIFEST_DIR/VERSION"
           (cd "$MANIFEST_DIR" && sha256sum provenance.json VERSION > SHA256SUMS.txt)
           echo "MANIFEST_DIR=$MANIFEST_DIR" >> "$GITHUB_ENV"

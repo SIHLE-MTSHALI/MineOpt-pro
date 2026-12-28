@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.41.0"><strong>Latest Release: v2.41.0</strong></a> &middot;
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.49.0"><strong>Latest Release: v2.49.0</strong></a> &middot;
   <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases">All Releases</a> &middot;
   <a href="CHANGELOG.md">Changelog</a> &middot;
   <a href="docs/RELEASE_POLICY.md">Release Policy</a>
@@ -364,7 +364,9 @@ Workspace navigation follows a progressive 7-stage engineering ribbon backed by 
 
 ---
 
-## Key Engineering & Security Hardening (`v2.13.0` → `v2.41.0`)
+## Key Engineering & Security Hardening (`v2.13.0` → `v2.49.0`)
+
+- **Seventh Deep Audit Closure — Waves 31–38 (`v2.42.0`–`v2.49.0`):** Hardened HTML stakeholder decks with strict CSP + DOM-safe SVG and neutralized XLSX/CSV/DXF/ASCII .str/XML injection; enforced per-site RBAC (`user_can_write_site`) and zero-mutation viewer paths; closed ORM/Core/bulk/ON-CONFLICT/raw-SQL tenant guard bypasses; rolled out `FiniteBaseModel` across 33 routers/schemas; migrated async solves to DB-backed `optimization_jobs` with strict `0.0` unknown quality coverage; unified canonical site-local timezone contract (`time_contract.py`), AND-semantic precedence validation, and zero-capacity haulage off-periods; shipped Option A multi-calendar chronological 4D timelines, clipped CDT EOP TIN surfaces, watertight concave pit caps, and clipped cut/fill volumes; replaced grid-only IRR with exact polynomial/extremum bracketing, decoupled reconciliation coverage warnings, and fixed multi-format schedule exports; synced 4D/Gantt/EOP/CAD pagination/export modal a11y with per-version async job isolation; and hardened production Compose (`!reset []`, `COOKIE_SECURE=true`, `REDIS_PASSWORD` injection, non-root pinned Nginx on `:8080`, edge `X-Forwarded-For $remote_addr`, static-asset CSP), fail-closed migrations (`SIX-08`), workflow-run-bound provenance + opt-in `REQUIRE_SIGNED_TAGS`, Hypothesis property tests, 500-block 4D/EOP benchmark, and [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md).
 
 - **PostgreSQL-First Migrations & Sixth-Audit Closure (`v2.34.0`–`v2.39.0`):** Eliminated SQLite-only `rowid` migrations with portable preflights & live **PostGIS 16 `postgres-migrations` CI**, enforced `SECRET_KEY` fail-fast & CIDR proxy support, restored full async `/optimization/jobs` parameter parity & legacy `422` validation, unified `working_hours` & manual/solver roll-ups, persisted `opening_quality_coverage` & `ParcelTracked` coverage recomputation, fail-closed CHPP bounds & shared `evaluate_default_chpp_fallback()`, terrain-conforming Steiner Delaunay pit floor clearance oracle (zero interior penetrations on concave funnels), reconciliation window validation/proration/vintage lag warnings & survey exclusivity, and fail-closed budget bankability gates with token-Set UI busy tracking.
 - **4D Excavation Visualization & Stakeholder Export Suite (`v2.40.0`–`v2.41.0`):** Added `GET /schedule/versions/{id}/playback-4d` & `/eop-surface/{period_id}`, 5-state excavation visual language (`Active Coal`, `Active Waste`, `Partial`, `Mined-Out`, `Future`), 3 mined-out styles, 6 themes, dynamic site-aware legends, `ScheduleExportModal` + 7 export formats (`html_deck`, `pdf`, `xlsx`, `dxf`, `geojson`, `msp_xml`, `csv_zip`), 3D snapshot/storyboard/WebM capture, sanitized CSV/ZIP exports, and `viewer` read-only POST RBAC alignment.
@@ -401,11 +403,17 @@ docker compose up --build
 - **Web App:** `http://localhost:3000`
 - **API & Swagger Docs:** `http://localhost:8000/docs`
 
-*(Alembic migrations run automatically on backend container startup.)*
+*(Alembic migrations run automatically once via `backend/docker-entrypoint.sh` using a single advisory lock before `exec`ing Uvicorn.)*
+
+For production deployments behind a TLS terminator, always use the hardened production overlay (see [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md) for required env vars, `pg_dump`/`pg_restore` backups, strict migrations, and monitoring):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
 
 ### Option B — Local Development
 
-**Backend (Python 3.11 / 3.12):**
+**Backend (Python 3.12+):**
 ```bash
 cd backend
 pip install -r requirements.txt
@@ -442,7 +450,7 @@ For importing real public-domain **USGS Data Series 713** borehole tables placed
 All core engineering engines and UI panels are covered by automated tests:
 
 ```bash
-# Backend unit, security, solver oracle, migration & OpenAPI drift suites (579 tests)
+# Backend unit, security, solver oracle, property, migration & OpenAPI drift suites (663 tests)
 cd backend && pytest -q
 
 # Root ASGI module resolution check (2 tests)
@@ -454,7 +462,7 @@ cd backend && alembic upgrade head && ruff check app tests --select E9,F821,F822
 # OpenAPI reference freshness check
 python backend/scripts/generate_api_docs.py --check
 
-# Frontend ESLint, Jest (21 suites / 60 tests), and Vite production build
+# Frontend ESLint, Jest (26 suites / 73 tests), and Vite production build
 cd frontend && npm run lint && npm test -- --watchAll=false && npm run build
 ```
 
