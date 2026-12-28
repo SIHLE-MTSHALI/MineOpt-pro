@@ -631,17 +631,37 @@ def get_string_area(string_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="String is not closed")
 
     primary_area_m2 = float(service.calculate_area(string_id) or 0.0)
-    holes = (
-        db.query(CADString)
-        .filter(CADString.parent_string_id == target.string_id, CADString.string_type == "hole")
-        .all()
-    )
+    if target.string_type == "hole":
+        return {
+            "area": round(primary_area_m2, 2),
+            "primary_area_m2": round(primary_area_m2, 2),
+            "total_area_m2": round(primary_area_m2, 2),
+            "area_ha": round(primary_area_m2 / 10000.0, 4),
+            "total_area_ha": round(primary_area_m2 / 10000.0, 4),
+            "hole_count": 0,
+            "holes": [],
+            "unit": "m²",
+        }
+
+    from sqlalchemy import or_
+
+    group_root_id = target.parent_string_id or target.string_id
     siblings = (
         db.query(CADString)
-        .filter(CADString.parent_string_id == target.parent_string_id, CADString.string_type != "hole")
+        .filter(
+            CADString.site_id == target.site_id,
+            CADString.string_type != "hole",
+            or_(CADString.string_id == group_root_id, CADString.parent_string_id == group_root_id),
+        )
         .all()
-        if target.parent_string_id
-        else [target]
+    )
+    sibling_ids = [s.string_id for s in siblings]
+    holes = (
+        db.query(CADString)
+        .filter(CADString.parent_string_id.in_(sibling_ids), CADString.string_type == "hole")
+        .all()
+        if sibling_ids
+        else []
     )
     total_area_m2 = sum(
         float(service.calculate_area(s.string_id) or 0.0) for s in siblings if s.is_closed

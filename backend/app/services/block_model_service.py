@@ -390,9 +390,13 @@ class BlockModelService:
             # Cross-validation (sanitize non-finite RMSE before DB persistence)
             if config.run_cross_validation:
                 cv_rmse = self.kriging.cross_validate(
-                    samples, 
+                    samples,
                     variogram_params,
-                    config.method
+                    config.method,
+                    max_samples=config.max_samples,
+                    min_samples=config.min_samples,
+                    search_radius=config.search_radius,
+                    idw_power=config.idw_power,
                 )
                 result.cv_rmse = float(cv_rmse) if (cv_rmse is not None and math.isfinite(float(cv_rmse))) else None
             

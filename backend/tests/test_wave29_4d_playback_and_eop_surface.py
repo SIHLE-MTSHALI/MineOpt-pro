@@ -205,12 +205,21 @@ def test_playback_4d_transitions_kpis_stockpiles_and_eop_surface():
         assert f3["stockpile_balances"][sp_node.node_id]["closing_tonnes"] == pytest.approx(400.0)
         assert f3["stockpile_balances"][sp_node.node_id]["utilization_pct"] == pytest.approx(40.0)
 
-        # EOP dynamic surface depresses inside vertices (50,50) & (10,10) to 1080m after P2, leaves (250,250) at 1105m
+        # EOP dynamic CDT surface depresses excavated footprint interior to 1080m after P2, leaves (250,250) at 1105m
         es = client.get(f"/schedule/versions/{sv.version_id}/eop-surface/{p2.period_id}", headers=hdrs)
         assert es.status_code == 200
         es_data = es.json()
-        assert es_data["depressed_vertex_count"] == 2
-        assert es_data["vertices"][0][2] == pytest.approx(1080.0)
-        assert es_data["vertices"][2][2] == pytest.approx(1105.0)
+        assert es_data["depressed_vertex_count"] >= 1
+        assert es_data["min_rl"] == pytest.approx(1080.0)
+        assert es_data["max_rl"] == pytest.approx(1105.0)
+        from app.services.surface_service import Point3D, SurfaceService, TINSurface, Triangle
+        eop_tin = TINSurface(
+            name="EOP",
+            vertices=[Point3D(x=v[0], y=v[1], z=v[2]) for v in es_data["vertices"]],
+            triangles=[Triangle(i=t[0], j=t[1], k=t[2]) for t in es_data["triangles"]],
+        )
+        ss = SurfaceService(db)
+        assert ss.query_elevation(eop_tin, 10.0, 10.0) == pytest.approx(1080.0)
+        assert ss.query_elevation(eop_tin, 250.0, 250.0) == pytest.approx(1105.0)
     finally:
         db.close()

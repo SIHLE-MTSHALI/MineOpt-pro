@@ -1311,7 +1311,11 @@ class BudgetService:
             fcf_vec = ebitda_vec - tax_vec - capex_vec
             npv_draws += fcf_vec / df
 
-        p10, p50, p90 = [float(x) for x in np.percentile(npv_draws, [10, 50, 90])]
+        p10, p50, p90 = (
+            float(np.percentile(npv_draws, 10)),
+            float(np.percentile(npv_draws, 50)),
+            float(np.percentile(npv_draws, 90)),
+        )
         var5 = float(np.percentile(npv_draws, 5))
         prob_pos = float(np.mean(npv_draws > 0.0) * 100.0)
         std_npv = float(np.std(npv_draws))

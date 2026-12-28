@@ -472,35 +472,69 @@ class SurfaceService:
         if min_x >= max_x or min_y >= max_y:
             return VolumeResult(volume_m3=0.0)
         
-        # Cell-based integration preserving exact partial edge cells
+        # Cell-based integration with exact Shapely polygon clipping & prepared fast paths (GEO-7-03)
+        boundary_poly = None
+        boundary_prep = None
+        if boundary and len(boundary) >= 3:
+            from shapely.geometry import Polygon as _ShPoly, box as _sh_box
+            from shapely.prepared import prep as _sh_prep
+
+            boundary_poly = _ShPoly(boundary)
+            if not boundary_poly.is_valid:
+                boundary_poly = boundary_poly.buffer(0)
+            if boundary_poly.is_empty or boundary_poly.area <= 1e-9:
+                return VolumeResult(volume_m3=0.0)
+            boundary_prep = _sh_prep(boundary_poly)
+            b_minx, b_miny, b_maxx, b_maxy = boundary_poly.bounds
+            min_x = max(min_x, b_minx)
+            max_x = min(max_x, b_maxx)
+            min_y = max(min_y, b_miny)
+            max_y = min(max_y, b_maxy)
+            if min_x >= max_x or min_y >= max_y:
+                return VolumeResult(volume_m3=0.0)
+
         nx = max(1, math.ceil((max_x - min_x) / grid_spacing))
         ny = max(1, math.ceil((max_y - min_y) / grid_spacing))
-        
+
         total_volume = 0.0
         cut_volume = 0.0
         fill_volume = 0.0
         area_m2 = 0.0
-        
+
         for i in range(nx):
             x0 = min_x + i * grid_spacing
             cell_dx = min(grid_spacing, max_x - x0)
-            x = x0 + 0.5 * cell_dx
             for j in range(ny):
                 y0 = min_y + j * grid_spacing
                 cell_dy = min(grid_spacing, max_y - y0)
-                y = y0 + 0.5 * cell_dy
-                
-                if boundary and not self._point_in_polygon(x, y, boundary):
-                    continue
-                
+                if boundary_poly is not None:
+                    cbox = _sh_box(x0, y0, x0 + cell_dx, y0 + cell_dy)
+                    if not boundary_prep.intersects(cbox):
+                        continue
+                    if boundary_prep.covers(cbox):
+                        cell_area = cell_dx * cell_dy
+                        x = x0 + 0.5 * cell_dx
+                        y = y0 + 0.5 * cell_dy
+                    else:
+                        clipped = boundary_poly.intersection(cbox)
+                        if clipped.is_empty or clipped.area <= 1e-9:
+                            continue
+                        cell_area = float(clipped.area)
+                        cent = clipped.centroid
+                        pt_s = cent if clipped.covers(cent) else clipped.representative_point()
+                        x, y = float(pt_s.x), float(pt_s.y)
+                else:
+                    cell_area = cell_dx * cell_dy
+                    x = x0 + 0.5 * cell_dx
+                    y = y0 + 0.5 * cell_dy
+
                 z_upper = self.query_elevation(upper, x, y)
                 z_lower = self.query_elevation(lower, x, y)
-                
+
                 if z_upper is not None and z_lower is not None:
-                    cell_area = cell_dx * cell_dy
                     thickness = z_upper - z_lower
                     cell_volume = thickness * cell_area
-                    
+
                     total_volume += abs(cell_volume)
                     if thickness > 0:
                         cut_volume += cell_volume
@@ -963,26 +997,18 @@ class SurfaceService:
         nodata: float = -9999.0,
         name: str = "Surface",
         surface_type: str = "terrain",
+        cell_size_y: Optional[float] = None,
     ) -> TINSurface:
         """
         Convert a regular elevation grid to a TIN surface.
 
         Builds two triangles per grid cell (upper-left & lower-right)
-        and skips cells with nodata.
-
-        Args:
-            grid_data: 2D numpy array (rows=nrows, cols=ncols) of elevations.
-            x_origin: X coordinate of the lower-left corner.
-            y_origin: Y coordinate of the lower-left corner.
-            cell_size: Grid spacing.
-            nodata: No-data sentinel value.
-            name: Surface name.
-            surface_type: Type of surface.
-
-        Returns:
-            TINSurface.
+        and skips cells with nodata. Supports distinct X/Y cell sizes.
         """
         nrows, ncols = grid_data.shape
+        dy = float(cell_size_y) if cell_size_y is not None else float(cell_size)
+        if float(cell_size) <= 0.0 or dy <= 0.0 or not math.isfinite(float(cell_size)) or not math.isfinite(dy):
+            raise ValueError(f"Grid cell sizes must be finite and positive (got dx={cell_size}, dy={dy})")
         vertices: List[Point3D] = []
         idx_map: Dict[Tuple[int, int], int] = {}
 
@@ -993,7 +1019,7 @@ class SurfaceService:
                 if z == nodata or np.isnan(z):
                     continue
                 x = x_origin + c * cell_size
-                y = y_origin + (nrows - 1 - r) * cell_size  # rows top-to-bottom
+                y = y_origin + (nrows - 1 - r) * dy  # rows top-to-bottom
                 idx_map[(r, c)] = len(vertices)
                 vertices.append(Point3D(x=x, y=y, z=z))
 

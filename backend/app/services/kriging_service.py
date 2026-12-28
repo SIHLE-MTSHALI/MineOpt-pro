@@ -761,38 +761,53 @@ class KrigingService:
         self,
         samples: List[SamplePoint],
         variogram_params: Optional[VariogramParams] = None,
-        method: str = "kriging"
+        method: str = "kriging",
+        allow_idw_fallback: bool = False,
+        max_samples: int = 20,
+        min_samples: int = 3,
+        search_radius: Optional[float] = None,
+        idw_power: float = 2.0,
     ) -> float:
         """
-        Perform leave-one-out cross-validation.
+        Perform leave-one-out cross-validation on finite samples only.
         
-        Returns RMSE of cross-validation predictions.
+        Returns RMSE of finite cross-validation predictions.
         """
-        if len(samples) < 5:
+        finite_samples = [s for s in samples if math.isfinite(float(s.value))]
+        if len(finite_samples) < 5:
             return float('inf')
         
         errors_squared = []
         
-        for i, target in enumerate(samples):
-            # Use all other samples
-            training = [s for j, s in enumerate(samples) if j != i]
+        for i, target in enumerate(finite_samples):
+            # Use all other finite samples (never leak NaN/Inf across folds!)
+            training = [s for j, s in enumerate(finite_samples) if j != i]
             
             # Estimate the left-out point
             if method == "kriging":
                 estimates = self.ordinary_kriging(
                     training, 
                     [(target.x, target.y, target.z)],
-                    variogram_params
+                    variogram_params,
+                    max_samples=max_samples,
+                    min_samples=min_samples,
+                    search_radius=search_radius,
+                    allow_idw_fallback=allow_idw_fallback,
                 )
             else:
                 estimates = self.inverse_distance_weighting(
                     training,
-                    [(target.x, target.y, target.z)]
+                    [(target.x, target.y, target.z)],
+                    power=idw_power,
+                    max_samples=max_samples,
+                    search_radius=search_radius,
                 )
             
             if estimates:
-                error = target.value - estimates[0].estimated_value
-                errors_squared.append(error ** 2)
+                ev = float(estimates[0].estimated_value)
+                if math.isfinite(ev):
+                    error = float(target.value) - ev
+                    errors_squared.append(error ** 2)
         
         if not errors_squared:
             return float('inf')
