@@ -8,17 +8,23 @@ Provides endpoints for:
 - Decision explanations for transparency
 """
 
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session, sessionmaker
 from ..database import get_db
 from ..services.optimization_service import optimizer
 from ..services.schedule_engine import ScheduleEngine, ScheduleRunConfig
-from ..services.job_manager import job_manager
+from ..services.job_manager import JobConflictError, job_manager
+from ..services.security import (
+    UserContext,
+    assert_site_access,
+    get_current_user,
+    user_can_write_site,
+)
 from ..domain.models_scheduling import ScheduleVersion
 from ..domain.models_schedule_results import ScheduleRunRequest, DecisionExplanation
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from ..schemas.base import FiniteBaseModel
-from typing import Optional, List
+from typing import Literal, Optional, List
 
 router = APIRouter(prefix="/optimization", tags=["Optimization"])
 
@@ -37,6 +43,7 @@ class OptimizationRequest(FiniteBaseModel):
     waste_value_per_tonne: Optional[float] = None
     discount_rate_per_period: Optional[float] = None
     enforce_full_extraction: bool = False
+    idempotency_key: Optional[str] = None
 
 
 class OptimizationResponse(FiniteBaseModel):
@@ -71,17 +78,18 @@ class AsyncJobRequest(FiniteBaseModel):
     """Request to launch an asynchronous OR-Tools optimization job."""
     site_id: str
     schedule_version_id: str
-    mode: str = "full"
+    mode: Literal["fast", "full"] = "full"
     calendar_id: Optional[str] = None
     horizon_start_period_id: Optional[str] = None
     horizon_end_period_id: Optional[str] = None
     planning_horizon_id: Optional[str] = None
     objective_profile_id: Optional[str] = None
-    time_limit_seconds: int = 30
+    time_limit_seconds: int = Field(30, ge=1, le=600)
     coal_value_per_tonne: Optional[float] = None
     waste_value_per_tonne: Optional[float] = None
     discount_rate_per_period: Optional[float] = None
     enforce_full_extraction: bool = False
+    idempotency_key: Optional[str] = None
 
 
 def _validate_version_for_site(db: Session, version_id: str, site_id: str) -> ScheduleVersion:
@@ -177,33 +185,12 @@ def run_fast_pass(request: OptimizationRequest, db: Session = Depends(get_db)):
     )
 
 
-def execute_full_pass_background(
-    config: ScheduleRunConfig,
-    request_id: str,
-    db_url: str
-):
-    """Background task for full pass optimization."""
-    # Note: In production, use proper async DB session
-    from ..database import SessionLocal
-    db = SessionLocal()
-    try:
-        engine = ScheduleEngine(db)
-        engine.update_run_status(request_id, "Running", 10.0)
-        
-        result = engine.run_full_pass(config)
-        
-        if result.success:
-            engine.update_run_status(request_id, "Complete", 100.0)
-        else:
-            engine.update_run_status(request_id, "Failed", 100.0)
-    finally:
-        db.close()
+# Dead execute_full_pass_background removed (Wave 33: replaced by DB-backed job_manager).
 
 
 @router.post("/run-full")
 def run_full_pass(
     request: OptimizationRequest, 
-    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
     """Full OR-Tools MILP optimization run with all constraints."""
@@ -384,42 +371,64 @@ def submit_optimization_job(request: AsyncJobRequest, db: Session = Depends(get_
 
     user_ctx = db.info.get("tenant_user")
     bound_factory = sessionmaker(autocommit=False, autoflush=False, bind=db.get_bind())
-    state = job_manager.submit_production_job(
-        site_id=request.site_id,
-        schedule_version_id=request.schedule_version_id,
-        mode=request.mode if request.mode in ("fast", "full") else "full",
-        session_factory=bound_factory,
-        calendar_id=request.calendar_id,
-        horizon_start_period_id=request.horizon_start_period_id,
-        horizon_end_period_id=request.horizon_end_period_id,
-        planning_horizon_id=request.planning_horizon_id,
-        objective_profile_id=request.objective_profile_id,
-        time_limit_seconds=request.time_limit_seconds,
-        coal_value_per_tonne=request.coal_value_per_tonne,
-        waste_value_per_tonne=request.waste_value_per_tonne,
-        discount_rate_per_period=request.discount_rate_per_period,
-        enforce_full_extraction=request.enforce_full_extraction,
-        user_ctx=user_ctx,
-    )
-    return state.to_dict()
+    from ..services.job_manager import JobConflictError
+
+    try:
+        job_dict = job_manager.submit_production_job(
+            db=db,
+            site_id=request.site_id,
+            schedule_version_id=request.schedule_version_id,
+            mode=request.mode,
+            session_factory=bound_factory,
+            calendar_id=request.calendar_id,
+            horizon_start_period_id=request.horizon_start_period_id,
+            horizon_end_period_id=request.horizon_end_period_id,
+            planning_horizon_id=request.planning_horizon_id,
+            objective_profile_id=request.objective_profile_id,
+            time_limit_seconds=request.time_limit_seconds,
+            coal_value_per_tonne=request.coal_value_per_tonne,
+            waste_value_per_tonne=request.waste_value_per_tonne,
+            discount_rate_per_period=request.discount_rate_per_period,
+            enforce_full_extraction=request.enforce_full_extraction,
+            idempotency_key=request.idempotency_key,
+            user_ctx=user_ctx,
+        )
+    except JobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return job_dict
 
 
 @router.get("/jobs/{job_id}")
-def get_optimization_job(job_id: str):
-    """Get progress, status, and result of an async optimization job."""
-    job = job_manager.get_job(job_id)
-    if not job:
+def get_optimization_job(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Get progress, status, and result of a DB-backed async optimization job (tenant-scoped)."""
+    row = job_manager.get_job_row(db, job_id)
+    if not row:
         raise HTTPException(status_code=404, detail="Optimization job not found")
-    return job
+    assert_site_access(db, current_user, row.site_id, resource_type="optimization_job", resource_id=job_id)
+    return row.to_dict()
 
 
 @router.post("/jobs/{job_id}/cancel")
-def cancel_optimization_job(job_id: str):
-    """Cancel an in-flight or queued optimization job."""
-    job = job_manager.cancel_job(job_id)
-    if not job:
+def cancel_optimization_job(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Cancel an in-flight or queued optimization job (write-authorized site access required)."""
+    row = job_manager.get_job_row(db, job_id)
+    if not row:
         raise HTTPException(status_code=404, detail="Optimization job not found")
-    return job
+    assert_site_access(db, current_user, row.site_id, resource_type="optimization_job", resource_id=job_id)
+    if not user_can_write_site(db, current_user, row.site_id):
+        raise HTTPException(status_code=403, detail="Cancelling optimization jobs requires write access to this site")
+    cancelled = job_manager.cancel_job(db, job_id)
+    if cancelled is None:
+        raise HTTPException(status_code=404, detail="Optimization job not found")
+    return cancelled
 
 
 @router.get("/diagnostics/{schedule_version_id}")

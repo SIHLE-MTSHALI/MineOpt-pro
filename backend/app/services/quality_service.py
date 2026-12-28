@@ -579,7 +579,18 @@ class QualityService:
         """Incremental blend returning `(blended_quality, field_coverage)` (FLOW-02, FLOW-05, FLOW-07)."""
         existing_quality = existing_quality or {}
         additional_quality = additional_quality or {}
-        total_t = max(0.0, float(existing_tonnes or 0.0)) + max(0.0, float(additional_tonnes or 0.0))
+        if isinstance(existing_tonnes, bool) or isinstance(additional_tonnes, bool):
+            raise ValueError("Tonnes cannot be boolean")
+        try:
+            ex_t_raw = float(existing_tonnes or 0.0)
+            add_t_raw = float(additional_tonnes or 0.0)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Tonnes must be finite numbers") from exc
+        if not math.isfinite(ex_t_raw) or not math.isfinite(add_t_raw) or ex_t_raw < 0.0 or add_t_raw < 0.0:
+            raise ValueError("Tonnes must be finite and non-negative")
+        total_t = ex_t_raw + add_t_raw
+        if not math.isfinite(total_t):
+            raise ValueError("Total tonnes overflowed to a non-finite value")
         if total_t <= 0.0:
             return {}, {}
 
@@ -593,20 +604,39 @@ class QualityService:
             weighted_sum = 0.0
             measured_weight = 0.0
 
-            ex_t = max(0.0, float(existing_tonnes or 0.0))
+            ex_t = ex_t_raw
             ex_val = existing_quality.get(field)
-            if ex_t > 0 and isinstance(ex_val, (int, float)) and not isinstance(ex_val, bool) and math.isfinite(float(ex_val)):
-                ex_cov = 1.0
+            if ex_t > 0 and isinstance(ex_val, (int, float)) and not isinstance(ex_val, bool):
+                try:
+                    ex_f = float(ex_val)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"Non-finite existing quality value for '{field}'") from exc
+                if not math.isfinite(ex_f):
+                    raise ValueError(f"Non-finite existing quality value for '{field}'")
+                # FLOW-7-01: Never fabricate 1.0 coverage when existing_coverage is missing or omits field.
                 if existing_coverage is not None and field in existing_coverage:
-                    ex_cov = max(0.0, min(1.0, float(existing_coverage[field])))
+                    raw_c = existing_coverage[field]
+                    try:
+                        raw_cf = float(raw_c) if (not isinstance(raw_c, bool) and isinstance(raw_c, (int, float))) else float("nan")
+                    except (TypeError, ValueError, OverflowError):
+                        raw_cf = float("nan")
+                    ex_cov = max(0.0, min(1.0, raw_cf)) if math.isfinite(raw_cf) else 0.0
+                else:
+                    ex_cov = 0.0
                 eff_ex_t = ex_t * ex_cov
-                weighted_sum += float(ex_val) * eff_ex_t
+                weighted_sum += ex_f * eff_ex_t
                 measured_weight += eff_ex_t
 
-            add_t = max(0.0, float(additional_tonnes or 0.0))
+            add_t = add_t_raw
             add_val = additional_quality.get(field)
-            if add_t > 0 and isinstance(add_val, (int, float)) and not isinstance(add_val, bool) and math.isfinite(float(add_val)):
-                weighted_sum += float(add_val) * add_t
+            if add_t > 0 and isinstance(add_val, (int, float)) and not isinstance(add_val, bool):
+                try:
+                    add_f = float(add_val)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"Non-finite additional quality value for '{field}'") from exc
+                if not math.isfinite(add_f):
+                    raise ValueError(f"Non-finite additional quality value for '{field}'")
+                weighted_sum += add_f * add_t
                 measured_weight += add_t
 
             if measured_weight > 0:
@@ -625,8 +655,17 @@ class QualityService:
         Calculate resulting quality when adding material to existing inventory.
         Uses complete-case finite weighting per analyte (never substitutes 0.0 for missing values).
         """
+        ex_cov = {
+            k: 1.0
+            for k, v in (existing_quality or {}).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+        }
         blended, _ = QualityService.calculate_incremental_blend_with_coverage(
-            existing_quality, existing_tonnes, additional_quality, additional_tonnes
+            existing_quality,
+            existing_tonnes,
+            additional_quality,
+            additional_tonnes,
+            existing_coverage=ex_cov,
         )
         return blended
     

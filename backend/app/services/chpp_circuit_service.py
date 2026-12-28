@@ -222,15 +222,22 @@ def evaluate_default_chpp_fallback(
     stages: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Single shared fallback CHPP model used by BOTH simulate_chpp_circuit and MaterialFlowOptimizer (SIX-22)."""
+    try:
+        y_adj = float(yield_adjustment)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"yield_adjustment must be a finite positive number (got {yield_adjustment!r})") from exc
+    if isinstance(yield_adjustment, bool) or not math.isfinite(y_adj) or y_adj <= 0.0:
+        raise ValueError(f"yield_adjustment must be a finite positive number (got {yield_adjustment!r})")
     res = simulate_chpp_circuit(
         feed_tonnes=1000.0,
-        feed_ash=float(feed_ash),
-        feed_cv=float(feed_cv),
-        feed_moisture_pct=float(feed_moisture_pct),
+        feed_ash=feed_ash,
+        feed_cv=feed_cv,
+        feed_moisture_pct=feed_moisture_pct,
         wash_rows=None,
         stages=stages,
     )
-    dry_y = max(0.0, min(1.0, (float(res["overall_dry_yield_pct"]) / 100.0) * float(yield_adjustment)))
+    raw_dry_y = (float(res["overall_dry_yield_pct"]) / 100.0) * y_adj
+    dry_y = max(0.0, min(1.0, raw_dry_y))
     prod_q = {
         "Ash": round(float(res["blended_product_ash_pct"]), 4),
         "CV": round(float(res["blended_product_cv_mj_kg"]), 4),
@@ -240,9 +247,9 @@ def evaluate_default_chpp_fallback(
     rej_cv = (float(feed_cv) - dry_y * prod_q["CV"]) / rej_dry_frac
     is_valid = bool(res.get("is_physically_valid", True))
     warnings = list(res.get("feasibility_warnings") or [])
-    if dry_y <= 0.0 or dry_y > 1.0:
+    if not math.isfinite(raw_dry_y) or raw_dry_y <= 0.0 or raw_dry_y > 1.0:
         is_valid = False
-        warnings.append(f"Adjusted fallback yield {dry_y:.4f} outside (0, 1].")
+        warnings.append(f"Adjusted fallback yield {raw_dry_y:.4f} outside (0, 1].")
     if rej_ash < -1e-4 or rej_ash > 100.0 + 1e-4:
         is_valid = False
         warnings.append(f"Fallback reject ash {rej_ash:.2f}% outside [0, 100].")
@@ -274,8 +281,10 @@ def adjust_wash_for_feed_quality_checked(
     violations: List[str] = []
     is_valid = True
     try:
+        if isinstance(yield_frac, bool):
+            raise TypeError("boolean yield_frac")
         base_y = float(yield_frac)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0, dict(prod_q), dict(rej_q), False, [f"Invalid non-numeric yield_frac={yield_frac!r}."]
     if not math.isfinite(base_y) or base_y <= 0.0 or base_y > 1.0:
         return base_y, dict(prod_q), dict(rej_q), False, [
@@ -308,9 +317,21 @@ def adjust_wash_for_feed_quality_checked(
     except ValueError as exc:
         return base_y, dict(prod_q), dict(rej_q), False, violations + [str(exc)]
 
-    if feed_ash is None and feed_cv_raw is None:
+    try:
+        if isinstance(ref_feed_ash, bool):
+            raise TypeError("boolean ref_feed_ash")
+        ref_ash_f = float(ref_feed_ash)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, dict(prod_q), dict(rej_q), False, [f"Invalid non-numeric ref_feed_ash={ref_feed_ash!r}."]
+    if not math.isfinite(ref_ash_f) or ref_ash_f < 0.0 or ref_ash_f > 100.0:
+        return base_y, dict(prod_q), dict(rej_q), False, [
+            f"Physically impossible ref_feed_ash={ref_feed_ash} (must be finite and in [0, 100])."
+        ]
+    ref_feed_ash = ref_ash_f
+
+    if feed_ash is None or feed_cv_raw is None:
         return base_y, dict(prod_q), dict(rej_q), False, violations + [
-            "Unverified operating point: feed quality metadata (Ash and CV) is missing."
+            "Unverified operating point: feed quality metadata (both Ash and CV required) is incomplete."
         ]
 
     delta_ash = (feed_ash - ref_feed_ash) if feed_ash is not None else 0.0
@@ -429,6 +450,18 @@ def simulate_chpp_circuit(
     stages: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Simulate a multi-stage CHPP size-fraction & bypass circuit with strict dry mass balance."""
+    for _lbl, _val in (
+        ("feed_tonnes", feed_tonnes),
+        ("feed_ash", feed_ash),
+        ("feed_cv", feed_cv),
+        ("feed_moisture_pct", feed_moisture_pct),
+    ):
+        try:
+            _fv = float(_val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{_lbl} must be a finite number") from exc
+        if isinstance(_val, bool) or not math.isfinite(_fv):
+            raise ValueError(f"{_lbl} must be finite (got {_val!r})")
     if feed_tonnes <= 0:
         raise ValueError("feed_tonnes must be positive")
     if not (0.0 <= feed_ash <= 100.0):
@@ -438,31 +471,46 @@ def simulate_chpp_circuit(
     if not (0.0 <= feed_moisture_pct < 80.0):
         raise ValueError(f"feed_moisture_pct must be between 0 and 80 (got {feed_moisture_pct})")
 
+    def _parse_stage_num(raw_val: Any, lbl: str, default: Optional[float] = None, allow_none: bool = False) -> Optional[float]:
+        if raw_val is None:
+            if allow_none:
+                return None
+            if default is not None:
+                return default
+            raise ValueError(f"Stage {lbl} is required")
+        if isinstance(raw_val, bool):
+            raise ValueError(f"Stage {lbl} must be numeric, not boolean (got {raw_val!r})")
+        try:
+            fv = float(raw_val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Stage {lbl} must be a finite number (got {raw_val!r})") from exc
+        if not math.isfinite(fv):
+            raise ValueError(f"Stage {lbl} must be finite (got {raw_val!r})")
+        return fv
+
     raw_stages = stages if stages else DEFAULT_CIRCUIT_STAGES
     parsed: List[CircuitStageInput] = []
     for item in raw_stages:
-        frac = float(item.get("feed_fraction", 0.0))
+        frac = _parse_stage_num(item.get("feed_fraction", 0.0), "feed_fraction", default=0.0)
         if frac < 0:
-            raise ValueError("Stage feed_fraction cannot be negative")
-        p_moist = float(item.get("product_moisture_pct", 8.5) or 0.0)
+            raise ValueError("Stage feed_fraction must be finite and non-negative")
+        raw_pm = item.get("product_moisture_pct", 8.5)
+        p_moist = _parse_stage_num(0.0 if raw_pm is None else raw_pm, "product_moisture_pct", default=0.0)
         if not (0.0 <= p_moist < 60.0):
-            raise ValueError(f"Stage product_moisture_pct must be in [0, 60) (got {p_moist})")
-        ep_val = float(item.get("tromp_ep", 0.035) or 0.0)
+            raise ValueError(f"Stage product_moisture_pct must be finite and in [0, 60) (got {p_moist})")
+        raw_ep = item.get("tromp_ep", 0.035)
+        ep_val = _parse_stage_num(0.0 if raw_ep is None else raw_ep, "tromp_ep", default=0.0)
         if ep_val < 0.0:
-            raise ValueError(f"Stage tromp_ep cannot be negative (got {ep_val})")
-        cut_val = item.get("cutpoint_rd")
-        if cut_val is not None and not (1.0 < float(cut_val) < 3.0):
-            raise ValueError(f"Stage cutpoint_rd must be in (1.0, 3.0) (got {cut_val})")
-        bp_ash = item.get("bypass_ash_pct")
-        if bp_ash is not None:
-            bp_ash_f = float(bp_ash)
-            if not math.isfinite(bp_ash_f) or not (0.0 <= bp_ash_f <= 100.0):
-                raise ValueError(f"Stage bypass_ash_pct must be finite and in [0, 100] (got {bp_ash})")
-        bp_cv = item.get("bypass_cv_mj_kg")
-        if bp_cv is not None:
-            bp_cv_f = float(bp_cv)
-            if not math.isfinite(bp_cv_f) or not (0.0 <= bp_cv_f <= 40.0):
-                raise ValueError(f"Stage bypass_cv_mj_kg must be finite and in [0, 40] (got {bp_cv})")
+            raise ValueError(f"Stage tromp_ep must be finite and non-negative (got {ep_val})")
+        cut_val = _parse_stage_num(item.get("cutpoint_rd"), "cutpoint_rd", allow_none=True)
+        if cut_val is not None and not (1.0 < cut_val < 3.0):
+            raise ValueError(f"Stage cutpoint_rd must be finite and in (1.0, 3.0) (got {cut_val})")
+        bp_ash_f = _parse_stage_num(item.get("bypass_ash_pct"), "bypass_ash_pct", allow_none=True)
+        if bp_ash_f is not None and not (0.0 <= bp_ash_f <= 100.0):
+            raise ValueError(f"Stage bypass_ash_pct must be finite and in [0, 100] (got {bp_ash_f})")
+        bp_cv_f = _parse_stage_num(item.get("bypass_cv_mj_kg"), "bypass_cv_mj_kg", allow_none=True)
+        if bp_cv_f is not None and not (0.0 <= bp_cv_f <= 40.0):
+            raise ValueError(f"Stage bypass_cv_mj_kg must be finite and in [0, 40] (got {bp_cv_f})")
         parsed.append(
             CircuitStageInput(
                 stage_name=str(item.get("stage_name") or "Stage"),
@@ -471,14 +519,14 @@ def simulate_chpp_circuit(
                 cutpoint_rd=cut_val,
                 tromp_ep=ep_val,
                 product_moisture_pct=p_moist,
-                bypass_ash_pct=item.get("bypass_ash_pct"),
-                bypass_cv_mj_kg=item.get("bypass_cv_mj_kg"),
+                bypass_ash_pct=bp_ash_f,
+                bypass_cv_mj_kg=bp_cv_f,
             )
         )
 
     total_frac = sum(s.feed_fraction for s in parsed)
-    if total_frac <= 1e-6:
-        raise ValueError("Sum of stage feed_fraction values must be positive")
+    if not math.isfinite(total_frac) or total_frac <= 1e-6:
+        raise ValueError("Sum of stage feed_fraction values must be finite and positive")
 
     feed_dry_tonnes = feed_tonnes * max(0.01, 1.0 - feed_moisture_pct / 100.0)
 
@@ -498,7 +546,16 @@ def simulate_chpp_circuit(
     ref_ash_samples: List[float] = []
     if wash_rows and len(wash_rows) >= 2:
         for wr in wash_rows:
-            cy_r = max(0.0, min(1.0, float(wr.get("cumulative_yield", 0.0))))
+            raw_cy = wr.get("cumulative_yield", 0.0)
+            if isinstance(raw_cy, bool):
+                raise ValueError("wash_rows cumulative_yield must be numeric, not boolean")
+            try:
+                cy_f = float(raw_cy)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"wash_rows cumulative_yield must be finite (got {raw_cy!r})") from exc
+            if not math.isfinite(cy_f):
+                raise ValueError(f"wash_rows cumulative_yield must be finite (got {raw_cy!r})")
+            cy_r = max(0.0, min(1.0, cy_f))
             pa_r = lookup_ash(wr.get("product_quality"))
             ra_r = lookup_ash(wr.get("reject_quality"))
             if pa_r is not None and ra_r is not None:
@@ -536,7 +593,7 @@ def simulate_chpp_circuit(
             r_ash = res["reject_ash"]
             r_cv = res["reject_cv"]
             if wash_rows and abs(feed_ash - implied_ref_ash) >= 1e-6:
-                y_frac, adj_pq, adj_rq = adjust_wash_for_feed_quality(
+                y_frac, adj_pq, adj_rq, adj_ok, adj_viols = adjust_wash_for_feed_quality_checked(
                     y_frac,
                     {"Ash": p_ash, "CV": p_cv},
                     {"Ash": r_ash, "CV": r_cv},
@@ -547,6 +604,11 @@ def simulate_chpp_circuit(
                 p_cv = float(adj_pq.get("CV", p_cv))
                 r_ash = float(adj_rq.get("Ash", r_ash))
                 r_cv = float(adj_rq.get("CV", r_cv))
+                if not adj_ok:
+                    is_physically_valid = False
+                for av in adj_viols:
+                    if av not in feasibility_warnings:
+                        feasibility_warnings.append(av)
             st_synthetic = bool(res.get("is_synthetic_fallback"))
             if st_synthetic:
                 any_synthetic_fallback = True

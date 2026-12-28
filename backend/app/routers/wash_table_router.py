@@ -263,6 +263,7 @@ async def import_wash_table_csv(
     if not reader.fieldnames:
         raise HTTPException(status_code=400, detail="CSV missing header row")
 
+    import math as _math
     parsed_rows = []
     for idx, raw_row in enumerate(reader):
         norm = {str(k or "").strip().lower(): (v or "").strip() for k, v in raw_row.items()}
@@ -271,35 +272,69 @@ async def import_wash_table_csv(
             for k in keys:
                 val = norm.get(k)
                 if val is not None and val != "":
-                    return float(val)
+                    try:
+                        fv = float(val)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Row {idx + 1} column '{k}' has invalid numeric value '{val}'",
+                        ) from exc
+                    if not _math.isfinite(fv):
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Row {idx + 1} column '{k}' has non-finite value '{val}'",
+                        )
+                    return fv
             return default
 
         rd = _pick("rd_cutpoint", "rd", "sg", "density", "float_rd")
         yld = _pick("cumulative_yield", "cumulative_yield_fraction", "yield", "yield_pct", "product_yield")
         if rd is None or yld is None:
             continue
+        if rd <= 0.0:
+            raise HTTPException(status_code=422, detail=f"Row {idx + 1} rd_cutpoint must be positive")
+        if yld < 0.0:
+            raise HTTPException(status_code=422, detail=f"Row {idx + 1} cumulative_yield cannot be negative")
         if yld > 1.0:
+            if yld > 100.0:
+                raise HTTPException(status_code=422, detail=f"Row {idx + 1} cumulative_yield exceeds 100%")
             yld = yld / 100.0
         yld = max(0.0, min(1.0, yld))
 
-        ash = _pick("product_ash", "ash", "ash_pct", default=12.0)
-        cv = _pick("product_cv", "cv", "cv_mj_kg", "calorific_value", default=25.0)
-        rej_ash = _pick("reject_ash", "sink_ash", default=65.0)
+        ash = _pick("product_ash", "ash", "ash_pct")
+        cv = _pick("product_cv", "cv", "cv_mj_kg", "calorific_value")
+        rej_ash = _pick("reject_ash", "sink_ash")
         moist = _pick("moisture", "moisture_pct")
         sulphur = _pick("sulphur", "sulfur", "s_pct")
 
-        prod_q = {"Ash": round(ash, 3), "CV": round(cv, 3)}
+        if ash is not None and not (0.0 <= ash <= 100.0):
+            raise HTTPException(status_code=422, detail=f"Row {idx + 1} product_ash must be in [0, 100]")
+        if rej_ash is not None and not (0.0 <= rej_ash <= 100.0):
+            raise HTTPException(status_code=422, detail=f"Row {idx + 1} reject_ash must be in [0, 100]")
+        if moist is not None and not (0.0 <= moist <= 100.0):
+            raise HTTPException(status_code=422, detail=f"Row {idx + 1} moisture must be in [0, 100]")
+        if cv is not None and not (0.0 <= cv <= 40.0):
+            raise HTTPException(status_code=422, detail=f"Row {idx + 1} product_cv must be in [0, 40]")
+        if sulphur is not None and not (0.0 <= sulphur <= 100.0):
+            raise HTTPException(status_code=422, detail=f"Row {idx + 1} sulphur must be in [0, 100]")
+
+        prod_q = {}
+        if ash is not None:
+            prod_q["Ash"] = round(ash, 3)
+        if cv is not None:
+            prod_q["CV"] = round(cv, 3)
         if moist is not None:
             prod_q["Moisture"] = round(moist, 3)
         if sulphur is not None:
             prod_q["Sulphur"] = round(sulphur, 3)
+        rej_q = {"Ash": round(rej_ash, 3)} if rej_ash is not None else {}
 
         parsed_rows.append(
             {
                 "rd": float(rd),
                 "yield": float(yld),
                 "prod_q": prod_q,
-                "rej_q": {"Ash": round(rej_ash, 3)},
+                "rej_q": rej_q,
                 "seq": idx,
             }
         )
@@ -412,7 +447,9 @@ def find_cutpoint_for_target(
         "reject_tonnes": result.reject_tonnes,
         "product_quality": result.product_quality,
         "selection_mode": result.selection_mode,
-        "rationale": result.rationale
+        "rationale": result.rationale,
+        "feasible": result.feasible,
+        "violations": result.violations,
     }
 
 

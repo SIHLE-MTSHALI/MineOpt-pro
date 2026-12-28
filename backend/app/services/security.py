@@ -1057,6 +1057,7 @@ def _resolve_candidate_site_ids(
         MaterialType,
         MineBudgetScenario,
         ObjectiveProfile,
+        OptimizationJob,
         Parcel,
         Period,
         Personnel,
@@ -1258,11 +1259,13 @@ def _resolve_candidate_site_ids(
             continue
 
         if key == "job_id":
-            from .job_manager import job_manager
-
-            job = job_manager.get_job(val)
-            if job and job.get("site_id"):
-                _add(job["site_id"])
+            jrow = (
+                db.query(OptimizationJob.site_id)
+                .filter(OptimizationJob.job_id == val)
+                .first()
+            )
+            if jrow:
+                _add(jrow[0])
             continue
 
         if key == "task_id":
@@ -1417,6 +1420,7 @@ def _resolve_candidate_site_ids(
                 (MineBudgetScenario, "scenario_id"),
                 (FlowNetwork, "network_id"),
                 (Parcel, "parcel_id"),
+                (OptimizationJob, "job_id"),
             ):
                 erow = (
                     db.query(ent_model.site_id)

@@ -4,6 +4,17 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.44.0 — 2026-12-28 — Wave 33: Material Flow Coverage, CHPP Hardening & DB-Backed Jobs
+
+- **GitHub Issue:** `#215`
+- **Key Changes:**
+  - `backend/app/domain/models_schedule_results.py`, `backend/app/domain/__init__.py`, `backend/migrations/versions/h4c8d9e0f1a2_wave33_optimization_jobs_and_coverage_backfill.py`: added `OptimizationJob` (`optimization_jobs`) with partial unique indexes `uq_opt_jobs_active_version` and `uq_opt_jobs_idempotency`, plus SQL backfill of NULL `current_quality_coverage` / `opening_quality_coverage` to `'{}'`.
+  - `backend/app/services/job_manager.py`, `backend/app/services/production_optimizer.py`, `backend/app/routers/optimization_router.py`, `backend/app/services/security.py`: DB-backed multi-worker job manager with idempotency, active-version `409`, single-transaction completion claim in `work_db`, race-safe conditional `cancel_job`, `require_active=True` terminal guards, selective `IntegrityError` handling, `Literal["fast", "full"]`, bounded `time_limit_seconds`, resolved calendar/horizon reporting, and tenant/write RBAC on `/optimization/jobs*`.
+  - `backend/app/services/quality_service.py`, `backend/app/services/staged_stockpile_service.py`, `backend/app/services/material_flow_optimizer.py`: strict `0.0` default coverage, `_clamp_cov` & fail-closed `_resolve_stream_cov`, `_WashedMeta.rej_cov`, coverage-weighted MILP constraints, `_weighted_reject_quality`, `FlowResult`, `WashPlantOperatingPoint`, and `InventoryBalance`.
+  - `backend/app/services/chpp_circuit_service.py`, `backend/app/services/wash_plant_service.py`, `backend/app/routers/wash_table_router.py`: strict bool/overflow/finite/pre-clamp yield checks, `and` -> `or` completeness fix, safe Tromp band parsing & per-field mass tracking, `find-cutpoint-target` feasibility reporting, and `import-csv` physical bounds (`422`).
+  - Tests: `backend/tests/test_seventh_audit_wave33_flow_chpp_and_jobs.py` (6/6 PASS); regression batch 33/33 PASS; SQLite Alembic `upgrade head -> downgrade g3b7c8d9e0f1 -> upgrade head` PASS.
+  - Self-audit rounds: Round 1 (12 findings), Round 2 (9 findings + 3 low cleanups), Round 3 (0 Critical/High/Medium findings — CLEAN).
+
 ## v2.43.0 — 2026-12-28 — Wave 32: Tenant Guard Hardening & Global Finite-Number Schema Boundary
 
 - **GitHub Issue:** `#214`

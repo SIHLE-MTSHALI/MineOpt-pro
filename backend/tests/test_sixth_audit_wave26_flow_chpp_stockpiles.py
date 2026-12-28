@@ -152,7 +152,7 @@ def test_six04_and_six22_chpp_validation_and_shared_fallback():
         yield_frac=0.8,
         prod_q={"Ash": 10.0, "CV": 27.0},
         rej_q={"Ash": 55.0, "CV": 6.0},
-        feed_q={"Ash": 24.0},
+        feed_q={"Ash": 24.0, "CV": 22.8},
         ref_feed_ash=24.0,
     )
     assert ok_ash is False and any("Ash conservation" in v for v in viols_ash)

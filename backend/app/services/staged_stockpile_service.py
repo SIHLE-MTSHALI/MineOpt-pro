@@ -321,13 +321,13 @@ class StagedStockpileService:
                             m_t += max(0.0, float(tx.tonnes or 0.0))
                     prior_cov[fn] = min(1.0, m_t / tot_tx_t)
 
-        # Blend quality and propagate coverage
+        # Blend quality and propagate coverage (never pass None when current_tonnes > 0)
         new_quality, field_coverage = quality_service.calculate_incremental_blend_with_coverage(
             building_pile.current_quality_vector or {},
             building_pile.current_tonnes,
             quality_vector,
             quantity_tonnes,
-            existing_coverage=prior_cov if prior_cov else None,
+            existing_coverage=prior_cov if building_pile.current_tonnes > 0 else {},
         )
 
         # Update pile state

@@ -38,6 +38,7 @@ from .models_schedule_results import (
     FlowResult,
     InventoryBalance,
     ObjectiveProfile,
+    OptimizationJob,
     ScheduleRunRequest,
 )
 from .models_borehole import (
@@ -155,4 +156,5 @@ __all__ = [
     "ReconciliationSnapshot",
     # Budgeting & Economics
     "MineBudgetScenario",
+    "OptimizationJob",
 ]
