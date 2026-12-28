@@ -294,18 +294,21 @@ def test_prod_r3_run_full_and_async_job_expose_valuation_and_mass_fields():
         assert field in body, f"Missing {field} in /run-full top-level response"
         assert field in body["result"], f"Missing {field} in /run-full nested result"
 
-    # Async job manager exposes the same fields
+    # Async job manager exposes the same fields (DB-backed since Wave 33)
     jm = OptimizationJobManager(max_workers=1)
-    state = jm.submit_production_job(
-        site_id="w12-site",
-        schedule_version_id="w12-sv-rf",
-        mode="fast",
-        session_factory=sf,
-        calendar_id="w12-cal",
-    )
+    with sf() as jm_db:
+        state = jm.submit_production_job(
+            db=jm_db,
+            site_id="w12-site",
+            schedule_version_id="w12-sv-rf",
+            mode="fast",
+            session_factory=sf,
+            calendar_id="w12-cal",
+        )
     import time
     for _ in range(50):
-        j = jm.get_job(state.job_id)
+        with sf() as poll_db:
+            j = jm.get_job(poll_db, state["job_id"])
         if j and j["status"] in ("completed", "failed"):
             break
         time.sleep(0.1)
