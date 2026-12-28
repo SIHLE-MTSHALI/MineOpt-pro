@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from ..database import get_db
@@ -43,7 +44,7 @@ def get_sites(
     return filter_query_by_site(db.query(models_core.Site), models_core.Site.site_id, current_user).all()
 
 
-class SiteCreateRequest(BaseModel):
+class SiteCreateRequest(FiniteBaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     time_zone: str = "UTC"
     unit_system: str = "Metric"
@@ -53,7 +54,7 @@ class SiteCreateRequest(BaseModel):
     default_quality_basis_preferences: Optional[Dict[str, Any]] = None
 
 
-class SiteUpdateRequest(BaseModel):
+class SiteUpdateRequest(FiniteBaseModel):
     name: Optional[str] = None
     time_zone: Optional[str] = None
     unit_system: Optional[str] = None
@@ -172,7 +173,7 @@ def get_material_types(
     return query.all()
 
 
-class MaterialTypeCreateRequest(BaseModel):
+class MaterialTypeCreateRequest(FiniteBaseModel):
     site_id: str
     name: str
     category: str = "Coal"
@@ -181,7 +182,7 @@ class MaterialTypeCreateRequest(BaseModel):
     reporting_group: Optional[str] = None
 
 
-class MaterialTypeUpdateRequest(BaseModel):
+class MaterialTypeUpdateRequest(FiniteBaseModel):
     name: Optional[str] = None
     category: Optional[str] = None
     default_density: Optional[float] = None
@@ -259,7 +260,7 @@ def delete_material_type(material_type_id: str, db: Session = Depends(get_db)):
     return {"deleted": True, "material_type_id": material_type_id}
 
 
-class QualityFieldCreateRequest(BaseModel):
+class QualityFieldCreateRequest(FiniteBaseModel):
     site_id: str
     name: str
     description: Optional[str] = None
@@ -270,7 +271,7 @@ class QualityFieldCreateRequest(BaseModel):
     default_value: Optional[float] = None
 
 
-class QualityFieldUpdateRequest(BaseModel):
+class QualityFieldUpdateRequest(FiniteBaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     units: Optional[str] = None
@@ -470,7 +471,7 @@ def get_site_settings(site_id: str, db: Session = Depends(get_db)):
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
 
-class SiteSettingsUpdate(BaseModel):
+class SiteSettingsUpdate(FiniteBaseModel):
     name: Optional[str] = None
     time_zone: Optional[str] = None
     unit_system: Optional[str] = None

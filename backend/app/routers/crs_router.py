@@ -15,6 +15,7 @@ Endpoints:
 
 from fastapi import APIRouter, HTTPException, Query, File, UploadFile
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any, Tuple
 from enum import Enum
 import io
@@ -35,7 +36,7 @@ router = APIRouter(prefix="/crs", tags=["Coordinate Reference Systems"])
 # Request/Response Models
 # =============================================================================
 
-class CRSInfoResponse(BaseModel):
+class CRSInfoResponse(FiniteBaseModel):
     """CRS information response."""
     epsg: int
     name: str
@@ -48,7 +49,7 @@ class CRSInfoResponse(BaseModel):
     utm_zone: Optional[int] = None
 
 
-class TransformRequest(BaseModel):
+class TransformRequest(FiniteBaseModel):
     """Request to transform coordinates."""
     points: List[List[float]] = Field(
         ..., 
@@ -58,7 +59,7 @@ class TransformRequest(BaseModel):
     to_epsg: int = Field(..., description="Target EPSG code")
 
 
-class TransformResponse(BaseModel):
+class TransformResponse(FiniteBaseModel):
     """Response from coordinate transformation."""
     success: bool
     source_crs: int
@@ -69,14 +70,14 @@ class TransformResponse(BaseModel):
     errors: List[str] = []
 
 
-class DetectCRSResponse(BaseModel):
+class DetectCRSResponse(FiniteBaseModel):
     """Response for CRS detection."""
     recommended_epsg: int
     crs_info: CRSInfoResponse
     alternatives: List[CRSInfoResponse] = []
 
 
-class ValidateResponse(BaseModel):
+class ValidateResponse(FiniteBaseModel):
     """Response for CRS validation."""
     is_valid: bool
     epsg: Optional[int] = None
@@ -85,7 +86,7 @@ class ValidateResponse(BaseModel):
     wkt: Optional[str] = None
 
 
-class FileTransformRequest(BaseModel):
+class FileTransformRequest(FiniteBaseModel):
     """Request for file-based coordinate transformation."""
     from_epsg: int
     to_epsg: int

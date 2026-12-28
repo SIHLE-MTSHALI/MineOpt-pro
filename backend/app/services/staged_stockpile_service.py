@@ -177,6 +177,26 @@ class StagedStockpileService:
         Material goes to the pile in "Building" state.
         Checks quality against build spec if convergence rules apply.
         """
+        import math as _math
+        try:
+            qty_f = float(quantity_tonnes)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Quantity must be a finite positive number") from exc
+        if isinstance(quantity_tonnes, bool) or not isinstance(quantity_tonnes, (int, float)) or not _math.isfinite(qty_f) or qty_f <= 0:
+            raise ValueError("Quantity must be a finite positive number")
+        quantity_tonnes = qty_f
+        if not isinstance(quality_vector, dict):
+            raise ValueError("quality_vector must be a mapping")
+        for _qk, _qv in quality_vector.items():
+            if _qv is None:
+                continue
+            try:
+                _qf = float(_qv)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Non-finite quality value for '{_qk}' is not allowed") from exc
+            if isinstance(_qv, bool) or not isinstance(_qv, (int, float)) or not _math.isfinite(_qf):
+                raise ValueError(f"Non-finite quality value for '{_qk}' is not allowed")
+
         config = self.db.query(StagedStockpileConfig)\
             .filter(StagedStockpileConfig.node_id == node_id)\
             .first()
@@ -226,14 +246,6 @@ class StagedStockpileService:
                 .filter(BuildSpec.spec_id == building_pile.current_build_spec_id)\
                 .first()
         
-        if quantity_tonnes <= 0:
-            return MaterialAcceptResult(
-                accepted=False,
-                pile_index=building_pile.pile_index,
-                tonnes_accepted=0,
-                reason="Quantity must be positive"
-            )
-
         # Check capacity (explicit 0.0 means zero capacity, NOT unlimited — FLOW-08)
         max_capacity = None
         if build_spec and build_spec.max_capacity_tonnes is not None:
@@ -419,6 +431,15 @@ class StagedStockpileService:
         Returns:
             Tuple of (tonnes_reclaimed, quality, message)
         """
+        import math as _math
+        try:
+            qty_f = float(quantity_tonnes)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Reclaim quantity must be a finite positive number.") from exc
+        if isinstance(quantity_tonnes, bool) or not isinstance(quantity_tonnes, (int, float)) or not _math.isfinite(qty_f) or qty_f <= 0:
+            raise ValueError("Reclaim quantity must be a finite positive number.")
+        quantity_tonnes = qty_f
+
         config = self.db.query(StagedStockpileConfig)\
             .filter(StagedStockpileConfig.node_id == node_id)\
             .first()
@@ -446,9 +467,6 @@ class StagedStockpileService:
             else:
                 return 0, {}, "No pile available for reclaim"
         
-        # Validate reclaim quantity (reject non-positive or over-reclaim BEFORE state transition!)
-        if quantity_tonnes <= 0:
-            raise ValueError("Reclaim quantity must be positive.")
         available = depleting_pile.current_tonnes
         if quantity_tonnes > available + 1e-6:
             raise ValueError(

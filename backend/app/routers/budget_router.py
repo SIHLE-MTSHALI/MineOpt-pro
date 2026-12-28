@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -14,7 +15,7 @@ from ..services.security import UserContext, get_current_user, user_can_write_si
 router = APIRouter(prefix="/budget", tags=["Mine Budgeting & Economics"])
 
 
-class BudgetScenarioCreate(BaseModel):
+class BudgetScenarioCreate(FiniteBaseModel):
     name: str = "New Budget Scenario"
     description: Optional[str] = None
     currency: str = "USD"
@@ -40,7 +41,7 @@ class BudgetScenarioCreate(BaseModel):
     capex_items: Optional[List[Dict[str, Any]]] = None
 
 
-class BudgetScenarioUpdate(BaseModel):
+class BudgetScenarioUpdate(FiniteBaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     currency: Optional[str] = None
@@ -66,7 +67,7 @@ class BudgetScenarioUpdate(BaseModel):
     capex_items: Optional[List[Dict[str, Any]]] = None
 
 
-class MonteCarloRequest(BaseModel):
+class MonteCarloRequest(FiniteBaseModel):
     iterations: int = Field(1000, ge=1, le=50000)
     price_vol_pct: float = Field(15.0, ge=0.0, le=60.0)
     opex_vol_pct: float = Field(12.0, ge=0.0, le=60.0)

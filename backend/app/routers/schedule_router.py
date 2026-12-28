@@ -12,6 +12,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -23,14 +24,14 @@ from ..services.security import UserContext, get_current_user, scope_query_to_us
 router = APIRouter(prefix="/schedule", tags=["Scheduling"])
 
 
-class ScheduleVersionCreate(BaseModel):
+class ScheduleVersionCreate(FiniteBaseModel):
     site_id: str
     name: str
     description: Optional[str] = None
     schedule_type: str = "Authoritative"
 
 
-class TaskCreate(BaseModel):
+class TaskCreate(FiniteBaseModel):
     resource_id: Optional[str] = None
     activity_id: Optional[str] = None
     period_id: Optional[str] = None
@@ -40,7 +41,7 @@ class TaskCreate(BaseModel):
     material_type_id: Optional[str] = None
 
 
-class TaskUpdate(BaseModel):
+class TaskUpdate(FiniteBaseModel):
     resource_id: Optional[str] = None
     period_id: Optional[str] = None
     activity_area_id: Optional[str] = None
@@ -49,7 +50,7 @@ class TaskUpdate(BaseModel):
     status: Optional[str] = None
 
 
-class ScheduleOptimizeRequest(BaseModel):
+class ScheduleOptimizeRequest(FiniteBaseModel):
     schedule_version_id: str
     mode: str = "full"  # "full" or "fast"
     calendar_id: Optional[str] = None

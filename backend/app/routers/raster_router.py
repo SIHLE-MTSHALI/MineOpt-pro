@@ -13,6 +13,7 @@ import os
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -92,7 +93,7 @@ def _resolve_safe_raster_path(
     return str(resolved)
 
 
-class SampleLineRequest(BaseModel):
+class SampleLineRequest(FiniteBaseModel):
     """Request for sampling along a line."""
 
     file_path: str
@@ -102,7 +103,7 @@ class SampleLineRequest(BaseModel):
     band: int = 1
 
 
-class SamplePointsRequest(BaseModel):
+class SamplePointsRequest(FiniteBaseModel):
     """Request for sampling at multiple points."""
 
     file_path: str
@@ -110,7 +111,7 @@ class SamplePointsRequest(BaseModel):
     band: int = 1
 
 
-class GenerateTINRequest(BaseModel):
+class GenerateTINRequest(FiniteBaseModel):
     """Request for TIN generation from DEM."""
 
     file_path: str
@@ -119,7 +120,7 @@ class GenerateTINRequest(BaseModel):
     boundary: Optional[List[List[float]]] = Field(None, description="Boundary [[x, y], ...]")
 
 
-class HillshadeRequest(BaseModel):
+class HillshadeRequest(FiniteBaseModel):
     """Request for hillshade generation."""
 
     file_path: str
@@ -129,7 +130,7 @@ class HillshadeRequest(BaseModel):
     output_path: Optional[str] = None
 
 
-class MetadataResponse(BaseModel):
+class MetadataResponse(FiniteBaseModel):
     """Raster metadata response."""
 
     file_path: str
@@ -145,7 +146,7 @@ class MetadataResponse(BaseModel):
     driver: str
 
 
-class ElevationSampleResponse(BaseModel):
+class ElevationSampleResponse(FiniteBaseModel):
     """Elevation sample response."""
 
     x: float
@@ -154,7 +155,7 @@ class ElevationSampleResponse(BaseModel):
     band: int
 
 
-class TINResponse(BaseModel):
+class TINResponse(FiniteBaseModel):
     """TIN generation response."""
 
     vertex_count: int
@@ -163,7 +164,7 @@ class TINResponse(BaseModel):
     sample_spacing: float
 
 
-class ECWConvertRequest(BaseModel):
+class ECWConvertRequest(FiniteBaseModel):
     """Request for ECW to GeoTIFF conversion."""
 
     ecw_path: str

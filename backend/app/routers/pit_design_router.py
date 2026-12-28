@@ -3,6 +3,7 @@
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -13,7 +14,7 @@ from ..services.pit_optimizer_service import PitOptimizerService
 router = APIRouter(prefix="/design", tags=["Pit & Strip Design"])
 
 
-class ProjectPitRequest(BaseModel):
+class ProjectPitRequest(FiniteBaseModel):
     model_config = ConfigDict(extra="forbid")
     site_id: str
     base_vertices: List[List[float]] = Field(..., min_length=3)
@@ -39,7 +40,7 @@ class ProjectPitRequest(BaseModel):
     slope_domains: Optional[List[Dict[str, Any]]] = None
 
 
-class CarvePitRequest(BaseModel):
+class CarvePitRequest(FiniteBaseModel):
     site_id: str
     base_surface_id: str
     pit_surface_id: str
@@ -47,7 +48,7 @@ class CarvePitRequest(BaseModel):
     name: str = "Excavated Mine Topography"
 
 
-class GenerateMiningModelRequest(BaseModel):
+class GenerateMiningModelRequest(FiniteBaseModel):
     site_id: str
     boundary_vertices: List[List[float]] = Field(..., min_length=3)
     azimuth_deg: float = 0.0
@@ -68,7 +69,7 @@ class GenerateMiningModelRequest(BaseModel):
     auto_precedence: bool = True
 
 
-class CutFillRequest(BaseModel):
+class CutFillRequest(FiniteBaseModel):
     site_id: str
     base_surface_id: str
     design_surface_id: str
@@ -76,7 +77,7 @@ class CutFillRequest(BaseModel):
     grid_spacing_m: float = Field(35.0, gt=2.0, le=500.0)
 
 
-class SliceBlocksRequest(BaseModel):
+class SliceBlocksRequest(FiniteBaseModel):
     site_id: str
     boundary_vertices: List[List[float]] = Field(..., min_length=3)
     azimuth_deg: float = 0.0
@@ -90,7 +91,7 @@ class SliceBlocksRequest(BaseModel):
     name_prefix: str = "Strip"
 
 
-class DesignDumpRequest(BaseModel):
+class DesignDumpRequest(FiniteBaseModel):
     site_id: str
     toe_vertices: List[List[float]] = Field(..., min_length=3)
     num_lifts: int = Field(3, ge=1, le=20)
@@ -101,7 +102,7 @@ class DesignDumpRequest(BaseModel):
     name_prefix: str = "Dump"
 
 
-class PushbackRequest(BaseModel):
+class PushbackRequest(FiniteBaseModel):
     site_id: str
     ultimate_vertices: List[List[float]] = Field(..., min_length=3)
     num_phases: int = Field(3, ge=2, le=8)
@@ -113,7 +114,7 @@ class PushbackRequest(BaseModel):
     name_prefix: str = "Phase"
 
 
-class BlastPatternRequest(BaseModel):
+class BlastPatternRequest(FiniteBaseModel):
     site_id: str
     boundary_vertices: List[List[float]] = Field(..., min_length=3)
     bench_height_m: float = Field(12.0, gt=1.0, le=40.0)
@@ -135,7 +136,7 @@ class BlastPatternRequest(BaseModel):
     monitor_distance_m: float = Field(300.0, ge=30.0, le=5000.0)
 
 
-class PitOptimizerRequest(BaseModel):
+class PitOptimizerRequest(FiniteBaseModel):
     site_id: str
     coal_price_per_t: float = Field(82.0, gt=1.0, le=1000.0)
     coal_mining_cost_per_t: float = Field(4.80, ge=0.0)
@@ -150,7 +151,7 @@ class PitOptimizerRequest(BaseModel):
     revenue_factors: Optional[List[float]] = None
 
 
-class MaterializeShellRequest(BaseModel):
+class MaterializeShellRequest(FiniteBaseModel):
     model_config = ConfigDict(extra="forbid")
     site_id: str
     crest_vertices: List[List[float]] = Field(..., min_length=3)
@@ -165,14 +166,14 @@ class MaterializeShellRequest(BaseModel):
     top_surface_id: Optional[str] = None
 
 
-class AuditRampRequest(BaseModel):
+class AuditRampRequest(FiniteBaseModel):
     site_id: str
     string_id: str
     max_grade_pct: float = Field(10.0, gt=1.0, le=30.0)
     min_turn_radius_m: float = Field(25.0, gt=2.0, le=200.0)
 
 
-class SectionSliceRequest(BaseModel):
+class SectionSliceRequest(FiniteBaseModel):
     site_id: str
     start: List[float] = Field(..., min_length=2)
     end: List[float] = Field(..., min_length=2)

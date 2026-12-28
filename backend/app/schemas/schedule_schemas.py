@@ -1,8 +1,9 @@
 from pydantic import BaseModel
+from .base import FiniteBaseModel
 from typing import List, Optional
 from datetime import datetime
 
-class TaskBase(BaseModel):
+class TaskBase(FiniteBaseModel):
     resource_id: str
     activity_id: str
     period_id: str
@@ -20,7 +21,7 @@ class TaskResponse(TaskBase):
     class Config:
         from_attributes = True
 
-class ScheduleVersionCreate(BaseModel):
+class ScheduleVersionCreate(FiniteBaseModel):
     site_id: str
     name: str
 

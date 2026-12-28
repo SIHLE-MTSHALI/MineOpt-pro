@@ -16,6 +16,7 @@ Organized by domain:
 """
 
 from pydantic import BaseModel, Field, ConfigDict
+from .base import FiniteBaseModel
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 from enum import Enum
@@ -108,18 +109,18 @@ class PileState(str, Enum):
 # BASE MODELS
 # =============================================================================
 
-class BaseResponse(BaseModel):
+class BaseResponse(FiniteBaseModel):
     """Base class for all response models."""
     model_config = ConfigDict(from_attributes=True)
 
 
-class MessageResponse(BaseModel):
+class MessageResponse(FiniteBaseModel):
     """Standard message response."""
     message: str
     detail: Optional[str] = None
 
 
-class ErrorResponse(BaseModel):
+class ErrorResponse(FiniteBaseModel):
     """Standard error response."""
     error: str
     detail: Optional[str] = None
@@ -130,7 +131,7 @@ class ErrorResponse(BaseModel):
 # CORE - SITES
 # =============================================================================
 
-class SiteCreate(BaseModel):
+class SiteCreate(FiniteBaseModel):
     """Request model for creating a site."""
     name: str
     time_zone: str = "UTC"
@@ -138,7 +139,7 @@ class SiteCreate(BaseModel):
     default_quality_basis_preferences: Optional[Dict[str, str]] = None
 
 
-class SiteUpdate(BaseModel):
+class SiteUpdate(FiniteBaseModel):
     """Request model for updating a site."""
     name: Optional[str] = None
     time_zone: Optional[str] = None
@@ -160,7 +161,7 @@ class SiteResponse(BaseResponse):
 # CORE - USERS
 # =============================================================================
 
-class UserCreate(BaseModel):
+class UserCreate(FiniteBaseModel):
     """Request model for creating a user."""
     username: str
     email: str
@@ -168,7 +169,7 @@ class UserCreate(BaseModel):
     display_name: Optional[str] = None
 
 
-class UserUpdate(BaseModel):
+class UserUpdate(FiniteBaseModel):
     """Request model for updating a user."""
     display_name: Optional[str] = None
     email: Optional[str] = None
@@ -195,7 +196,7 @@ class RoleResponse(BaseResponse):
 # CALENDAR
 # =============================================================================
 
-class CalendarCreate(BaseModel):
+class CalendarCreate(FiniteBaseModel):
     """Request model for creating a calendar."""
     site_id: str
     name: str
@@ -213,7 +214,7 @@ class CalendarResponse(BaseResponse):
     created_at: Optional[datetime] = None
 
 
-class PeriodCreate(BaseModel):
+class PeriodCreate(FiniteBaseModel):
     """Request model for creating a period."""
     calendar_id: str
     name: str
@@ -247,7 +248,7 @@ class PeriodResponse(BaseResponse):
 # RESOURCES
 # =============================================================================
 
-class ResourceCreate(BaseModel):
+class ResourceCreate(FiniteBaseModel):
     """Request model for creating a resource."""
     site_id: str
     name: str
@@ -283,7 +284,7 @@ class ResourceResponse(BaseResponse):
     created_at: Optional[datetime] = None
 
 
-class ResourcePeriodParamsCreate(BaseModel):
+class ResourcePeriodParamsCreate(FiniteBaseModel):
     """Request model for resource period parameters."""
     resource_id: str
     period_id: str
@@ -310,7 +311,7 @@ class ResourcePeriodParamsResponse(BaseResponse):
 # ACTIVITIES
 # =============================================================================
 
-class ActivityCreate(BaseModel):
+class ActivityCreate(FiniteBaseModel):
     """Request model for creating an activity."""
     site_id: str
     name: str
@@ -343,7 +344,7 @@ class ActivityResponse(BaseResponse):
 # ACTIVITY AREAS
 # =============================================================================
 
-class SliceState(BaseModel):
+class SliceState(FiniteBaseModel):
     """Model for a slice within an activity area."""
     index: int
     status: str  # Locked, Released, Completed
@@ -353,7 +354,7 @@ class SliceState(BaseModel):
     qualities: Optional[Dict[str, float]] = None
 
 
-class ActivityAreaCreate(BaseModel):
+class ActivityAreaCreate(FiniteBaseModel):
     """Request model for creating an activity area."""
     site_id: str
     name: str
@@ -393,7 +394,7 @@ class ActivityAreaResponse(BaseResponse):
 # MATERIAL TYPES
 # =============================================================================
 
-class MaterialTypeCreate(BaseModel):
+class MaterialTypeCreate(FiniteBaseModel):
     """Request model for creating a material type."""
     site_id: str
     name: str
@@ -419,7 +420,7 @@ class MaterialTypeResponse(BaseResponse):
 # QUALITY FIELDS
 # =============================================================================
 
-class QualityFieldCreate(BaseModel):
+class QualityFieldCreate(FiniteBaseModel):
     """Request model for creating a quality field."""
     site_id: str
     name: str
@@ -454,7 +455,7 @@ class QualityFieldResponse(BaseResponse):
 # FLOW NETWORK
 # =============================================================================
 
-class FlowNetworkCreate(BaseModel):
+class FlowNetworkCreate(FiniteBaseModel):
     """Request model for creating a flow network."""
     site_id: str
     name: str
@@ -470,7 +471,7 @@ class FlowNetworkResponse(BaseResponse):
     created_at: Optional[datetime] = None
 
 
-class FlowNodeCreate(BaseModel):
+class FlowNodeCreate(FiniteBaseModel):
     """Request model for creating a flow node."""
     network_id: str
     node_type: str
@@ -494,7 +495,7 @@ class FlowNodeResponse(BaseResponse):
     created_at: Optional[datetime] = None
 
 
-class FlowArcCreate(BaseModel):
+class FlowArcCreate(FiniteBaseModel):
     """Request model for creating a flow arc."""
     network_id: str
     from_node_id: str
@@ -522,7 +523,7 @@ class FlowArcResponse(BaseResponse):
     created_at: Optional[datetime] = None
 
 
-class ArcQualityObjectiveCreate(BaseModel):
+class ArcQualityObjectiveCreate(FiniteBaseModel):
     """Request model for creating an arc quality objective."""
     arc_id: str
     quality_field_id: str
@@ -556,7 +557,7 @@ class ArcQualityObjectiveResponse(BaseResponse):
 # STOCKPILE
 # =============================================================================
 
-class StockpileConfigCreate(BaseModel):
+class StockpileConfigCreate(FiniteBaseModel):
     """Request model for creating a stockpile configuration."""
     node_id: str
     inventory_method: str = "WeightedAverage"
@@ -579,7 +580,7 @@ class StockpileConfigResponse(BaseResponse):
     updated_at: Optional[datetime] = None
 
 
-class StockpileOperationRequest(BaseModel):
+class StockpileOperationRequest(FiniteBaseModel):
     """Request for stockpile operations (add/reclaim)."""
     tonnes: float
     quality_vector: Optional[Dict[str, float]] = None
@@ -587,7 +588,7 @@ class StockpileOperationRequest(BaseModel):
     material_type_id: Optional[str] = None
 
 
-class StockpileOperationResponse(BaseModel):
+class StockpileOperationResponse(FiniteBaseModel):
     """Response for stockpile operations."""
     success: bool
     operation: str  # add, reclaim
@@ -601,7 +602,7 @@ class StockpileOperationResponse(BaseModel):
 # STAGED STOCKPILE
 # =============================================================================
 
-class BuildSpecCreate(BaseModel):
+class BuildSpecCreate(FiniteBaseModel):
     """Request for creating a build specification."""
     config_id: str
     build_name: str
@@ -644,7 +645,7 @@ class StagedPileStateResponse(BaseResponse):
 # WASH PLANT
 # =============================================================================
 
-class WashTableRowCreate(BaseModel):
+class WashTableRowCreate(FiniteBaseModel):
     """Request for creating a wash table row."""
     table_id: str
     relative_density_cutpoint: float
@@ -666,7 +667,7 @@ class WashTableRowResponse(BaseResponse):
     notes: Optional[str] = None
 
 
-class WashTableCreate(BaseModel):
+class WashTableCreate(FiniteBaseModel):
     """Request for creating a wash table."""
     site_id: str
     name: str
@@ -685,7 +686,7 @@ class WashTableResponse(BaseResponse):
     created_at: Optional[datetime] = None
 
 
-class WashPlantProcessRequest(BaseModel):
+class WashPlantProcessRequest(FiniteBaseModel):
     """Request for processing material through wash plant."""
     node_id: str
     feed_tonnes: float
@@ -695,7 +696,7 @@ class WashPlantProcessRequest(BaseModel):
     target_quality_value: Optional[float] = None
 
 
-class WashPlantProcessResponse(BaseModel):
+class WashPlantProcessResponse(FiniteBaseModel):
     """Response for wash plant processing."""
     product_tonnes: float
     product_quality_vector: Dict[str, float]
@@ -710,7 +711,7 @@ class WashPlantProcessResponse(BaseModel):
 # SCHEDULING
 # =============================================================================
 
-class ScheduleVersionCreate(BaseModel):
+class ScheduleVersionCreate(FiniteBaseModel):
     """Request for creating a schedule version."""
     site_id: str
     name: str
@@ -741,7 +742,7 @@ class ScheduleVersionResponse(BaseResponse):
     published_by: Optional[str] = None
 
 
-class TaskCreate(BaseModel):
+class TaskCreate(FiniteBaseModel):
     """Request for creating a task."""
     schedule_version_id: str
     resource_id: Optional[str] = None
@@ -790,7 +791,7 @@ class TaskResponse(BaseResponse):
     created_at: Optional[datetime] = None
 
 
-class ScheduleRunRequest(BaseModel):
+class ScheduleRunRequest(FiniteBaseModel):
     """Request for running a schedule."""
     site_id: str
     schedule_version_id: str
@@ -801,7 +802,7 @@ class ScheduleRunRequest(BaseModel):
     max_iterations: int = 5
 
 
-class ScheduleRunResponse(BaseModel):
+class ScheduleRunResponse(FiniteBaseModel):
     """Response for a schedule run."""
     request_id: str
     schedule_version_id: str
@@ -825,32 +826,32 @@ class ScheduleRunResponse(BaseModel):
 # QUALITY / BLENDING
 # =============================================================================
 
-class BlendSourceInput(BaseModel):
+class BlendSourceInput(FiniteBaseModel):
     """Input for a blend source (parcel or stockpile)."""
     source_id: str
     tonnes: float
     quality_vector: Dict[str, float]
 
 
-class BlendCalculateRequest(BaseModel):
+class BlendCalculateRequest(FiniteBaseModel):
     """Request for calculating a blend."""
     sources: List[BlendSourceInput]
 
 
-class BlendCalculateResponse(BaseModel):
+class BlendCalculateResponse(FiniteBaseModel):
     """Response for blend calculation."""
     total_tonnes: float
     blended_quality_vector: Dict[str, float]
     source_contributions: List[Dict[str, Any]]
 
 
-class SpecComplianceRequest(BaseModel):
+class SpecComplianceRequest(FiniteBaseModel):
     """Request for checking spec compliance."""
     quality_vector: Dict[str, float]
     specs: Dict[str, Dict[str, float]]  # field_name -> {min, max, target}
 
 
-class SpecComplianceResponse(BaseModel):
+class SpecComplianceResponse(FiniteBaseModel):
     """Response for spec compliance check."""
     compliant: bool
     violations: List[Dict[str, Any]]
@@ -862,7 +863,7 @@ class SpecComplianceResponse(BaseModel):
 # REPORTING
 # =============================================================================
 
-class ReportRequest(BaseModel):
+class ReportRequest(FiniteBaseModel):
     """Request for generating a report."""
     report_type: str
     schedule_version_id: Optional[str] = None
@@ -873,7 +874,7 @@ class ReportRequest(BaseModel):
     format: str = "json"  # json, csv, pdf
 
 
-class ReportResponse(BaseModel):
+class ReportResponse(FiniteBaseModel):
     """Response for a generated report."""
     report_type: str
     generated_at: datetime
@@ -886,14 +887,14 @@ class ReportResponse(BaseModel):
 # INTEGRATION
 # =============================================================================
 
-class FleetActualsImport(BaseModel):
+class FleetActualsImport(FiniteBaseModel):
     """Request for importing fleet actuals."""
     source_system: str
     timestamp: datetime
     records: List[Dict[str, Any]]  # Flexible structure for different FMS
 
 
-class FleetActualsResponse(BaseModel):
+class FleetActualsResponse(FiniteBaseModel):
     """Response for fleet actuals import."""
     records_received: int
     records_processed: int
@@ -901,7 +902,7 @@ class FleetActualsResponse(BaseModel):
     errors: List[str]
 
 
-class DispatchTargetResponse(BaseModel):
+class DispatchTargetResponse(FiniteBaseModel):
     """Response for dispatch targets."""
     schedule_version_id: str
     period_id: str
@@ -926,7 +927,7 @@ class AuditLogEntry(BaseResponse):
     ip_address: Optional[str] = None
 
 
-class AuditLogQuery(BaseModel):
+class AuditLogQuery(FiniteBaseModel):
     """Request for querying audit logs."""
     entity_type: Optional[str] = None
     entity_id: Optional[str] = None

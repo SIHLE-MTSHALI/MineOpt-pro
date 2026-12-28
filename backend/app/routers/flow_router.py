@@ -11,6 +11,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -40,7 +41,7 @@ router = APIRouter(prefix="/flow", tags=["Flow Network"])
 # =============================================================================
 
 
-class FlowNodeCreate(BaseModel):
+class FlowNodeCreate(FiniteBaseModel):
     name: str
     node_type: str  # Source, Stockpile, StagedStockpile, WashPlant, ProductSink, Dump, Crusher
     position_x: Optional[float] = 100.0
@@ -52,7 +53,7 @@ class FlowNodeCreate(BaseModel):
     wash_table_id: Optional[str] = None
 
 
-class FlowNodeUpdate(BaseModel):
+class FlowNodeUpdate(FiniteBaseModel):
     name: Optional[str] = None
     node_type: Optional[str] = None
     position_x: Optional[float] = None
@@ -62,7 +63,7 @@ class FlowNodeUpdate(BaseModel):
     feed_capacity_tph: Optional[float] = None
 
 
-class FlowArcCreate(BaseModel):
+class FlowArcCreate(FiniteBaseModel):
     from_node_id: str
     to_node_id: str
     max_throughput_tph: Optional[float] = None
@@ -73,7 +74,7 @@ class FlowArcCreate(BaseModel):
     benefit_per_tonne: Optional[float] = 0.0
 
 
-class FlowArcUpdate(BaseModel):
+class FlowArcUpdate(FiniteBaseModel):
     max_throughput_tph: Optional[float] = None
     capacity_tonnes_per_period: Optional[float] = None
     priority: Optional[int] = None
@@ -82,7 +83,7 @@ class FlowArcUpdate(BaseModel):
     benefit_per_tonne: Optional[float] = None
 
 
-class QualityObjectiveCreate(BaseModel):
+class QualityObjectiveCreate(FiniteBaseModel):
     quality_field_id: str
     objective_type: Optional[str] = None
     min_value: Optional[float] = None
@@ -94,12 +95,12 @@ class QualityObjectiveCreate(BaseModel):
     tolerance: Optional[float] = 0.0
 
 
-class NetworkLayout(BaseModel):
+class NetworkLayout(FiniteBaseModel):
     nodes: List[Dict[str, Any]]
     arcs: List[Dict[str, Any]]
 
 
-class FlowOptimizeRequest(BaseModel):
+class FlowOptimizeRequest(FiniteBaseModel):
     site_id: str
     schedule_version_id: str
     network_id: Optional[str] = None
@@ -109,7 +110,7 @@ class FlowOptimizeRequest(BaseModel):
     rd_candidates: Optional[List[float]] = None
 
 
-class CircuitStagePayload(BaseModel):
+class CircuitStagePayload(FiniteBaseModel):
     stage_name: str
     stream_type: str = "dmc"
     feed_fraction: float = 0.25
@@ -120,7 +121,7 @@ class CircuitStagePayload(BaseModel):
     bypass_cv_mj_kg: Optional[float] = None
 
 
-class CircuitSimulationRequest(BaseModel):
+class CircuitSimulationRequest(FiniteBaseModel):
     feed_tonnes: float = Field(..., gt=0)
     feed_ash: float = 24.0
     feed_cv: float = 21.5

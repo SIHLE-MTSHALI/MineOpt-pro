@@ -270,7 +270,11 @@ def test_geo_r6_r7_anisotropic_idw_fallback_count_and_nonfinite_rejection():
 
     # GEO-R7: API rejects NaN/Inf anisotropy with 422
     sf = _make_db()
+    from fastapi.exceptions import RequestValidationError
+    from app.main import request_validation_exception_handler
+
     app = FastAPI()
+    app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
     app.include_router(block_model_router.router)
 
     def _get_db():

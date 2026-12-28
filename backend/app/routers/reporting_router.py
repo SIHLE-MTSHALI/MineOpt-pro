@@ -19,6 +19,7 @@ from ..services.report_branding import REPORT_BRAND_CSS, render_brand_footer, re
 from ..services.report_generator_service import ReportGeneratorService
 from ..services.security import UserContext, get_current_user
 from pydantic import BaseModel
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Any, Optional
 
 router = APIRouter(prefix="/reporting", tags=["Reporting"])
@@ -157,20 +158,20 @@ def execute_query(
 # Pydantic Models
 # =============================================================================
 
-class ReportRequest(BaseModel):
+class ReportRequest(FiniteBaseModel):
     """Request for generating a report."""
     schedule_version_id: str
     period_ids: Optional[List[str]] = None
     options: Optional[Dict] = None
 
 
-class ReportPackRequest(BaseModel):
+class ReportPackRequest(FiniteBaseModel):
     """Request for generating full report pack."""
     schedule_version_id: str
     period_ids: Optional[List[str]] = None
 
 
-class ComplianceReportRequest(BaseModel):
+class ComplianceReportRequest(FiniteBaseModel):
     """Request for generating SAMREC (2016) / JORC (2012) compliance report."""
     standard: str = "DUAL_JORC_SAMREC"
     format: str = "json"

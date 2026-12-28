@@ -18,6 +18,7 @@ from ..domain.models_flow import WashPlantConfig, FlowNode, FlowNetwork
 from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 from ..services.wash_plant_service import WashPlantService
 from pydantic import BaseModel
+from ..schemas.base import FiniteBaseModel
 from typing import List, Optional, Dict
 import uuid
 
@@ -28,7 +29,7 @@ router = APIRouter(prefix="/wash-plants", tags=["Wash Plants"])
 # Pydantic Models
 # =============================================================================
 
-class WashTableCreate(BaseModel):
+class WashTableCreate(FiniteBaseModel):
     """Request body for creating a wash table."""
     site_id: str
     table_name: str
@@ -36,7 +37,7 @@ class WashTableCreate(BaseModel):
     table_type: str = "Cumulative"  # Cumulative or Incremental
 
 
-class WashTableRowCreate(BaseModel):
+class WashTableRowCreate(FiniteBaseModel):
     """Request body for adding a row to a wash table."""
     rd_cutpoint: float
     cumulative_yield: float
@@ -45,17 +46,17 @@ class WashTableRowCreate(BaseModel):
     sequence: Optional[int] = None
 
 
-class WashTableRowsUpdate(BaseModel):
+class WashTableRowsUpdate(FiniteBaseModel):
     """Request body to replace all rows in a wash table."""
     rows: List[Dict]
 
 
-class InterpolateRequest(BaseModel):
+class InterpolateRequest(FiniteBaseModel):
     """Request for interpolation at a cutpoint."""
     rd_cutpoint: float
 
 
-class TargetQualityRequest(BaseModel):
+class TargetQualityRequest(FiniteBaseModel):
     """Request for target quality cutpoint selection."""
     target_field: str
     target_value: float
@@ -63,7 +64,7 @@ class TargetQualityRequest(BaseModel):
     feed_tonnes: float = 1000.0
 
 
-class OptimizerRequest(BaseModel):
+class OptimizerRequest(FiniteBaseModel):
     """Request for optimizer cutpoint selection."""
     feed_tonnes: float
     product_price_per_tonne: float
@@ -71,7 +72,7 @@ class OptimizerRequest(BaseModel):
     quality_penalties: Optional[List[Dict]] = None
 
 
-class ProcessFeedRequest(BaseModel):
+class ProcessFeedRequest(FiniteBaseModel):
     """Request to process material through a wash plant."""
     feed_tonnes: float
     feed_quality: Dict[str, float]
@@ -79,7 +80,7 @@ class ProcessFeedRequest(BaseModel):
     schedule_version_id: Optional[str] = None
 
 
-class WashPlantConfigUpdate(BaseModel):
+class WashPlantConfigUpdate(FiniteBaseModel):
     """Request body for updating wash plant runtime parameters."""
     feed_capacity_tph: Optional[float] = None
     cutpoint_selection_mode: Optional[str] = None
@@ -657,7 +658,7 @@ def get_selection_modes():
 # Multi-Stage Processing
 # =============================================================================
 
-class MultiStageRequest(BaseModel):
+class MultiStageRequest(FiniteBaseModel):
     """Request for multi-stage wash processing."""
     feed_tonnes: float
     feed_quality: Dict[str, float]
@@ -666,7 +667,7 @@ class MultiStageRequest(BaseModel):
     schedule_version_id: Optional[str] = None
 
 
-class CutpointOptimizationRequest(BaseModel):
+class CutpointOptimizationRequest(FiniteBaseModel):
     """Request for period-by-period cutpoint optimization."""
     period_feeds: List[Dict]  # [{period_id, feed_tonnes, feed_quality}, ...]
     product_price: float

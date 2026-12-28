@@ -12,6 +12,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -39,7 +40,7 @@ router = APIRouter(prefix="/shift-scheduling", tags=["Shift Scheduling"])
 # =============================================================================
 
 
-class RosterTemplateCreate(BaseModel):
+class RosterTemplateCreate(FiniteBaseModel):
     site_id: str
     name: str = Field(..., min_length=1, max_length=120)
     description: Optional[str] = None
@@ -53,7 +54,7 @@ class RosterTemplateCreate(BaseModel):
     is_active: bool = True
 
 
-class FatigueRuleSetCreate(BaseModel):
+class FatigueRuleSetCreate(FiniteBaseModel):
     site_id: str
     name: str = Field(..., min_length=1, max_length=120)
     max_consecutive_shifts: int = Field(4, ge=1, le=30)
@@ -63,7 +64,7 @@ class FatigueRuleSetCreate(BaseModel):
     is_default: bool = True
 
 
-class QualificationCreate(BaseModel):
+class QualificationCreate(FiniteBaseModel):
     site_id: str
     code: str = Field(..., min_length=1, max_length=40)
     name: str = Field(..., min_length=1, max_length=120)
@@ -71,7 +72,7 @@ class QualificationCreate(BaseModel):
     requires_renewal: bool = True
 
 
-class CrewCreate(BaseModel):
+class CrewCreate(FiniteBaseModel):
     site_id: str
     name: str = Field(..., min_length=1, max_length=80)
     roster_template_id: Optional[str] = None
@@ -80,7 +81,7 @@ class CrewCreate(BaseModel):
     is_active: bool = True
 
 
-class PersonnelCreate(BaseModel):
+class PersonnelCreate(FiniteBaseModel):
     site_id: str
     employee_code: str = Field(..., min_length=1, max_length=40)
     full_name: str = Field(..., min_length=1, max_length=120)
@@ -89,7 +90,7 @@ class PersonnelCreate(BaseModel):
     is_active: bool = True
 
 
-class AssignQualificationRequest(BaseModel):
+class AssignQualificationRequest(FiniteBaseModel):
     qualification_id: str
     issued_date: Optional[datetime] = None
     expiry_date: Optional[datetime] = None
@@ -120,7 +121,7 @@ class AssignQualificationRequest(BaseModel):
         return self
 
 
-class EquipmentUnitCreate(BaseModel):
+class EquipmentUnitCreate(FiniteBaseModel):
     site_id: str
     resource_id: str
     unit_code: str = Field(..., min_length=1, max_length=40)
@@ -131,7 +132,7 @@ class EquipmentUnitCreate(BaseModel):
     status: str = "Available"
 
 
-class WindowCreate(BaseModel):
+class WindowCreate(FiniteBaseModel):
     site_id: str
     target_type: str = Field(..., pattern="^(personnel|equipment)$")
     target_id: str
@@ -140,7 +141,7 @@ class WindowCreate(BaseModel):
     reason: Optional[str] = None
 
 
-class SolveRosterRequest(BaseModel):
+class SolveRosterRequest(FiniteBaseModel):
     site_id: str
     calendar_id: str
     fatigue_rule_set_id: Optional[str] = None
@@ -150,7 +151,7 @@ class SolveRosterRequest(BaseModel):
     time_limit_seconds: float = Field(10.0, gt=0.1, le=120.0)
 
 
-class ReassignAssignmentRequest(BaseModel):
+class ReassignAssignmentRequest(FiniteBaseModel):
     personnel_id: str
     fatigue_rule_set_id: Optional[str] = None
     reason: Optional[str] = None

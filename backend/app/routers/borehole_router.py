@@ -12,6 +12,7 @@ REST API endpoints for borehole data management:
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -31,7 +32,7 @@ router = APIRouter(prefix="/boreholes", tags=["Boreholes"])
 
 # Response Models
 
-class ImportErrorResponse(BaseModel):
+class ImportErrorResponse(FiniteBaseModel):
     """Import error/warning in response."""
     hole_id: str
     field: str
@@ -40,7 +41,7 @@ class ImportErrorResponse(BaseModel):
     severity: str
 
 
-class BoreholeImportResponse(BaseModel):
+class BoreholeImportResponse(FiniteBaseModel):
     """Response from borehole import operation."""
     success: bool
     collars_imported: int
@@ -53,7 +54,7 @@ class BoreholeImportResponse(BaseModel):
     collar_ids: List[str]
 
 
-class CollarSummaryResponse(BaseModel):
+class CollarSummaryResponse(FiniteBaseModel):
     """Summary of a borehole collar."""
     collar_id: str
     hole_id: str
@@ -66,7 +67,7 @@ class CollarSummaryResponse(BaseModel):
     has_surveys: bool
 
 
-class SurveyResponse(BaseModel):
+class SurveyResponse(FiniteBaseModel):
     """Survey measurement response."""
     survey_id: str
     depth: float
@@ -74,7 +75,7 @@ class SurveyResponse(BaseModel):
     dip: float
 
 
-class IntervalResponse(BaseModel):
+class IntervalResponse(FiniteBaseModel):
     """Interval response with quality data."""
     interval_id: str
     from_depth: float
@@ -85,7 +86,7 @@ class IntervalResponse(BaseModel):
     quality_vector: Optional[Dict[str, float]]
 
 
-class TracePointResponse(BaseModel):
+class TracePointResponse(FiniteBaseModel):
     """3D trace point response."""
     sequence: int
     depth: float
@@ -94,7 +95,7 @@ class TracePointResponse(BaseModel):
     elevation: float
 
 
-class BoreholeDetailResponse(BaseModel):
+class BoreholeDetailResponse(FiniteBaseModel):
     """Full borehole details."""
     collar_id: str
     hole_id: str
@@ -444,7 +445,7 @@ def get_borehole_scene_pack(site_id: str, db: Session = Depends(get_db)):
     })
 
 
-class FenceCorrelationRequest(BaseModel):
+class FenceCorrelationRequest(FiniteBaseModel):
     site_id: str
     collar_ids: Optional[List[str]] = None
     start: Optional[List[float]] = None

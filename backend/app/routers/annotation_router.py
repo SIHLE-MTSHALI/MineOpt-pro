@@ -12,6 +12,7 @@ Endpoints:
 
 from fastapi import APIRouter, HTTPException, Query, Depends
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any, Tuple
 from sqlalchemy.orm import Session
 
@@ -32,7 +33,7 @@ router = APIRouter(prefix="/annotations", tags=["Annotations"])
 # Request/Response Models
 # =============================================================================
 
-class CreateAnnotationRequest(BaseModel):
+class CreateAnnotationRequest(FiniteBaseModel):
     """Request to create an annotation."""
     site_id: str
     text: str
@@ -48,7 +49,7 @@ class CreateAnnotationRequest(BaseModel):
     linked_entity_id: Optional[str] = None
 
 
-class UpdateAnnotationRequest(BaseModel):
+class UpdateAnnotationRequest(FiniteBaseModel):
     """Request to update an annotation."""
     text: Optional[str] = None
     x: Optional[float] = None
@@ -62,7 +63,7 @@ class UpdateAnnotationRequest(BaseModel):
     linked_entity_id: Optional[str] = None
 
 
-class ElevationLabelRequest(BaseModel):
+class ElevationLabelRequest(FiniteBaseModel):
     """Request for elevation label."""
     site_id: str
     x: float
@@ -74,7 +75,7 @@ class ElevationLabelRequest(BaseModel):
     layer: str = "ELEVATIONS"
 
 
-class DistanceLabelRequest(BaseModel):
+class DistanceLabelRequest(FiniteBaseModel):
     """Request for distance label."""
     site_id: str
     start: List[float] = Field(..., description="[x, y, z]")
@@ -82,7 +83,7 @@ class DistanceLabelRequest(BaseModel):
     layer: str = "DIMENSIONS"
 
 
-class AreaLabelRequest(BaseModel):
+class AreaLabelRequest(FiniteBaseModel):
     """Request for area label."""
     site_id: str
     centroid: List[float] = Field(..., description="[x, y, z]")
@@ -90,7 +91,7 @@ class AreaLabelRequest(BaseModel):
     layer: str = "AREAS"
 
 
-class VolumeLabelRequest(BaseModel):
+class VolumeLabelRequest(FiniteBaseModel):
     """Request for volume label."""
     site_id: str
     position: List[float] = Field(..., description="[x, y, z]")
@@ -99,7 +100,7 @@ class VolumeLabelRequest(BaseModel):
     layer: str = "VOLUMES"
 
 
-class GradientLabelRequest(BaseModel):
+class GradientLabelRequest(FiniteBaseModel):
     """Request for gradient label."""
     site_id: str
     position: List[float] = Field(..., description="[x, y, z]")
@@ -108,7 +109,7 @@ class GradientLabelRequest(BaseModel):
     layer: str = "GRADIENTS"
 
 
-class CoordinateLabelRequest(BaseModel):
+class CoordinateLabelRequest(FiniteBaseModel):
     """Request for coordinate label."""
     site_id: str
     x: float
@@ -118,13 +119,13 @@ class CoordinateLabelRequest(BaseModel):
     layer: str = "COORDINATES"
 
 
-class LinkEntityRequest(BaseModel):
+class LinkEntityRequest(FiniteBaseModel):
     """Request to link to entity."""
     entity_type: str
     entity_id: str
 
 
-class ContourLabelsRequest(BaseModel):
+class ContourLabelsRequest(FiniteBaseModel):
     """Request for contour labels."""
     site_id: str
     contour_data: List[Dict] = Field(..., description="Contour data with elevation and points")
@@ -133,14 +134,14 @@ class ContourLabelsRequest(BaseModel):
     layer: str = "CONTOUR_LABELS"
 
 
-class BoreholeLabelRequest(BaseModel):
+class BoreholeLabelRequest(FiniteBaseModel):
     """Request for borehole labels."""
     site_id: str
     boreholes: List[Dict] = Field(..., description="Borehole data with hole_id, x, y, z")
     layer: str = "BOREHOLE_LABELS"
 
 
-class AnnotationResponse(BaseModel):
+class AnnotationResponse(FiniteBaseModel):
     """Annotation response."""
     annotation_id: str
     text: str

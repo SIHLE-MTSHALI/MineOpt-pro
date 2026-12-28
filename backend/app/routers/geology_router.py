@@ -8,6 +8,7 @@ Provides endpoints for:
 from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_core, models_resource
@@ -17,7 +18,7 @@ from ..services.seam_modeling_service import SeamModelingService
 router = APIRouter(prefix="/geology", tags=["Geology"])
 
 
-class CompositeRequest(BaseModel):
+class CompositeRequest(FiniteBaseModel):
     site_id: str
     mode: str = "seam"
     seam_name: Optional[str] = None
@@ -27,7 +28,7 @@ class CompositeRequest(BaseModel):
     top_cuts: Optional[Dict[str, float]] = None
 
 
-class BuildSeamRequest(BaseModel):
+class BuildSeamRequest(FiniteBaseModel):
     site_id: str
     seam_name: str
     grid_spacing_m: float = Field(25.0, gt=1.0, le=500.0)
@@ -37,7 +38,7 @@ class BuildSeamRequest(BaseModel):
     quality_fields: Optional[List[str]] = None
 
 
-class StratigraphicModelRequest(BaseModel):
+class StratigraphicModelRequest(FiniteBaseModel):
     site_id: str
     seam_order: Optional[List[str]] = None
     grid_spacing_m: float = Field(120.0, gt=5.0, le=1000.0)
@@ -58,7 +59,7 @@ class StratigraphicModelRequest(BaseModel):
     save_surfaces: bool = True
 
 
-class ContourRequest(BaseModel):
+class ContourRequest(FiniteBaseModel):
     site_id: str
     attribute: str = "elevation"
     seam_name: Optional[str] = None
@@ -67,12 +68,12 @@ class ContourRequest(BaseModel):
     save_as_cad: bool = False
 
 
-class PolygonReservesRequest(BaseModel):
+class PolygonReservesRequest(FiniteBaseModel):
     site_id: str
     vertices: List[List[float]] = Field(..., min_length=3)
 
 
-class GridMathRequest(BaseModel):
+class GridMathRequest(FiniteBaseModel):
     site_id: str
     operation: str = "economic_sr_mask"
     seam_a: Optional[str] = None

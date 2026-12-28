@@ -189,6 +189,45 @@ async def unhandled_exception_handler(_request: Request, exc: Exception):
     )
 
 
+from fastapi.exceptions import RequestValidationError
+from fastapi.encoders import jsonable_encoder
+import math as _math
+
+
+def _sanitize_json_non_finite(obj, _seen=None, _depth=0):
+    from decimal import Decimal as _Decimal
+
+    if _depth > 64:
+        return "<depth-limit>"
+    if isinstance(obj, _Decimal) and not obj.is_finite():
+        return str(obj)
+    if isinstance(obj, float) and not _math.isfinite(obj):
+        return "NaN" if _math.isnan(obj) else ("Infinity" if obj > 0 else "-Infinity")
+    if isinstance(obj, (dict, list, tuple, set, frozenset)):
+        seen = _seen if _seen is not None else set()
+        oid = id(obj)
+        if oid in seen:
+            return "<cycle>"
+        seen.add(oid)
+        try:
+            if isinstance(obj, dict):
+                return {
+                    (_sanitize_json_non_finite(k, seen, _depth + 1) if isinstance(k, (float, _Decimal)) else k): _sanitize_json_non_finite(v, seen, _depth + 1)
+                    for k, v in obj.items()
+                }
+            return [_sanitize_json_non_finite(x, seen, _depth + 1) for x in obj]
+        finally:
+            seen.discard(oid)
+    return obj
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(_request: Request, exc: RequestValidationError):
+    """Ensure 422 responses never crash JSON serialization when echoing NaN/Infinity inputs."""
+    safe_errors = jsonable_encoder(_sanitize_json_non_finite(exc.errors()))
+    return JSONResponse(status_code=422, content={"detail": safe_errors})
+
+
 # Public / Health / Auth routers
 app.include_router(auth_router.router)
 app.include_router(health_router.router)

@@ -20,6 +20,7 @@ Endpoints:
 
 from fastapi import APIRouter, HTTPException, Query, Depends
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any, Tuple
 from sqlalchemy.orm import Session
 
@@ -38,20 +39,20 @@ router = APIRouter(prefix="/surface-tools", tags=["Surface Tools"])
 # Request/Response Models
 # =============================================================================
 
-class ClipRequest(BaseModel):
+class ClipRequest(FiniteBaseModel):
     """Request to clip a surface to a boundary."""
     surface_id: str
     boundary: List[List[float]] = Field(..., description="Boundary polygon [[x, y], ...]")
     output_name: Optional[str] = None
 
 
-class MergeRequest(BaseModel):
+class MergeRequest(FiniteBaseModel):
     """Request to merge multiple surfaces."""
     surface_ids: List[str]
     output_name: str = "Merged Surface"
 
 
-class TranslateRequest(BaseModel):
+class TranslateRequest(FiniteBaseModel):
     """Request to translate a surface."""
     surface_id: str
     dx: float = 0.0
@@ -59,7 +60,7 @@ class TranslateRequest(BaseModel):
     dz: float = 0.0
 
 
-class RotateRequest(BaseModel):
+class RotateRequest(FiniteBaseModel):
     """Request to rotate a surface."""
     surface_id: str
     angle_degrees: float
@@ -67,7 +68,7 @@ class RotateRequest(BaseModel):
     center_y: float
 
 
-class ScaleRequest(BaseModel):
+class ScaleRequest(FiniteBaseModel):
     """Request to scale a surface."""
     surface_id: str
     factor_xy: float
@@ -76,39 +77,39 @@ class ScaleRequest(BaseModel):
     center_y: Optional[float] = None
 
 
-class MirrorRequest(BaseModel):
+class MirrorRequest(FiniteBaseModel):
     """Request to mirror a surface."""
     surface_id: str
     axis_point1: List[float] = Field(..., description="[x, y]")
     axis_point2: List[float] = Field(..., description="[x, y]")
 
 
-class SmoothRequest(BaseModel):
+class SmoothRequest(FiniteBaseModel):
     """Request to smooth a surface."""
     surface_id: str
     iterations: int = 1
     factor: float = 0.5
 
 
-class SimplifyRequest(BaseModel):
+class SimplifyRequest(FiniteBaseModel):
     """Request to simplify a surface."""
     surface_id: str
     target_vertex_count: int
 
 
-class DensifyRequest(BaseModel):
+class DensifyRequest(FiniteBaseModel):
     """Request to densify a surface."""
     surface_id: str
     max_triangle_area: float
 
 
-class ResampleRequest(BaseModel):
+class ResampleRequest(FiniteBaseModel):
     """Request to resample a surface."""
     surface_id: str
     grid_spacing: float
 
 
-class ProfileRequest(BaseModel):
+class ProfileRequest(FiniteBaseModel):
     """Request for elevation profile."""
     surface_id: str
     start: List[float] = Field(..., description="[x, y]")
@@ -116,20 +117,20 @@ class ProfileRequest(BaseModel):
     interval: float = 5.0
 
 
-class IsopachRequest(BaseModel):
+class IsopachRequest(FiniteBaseModel):
     """Request for isopach calculation."""
     upper_surface_id: str
     lower_surface_id: str
     grid_spacing: float = 10.0
 
 
-class DrapePointsRequest(BaseModel):
+class DrapePointsRequest(FiniteBaseModel):
     """Request to drape points onto a surface."""
     surface_id: str
     points: List[List[float]] = Field(..., description="[[x, y], ...]")
 
 
-class SampleLineRequest(BaseModel):
+class SampleLineRequest(FiniteBaseModel):
     """Request to sample along a line."""
     surface_id: str
     start: List[float] = Field(..., description="[x, y]")
@@ -137,14 +138,14 @@ class SampleLineRequest(BaseModel):
     interval: float
 
 
-class SlopeResponse(BaseModel):
+class SlopeResponse(FiniteBaseModel):
     """Slope calculation response."""
     slope_degrees: float
     slope_percent: float
     aspect_degrees: float
 
 
-class ProfilePointResponse(BaseModel):
+class ProfilePointResponse(FiniteBaseModel):
     """Profile point response."""
     distance: float
     x: float
@@ -153,7 +154,7 @@ class ProfilePointResponse(BaseModel):
     slope_to_next: Optional[float] = None
 
 
-class ProfileResponse(BaseModel):
+class ProfileResponse(FiniteBaseModel):
     """Elevation profile response."""
     points: List[ProfilePointResponse]
     total_distance: float
@@ -162,7 +163,7 @@ class ProfileResponse(BaseModel):
     avg_elevation: float
 
 
-class SurfaceResponse(BaseModel):
+class SurfaceResponse(FiniteBaseModel):
     """Basic surface response."""
     surface_id: str
     name: str

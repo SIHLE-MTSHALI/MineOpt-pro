@@ -154,8 +154,25 @@ class StockpileService:
         Returns:
             Tuple of (success, message, updated_state)
         """
-        if quantity_tonnes <= 0:
-            return False, "Quantity must be positive", {}
+        import math as _math
+        try:
+            qty_f = float(quantity_tonnes)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Quantity must be a finite positive number") from exc
+        if isinstance(quantity_tonnes, bool) or not isinstance(quantity_tonnes, (int, float)) or not _math.isfinite(qty_f) or qty_f <= 0:
+            raise ValueError("Quantity must be a finite positive number")
+        quantity_tonnes = qty_f
+        if not isinstance(quality_vector, dict):
+            raise ValueError("quality_vector must be a mapping")
+        for _qk, _qv in quality_vector.items():
+            if _qv is None:
+                continue
+            try:
+                _qf = float(_qv)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Non-finite quality value for '{_qk}' is not allowed") from exc
+            if isinstance(_qv, bool) or not isinstance(_qv, (int, float)) or not _math.isfinite(_qf):
+                raise ValueError(f"Non-finite quality value for '{_qk}' is not allowed")
 
         node = self.db.query(FlowNode)\
             .filter(FlowNode.node_id == node_id)\
@@ -289,8 +306,14 @@ class StockpileService:
         Returns:
             ReclaimResult with reclaimed quality and updated state
         """
-        if quantity_tonnes <= 0:
-            raise ValueError("Reclaim quantity must be positive.")
+        import math as _math
+        try:
+            qty_f = float(quantity_tonnes)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Reclaim quantity must be a finite positive number.") from exc
+        if isinstance(quantity_tonnes, bool) or not isinstance(quantity_tonnes, (int, float)) or not _math.isfinite(qty_f) or qty_f <= 0:
+            raise ValueError("Reclaim quantity must be a finite positive number.")
+        quantity_tonnes = qty_f
 
         node = self.db.query(FlowNode)\
             .filter(FlowNode.node_id == node_id)\
@@ -543,8 +566,33 @@ class StockpileService:
         reclaim_tonnes: float,
         closing_quality: Dict[str, float]
     ) -> InventoryBalance:
-        """Create an inventory balance record for a period (rejects negative closing inventory)."""
+        """Create an inventory balance record for a period (rejects non-finite & negative closing inventory)."""
+        import math as _math
+        for _lbl, _val in (("opening_tonnes", opening_tonnes), ("additions_tonnes", additions_tonnes), ("reclaim_tonnes", reclaim_tonnes)):
+            try:
+                _fv = float(_val)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{_lbl} must be a finite non-negative number") from exc
+            if isinstance(_val, bool) or not isinstance(_val, (int, float)) or not _math.isfinite(_fv) or _fv < 0.0:
+                raise ValueError(f"{_lbl} must be a finite non-negative number")
+        opening_tonnes = float(opening_tonnes)
+        additions_tonnes = float(additions_tonnes)
+        reclaim_tonnes = float(reclaim_tonnes)
+        if closing_quality is not None and not isinstance(closing_quality, dict):
+            raise ValueError("closing_quality must be a mapping or None")
+        if isinstance(closing_quality, dict):
+            for _qk, _qv in closing_quality.items():
+                if _qv is None:
+                    continue
+                try:
+                    _qf = float(_qv)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"Non-finite closing quality value for '{_qk}'") from exc
+                if isinstance(_qv, bool) or not isinstance(_qv, (int, float)) or not _math.isfinite(_qf):
+                    raise ValueError(f"Non-finite closing quality value for '{_qk}'")
         closing_tonnes = opening_tonnes + additions_tonnes - reclaim_tonnes
+        if not _math.isfinite(closing_tonnes):
+            raise ValueError("Closing inventory overflowed to a non-finite value")
         if closing_tonnes < -1e-6:
             raise ValueError(
                 f"Closing inventory cannot be negative (opening={opening_tonnes:.2f}, "
@@ -717,6 +765,14 @@ class StockpileService:
         Returns:
             Tuple of (can_accept, available_capacity)
         """
+        import math as _math
+        try:
+            add_f = float(additional_tonnes)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("additional_tonnes must be a finite non-negative number") from exc
+        if isinstance(additional_tonnes, bool) or not isinstance(additional_tonnes, (int, float)) or not _math.isfinite(add_f) or add_f < 0.0:
+            raise ValueError("additional_tonnes must be a finite non-negative number")
+        additional_tonnes = add_f
         state = self.get_stockpile_state(node_id)
         if not state:
             return False, 0.0

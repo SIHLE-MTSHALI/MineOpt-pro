@@ -13,6 +13,7 @@ Endpoints cover:
 from fastapi import APIRouter, HTTPException, Query, Depends, UploadFile, File, Form
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any
 from sqlalchemy.orm import Session
 
@@ -29,14 +30,14 @@ router = APIRouter(prefix="/strings", tags=["CAD Strings"])
 # Request/Response Models
 # =============================================================================
 
-class VertexModel(BaseModel):
+class VertexModel(FiniteBaseModel):
     """A 3D vertex."""
     x: float
     y: float
     z: float = 0.0
 
 
-class CreateStringRequest(BaseModel):
+class CreateStringRequest(FiniteBaseModel):
     """Request to create a CAD string."""
     site_id: str
     name: str
@@ -51,7 +52,7 @@ class CreateStringRequest(BaseModel):
     surface_id: Optional[str] = None
 
 
-class UpdateStringRequest(BaseModel):
+class UpdateStringRequest(FiniteBaseModel):
     """Request to update string properties."""
     name: Optional[str] = None
     description: Optional[str] = None
@@ -64,12 +65,12 @@ class UpdateStringRequest(BaseModel):
     surface_id: Optional[str] = None
 
 
-class SetVerticesRequest(BaseModel):
+class SetVerticesRequest(FiniteBaseModel):
     """Request to set all vertices."""
     vertices: List[List[float]] = Field(..., description="List of [x, y, z] coordinates")
 
 
-class InsertVertexRequest(BaseModel):
+class InsertVertexRequest(FiniteBaseModel):
     """Request to insert a vertex."""
     index: int
     x: float
@@ -77,7 +78,7 @@ class InsertVertexRequest(BaseModel):
     z: float = 0.0
 
 
-class MoveVertexRequest(BaseModel):
+class MoveVertexRequest(FiniteBaseModel):
     """Request to move a vertex."""
     index: int
     x: float
@@ -85,14 +86,14 @@ class MoveVertexRequest(BaseModel):
     z: float
 
 
-class MergeStringsRequest(BaseModel):
+class MergeStringsRequest(FiniteBaseModel):
     """Request to merge two strings."""
     string_id_1: str
     string_id_2: str
     new_name: Optional[str] = None
 
 
-class BooleanStringsRequest(BaseModel):
+class BooleanStringsRequest(FiniteBaseModel):
     """Request for polygon boolean operation across two closed strings."""
     site_id: str
     string_id_1: str
@@ -101,7 +102,7 @@ class BooleanStringsRequest(BaseModel):
     output_name: Optional[str] = None
 
 
-class StringResponse(BaseModel):
+class StringResponse(FiniteBaseModel):
     """CAD string response."""
     string_id: str
     site_id: str
@@ -120,7 +121,7 @@ class StringResponse(BaseModel):
     length: Optional[float]
 
 
-class GradientResponse(BaseModel):
+class GradientResponse(FiniteBaseModel):
     """Gradient analysis response."""
     min_gradient: float
     max_gradient: float
@@ -128,14 +129,14 @@ class GradientResponse(BaseModel):
     segment_gradients: List[float]
 
 
-class IntersectionResponse(BaseModel):
+class IntersectionResponse(FiniteBaseModel):
     """Intersection point response."""
     x: float
     y: float
     z: Optional[float]
 
 
-class StringTypesResponse(BaseModel):
+class StringTypesResponse(FiniteBaseModel):
     """Available string types response."""
     types: List[Dict[str, str]]
 

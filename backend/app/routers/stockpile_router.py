@@ -9,13 +9,14 @@ Provides endpoints for:
 - Inventory balance tracking
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_flow, models_resource
 from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 from ..services.stockpile_service import StockpileService
-from pydantic import BaseModel
+from pydantic import Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Optional, Dict
 
 router = APIRouter(prefix="/stockpiles", tags=["Stockpiles"])
@@ -25,7 +26,7 @@ router = APIRouter(prefix="/stockpiles", tags=["Stockpiles"])
 # Pydantic Models
 # =============================================================================
 
-class StockpileState(BaseModel):
+class StockpileState(FiniteBaseModel):
     """Current stockpile state response."""
     node_id: str
     name: str
@@ -37,23 +38,23 @@ class StockpileState(BaseModel):
     inventory_method: str = "Aggregate"
 
 
-class DumpPayload(BaseModel):
+class DumpPayload(FiniteBaseModel):
     """Request body for dumping material."""
-    quantity: float
-    quality: Dict[str, float]
+    quantity: float = Field(..., gt=0.0)
+    quality: Dict[str, Optional[float]]
     source_reference: Optional[str] = None
     period_id: Optional[str] = None
     create_parcel: bool = False
 
 
-class ReclaimPayload(BaseModel):
+class ReclaimPayload(FiniteBaseModel):
     """Request body for reclaiming material."""
-    quantity: float
+    quantity: float = Field(..., gt=0.0)
     reclaim_method: str = "FIFO"  # FIFO, LIFO, BlendedProportional
     period_id: Optional[str] = None
 
 
-class ReclaimResponse(BaseModel):
+class ReclaimResponse(FiniteBaseModel):
     """Response from reclaim operation."""
     reclaimed_tonnes: float
     reclaimed_quality: Dict[str, float]
@@ -63,7 +64,7 @@ class ReclaimResponse(BaseModel):
     warnings: List[str]
 
 
-class BalanceResponse(BaseModel):
+class BalanceResponse(FiniteBaseModel):
     """Inventory balance record."""
     period_id: str
     opening_tonnes: float
@@ -73,7 +74,7 @@ class BalanceResponse(BaseModel):
     closing_quality: Dict[str, float]
 
 
-class CapacityCheckResponse(BaseModel):
+class CapacityCheckResponse(FiniteBaseModel):
     """Capacity check result."""
     can_accept: bool
     available_capacity: float
@@ -172,14 +173,17 @@ def dump_material(node_id: str, payload: DumpPayload, db: Session = Depends(get_
     """
     service = StockpileService(db)
     
-    success, message, state = service.dump_material(
-        node_id=node_id,
-        quantity_tonnes=payload.quantity,
-        quality_vector=payload.quality,
-        source_reference=payload.source_reference,
-        period_id=payload.period_id,
-        create_parcel=payload.create_parcel
-    )
+    try:
+        success, message, state = service.dump_material(
+            node_id=node_id,
+            quantity_tonnes=payload.quantity,
+            quality_vector=payload.quality,
+            source_reference=payload.source_reference,
+            period_id=payload.period_id,
+            create_parcel=payload.create_parcel
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     
     if not success:
         raise HTTPException(status_code=400, detail=message)
@@ -238,7 +242,11 @@ def reclaim_material(node_id: str, payload: ReclaimPayload, db: Session = Depend
 # =============================================================================
 
 @router.get("/{node_id}/capacity")
-def check_capacity(node_id: str, additional: float = 0, db: Session = Depends(get_db)):
+def check_capacity(
+    node_id: str,
+    additional: float = Query(0.0, ge=0.0, allow_inf_nan=False),
+    db: Session = Depends(get_db),
+):
     """
     Check stockpile capacity.
     
