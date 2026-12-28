@@ -4,6 +4,17 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.42.0 — 2026-12-28 — Wave 31: Artifact Security, Viewer Purity & Per-Site RBAC
+
+- **GitHub Issue:** `#213`
+- **Key Changes:**
+  - `backend/app/services/schedule_export_service.py`, `frontend/src/components/workspace/modals/ScheduleExportModal.jsx`: HTML deck CSP + `<`/`\u2028`/`\u2029` escaping + DOM-safe SVG; 7-sheet XLSX `_safe_append` (`data_type='s'`, `quotePrefix=True`); DXF control-char stripping; MSP XML control-char stripping; revoked `blob:` preview URL with `previewReqIdRef`/`openRef` cancellation and `busyFmt` reset.
+  - `backend/app/services/dxf_service.py`, `backend/app/routers/cad_string_router.py`, `backend/app/services/surpac_parser.py`, `backend/app/services/tabular_parser.py`, `backend/app/routers/crs_router.py`: DXF layer & text sanitization (capturing `safe_layer` across all exporters), Surpac `.str` field sanitization, formula-safe CSV exports (positional indexing + `is_string_dtype`).
+  - `backend/app/routers/surface_router.py`, `backend/app/routers/file_format_router.py`, `backend/app/routers/reporting_router.py`, `backend/app/routers/budget_router.py`, `backend/app/services/report_generator_service.py`, `backend/app/services/compliance_report_service.py`: quoted/sanitized `Content-Disposition` headers, raw CSS `content` escaping, removed double-escaping in budget footer and compliance `doc_ref`.
+  - `backend/app/services/security.py`, `backend/app/services/budget_service.py`, `backend/app/routers/reconciliation_router.py`: `user_can_write_site()` per-site RBAC intersection, 53 AST-verified read-only POST allowlist entries, zero-mutation `persist=False`/`auto_seed=False` paths on budget read/viewer operations, `403` on read-only `save_snapshot=true`, new `POST /reconciliation/site/{site_id}/snapshots`.
+  - Tests: `backend/tests/test_seventh_audit_wave31_security_exports_rbac.py` (9/9 PASS).
+  - Self-audit rounds: Round 1 found 7 issues (auto-seeding `compare_scenarios`, discarded `safe_layer`, `.str` injection, preview race, CSS entities, unquoted `Content-Disposition`, `crs_router` CSV) — all fixed. Round 2 found 3 regressions (`busyFmt` stuck on close, unmount cleanup, `safe_df` duplicate-column collision + `StringDtype`) + trailing dot after `[:31]` — all fixed.
+
 ## v2.41.0 — 2026-12-28 — Wave 30: Multi-Format Stakeholder Schedule Export Suite & Export Bugfixes
 
 - **GitHub Issue:** `#204`

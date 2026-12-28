@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain.models_core import Site
 from ..services.budget_service import BudgetService
+from ..services.security import UserContext, get_current_user, user_can_write_site
 
 router = APIRouter(prefix="/budget", tags=["Mine Budgeting & Economics"])
 
@@ -122,10 +123,15 @@ def _ser_scenario(sc) -> Dict[str, Any]:
 
 
 @router.get("/site/{site_id}/scenarios")
-def list_budget_scenarios(site_id: str, db: Session = Depends(get_db)):
+def list_budget_scenarios(
+    site_id: str,
+    current_user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     if not db.query(Site).filter(Site.site_id == site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
-    rows = BudgetService(db).list_scenarios(site_id)
+    can_write = user_can_write_site(db, current_user, site_id)
+    rows = BudgetService(db).list_scenarios(site_id, auto_seed=can_write)
     return [_ser_scenario(r) for r in rows]
 
 
@@ -163,11 +169,20 @@ def evaluate_budget_scenario(
     scenario_id: str,
     actuals_source_type: str = Query("survey", description="survey | weighbridge | plant_feed"),
     calendar_id: Optional[str] = Query(None, description="Explicit calendar ID for mixed-calendar schedules"),
+    current_user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    svc = BudgetService(db)
+    sc = svc.get_scenario(scenario_id)
+    if not sc:
+        raise HTTPException(status_code=404, detail="Budget scenario not found")
+    persist = user_can_write_site(db, current_user, sc.site_id)
     try:
-        return BudgetService(db).evaluate_scenario(
-            scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id
+        return svc.evaluate_scenario(
+            scenario_id,
+            actuals_source_type=actuals_source_type,
+            calendar_id=calendar_id,
+            persist=persist,
         )
     except ValueError as exc:
         msg = str(exc)
@@ -228,12 +243,14 @@ def export_budget_scenario(
                     scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id
                 )
             )
+        import re as _re
+        safe_id = _re.sub(r"[^A-Za-z0-9_-]", "", str(scenario_id)[:8]) or "export"
         return PlainTextResponse(
             content=svc.export_csv(
                 scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id
             ),
             media_type="text/csv",
-            headers={"Content-Disposition": f'attachment; filename="mine_budget_{scenario_id[:8]}.csv"'},
+            headers={"Content-Disposition": f'attachment; filename="mine_budget_{safe_id}.csv"'},
         )
     except ValueError as exc:
         msg = str(exc)

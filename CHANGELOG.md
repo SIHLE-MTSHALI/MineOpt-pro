@@ -4,6 +4,14 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.42.0] — 2026-12-28 (Wave 31: Artifact Security, Viewer Purity & Per-Site RBAC)
+
+### Fixed & Hardened
+- **HTML Stakeholder Deck XSS & CSP (`SEC-7-01`)**: Escaped `<`, `\u2028`, and `\u2029` in embedded JSON payload (`deck_payload`), added strict `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';`), and replaced `svg.innerHTML` with DOM-safe `createElementNS` / `textContent` / `replaceChildren`. Switched `ScheduleExportModal.jsx` preview iframe to a revoked `blob:` URL with stale-request race guards and unmount cleanup.
+- **Spreadsheet, CSV, DXF, Surpac & XML Injection (`SEC-7-02`)**: Added `_safe_append` across all 7 XLSX sheets enforcing `sanitize_csv_cell`, `data_type = "s"`, and `quotePrefix = True`; sanitized headers/cells in `TabularParser.export_to_csv` and `crs_router.transform_file` (positional column indexing + `is_string_dtype`); sanitized DXF layer names & text control chars in `schedule_export_service.py`, `cad_string_router.py`, and `dxf_service.py` (capturing `safe_layer` in all exporters and stripping `,`, `` ` ``, `\x7f`); sanitized Surpac `.str` fields; stripped XML 1.0 illegal control chars in MSP XML export.
+- **HTTP Header & Print-CSS Hardening**: Hardened and quoted `Content-Disposition` filenames in `surface_router.py`, `file_format_router.py`, `reporting_router.py`, and `budget_router.py`; rebuilt `css_title_esc` in `report_generator_service.py` from raw titles without HTML entities; fixed double-escaped currency/doc_ref in `budget_service.py` and `compliance_report_service.py`.
+- **Viewer Purity & Per-Site RBAC (`security.py`, `budget_*`, `reconciliation_router.py`)**: Added `user_can_write_site()` intersecting global role with per-site `UserSiteAccess.access_level` (so global `planner` with site `access_level="viewer"`/`"read"` is read-only on that site); replaced dead read-only POST allowlist entries with 53 AST-verified read-only POST routes; added `persist` & `auto_seed` flags to `BudgetService` so viewer/read-only evaluations, comparisons, listings, and exports cause zero DB writes; gated `GET /reconciliation/site/{site_id}/kpis?save_snapshot=true` behind write access and added `POST /reconciliation/site/{site_id}/snapshots`.
+
 ## [2.41.0] — 2026-12-28 (Wave 30: Multi-Format Stakeholder Schedule Export Suite & Export Bugfixes)
 
 ### Added & Fixed

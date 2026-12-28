@@ -499,15 +499,21 @@ class DXFService:
         """
         return ezdxf.new(dxfversion=version)
     
+    @staticmethod
+    def _sanitize_layer_name(name: str, fallback: str = "0") -> str:
+        import re as _re
+        cleaned = _re.sub(r'[<>/\\":;?*|=,`\r\n\x00-\x1f\x7f]+', "_", str(name or fallback)).strip(" .")
+        return cleaned[:31].strip(" .") or fallback
+
     def add_layer(
         self, 
         doc: "ezdxf.document.Drawing", 
         name: str, 
         color: int = 7,
         linetype: str = "CONTINUOUS"
-    ):
+    ) -> str:
         """
-        Add a layer to the document.
+        Add a layer to the document (sanitizing invalid DXF layer characters).
         
         Args:
             doc: The DXF document
@@ -515,8 +521,10 @@ class DXFService:
             color: AutoCAD color index (1-255)
             linetype: Line type name
         """
-        if name not in doc.layers:
-            doc.layers.add(name, color=color, linetype=linetype)
+        safe_name = self._sanitize_layer_name(name)
+        if safe_name not in doc.layers:
+            doc.layers.add(safe_name, color=color, linetype=linetype)
+        return safe_name
     
     def add_point(
         self, 
@@ -607,12 +615,15 @@ class DXFService:
         height: float = 1.0,
         layer: str = "0"
     ):
-        """Add text to the document."""
+        """Add text to the document (stripping control characters and sanitizing layer)."""
+        import re as _re
+        safe_text = _re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+        safe_layer = self._sanitize_layer_name(layer)
         msp = doc.modelspace()
         msp.add_text(
-            text, 
+            safe_text,
             dxfattribs={
-                "layer": layer, 
+                "layer": safe_layer,
                 "insert": (position.x, position.y, position.z),
                 "height": height
             }
@@ -668,7 +679,7 @@ class DXFService:
             
             # Add layer if not exists
             color = activity_colors.get(activity_type, 7)
-            self.add_layer(doc, layer_name, color=color)
+            safe_layer = self.add_layer(doc, layer_name, color=color)
             
             # Get geometry
             geometry = area.get("geometry", {})
@@ -682,7 +693,7 @@ class DXFService:
                 ]
                 
                 # Add as polyline (closed polygon)
-                self.add_polyline(doc, points, layer=layer_name, closed=True)
+                self.add_polyline(doc, points, layer=safe_layer, closed=True)
         
         if file_path:
             self.save_document(doc, file_path)
@@ -782,8 +793,8 @@ class DXFService:
         config = config or DXFExportConfig()
         doc = self.create_new_document(config.version)
         
-        # Create layer for surface
-        self.add_layer(doc, layer_name, color=color)
+        # Create sanitized layer for surface
+        safe_layer = self.add_layer(doc, layer_name, color=color)
         
         # Add each triangle as a 3DFACE
         for tri in triangles:
@@ -799,7 +810,7 @@ class DXFService:
                         DXFPoint(x=v2[0], y=v2[1], z=v2[2])
                     ]
                     
-                    self.add_3dface(doc, face_vertices, layer=layer_name)
+                    self.add_3dface(doc, face_vertices, layer=safe_layer)
                 except IndexError:
                     continue  # Skip invalid triangles
         
@@ -927,7 +938,7 @@ class DXFService:
             color = layer_strs[0].get("color", type_colors.get(string_type, 7))
             
             # Add layer
-            self.add_layer(doc, layer_name.upper(), color=color)
+            safe_layer = self.add_layer(doc, layer_name.upper(), color=color)
             
             for s in layer_strs:
                 pts = s.get("points", [])
@@ -938,7 +949,7 @@ class DXFService:
                           for p in pts]
                 closed = s.get("closed", False)
                 
-                self.add_polyline(doc, points, layer=layer_name.upper(), closed=closed)
+                self.add_polyline(doc, points, layer=safe_layer, closed=closed)
         
         if file_path:
             self.save_document(doc, file_path)
@@ -990,7 +1001,7 @@ class DXFService:
             color = surf.get("color", type_colors.get(surface_type, 7))
             
             layer_name = f"SURFACE_{name.upper().replace(' ', '_')}"
-            self.add_layer(doc, layer_name, color=color)
+            safe_layer = self.add_layer(doc, layer_name, color=color)
             
             # Add triangles
             for tri in triangles:
@@ -1006,7 +1017,7 @@ class DXFService:
                             DXFPoint(x=v2[0], y=v2[1], z=v2[2])
                         ]
                         
-                        self.add_3dface(doc, face_vertices, layer=layer_name)
+                        self.add_3dface(doc, face_vertices, layer=safe_layer)
                     except (IndexError, TypeError):
                         continue
         

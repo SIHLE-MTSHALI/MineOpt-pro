@@ -1,7 +1,7 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.41.0`.**
-> Total mounted operations: **447** across **37** router tags.
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.42.0`.**
+> Total mounted operations: **448** across **37** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 
 ## Authentication
@@ -434,6 +434,7 @@
 | :--- | :--- | :--- | :--- |
 | `POST` | `/reconciliation/actuals-import` | JWT + Site Scope | Import Actuals Csv |
 | `GET` | `/reconciliation/site/{site_id}/kpis` | JWT + Site Scope | Get Reconciliation Kpis |
+| `POST` | `/reconciliation/site/{site_id}/snapshots` | JWT + Site Scope | Create Reconciliation Snapshot |
 | `POST` | `/reconciliation/stockpile-adjust` | JWT + Site Scope | Adjust Stockpile Survey |
 | `POST` | `/reconciliation/survey-deplete` | JWT + Site Scope | Survey Deplete |
 

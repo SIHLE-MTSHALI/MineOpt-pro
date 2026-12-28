@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Download,
@@ -63,7 +63,34 @@ export default function ScheduleExportModal({
   const [includeShifts, setIncludeShifts] = useState(true);
   const [busyFmt, setBusyFmt] = useState(null);
   const [previewHtml, setPreviewHtml] = useState('');
+  const [previewUrl, setPreviewUrl] = useState('');
   const [captureNote, setCaptureNote] = useState('');
+  const previewReqIdRef = useRef(0);
+  const openRef = useRef(open);
+
+  useEffect(() => {
+    openRef.current = open;
+    previewReqIdRef.current += 1;
+    setPreviewHtml('');
+    setBusyFmt((b) => (b === 'preview_deck' ? null : b));
+    return () => {
+      openRef.current = false;
+      previewReqIdRef.current += 1;
+    };
+  }, [open, versionId]);
+
+  useEffect(() => {
+    if (!previewHtml) {
+      setPreviewUrl('');
+      return undefined;
+    }
+    const blob = new Blob([previewHtml], { type: 'text/html' });
+    const url = URL.createObjectURL(blob);
+    setPreviewUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [previewHtml]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -101,15 +128,23 @@ export default function ScheduleExportModal({
 
   const handlePreviewDeck = async () => {
     if (!versionId) return;
+    const reqId = previewReqIdRef.current + 1;
+    previewReqIdRef.current = reqId;
     setBusyFmt('preview_deck');
     try {
       const resp = await scheduleExportAPI.fetchExportBlob(versionId, 'html_deck', params);
       const text = await resp.data.text();
-      setPreviewHtml(text);
+      if (previewReqIdRef.current === reqId && openRef.current) {
+        setPreviewHtml(text);
+      }
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to preview HTML deck', 'error');
+      if (previewReqIdRef.current === reqId && openRef.current) {
+        showToast(err?.response?.data?.detail || 'Failed to preview HTML deck', 'error');
+      }
     } finally {
-      setBusyFmt(null);
+      if (previewReqIdRef.current === reqId) {
+        setBusyFmt(null);
+      }
     }
   };
 
@@ -322,12 +357,14 @@ export default function ScheduleExportModal({
                   Back to Formats
                 </button>
               </div>
-              <iframe
-                title="Schedule Stakeholder Deck Preview"
-                sandbox="allow-scripts"
-                srcDoc={previewHtml}
-                className="h-[52vh] w-full rounded-lg border border-[var(--border-strong)] bg-white"
-              />
+              {previewUrl ? (
+                <iframe
+                  title="Schedule Stakeholder Deck Preview"
+                  sandbox="allow-scripts"
+                  src={previewUrl}
+                  className="h-[52vh] w-full rounded-lg border border-[var(--border-strong)] bg-white"
+                />
+              ) : null}
             </div>
           ) : (
             <>

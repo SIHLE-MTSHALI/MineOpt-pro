@@ -900,8 +900,14 @@ class ReportGeneratorService:
     
     def _generate_print_html(self, report: GeneratedReport) -> str:
         """Generate branded HTML optimized for PDF printing (XSS-escaped)."""
+        import re as _re
         title_esc = _esc(report.metadata.title)
-        css_title_esc = title_esc.replace("\\", "\\\\").replace('"', '\\"')
+        css_title_esc = (
+            _re.sub(r"[\x00-\x1f\x7f\u2028\u2029]+", " ", str(report.metadata.title or ""))
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("<", "\\3c ")
+        )
         gen_esc = _esc(report.metadata.generated_at)
         ver_esc = _esc(report.metadata.schedule_version_id or 'N/A')
         site_esc = _esc(report.metadata.site_name or 'N/A')
