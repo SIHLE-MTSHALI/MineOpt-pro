@@ -43,7 +43,23 @@ function triggerBlobDownload(blob, filename) {
 }
 
 function getViewportCanvas() {
-  return document.querySelector('canvas');
+  return document.querySelector('canvas[data-mineopt-viewport="true"]') || document.querySelector('canvas');
+}
+
+function getFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(
+    container.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => {
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+    return true;
+  });
 }
 
 export default function ScheduleExportModal({
@@ -55,7 +71,9 @@ export default function ScheduleExportModal({
 }) {
   const { showToast } = useToast();
   const activePeriodIndex = useWorkspaceStore((s) => s.activePeriodIndex);
+  const activePeriodId = useWorkspaceStore((s) => s.activePeriodId);
   const setActivePeriodIndex = useWorkspaceStore((s) => s.setActivePeriodIndex);
+  const setActivePeriodId = useWorkspaceStore((s) => s.setActivePeriodId);
 
   const [theme, setTheme] = useState('light');
   const [audience, setAudience] = useState('executive');
@@ -67,17 +85,55 @@ export default function ScheduleExportModal({
   const [captureNote, setCaptureNote] = useState('');
   const previewReqIdRef = useRef(0);
   const openRef = useRef(open);
+  const onCloseRef = useRef(onClose);
+  const captureSessionRef = useRef(0);
+  const dialogRef = useRef(null);
+  const previousFocusRef = useRef(null);
+  const activeRecorderRef = useRef(null);
+  const activeStreamRef = useRef(null);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  const stopActiveMedia = () => {
+    captureSessionRef.current += 1;
+    try {
+      if (activeRecorderRef.current && activeRecorderRef.current.state !== 'inactive') {
+        activeRecorderRef.current.stop();
+      }
+    } catch {
+      // Ignore already-stopped recorder
+    }
+    activeRecorderRef.current = null;
+    if (activeStreamRef.current) {
+      try {
+        activeStreamRef.current.getTracks().forEach((t) => t.stop());
+      } catch {
+        // Ignore stream cleanup errors
+      }
+      activeStreamRef.current = null;
+    }
+  };
 
   useEffect(() => {
     openRef.current = open;
+    return () => {
+      openRef.current = false;
+      stopActiveMedia();
+      setCaptureNote('');
+      setBusyFmt((b) => (b === 'png_1080' || b === 'storyboard' || b === 'webm' ? null : b));
+    };
+  }, [open]);
+
+  useEffect(() => {
     previewReqIdRef.current += 1;
     setPreviewHtml('');
     setBusyFmt((b) => (b === 'preview_deck' ? null : b));
     return () => {
-      openRef.current = false;
       previewReqIdRef.current += 1;
     };
-  }, [open, versionId]);
+  }, [open, versionId, theme, audience, includeChpp, includeShifts]);
 
   useEffect(() => {
     if (!previewHtml) {
@@ -94,14 +150,59 @@ export default function ScheduleExportModal({
 
   useEffect(() => {
     if (!open) return undefined;
+    previousFocusRef.current = document.activeElement;
+    const focusables = getFocusableElements(dialogRef.current);
+    if (focusables.length > 0 && typeof focusables[0].focus === 'function') {
+      focusables[0].focus();
+    } else if (dialogRef.current && typeof dialogRef.current.focus === 'function') {
+      dialogRef.current.focus();
+    }
     const onKey = (e) => {
-      if (e.key === 'Escape') onClose?.();
+      if (e.key === 'Escape') {
+        onCloseRef.current?.();
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const items = getFocusableElements(dialogRef.current);
+        if (items.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !dialogRef.current.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !dialogRef.current.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected && typeof prev.focus === 'function') {
+        prev.focus();
+      }
+    };
+  }, [open]);
 
   if (!open) return null;
+
+  const isCapturing = busyFmt === 'webm' || busyFmt === 'storyboard';
+  const matchedIdx =
+    activePeriodId && Array.isArray(periods)
+      ? periods.findIndex((p) => p.period_id === activePeriodId)
+      : -1;
+  const resolvedActiveIdx =
+    matchedIdx >= 0
+      ? matchedIdx
+      : Math.max(0, Math.min(activePeriodIndex, Math.max(0, periods.length - 1)));
 
   const params = {
     theme,
@@ -154,6 +255,8 @@ export default function ScheduleExportModal({
       showToast('Open the 3D Viewport to capture a 1080p PNG snapshot.', 'warning');
       return;
     }
+    const mySession = captureSessionRef.current + 1;
+    captureSessionRef.current = mySession;
     setBusyFmt('png_1080');
     try {
       const out = document.createElement('canvas');
@@ -171,18 +274,20 @@ export default function ScheduleExportModal({
       ctx.fillRect(0, 1020, 1920, 3);
       ctx.fillStyle = '#f8fafc';
       ctx.font = 'bold 20px Inter, system-ui, sans-serif';
-      const pName = periods[activePeriodIndex]?.name || `P${activePeriodIndex + 1}`;
+      const pName = periods[resolvedActiveIdx]?.name || `P${resolvedActiveIdx + 1}`;
       ctx.fillText(`MineOpt Pro  |  ${versionName}  |  ${pName}`, 28, 1058);
 
       const blob = await new Promise((res) => out.toBlob(res, 'image/png'));
-      if (blob) {
+      if (blob && openRef.current && captureSessionRef.current === mySession) {
         triggerBlobDownload(blob, `mineopt_snapshot_${String(versionId || 'view').slice(0, 8)}.png`);
         showToast('Captured 1080p PNG snapshot', 'success');
       }
     } catch {
-      showToast('Could not capture WebGL snapshot (check browser canvas permissions).', 'error');
+      if (openRef.current && captureSessionRef.current === mySession) {
+        showToast('Could not capture WebGL snapshot (check browser canvas permissions).', 'error');
+      }
     } finally {
-      setBusyFmt(null);
+      if (openRef.current && captureSessionRef.current === mySession) setBusyFmt(null);
     }
   };
 
@@ -194,8 +299,11 @@ export default function ScheduleExportModal({
     }
     const totalP = Math.max(1, periods.length);
     const idxs = Array.from(new Set([0, Math.floor(totalP * 0.33), Math.floor(totalP * 0.66), totalP - 1]));
+    const mySession = captureSessionRef.current + 1;
+    captureSessionRef.current = mySession;
     setBusyFmt('storyboard');
-    const prevIdx = activePeriodIndex;
+    const prevIdx = resolvedActiveIdx;
+    const prevPid = periods[prevIdx]?.period_id ?? activePeriodId ?? null;
     try {
       const cols = 2;
       const rows = Math.ceil(idxs.length / cols);
@@ -214,10 +322,13 @@ export default function ScheduleExportModal({
       ctx.fillText(`MineOpt Pro — 4D Schedule Storyboard: ${versionName}`, 28, 40);
 
       for (let i = 0; i < idxs.length; i += 1) {
+        if (!openRef.current || captureSessionRef.current !== mySession) break;
         const pIdx = idxs[i];
         setCaptureNote(`Capturing frame ${i + 1}/${idxs.length}...`);
         setActivePeriodIndex(pIdx);
+        setActivePeriodId?.(periods[pIdx]?.period_id ?? null);
         await new Promise((r) => setTimeout(r, 260));
+        if (!openRef.current || captureSessionRef.current !== mySession) break;
         const gx = (i % cols) * tw;
         const gy = 64 + Math.floor(i / cols) * th;
         ctx.drawImage(srcCanvas, gx, gy, tw, th);
@@ -228,17 +339,26 @@ export default function ScheduleExportModal({
         ctx.fillText(`P${pIdx + 1}/${totalP}: ${periods[pIdx]?.name || ''}`, gx + 22, gy + 35);
       }
 
-      const blob = await new Promise((res) => out.toBlob(res, 'image/png'));
-      if (blob) {
-        triggerBlobDownload(blob, `mineopt_storyboard_${String(versionId || 'view').slice(0, 8)}.png`);
-        showToast('Exported Multi-Period Storyboard PNG', 'success');
+      if (openRef.current && captureSessionRef.current === mySession) {
+        const blob = await new Promise((res) => out.toBlob(res, 'image/png'));
+        if (blob && openRef.current && captureSessionRef.current === mySession) {
+          triggerBlobDownload(blob, `mineopt_storyboard_${String(versionId || 'view').slice(0, 8)}.png`);
+          showToast('Exported Multi-Period Storyboard PNG', 'success');
+        }
       }
     } catch {
-      showToast('Failed to generate storyboard.', 'error');
+      if (openRef.current && captureSessionRef.current === mySession) {
+        showToast('Failed to generate storyboard.', 'error');
+      }
     } finally {
-      setActivePeriodIndex(prevIdx);
-      setCaptureNote('');
-      setBusyFmt(null);
+      if (captureSessionRef.current === mySession) {
+        setActivePeriodIndex(prevIdx);
+        setActivePeriodId?.(prevPid);
+        if (openRef.current) {
+          setCaptureNote('');
+          setBusyFmt(null);
+        }
+      }
     }
   };
 
@@ -248,13 +368,20 @@ export default function ScheduleExportModal({
       showToast('WebM video recording is not supported in this browser environment.', 'warning');
       return;
     }
+    const mySession = captureSessionRef.current + 1;
+    captureSessionRef.current = mySession;
     setBusyFmt('webm');
-    const prevIdx = activePeriodIndex;
+    const prevIdx = resolvedActiveIdx;
+    const prevPid = periods[prevIdx]?.period_id ?? activePeriodId ?? null;
     const totalP = Math.max(1, periods.length);
+    let stream = null;
+    let rec = null;
     try {
-      const stream = srcCanvas.captureStream(30);
+      stream = srcCanvas.captureStream(30);
+      activeStreamRef.current = stream;
       const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
-      const rec = new MediaRecorder(stream, { mimeType: mime });
+      rec = new MediaRecorder(stream, { mimeType: mime });
+      activeRecorderRef.current = rec;
       const chunks = [];
       rec.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) chunks.push(ev.data);
@@ -263,36 +390,73 @@ export default function ScheduleExportModal({
         rec.onstop = resolve;
       });
       rec.start();
+      let aborted = false;
       for (let i = 0; i < totalP; i += 1) {
+        if (!openRef.current || captureSessionRef.current !== mySession) {
+          aborted = true;
+          break;
+        }
         setCaptureNote(`Recording P${i + 1}/${totalP}...`);
         setActivePeriodIndex(i);
+        setActivePeriodId?.(periods[i]?.period_id ?? null);
         await new Promise((r) => setTimeout(r, 450));
+        if (!openRef.current || captureSessionRef.current !== mySession) {
+          aborted = true;
+          break;
+        }
       }
-      rec.stop();
+      if (rec.state !== 'inactive') rec.stop();
       await done;
-      const blob = new Blob(chunks, { type: 'video/webm' });
-      triggerBlobDownload(blob, `mineopt_timelapse_${String(versionId || 'view').slice(0, 8)}.webm`);
-      showToast('Exported 4D Timelapse WebM video', 'success');
+      if (!aborted && openRef.current && captureSessionRef.current === mySession) {
+        const blob = new Blob(chunks, { type: 'video/webm' });
+        triggerBlobDownload(blob, `mineopt_timelapse_${String(versionId || 'view').slice(0, 8)}.webm`);
+        showToast('Exported 4D Timelapse WebM video', 'success');
+      }
     } catch {
-      showToast('4D timelapse recording failed.', 'error');
+      if (openRef.current && captureSessionRef.current === mySession) {
+        showToast('4D timelapse recording failed.', 'error');
+      }
     } finally {
-      setActivePeriodIndex(prevIdx);
-      setCaptureNote('');
-      setBusyFmt(null);
+      if (rec && rec.state !== 'inactive') {
+        try {
+          rec.stop();
+        } catch {
+          // Ignore stop errors
+        }
+      }
+      if (activeRecorderRef.current === rec) {
+        activeRecorderRef.current = null;
+      }
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+      if (activeStreamRef.current === stream) {
+        activeStreamRef.current = null;
+      }
+      if (captureSessionRef.current === mySession) {
+        setActivePeriodIndex(prevIdx);
+        setActivePeriodId?.(prevPid);
+        if (openRef.current) {
+          setCaptureNote('');
+          setBusyFmt(null);
+        }
+      }
     }
   };
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
-      aria-label="Export Stakeholder Schedule Pack"
+      aria-labelledby="schedule-export-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
     >
       <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)] shadow-2xl">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3">
           <div>
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+            <h2 id="schedule-export-modal-title" className="text-sm font-semibold text-[var(--text-primary)]">
               Stakeholder Schedule Export Studio
             </h2>
             <p className="text-[11px] text-[var(--text-secondary)]">
@@ -315,9 +479,10 @@ export default function ScheduleExportModal({
             <label className="flex items-center gap-1.5">
               <span className="text-[var(--text-secondary)]">Audience</span>
               <select
+                disabled={isCapturing}
                 value={audience}
                 onChange={(e) => setAudience(e.target.value)}
-                className="rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5 py-0.5"
+                className="rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5 py-0.5 disabled:opacity-50"
               >
                 <option value="executive">Executive</option>
                 <option value="operations">Operations</option>
@@ -327,20 +492,21 @@ export default function ScheduleExportModal({
             <label className="flex items-center gap-1.5">
               <span className="text-[var(--text-secondary)]">Deck Theme</span>
               <select
+                disabled={isCapturing}
                 value={theme}
                 onChange={(e) => setTheme(e.target.value)}
-                className="rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5 py-0.5"
+                className="rounded border border-[var(--border-strong)] bg-[var(--surface-1)] px-1.5 py-0.5 disabled:opacity-50"
               >
                 <option value="light">Light (Print)</option>
                 <option value="dark">Dark (Boardroom)</option>
               </select>
             </label>
             <label className="inline-flex items-center gap-1.5">
-              <input type="checkbox" checked={includeChpp} onChange={(e) => setIncludeChpp(e.target.checked)} className="accent-[var(--accent-primary)]" />
+              <input disabled={isCapturing} type="checkbox" checked={includeChpp} onChange={(e) => setIncludeChpp(e.target.checked)} className="accent-[var(--accent-primary)]" />
               Include CHPP
             </label>
             <label className="inline-flex items-center gap-1.5">
-              <input type="checkbox" checked={includeShifts} onChange={(e) => setIncludeShifts(e.target.checked)} className="accent-[var(--accent-primary)]" />
+              <input disabled={isCapturing} type="checkbox" checked={includeShifts} onChange={(e) => setIncludeShifts(e.target.checked)} className="accent-[var(--accent-primary)]" />
               Include Shifts
             </label>
           </div>

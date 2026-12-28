@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Compass,
@@ -50,6 +50,8 @@ export default function CadDraftingPanel() {
   const [metrics, setMetrics] = useState(null);
   const [rampAudit, setRampAudit] = useState(null);
   const [editVerts, setEditVerts] = useState([]);
+  const [vertPage, setVertPage] = useState(0);
+  const VERT_PAGE_SIZE = 60;
   const [busy, setBusy] = useState(false);
 
   // Geometry tool parameters
@@ -100,19 +102,43 @@ export default function CadDraftingPanel() {
     [strings, selectedId]
   );
 
+  const selectedIdRef = useRef('');
+
   useEffect(() => {
     if (!selectedString) {
+      selectedIdRef.current = '';
       setMetrics(null);
       setEditVerts([]);
+      setVertPage(0);
       setRampAudit(null);
       return;
     }
+    const isNewSelection = selectedIdRef.current !== selectedString.string_id;
+    selectedIdRef.current = selectedString.string_id;
     const rawVerts = selectedString.vertices || selectedString.vertex_data || [];
-    setEditVerts(rawVerts.map((v) => [Number(v[0]), Number(v[1]), Number(v[2] ?? 0)]));
+    const mapped = rawVerts.map((v) => [String(Number(v[0])), String(Number(v[1])), String(Number(v[2] ?? 0))]);
+    setEditVerts(mapped);
+    if (isNewSelection) {
+      setVertPage(0);
+    } else {
+      setVertPage((p) => Math.min(p, Math.max(0, Math.ceil(mapped.length / VERT_PAGE_SIZE) - 1)));
+    }
+  }, [selectedString]);
+
+  useEffect(() => {
+    if (!selectedString) return undefined;
+    let cancelled = false;
     cadStringAPI
       .getMetrics(selectedString.string_id, Number(maxGradePct) || 10)
-      .then((res) => setMetrics(res))
-      .catch(() => setMetrics(null));
+      .then((res) => {
+        if (!cancelled) setMetrics(res);
+      })
+      .catch(() => {
+        if (!cancelled) setMetrics(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedString, maxGradePct]);
 
   const layers = useMemo(() => {
@@ -202,8 +228,21 @@ export default function CadDraftingPanel() {
 
   const handleSaveVertices = async () => {
     if (!selectedString || editVerts.length < 2) return;
+    const numericVerts = [];
+    for (let i = 0; i < editVerts.length; i += 1) {
+      const row = editVerts[i];
+      const parsed = row.map((cell) => {
+        if (cell === '' || cell === null || cell === undefined) return NaN;
+        return Number(cell);
+      });
+      if (!parsed.every((n) => Number.isFinite(n))) {
+        showToast(`Vertex #${i + 1} has an empty or invalid coordinate.`, 'warning');
+        return;
+      }
+      numericVerts.push(parsed);
+    }
     await runStringOp('Vertices updated', () =>
-      cadStringAPI.setVertices(selectedString.string_id, editVerts)
+      cadStringAPI.setVertices(selectedString.string_id, numericVerts)
     );
   };
 
@@ -517,8 +556,11 @@ export default function CadDraftingPanel() {
                   type="button"
                   disabled={!selectedString}
                   onClick={() => {
-                    const last = editVerts[editVerts.length - 1] || [0, 0, 0];
-                    setEditVerts([...editVerts, [last[0] + 50, last[1], last[2]]]);
+                    const last = editVerts[editVerts.length - 1] || ['0', '0', '0'];
+                    const nextX = Number.isFinite(Number(last[0])) ? Number(last[0]) + 50 : 50;
+                    const next = [...editVerts, [String(nextX), String(last[1] ?? '0'), String(last[2] ?? '0')]];
+                    setEditVerts(next);
+                    setVertPage(Math.floor((next.length - 1) / VERT_PAGE_SIZE));
                   }}
                   className="inline-flex h-5 items-center gap-0.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-2)] px-1.5 text-[10px]"
                 >
@@ -534,34 +576,64 @@ export default function CadDraftingPanel() {
                 </button>
               </div>
             </div>
+            {editVerts.length > VERT_PAGE_SIZE && (
+              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-1.5 py-1 text-[10px] text-[var(--text-secondary)]">
+                <span>
+                  Showing {vertPage * VERT_PAGE_SIZE + 1}–{Math.min(editVerts.length, (vertPage + 1) * VERT_PAGE_SIZE)} of {editVerts.length}
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={vertPage <= 0}
+                    onClick={() => setVertPage((p) => Math.max(0, p - 1))}
+                    className="rounded border border-[var(--border-hairline)] px-1.5 py-0.5 disabled:opacity-40"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    disabled={(vertPage + 1) * VERT_PAGE_SIZE >= editVerts.length}
+                    onClick={() => setVertPage((p) => p + 1)}
+                    className="rounded border border-[var(--border-hairline)] px-1.5 py-0.5 disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="flex-1 overflow-auto">
               <table className="w-full text-left text-[10px] tabular-nums">
                 <thead className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
                   <tr><th className="py-1 px-1">#</th><th className="py-1 px-1">Easting (X)</th><th className="py-1 px-1">Northing (Y)</th><th className="py-1 px-1">Elev (Z)</th></tr>
                 </thead>
                 <tbody>
-                  {editVerts.slice(0, 60).map((pt, idx) => (
-                    <tr key={idx} className="border-b border-[var(--border-hairline)]/40">
-                      <td className="py-0.5 px-1 text-[var(--text-muted)]">{idx + 1}</td>
-                      {[0, 1, 2].map((ax) => (
-                        <td key={ax} className="py-0.5 px-0.5">
-                          <input
-                            type="number"
-                            step="0.1"
-                            value={pt[ax]}
-                            onChange={(e) => {
-                              const next = [...editVerts];
-                              const row = [...next[idx]];
-                              row[ax] = Number(e.target.value);
-                              next[idx] = row;
-                              setEditVerts(next);
-                            }}
-                            className="h-5 w-full rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] px-1 text-[10px]"
-                          />
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
+                  {editVerts
+                    .slice(vertPage * VERT_PAGE_SIZE, (vertPage + 1) * VERT_PAGE_SIZE)
+                    .map((pt, localIdx) => {
+                      const globalIdx = vertPage * VERT_PAGE_SIZE + localIdx;
+                      return (
+                        <tr key={globalIdx} className="border-b border-[var(--border-hairline)]/40">
+                          <td className="py-0.5 px-1 text-[var(--text-muted)]">{globalIdx + 1}</td>
+                          {[0, 1, 2].map((ax) => (
+                            <td key={ax} className="py-0.5 px-0.5">
+                              <input
+                                type="number"
+                                step="0.1"
+                                value={pt[ax]}
+                                onChange={(e) => {
+                                  const next = [...editVerts];
+                                  const row = [...next[globalIdx]];
+                                  row[ax] = e.target.value;
+                                  next[globalIdx] = row;
+                                  setEditVerts(next);
+                                }}
+                                className="h-5 w-full rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] px-1 text-[10px]"
+                              />
+                            </td>
+                          ))}
+                        </tr>
+                      );
+                    })}
                 </tbody>
               </table>
             </div>

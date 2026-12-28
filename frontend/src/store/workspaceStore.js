@@ -65,6 +65,7 @@ export const createSiteScopedDefaults = () => ({
   activeScheduleVersionId: null,
   activeCalendarId: null,
   activePeriodIndex: 0,
+  activePeriodId: null,
   isPlaying: false,
   minedOutStyle: 'eop_void', // 'eop_void' | 'ghost' | 'sequence_wave'
   isolateActiveBench: false,
@@ -391,6 +392,9 @@ export const useWorkspaceStore = create((set) => ({
   setActiveScheduleVersionId: (activeScheduleVersionId) => set({ activeScheduleVersionId }),
   setActiveCalendarId: (activeCalendarId) => set({ activeCalendarId }),
   setActivePeriodIndex: (activePeriodIndex) => set({ activePeriodIndex }),
+  setActivePeriodId: (activePeriodId) => set({ activePeriodId }),
+  setActivePeriodSelection: (activePeriodIndex, activePeriodId = null) =>
+    set({ activePeriodIndex, activePeriodId }),
   setIsPlaying: (isPlaying) => set({ isPlaying }),
   setPlaybackSpeed: (playbackSpeed) => set({ playbackSpeed }),
 }));

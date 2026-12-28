@@ -534,6 +534,7 @@ function TinSurfaceMesh({
   drapedBounds,
   heatmapGrid,
   clippingPlanes,
+  polygonOffset = false,
   onSelect,
   onSceneClick,
   onHover,
@@ -698,6 +699,9 @@ function TinSurfaceMesh({
           side={THREE.DoubleSide}
           roughness={sType === 'pit_design' ? 0.68 : 0.84}
           metalness={sType === 'pit_design' ? 0.08 : 0.02}
+          polygonOffset={Boolean(polygonOffset)}
+          polygonOffsetFactor={polygonOffset ? -1 : 0}
+          polygonOffsetUnits={polygonOffset ? -1 : 0}
           clippingPlanes={clippingPlanes}
         />
       </mesh>
@@ -712,6 +716,7 @@ function TinSurfaceMesh({
 
 function AerialRasterFallbackMesh({ raster, origin, terrainZ, opacity, onHover, onSceneClick }) {
   const [texture, setTexture] = useState(null);
+  const loadedTexRef = useRef(null);
 
   useEffect(() => {
     let active = true;
@@ -725,20 +730,42 @@ function AerialRasterFallbackMesh({ raster, origin, terrainZ, opacity, onHover, 
       .then((blob) => {
         if (!active || !blob) return;
         objUrl = URL.createObjectURL(blob);
-        new THREE.TextureLoader().load(objUrl, (tex) => {
-          if (!active) {
-            tex.dispose();
-            return;
+        new THREE.TextureLoader().load(
+          objUrl,
+          (tex) => {
+            if (objUrl) {
+              URL.revokeObjectURL(objUrl);
+              objUrl = null;
+            }
+            if (!active) {
+              tex.dispose();
+              return;
+            }
+            tex.colorSpace = THREE.SRGBColorSpace;
+            if (loadedTexRef.current && loadedTexRef.current !== tex) {
+              loadedTexRef.current.dispose();
+            }
+            loadedTexRef.current = tex;
+            setTexture(tex);
+          },
+          undefined,
+          () => {
+            if (objUrl) {
+              URL.revokeObjectURL(objUrl);
+              objUrl = null;
+            }
           }
-          tex.colorSpace = THREE.SRGBColorSpace;
-          setTexture(tex);
-        });
+        );
       })
       .catch(() => {});
 
     return () => {
       active = false;
       if (objUrl) URL.revokeObjectURL(objUrl);
+      if (loadedTexRef.current) {
+        loadedTexRef.current.dispose();
+        loadedTexRef.current = null;
+      }
     };
   }, [raster.raster_id]);
 
@@ -1343,7 +1370,10 @@ export default function Viewport3DPanel() {
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
   const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
   const activePeriodIndex = useWorkspaceStore((s) => s.activePeriodIndex);
+  const activePeriodId = useWorkspaceStore((s) => s.activePeriodId);
   const setActivePeriodIndex = useWorkspaceStore((s) => s.setActivePeriodIndex);
+  const setActivePeriodId = useWorkspaceStore((s) => s.setActivePeriodId);
+  const setActivePeriodSelection = useWorkspaceStore((s) => s.setActivePeriodSelection);
   const setActiveScheduleVersionId = useWorkspaceStore((s) => s.setActiveScheduleVersionId);
   const setLayerOpacity = useWorkspaceStore((s) => s.setLayerOpacity);
   const setLayerVisible = useWorkspaceStore((s) => s.setLayerVisible);
@@ -1385,10 +1415,7 @@ export default function Viewport3DPanel() {
     Promise.resolve().then(() => {
       if (cancelled) return;
       setSceneData(EMPTY_SCENE_DATA);
-      setDrapedState((prev) => {
-        if (prev.texture) prev.texture.dispose();
-        return { rasterId: null, texture: null };
-      });
+      setDrapedState({ rasterId: null, texture: null });
       setSelectedStringId('');
       setSectionClicks([]);
       setHeatmapData(null);
@@ -1573,7 +1600,15 @@ export default function Viewport3DPanel() {
             setLayerVisible('blockModel', false);
           }
           if (useWorkspaceStore.getState().activePeriodIndex === 0) {
-            setActivePeriodIndex(3);
+            const perList = Array.isArray(nextData.periods) ? nextData.periods : [];
+            const initIdx = perList.length > 0 ? Math.min(3, perList.length - 1) : 0;
+            const initPid = perList[initIdx]?.period_id ?? null;
+            if (setActivePeriodSelection) {
+              setActivePeriodSelection(initIdx, initPid);
+            } else {
+              setActivePeriodIndex(initIdx);
+              setActivePeriodId?.(initPid);
+            }
           }
         }
 
@@ -1611,6 +1646,8 @@ export default function Viewport3DPanel() {
     setHiddenSurfaceIdsMap,
     setActiveScheduleVersionId,
     setActivePeriodIndex,
+    setActivePeriodId,
+    setActivePeriodSelection,
     setLayerOpacity,
     setLayerVisible,
   ]);
@@ -1641,7 +1678,9 @@ export default function Viewport3DPanel() {
 
   useEffect(() => {
     const rid = primaryRaster?.raster_id;
-    if (!rid) return undefined;
+    if (!rid) {
+      return undefined;
+    }
     let active = true;
     let objUrl = null;
     let loadedTex = null;
@@ -1654,21 +1693,42 @@ export default function Viewport3DPanel() {
       .then((blob) => {
         if (!active || !blob) return;
         objUrl = URL.createObjectURL(blob);
-        new THREE.TextureLoader().load(objUrl, (tex) => {
-          if (!active) {
-            tex.dispose();
-            return;
+        new THREE.TextureLoader().load(
+          objUrl,
+          (tex) => {
+            if (objUrl) {
+              URL.revokeObjectURL(objUrl);
+              objUrl = null;
+            }
+            if (!active) {
+              tex.dispose();
+              return;
+            }
+            tex.colorSpace = THREE.SRGBColorSpace;
+            if (loadedTex && loadedTex !== tex) loadedTex.dispose();
+            loadedTex = tex;
+            setDrapedState({ rasterId: rid, texture: tex });
+          },
+          undefined,
+          () => {
+            if (objUrl) {
+              URL.revokeObjectURL(objUrl);
+              objUrl = null;
+            }
           }
-          tex.colorSpace = THREE.SRGBColorSpace;
-          loadedTex = tex;
-          setDrapedState({ rasterId: rid, texture: tex });
-        });
+        );
       })
       .catch(() => {});
 
     return () => {
       active = false;
-      if (loadedTex) loadedTex.dispose();
+      if (loadedTex) {
+        const texToDispose = loadedTex;
+        loadedTex = null;
+        // Clear state before disposing GPU texture so a transient R1 -> null -> R1 toggle never reuses a disposed texture
+        setDrapedState((prev) => (prev.texture === texToDispose ? { rasterId: null, texture: null } : prev));
+        texToDispose.dispose();
+      }
       if (objUrl) URL.revokeObjectURL(objUrl);
     };
   }, [primaryRaster?.raster_id]);
@@ -1921,7 +1981,13 @@ export default function Viewport3DPanel() {
   }, [effectivePlayback4D, activeSceneData.periods]);
 
   const maxPeriodIndex = Math.max(0, activePeriods.length - 1);
-  const clampedPeriodIndex = Math.max(0, Math.min(activePeriodIndex, maxPeriodIndex));
+  const clampedPeriodIndex = useMemo(() => {
+    if (activePeriodId && activePeriods.length > 0) {
+      const matchIdx = activePeriods.findIndex((p) => p.period_id === activePeriodId);
+      if (matchIdx >= 0) return matchIdx;
+    }
+    return Math.max(0, Math.min(activePeriodIndex, maxPeriodIndex));
+  }, [activePeriodId, activePeriods, activePeriodIndex, maxPeriodIndex]);
   const activePeriodObj = activePeriods[clampedPeriodIndex] || null;
   const activeFrame = useMemo(() => {
     if (!effectivePlayback4D?.period_frames?.length) return null;
@@ -1938,14 +2004,24 @@ export default function Viewport3DPanel() {
     [activeSceneData.surfaces, activeSceneData.boreholePack]
   );
 
-  // Fetch EOP excavated pit surface when toggle is active
+  // Fetch EOP excavated pit surface when toggle is active (EXP-7-07: guard by version + period + sceneRevision)
   useEffect(() => {
-    if (!showEopSurface || !activeScheduleVersionId || !activePeriodObj?.period_id) return undefined;
+    if (!showEopSurface || !activeScheduleVersionId || !activePeriodObj?.period_id) {
+      return undefined;
+    }
     let cancelled = false;
     scheduleAPI
       .getEopSurface(activeScheduleVersionId, activePeriodObj.period_id)
       .then((res) => {
-        if (!cancelled) setEopSurface(res);
+        if (!cancelled && res) {
+          setEopSurface({
+            ...res,
+            schedule_version_id: res.schedule_version_id || activeScheduleVersionId,
+            scene_revision: sceneRevision,
+          });
+        } else if (!cancelled) {
+          setEopSurface(null);
+        }
       })
       .catch(() => {
         if (!cancelled) setEopSurface(null);
@@ -1953,10 +2029,15 @@ export default function Viewport3DPanel() {
     return () => {
       cancelled = true;
     };
-  }, [showEopSurface, activeScheduleVersionId, activePeriodObj?.period_id]);
+  }, [showEopSurface, activeScheduleVersionId, activePeriodObj?.period_id, sceneRevision]);
 
   const effectiveEopSurface =
-    showEopSurface && activePeriodObj?.period_id && eopSurface?.period_id === activePeriodObj.period_id
+    showEopSurface &&
+    activeScheduleVersionId &&
+    activePeriodObj?.period_id &&
+    eopSurface?.schedule_version_id === activeScheduleVersionId &&
+    eopSurface?.period_id === activePeriodObj.period_id &&
+    eopSurface?.scene_revision === sceneRevision
       ? eopSurface
       : null;
 
@@ -1965,10 +2046,17 @@ export default function Viewport3DPanel() {
     const periodCount = Math.max(1, activePeriods.length || 1);
     const delayMs = Math.max(200, Math.round(1100 / Math.max(0.25, Number(playbackSpeed) || 1)));
     const timer = setInterval(() => {
-      setActivePeriodIndex((activePeriodIndex + 1) % periodCount);
+      const nextIdx = (clampedPeriodIndex + 1) % periodCount;
+      const nextPid = activePeriods[nextIdx]?.period_id ?? null;
+      if (setActivePeriodSelection) {
+        setActivePeriodSelection(nextIdx, nextPid);
+      } else {
+        setActivePeriodIndex(nextIdx);
+        setActivePeriodId?.(nextPid);
+      }
     }, delayMs);
     return () => clearInterval(timer);
-  }, [isPlaying, activePeriodIndex, activePeriods.length, playbackSpeed, setActivePeriodIndex]);
+  }, [isPlaying, clampedPeriodIndex, activePeriods, playbackSpeed, setActivePeriodSelection, setActivePeriodIndex, setActivePeriodId]);
 
   const handleCommitDraft = useCallback(async () => {
     if (!currentSiteId || draftStringPoints.length < 2) return;
@@ -2108,19 +2196,30 @@ export default function Viewport3DPanel() {
   const handleProjectPit = async () => {
     const strObj = activeSceneData.cadStrings.find((s) => s.string_id === selectedStringId);
     const verts = strObj?.vertices || strObj?.vertex_data;
-    if (!currentSiteId || !verts || verts.length < 3) {
-      showToast('Select a closed CAD toe polygon first', 'warning');
-      return;
-    }
+      if (!verts || verts.length < 3 || !strObj?.is_closed) {
+        showToast('Select a closed CAD polygon (toe or crest) first', 'warning');
+        return;
+      }
     try {
       const benchCount = Math.max(1, Number(numBenches) || 1);
       const perBenchHeight = Math.max(
         1.0,
         Math.min(50, Math.abs(Number(topRL) - Number(bottomRL)) / benchCount)
       );
-      const terrainSurf = (activeSceneData.surfaces || []).find(
-        (s) => String(s.surface_type || '').toLowerCase() === 'terrain'
-      );
+      const terrainSurf =
+        (activeSceneData.surfaces || []).find(
+          (s) =>
+            String(s.surface_type || '').toLowerCase() === 'terrain' &&
+            !hiddenSurfaceIds[s.surface_id] &&
+            !String(s.name || '').toLowerCase().includes('carved')
+        ) ||
+        (activeSceneData.surfaces || []).find(
+          (s) =>
+            String(s.surface_type || '').toLowerCase() === 'terrain' &&
+            !String(s.name || '').toLowerCase().includes('carved')
+        );
+      const stLower = String(strObj?.string_type || '').toLowerCase();
+      const projDir = stLower === 'pit_toe' ? 'up' : 'down';
       const res = await pitDesignAPI.projectPit({
         site_id: currentSiteId,
         base_vertices: verts,
@@ -2128,7 +2227,7 @@ export default function Viewport3DPanel() {
         bench_height_m: perBenchHeight,
         batter_angle_deg: Number(batterDeg),
         berm_width_m: Number(bermWidth),
-        direction: 'up',
+        direction: projDir,
         clip_to_surface_id: terrainSurf?.surface_id || null,
         carve_into_surface_id: terrainSurf?.surface_id || null,
       });
@@ -2553,6 +2652,9 @@ export default function Viewport3DPanel() {
         <Canvas
           gl={{ localClippingEnabled: true, antialias: true, preserveDrawingBuffer: true }}
           camera={{ position: [1400, 1000, 1400], fov: 45, near: 1.0, far: 120000 }}
+          onCreated={({ gl }) => {
+            gl?.domElement?.setAttribute('data-mineopt-viewport', 'true');
+          }}
           onPointerMissed={() => setSelectedEntity(null)}
         >
           <color attach="background" args={['#0b1220']} />
@@ -2589,7 +2691,10 @@ export default function Viewport3DPanel() {
               sectionPlane?.enabled ? `${sectionPlane.axis}:${sectionPlane.offset}` : 'sec0',
               sectionLine ? `${sectionLine.start?.join(',')}-${sectionLine.end?.join(',')}` : 'sl0',
               snapMode,
-              snapTargets.length,
+              `${snapTargets.vertices.length}:${snapTargets.segments.length}`,
+              showEopSurface ? `eop1:${effectiveEopSurface?.period_id || ''}:${effectiveEopSurface?.triangle_count || 0}` : 'eop0',
+              show3DFence ? 'f1' : 'f0',
+              `${clampedPeriodIndex}:${activePeriodObj?.period_id || ''}`,
               verticalExaggeration,
               sceneData.surfaces.length,
             ].join('|')}
@@ -2641,7 +2746,17 @@ export default function Viewport3DPanel() {
 
             {layers.topography?.visible &&
               activeSceneData.surfaces
-                .filter((surf) => !hiddenSurfaceIds[surf.surface_id])
+                .filter((surf) => {
+                  if (hiddenSurfaceIds[surf.surface_id]) return false;
+                  // Suppress uncarved terrain lid while EOP excavated surface is active to avoid occlusion & z-fighting
+                  if (
+                    effectiveEopSurface?.vertices?.length >= 3 &&
+                    String(surf.surface_type || '').toLowerCase() === 'terrain'
+                  ) {
+                    return false;
+                  }
+                  return true;
+                })
                 .map((surf) => (
                   <TinSurfaceMesh
                     key={surf.surface_id}
@@ -2707,13 +2822,16 @@ export default function Viewport3DPanel() {
                 surface={{
                   ...effectiveEopSurface,
                   surface_id: `eop_${effectiveEopSurface.period_id}`,
-                  surface_type: 'pit_design',
+                  surface_type: 'terrain',
                   name: `EOP Surface — ${effectiveEopSurface.period_name}`,
                 }}
                 origin={worldOrigin}
                 wireframe={wireframe}
                 shadedEdges={shadedEdges}
-                opacity={0.78}
+                opacity={0.94}
+                drapedTexture={layers.aerialImagery?.visible ? drapedTexture : null}
+                drapedBounds={primaryRaster?.bounds}
+                heatmapGrid={viewMode === 'heatmap' ? (customHeatmapData || heatmapData) : null}
                 clippingPlanes={clippingPlanes}
                 onSelect={setSelectedEntity}
                 onSceneClick={handleScenePointClick}
@@ -2857,22 +2975,35 @@ export default function Viewport3DPanel() {
 
       {/* Bottom Floating Period Playback Scrubber */}
       <div className="pointer-events-auto absolute bottom-3 left-1/2 z-10 -translate-x-1/2 flex items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface-1)]/92 backdrop-blur-md px-3 py-1.5 text-xs shadow-lg max-w-[92vw]">
-        <button type="button" onClick={() => setActivePeriodIndex(Math.max(0, clampedPeriodIndex - 1))} aria-label="Previous period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+        <button type="button" onClick={() => {
+          const prevIdx = Math.max(0, clampedPeriodIndex - 1);
+          setActivePeriodIndex(prevIdx);
+          setActivePeriodId?.(activePeriods[prevIdx]?.period_id ?? null);
+        }} aria-label="Previous period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
           <SkipBack className="h-3.5 w-3.5" />
         </button>
         <button type="button" onClick={() => setIsPlaying(!isPlaying)} aria-label={isPlaying ? 'Pause schedule playback' : 'Play schedule playback'} className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-primary)] text-white hover:bg-[var(--accent-hover)]">
           {isPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3 ml-0.5" />}
         </button>
-        <button type="button" onClick={() => setActivePeriodIndex(Math.min(maxPeriodIndex, clampedPeriodIndex + 1))} aria-label="Next period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+        <button type="button" onClick={() => {
+          const nextIdx = Math.min(maxPeriodIndex, clampedPeriodIndex + 1);
+          setActivePeriodIndex(nextIdx);
+          setActivePeriodId?.(activePeriods[nextIdx]?.period_id ?? null);
+        }} aria-label="Next period" className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
           <SkipForward className="h-3.5 w-3.5" />
         </button>
         <input
           type="range"
           aria-label="Schedule period scrubber"
           min={0}
-          max={Math.max(1, maxPeriodIndex)}
+          max={maxPeriodIndex}
+          disabled={maxPeriodIndex === 0}
           value={clampedPeriodIndex}
-          onChange={(e) => setActivePeriodIndex(Math.min(maxPeriodIndex, Number(e.target.value)))}
+          onChange={(e) => {
+            const nextIdx = Math.min(maxPeriodIndex, Number(e.target.value));
+            setActivePeriodIndex(nextIdx);
+            setActivePeriodId?.(activePeriods[nextIdx]?.period_id ?? null);
+          }}
           className="w-32 accent-[var(--accent-primary)]"
         />
         <span data-testid="scrubber-period-label" className="tabular-nums text-[11px] font-medium text-[var(--text-secondary)] whitespace-nowrap">

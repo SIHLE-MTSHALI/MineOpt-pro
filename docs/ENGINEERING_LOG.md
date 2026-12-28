@@ -4,6 +4,18 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.48.0 — 2026-12-28 — Wave 37: Frontend 4D/Gantt Sync, EOP Rendering, CAD Pagination & Export Modal A11y
+
+- **GitHub Issue:** `#219`
+- **Key Changes:**
+  - `frontend/src/store/workspaceStore.js`, `frontend/src/cad/miningGeometry.js`: added `activePeriodId` to site-scoped defaults + `setActivePeriodId`/`setActivePeriodSelection`; exported strict `parseStrictBool` used across geometry normalization and style resolution.
+  - `frontend/src/components/workspace/panels/ScheduleGanttPanel.jsx`: `playback-4d` unified period columns, global period indexing, `calSeqRef` + `userCalPickSeqRef` priority lattice (including empty-calendar `calSeqRef` bumps and horizon preservation on late `playback4D`), `useEffect` ref syncing, `visibleLastOptMeta`, `diagnosticsVersionId`, and per-version `runningVersionIds` / `activeJobsByVersion` / poll timer & sequence maps with `finishSeq` terminal guards, `activeVerRef` toast gating, and `poll().catch()` banner/timer cleanup.
+  - `frontend/src/components/workspace/panels/Viewport3DPanel.jsx`: `eopSurface` revision/period/version gating, `surface_type: 'terrain'` with preserved draped/heatmap layers on EOP mesh, safe texture disposal ordering, `handleProjectPit` open-string rejection & `pit_toe -> 'up'`, expanded `PointerCoordinateTracker` `invalidationKey`, `data-mineopt-viewport="true"`, and clamped scrubber.
+  - `frontend/src/components/workspace/panels/CadDraftingPanel.jsx`: 60-row paginated vertex editing with clamped page index, isolated `maxGradePct` effect, string editing with finite validation on save.
+  - `frontend/src/components/workspace/modals/ScheduleExportModal.jsx`: `aria-labelledby`, focus trap + restore, `onCloseRef`, explicit `canvas[data-mineopt-viewport="true"]`, split `open`/option effects, `captureSessionRef` cancellation, disabled options during capture, and `MediaStream` track stop cleanup.
+  - Tests: `frontend/src/__tests__/Wave37FrontendHardening.test.jsx` (`26/26` suites, `73/73` tests PASS; ESLint `0/0`; Vite build PASS).
+  - Self-audit rounds: 7 adversarial rounds (Rounds 1–6 caught & resolved cross-version async deadlock, calendar race, late `playback4D` horizon wipe, `diagnostics` gating, `handleCancelJob` toast/overwrite race, and `poll().catch()` stuck banner; Round 7 `CLEAN`).
+
 ## v2.47.0 — 2026-12-28 — Wave 36: Reports, Reconciliation, Budget IRR, SANS 10320 Compliance & Multi-Format Exports
 
 - **GitHub Issue:** `#218`
