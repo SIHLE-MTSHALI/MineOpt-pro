@@ -69,6 +69,33 @@ def _norm_type(t: Optional[str]) -> str:
     return (t or "").strip().lower().replace("_", "").replace(" ", "")
 
 
+def _clamp_cov(val: Any) -> float:
+    """Strictly parse a coverage fraction in [0, 1]; returns 0.0 on bool/non-finite/invalid."""
+    import math as _math
+
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0.0
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not _math.isfinite(fv):
+        return 0.0
+    return max(0.0, min(1.0, fv))
+
+
+def _resolve_stream_cov(cdict: Dict[str, Any], target_name: str) -> float:
+    """Resolve canonical coverage fraction for target_name; fails closed to 0.0 on any error/conflict."""
+    if not isinstance(cdict, dict) or not cdict:
+        return 0.0
+    val, err = resolve_quality_field_value(cdict, target_name)
+    if err is not None:
+        return 0.0
+    if val is not None:
+        return _clamp_cov(val)
+    return 0.0
+
+
 def _normalize_quality(q: Optional[Dict[str, Any]]) -> Dict[str, float]:
     import math as _math
 
@@ -230,6 +257,7 @@ class MaterialFlowOptimizer:
             tonnes: float
             quality: Dict[str, float]
             material_type_id: Optional[str]
+            quality_coverage: Dict[str, float] = field(default_factory=dict)
 
         streams: List[_Stream] = []
         waste_by_period: Dict[int, float] = defaultdict(float)
@@ -288,6 +316,7 @@ class MaterialFlowOptimizer:
                     tonnes=qty,
                     quality=dict(qkey),
                     material_type_id=mat_id or None,
+                    quality_coverage={k: 1.0 for k, _ in qkey},
                 )
             )
 
@@ -317,9 +346,8 @@ class MaterialFlowOptimizer:
                 open_t = max(0.0, float(sc.current_inventory_tonnes or 0.0))
                 open_q = _normalize_quality(sc.current_grade_vector)
                 open_cov = {
-                    str(k): max(0.0, min(1.0, float(v)))
+                    str(k): _clamp_cov(v)
                     for k, v in (sc.current_quality_coverage or {}).items()
-                    if isinstance(v, (int, float)) and not isinstance(v, bool)
                 }
                 prev_node_bals = prev_balances_by_node.get(sp.node_id, [])
                 if prev_node_bals:
@@ -338,9 +366,8 @@ class MaterialFlowOptimizer:
                             open_cov = {}
                         elif isinstance(prev_first.opening_quality_coverage, dict):
                             open_cov = {
-                                str(k): max(0.0, min(1.0, float(v)))
+                                str(k): _clamp_cov(v)
                                 for k, v in prev_first.opening_quality_coverage.items()
-                                if isinstance(v, (int, float)) and not isinstance(v, bool)
                             }
                         else:
                             # Legacy balance row without persisted opening coverage: never synthesize 1.0!
@@ -356,6 +383,7 @@ class MaterialFlowOptimizer:
                             tonnes=open_t,
                             quality=open_q,
                             material_type_id=None,
+                            quality_coverage=dict(open_cov),
                         )
                     )
 
@@ -502,7 +530,8 @@ class MaterialFlowOptimizer:
             raw_stream_idx: int
             yield_frac: float
             rej_q: Dict[str, float]
-            is_synthetic: bool
+            rej_cov: Dict[str, float] = field(default_factory=dict)
+            is_synthetic: bool = False
             is_valid: bool = True
             violations: List[str] = field(default_factory=list)
 
@@ -519,6 +548,14 @@ class MaterialFlowOptimizer:
                         opt, rst.quality, ref_ash
                     )
                     ws_idx = len(streams)
+                    ws_prod_cov = {
+                        qk: _resolve_stream_cov(rst.quality_coverage, qk)
+                        for qk in eff_pq
+                    }
+                    ws_rej_cov = {
+                        qk: _resolve_stream_cov(rst.quality_coverage, qk)
+                        for qk in eff_rq
+                    }
                     streams.append(
                         _Stream(
                             stream_id=f"wp_{wp.node_id[:6]}_k{k}_s{s_i}",
@@ -527,6 +564,7 @@ class MaterialFlowOptimizer:
                             tonnes=0.0,
                             quality=eff_pq,
                             material_type_id=rst.material_type_id,
+                            quality_coverage=ws_prod_cov,
                         )
                     )
                     washed_meta[ws_idx] = _WashedMeta(
@@ -535,6 +573,7 @@ class MaterialFlowOptimizer:
                         raw_stream_idx=s_i,
                         yield_frac=eff_y,
                         rej_q=eff_rq,
+                        rej_cov=ws_rej_cov,
                         is_synthetic=opt.is_synthetic,
                         is_valid=is_ok,
                         violations=viols,
@@ -867,9 +906,9 @@ class MaterialFlowOptimizer:
                 if not dest_objs:
                     continue
 
-                # Build list of (var, quality_dict) entering this sink in period t
-                # H-03: Include BOTH washed product AND wash-plant reject stream components
-                in_components: List[Tuple[Any, Dict[str, float]]] = []
+                # Build list of (var, quality_dict, coverage_dict) entering this sink in period t
+                # H-03 / FLOW-7-01: Include BOTH washed product AND wash-plant reject stream components WITH coverage!
+                in_components: List[Tuple[Any, Dict[str, float], Dict[str, float]]] = []
                 for a in in_arcs_sink:
                     from_ntype = _norm_type(node_by_id[a.from_node_id].node_type)
                     if from_ntype in PLANT_TYPES:
@@ -878,14 +917,14 @@ class MaterialFlowOptimizer:
                                 continue
                             key = (ws_idx, a.arc_id, t)
                             if key in wp_prod_arc:
-                                in_components.append((wp_prod_arc[key], ws_st.quality))
+                                in_components.append((wp_prod_arc[key], ws_st.quality, ws_st.quality_coverage))
                             if key in wp_rej_stream_arc:
-                                in_components.append((wp_rej_stream_arc[key], washed_meta[ws_idx].rej_q))
+                                in_components.append((wp_rej_stream_arc[key], washed_meta[ws_idx].rej_q, washed_meta[ws_idx].rej_cov))
                     else:
                         for s_i, st in enumerate(streams):
                             key = (s_i, a.arc_id, t)
                             if key in f:
-                                in_components.append((f[key], st.quality))
+                                in_components.append((f[key], st.quality, st.quality_coverage))
 
                 if not in_components:
                     continue
@@ -908,9 +947,18 @@ class MaterialFlowOptimizer:
                         _, err = resolve_quality_field_value(qdict, target_name)
                         return err
 
-                    missing_terms = [var for var, qd in in_components if _lookup_q(qd) is None]
+                    def _lookup_cov(qdict: Dict[str, float], cdict: Dict[str, float], target_name: str = fname) -> float:
+                        if _lookup_q(qdict, target_name) is None:
+                            return 0.0
+                        return _resolve_stream_cov(cdict, target_name)
+
+                    missing_terms = [
+                        (1.0 - _lookup_cov(qd, cd)) * var
+                        for var, qd, cd in in_components
+                        if _lookup_cov(qd, cd) < 1.0 - 1e-6
+                    ]
                     missing_stream_count = len(missing_terms)
-                    conflict_errs = [e for _, qd in in_components if (e := _lookup_q_err(qd)) is not None]
+                    conflict_errs = [e for _, qd, _ in in_components if (e := _lookup_q_err(qd)) is not None]
                     if conflict_errs and obj_rule.hard_constraint:
                         return {
                             "success": False,
@@ -924,11 +972,11 @@ class MaterialFlowOptimizer:
                         }
                     if missing_stream_count > 0:
                         msg = (
-                            f"Sink '{sink.name}' period '{periods[t].name}' field '{fname}' missing on "
+                            f"Sink '{sink.name}' period '{periods[t].name}' field '{fname}' incomplete/missing on "
                             f"{missing_stream_count}/{len(in_components)} incoming stream components."
                         )
                         if obj_rule.hard_constraint:
-                            if missing_stream_count == len(in_components):
+                            if all(_lookup_cov(qd, cd) <= 1e-6 for _, qd, cd in in_components):
                                 return {
                                     "success": False,
                                     "solver_status": "VALIDATION_ERROR",
@@ -936,16 +984,15 @@ class MaterialFlowOptimizer:
                                     "network_id": network.network_id,
                                     "diagnostics": [
                                         f"Sink '{sink.name}' period '{periods[t].name}' rule requires canonical quality "
-                                        f"field '{fname}', which is missing from all incoming streams."
+                                        f"field '{fname}', which has 0% coverage across all incoming streams."
                                     ],
                                 }
-                            # Forbid missing-quality streams from flowing into hard-constrained sink
-                            # (allows valid solve using assayed streams instead of false failure — FLOW-06).
-                            for mvar in missing_terms:
-                                solver.Add(mvar == 0.0)
-                            solver_diagnostics.append(f"INFO: {msg} Excluded unmeasured streams from hard rule.")
+                            for var, qd, cd in in_components:
+                                if _lookup_cov(qd, cd) < 1.0 - 1e-6:
+                                    solver.Add(var == 0.0)
+                            solver_diagnostics.append(f"INFO: {msg} Excluded unmeasured/partial-coverage streams from hard rule.")
                         else:
-                            # ALWAYS penalize unmeasured flow on soft rules — including all-missing! (FLOW-01)
+                            # ALWAYS penalize unmeasured flow on soft rules — weighted by (1 - cov)! (FLOW-01, FLOW-7-01)
                             solver_diagnostics.append(f"WARNING: {msg}")
                             sl_miss = solver.NumVar(0.0, BIG_M, f"qmiss_{sink.node_id[:5]}_{fname}_{t}")
                             solver.Add(sl_miss == sum(missing_terms))
@@ -955,10 +1002,11 @@ class MaterialFlowOptimizer:
                         qmax = float(obj_rule.max_value)
                         tol = float(obj_rule.tolerance or 0.0)
                         terms = []
-                        for var, qd in in_components:
+                        for var, qd, cd in in_components:
                             qv = _lookup_q(qd)
-                            if qv is not None:
-                                terms.append((qv - (qmax + tol)) * var)
+                            cov = _lookup_cov(qd, cd)
+                            if qv is not None and cov > 1e-6:
+                                terms.append((qv - (qmax + tol)) * cov * var)
                         if terms:
                             if obj_rule.hard_constraint:
                                 solver.Add(sum(terms) <= 0.0)
@@ -971,10 +1019,11 @@ class MaterialFlowOptimizer:
                         qmin = float(obj_rule.min_value)
                         tol = float(obj_rule.tolerance or 0.0)
                         terms = []
-                        for var, qd in in_components:
+                        for var, qd, cd in in_components:
                             qv = _lookup_q(qd)
-                            if qv is not None:
-                                terms.append(((qmin - tol) - qv) * var)
+                            cov = _lookup_cov(qd, cd)
+                            if qv is not None and cov > 1e-6:
+                                terms.append(((qmin - tol) - qv) * cov * var)
                         if terms:
                             if obj_rule.hard_constraint:
                                 solver.Add(sum(terms) <= 0.0)
@@ -988,11 +1037,12 @@ class MaterialFlowOptimizer:
                         tol = float(obj_rule.tolerance or 0.0)
                         hi_terms = []
                         lo_terms = []
-                        for var, qd in in_components:
+                        for var, qd, cd in in_components:
                             qv = _lookup_q(qd)
-                            if qv is not None:
-                                hi_terms.append((qv - (qtgt + tol)) * var)
-                                lo_terms.append(((qtgt - tol) - qv) * var)
+                            cov = _lookup_cov(qd, cd)
+                            if qv is not None and cov > 1e-6:
+                                hi_terms.append((qv - (qtgt + tol)) * cov * var)
+                                lo_terms.append(((qtgt - tol) - qv) * cov * var)
                         if hi_terms:
                             if obj_rule.hard_constraint:
                                 solver.Add(sum(hi_terms) <= 0.0)
@@ -1193,8 +1243,10 @@ class MaterialFlowOptimizer:
                     rv = float(wp_rej_stream_arc[rsk].solution_value())
                     if rv > 1e-4:
                         for qk, qv in meta.rej_q.items():
-                            q_num[qk] += rv * qv
-                            q_w[qk] += rv
+                            rw_frac = _resolve_stream_cov(meta.rej_cov, qk)
+                            if rw_frac > 0.0:
+                                q_num[qk] += rv * rw_frac * qv
+                                q_w[qk] += rv * rw_frac
             return {k: round(q_num[k] / q_w[k], 4) for k in q_num if q_w[k] > 1e-6}
 
         reject_to_node_period: Dict[Tuple[str, int], float] = defaultdict(float)
@@ -1279,6 +1331,7 @@ class MaterialFlowOptimizer:
                 from_ntype = _norm_type(node_by_id[a.from_node_id].node_type)
                 arc_qty = 0.0
                 q_num: Dict[str, float] = defaultdict(float)
+                q_w: Dict[str, float] = defaultdict(float)
 
                 if from_ntype in PLANT_TYPES:
                     for ws_idx, ws_st in enumerate(streams):
@@ -1290,7 +1343,10 @@ class MaterialFlowOptimizer:
                             if val > 1e-4:
                                 arc_qty += val
                                 for qk, qv in ws_st.quality.items():
-                                    q_num[qk] += val * qv
+                                    w_frac = _resolve_stream_cov(ws_st.quality_coverage, qk)
+                                    if w_frac > 0.0:
+                                        q_num[qk] += val * w_frac * qv
+                                        q_w[qk] += val * w_frac
                 else:
                     for s_i, st in enumerate(streams):
                         key = (s_i, a.arc_id, t)
@@ -1299,10 +1355,13 @@ class MaterialFlowOptimizer:
                             if val > 1e-4:
                                 arc_qty += val
                                 for qk, qv in st.quality.items():
-                                    q_num[qk] += val * qv
+                                    w_frac = _resolve_stream_cov(st.quality_coverage, qk)
+                                    if w_frac > 0.0:
+                                        q_num[qk] += val * w_frac * qv
+                                        q_w[qk] += val * w_frac
 
                 if arc_qty > 1e-4:
-                    qvec = {k: round(v / arc_qty, 4) for k, v in q_num.items()}
+                    qvec = {k: round(q_num[k] / q_w[k], 4) for k in q_num if q_w[k] > 1e-6}
                     cost_v = round(arc_qty * float(a.cost_per_tonne or 0.0), 2)
                     ben_v = round(arc_qty * float(a.benefit_per_tonne or 0.0), 2)
                     fr = FlowResult(
@@ -1357,8 +1416,10 @@ class MaterialFlowOptimizer:
                                 v_in = float(f[key].solution_value())
                                 if v_in > 1e-4:
                                     for qk, qv in st.quality.items():
-                                        feed_q_num[qk] += v_in * qv
-                                        feed_q_w[qk] += v_in
+                                        w_frac = _clamp_cov(st.quality_coverage.get(qk, 0.0))
+                                        if w_frac > 0.0:
+                                            feed_q_num[qk] += v_in * w_frac * qv
+                                            feed_q_w[qk] += v_in * w_frac
                     feed_q_vec = {
                         k: round(feed_q_num[k] / feed_q_w[k], 4)
                         for k in feed_q_num
@@ -1366,7 +1427,9 @@ class MaterialFlowOptimizer:
                     }
                     prod_t = 0.0
                     prod_q_num: Dict[str, float] = defaultdict(float)
+                    prod_q_w: Dict[str, float] = defaultdict(float)
                     rej_q_num: Dict[str, float] = defaultdict(float)
+                    rej_q_w: Dict[str, float] = defaultdict(float)
                     rej_t = 0.0
                     for ws_idx, meta in washed_meta.items():
                         if meta.wp_id != wp.node_id:
@@ -1379,18 +1442,25 @@ class MaterialFlowOptimizer:
                                 r_piece = sfv - p_piece
                                 prod_t += p_piece
                                 rej_t += r_piece
+                                ws_cov = streams[ws_idx].quality_coverage
                                 for qk, qv in streams[ws_idx].quality.items():
-                                    prod_q_num[qk] += p_piece * qv
+                                    w_frac = float(ws_cov.get(qk, 0.0))
+                                    if w_frac > 0.0:
+                                        prod_q_num[qk] += p_piece * w_frac * qv
+                                        prod_q_w[qk] += p_piece * w_frac
                                 for qk, qv in meta.rej_q.items():
-                                    rej_q_num[qk] += r_piece * qv
+                                    rw_frac = _clamp_cov(meta.rej_cov.get(qk, 0.0))
+                                    if rw_frac > 0.0:
+                                        rej_q_num[qk] += r_piece * rw_frac * qv
+                                        rej_q_w[qk] += r_piece * rw_frac
                     eff_yield = (prod_t / feed_t) if feed_t > 1e-6 else chosen_opt.yield_frac
                     eff_prod_q = (
-                        {k: round(v / prod_t, 4) for k, v in prod_q_num.items()}
+                        {k: round(prod_q_num[k] / prod_q_w[k], 4) for k in prod_q_num if prod_q_w[k] > 1e-6}
                         if prod_t > 1e-4
                         else chosen_opt.prod_q
                     )
                     eff_rej_q = (
-                        {k: round(v / rej_t, 4) for k, v in rej_q_num.items()}
+                        {k: round(rej_q_num[k] / rej_q_w[k], 4) for k in rej_q_num if rej_q_w[k] > 1e-6}
                         if rej_t > 1e-4
                         else chosen_opt.rej_q
                     )
@@ -1483,15 +1553,19 @@ class MaterialFlowOptimizer:
                             if a_val > 1e-4:
                                 add_t += a_val
                                 for qk, qv in st.quality.items():
-                                    add_q_num[qk] += a_val * qv
-                                    add_q_w[qk] += a_val
+                                    w_frac = _resolve_stream_cov(st.quality_coverage, qk)
+                                    if w_frac > 0.0:
+                                        add_q_num[qk] += a_val * w_frac * qv
+                                        add_q_w[qk] += a_val * w_frac
                         if key in wp_prod_arc:
                             a_val = float(wp_prod_arc[key].solution_value())
                             if a_val > 1e-4:
                                 add_t += a_val
                                 for qk, qv in st.quality.items():
-                                    add_q_num[qk] += a_val * qv
-                                    add_q_w[qk] += a_val
+                                    w_frac = _resolve_stream_cov(st.quality_coverage, qk)
+                                    if w_frac > 0.0:
+                                        add_q_num[qk] += a_val * w_frac * qv
+                                        add_q_w[qk] += a_val * w_frac
                     for a in arcs_from.get(sp.node_id, []):
                         key = (s_i, a.arc_id, t)
                         if key in f:
@@ -1499,16 +1573,19 @@ class MaterialFlowOptimizer:
                             if r_val > 1e-4:
                                 rec_t += r_val
                                 for qk, qv in st.quality.items():
-                                    rec_q_num[qk] += r_val * qv
-                                    rec_q_w[qk] += r_val
+                                    w_frac = _resolve_stream_cov(st.quality_coverage, qk)
+                                    if w_frac > 0.0:
+                                        rec_q_num[qk] += r_val * w_frac * qv
+                                        rec_q_w[qk] += r_val * w_frac
                     c_val = float(inv[(s_i, sp.node_id, t)].solution_value())
                     if c_val > 1e-4:
                         close_t += c_val
                         is_open_s = st.stream_id == f"open_{sp.node_id}"
                         for qk, qv in st.quality.items():
-                            w_frac = base_open_cov.get(qk, 1.0) if is_open_s else 1.0
-                            close_q_num[qk] += c_val * w_frac * qv
-                            close_q_w[qk] += c_val * w_frac
+                            w_frac = _resolve_stream_cov(base_open_cov if is_open_s else st.quality_coverage, qk)
+                            if w_frac > 0.0:
+                                close_q_num[qk] += c_val * w_frac * qv
+                                close_q_w[qk] += c_val * w_frac
 
                 # H-03 / FLOW-R4: Include wash-plant reject inflows AND reject quality/coverage
                 rej_add_t = 0.0
@@ -1525,10 +1602,12 @@ class MaterialFlowOptimizer:
                                 if rv_sol > 1e-4:
                                     rej_add_t += rv_sol
                                     for qk, qv in meta.rej_q.items():
-                                        add_q_num[qk] += rv_sol * qv
-                                        add_q_w[qk] += rv_sol
-                                        cum_rej_q_num[qk] += rv_sol * qv
-                                        cum_rej_q_w[qk] += rv_sol
+                                        rw_frac = _clamp_cov(meta.rej_cov.get(qk, 0.0))
+                                        if rw_frac > 0.0:
+                                            add_q_num[qk] += rv_sol * rw_frac * qv
+                                            add_q_w[qk] += rv_sol * rw_frac
+                                            cum_rej_q_num[qk] += rv_sol * rw_frac * qv
+                                            cum_rej_q_w[qk] += rv_sol * rw_frac
                     syn_arc_id = f"rej::{wp_node.node_id}->{sp.node_id}"
                     for ws_idx, meta in washed_meta.items():
                         if meta.wp_id != wp_node.node_id:
@@ -1539,10 +1618,12 @@ class MaterialFlowOptimizer:
                             if rv_sol > 1e-4:
                                 rej_add_t += rv_sol
                                 for qk, qv in meta.rej_q.items():
-                                    add_q_num[qk] += rv_sol * qv
-                                    add_q_w[qk] += rv_sol
-                                    cum_rej_q_num[qk] += rv_sol * qv
-                                    cum_rej_q_w[qk] += rv_sol
+                                    rw_frac = _clamp_cov(meta.rej_cov.get(qk, 0.0))
+                                    if rw_frac > 0.0:
+                                        add_q_num[qk] += rv_sol * rw_frac * qv
+                                        add_q_w[qk] += rv_sol * rw_frac
+                                        cum_rej_q_num[qk] += rv_sol * rw_frac * qv
+                                        cum_rej_q_w[qk] += rv_sol * rw_frac
                 add_t += rej_add_t
                 cum_rej_close_t += rej_add_t
                 close_t += cum_rej_close_t

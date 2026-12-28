@@ -8,7 +8,7 @@ Coal Handling and Preparation Plant (CHPP) integration providing:
 - Multi-stage washing support
 """
 
-from typing import Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional
 from sqlalchemy.orm import Session
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -157,11 +157,29 @@ class WashPlantService:
         if not table or not table.rows:
             return 0.0, {}, {}
 
+        if isinstance(yield_adjustment, bool):
+            raise ValueError(f"yield_adjustment must be numeric, not boolean (got {yield_adjustment!r})")
+        try:
+            y_adj = float(yield_adjustment)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"yield_adjustment must be a finite non-negative number (got {yield_adjustment!r})") from exc
+        if not math.isfinite(y_adj) or y_adj < 0.0:
+            raise ValueError(f"yield_adjustment must be a finite non-negative number (got {yield_adjustment!r})")
+
         sorted_rows = sorted(table.rows, key=lambda r: float(r.rd_cutpoint))
         if ep is not None and ep <= 0:
             y_frac, pq, rq = table.get_yield_at_rd(rd_cutpoint)
-            adj = max(0.0, min(1.0, y_frac * float(yield_adjustment or 1.0)))
+            adj = max(0.0, min(1.0, y_frac * y_adj))
             return adj, pq, rq
+
+        def _safe_band_float(val: Any) -> Optional[float]:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                fv = float(val)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return fv if math.isfinite(fv) else None
 
         bands: List[Tuple[float, float, Dict[str, float]]] = []
         prev_y = 0.0
@@ -184,11 +202,12 @@ class WashPlantService:
                 rho_mid = 0.5 * (prev_rho + cur_rho)
                 band_q: Dict[str, float] = {}
                 for f in all_fields:
-                    if f in cur_pq or f in prev_pq:
-                        band_q[f] = (
-                            cur_y * float(cur_pq.get(f, prev_pq.get(f, 0.0)))
-                            - prev_y * float(prev_pq.get(f, cur_pq.get(f, 0.0)))
-                        ) / delta_y
+                    cv_f = _safe_band_float(cur_pq.get(f))
+                    pv_f = _safe_band_float(prev_pq.get(f))
+                    if cv_f is not None and pv_f is not None:
+                        band_q[f] = (cur_y * cv_f - prev_y * pv_f) / delta_y
+                    elif cv_f is not None and prev_y <= 1e-9:
+                        band_q[f] = cv_f
                 bands.append((rho_mid, delta_y, band_q))
             prev_y = cur_y
             prev_pq = cur_pq
@@ -211,9 +230,12 @@ class WashPlantService:
         float_mass = 0.0
         sink_mass = 0.0
         total_band_mass = 0.0
-        feed_num: Dict[str, float] = {f: 0.0 for f in all_fields}
-        prod_num: Dict[str, float] = {f: 0.0 for f in all_fields}
-        rej_num: Dict[str, float] = {f: 0.0 for f in all_fields}
+        feed_num: Dict[str, float] = {}
+        feed_mass: Dict[str, float] = {}
+        prod_num: Dict[str, float] = {}
+        prod_mass: Dict[str, float] = {}
+        rej_num: Dict[str, float] = {}
+        rej_mass: Dict[str, float] = {}
 
         for rho_mid, weight, bq in bands:
             exponent = max(-60.0, min(60.0, ln3 * (rho_mid - float(rd_cutpoint)) / ep_val))
@@ -224,29 +246,40 @@ class WashPlantService:
             float_mass += w_float
             sink_mass += w_sink
             for f, val in bq.items():
-                fval = float(val)
+                if isinstance(val, bool):
+                    continue
+                try:
+                    fval = float(val)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(fval):
+                    continue
                 feed_num[f] = feed_num.get(f, 0.0) + weight * fval
+                feed_mass[f] = feed_mass.get(f, 0.0) + weight
                 prod_num[f] = prod_num.get(f, 0.0) + w_float * fval
+                prod_mass[f] = prod_mass.get(f, 0.0) + w_float
                 rej_num[f] = rej_num.get(f, 0.0) + w_sink * fval
+                rej_mass[f] = rej_mass.get(f, 0.0) + w_sink
 
         prod_q = {
-            f: round(v / float_mass, 4)
+            f: round(v / prod_mass[f], 4)
             for f, v in prod_num.items()
-            if float_mass > 1e-12
+            if prod_mass.get(f, 0.0) > 1e-12
         }
-        adj_yield = max(0.0, min(1.0, float_mass * float(yield_adjustment or 1.0)))
+        adj_yield = max(0.0, min(1.0, float_mass * y_adj))
         adj_reject = 1.0 - adj_yield
-        if abs(float(yield_adjustment or 1.0) - 1.0) > 1e-9 and total_band_mass > 1e-12 and adj_reject > 1e-9:
-            # Enforce exact analyte mass balance: y * prod_q + (1 - y) * rej_q == feed_q
+        if abs(y_adj - 1.0) > 1e-9 and total_band_mass > 1e-12 and adj_reject > 1e-9:
+            # Enforce exact analyte mass balance using per-field measured feed mass
             rej_q = {
-                f: round(((feed_num[f] / total_band_mass) - adj_yield * prod_q[f]) / adj_reject, 4)
+                f: round(((feed_num[f] / feed_mass[f]) - adj_yield * prod_q[f]) / adj_reject, 4)
                 for f in prod_q
+                if feed_mass.get(f, 0.0) > 1e-12
             }
         else:
             rej_q = {
-                f: round(v / sink_mass, 4)
+                f: round(v / rej_mass[f], 4)
                 for f, v in rej_num.items()
-                if sink_mass > 1e-12
+                if rej_mass.get(f, 0.0) > 1e-12
             }
         return round(adj_yield, 6), prod_q, rej_q
     

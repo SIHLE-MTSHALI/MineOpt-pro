@@ -10,7 +10,7 @@ These entities capture the outputs of scheduling runs:
 These provide traceability and enable reporting.
 """
 
-from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Integer, Boolean, Text
+from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Integer, Boolean, Text, Index, text
 from sqlalchemy.orm import relationship
 from ..database import Base
 import uuid
@@ -284,3 +284,63 @@ class ObjectiveProfile(Base):
 
     def __repr__(self):
         return f"<ObjectiveProfile {self.name}>"
+
+
+class OptimizationJob(Base):
+    """Durable DB-backed optimization job record (multi-worker safe, tenant-isolated)."""
+
+    __tablename__ = "optimization_jobs"
+    __table_args__ = (
+        Index(
+            "uq_opt_jobs_active_version",
+            "schedule_version_id",
+            unique=True,
+            postgresql_where=text("status IN ('queued', 'running')"),
+            sqlite_where=text("status IN ('queued', 'running')"),
+        ),
+        Index(
+            "uq_opt_jobs_idempotency",
+            "site_id",
+            "schedule_version_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
+
+    job_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    site_id = Column(String, ForeignKey("sites.site_id"), nullable=False, index=True)
+    schedule_version_id = Column(
+        String, ForeignKey("schedule_versions.version_id"), nullable=False, index=True
+    )
+    job_type = Column(String, nullable=False, default="production_full")
+    status = Column(String, nullable=False, default="queued", index=True)
+    progress_pct = Column(Float, nullable=False, default=0.0)
+    message = Column(Text, nullable=False, default="Queued")
+    cancel_requested = Column(Boolean, nullable=False, default=False)
+    idempotency_key = Column(String, nullable=True, index=True)
+    effective_params = Column(JSON, nullable=True)
+    result = Column(JSON, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+
+    schedule_version = relationship("ScheduleVersion")
+
+    def to_dict(self):
+        return {
+            "job_id": self.job_id,
+            "job_type": self.job_type,
+            "site_id": self.site_id,
+            "schedule_version_id": self.schedule_version_id,
+            "status": self.status,
+            "progress_pct": self.progress_pct,
+            "message": self.message,
+            "idempotency_key": self.idempotency_key,
+            "effective_params": self.effective_params,
+            "result": self.result,
+            "error": self.error,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+        }

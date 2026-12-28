@@ -14,7 +14,7 @@ Google OR-Tools MILP formulation enforcing:
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
 from ortools.linear_solver import pywraplp
@@ -89,6 +89,9 @@ class ProductionScheduleResult:
     mass_conservation_verified: bool = False
     valuation_source: str = "default_fallback"
     explanation_count: int = 0
+    resolved_calendar_id: Optional[str] = None
+    resolved_horizon_start_period_id: Optional[str] = None
+    resolved_horizon_end_period_id: Optional[str] = None
     diagnostics: List[str] = field(default_factory=list)
 
 
@@ -169,7 +172,11 @@ class ProductionOptimizer:
         return False
 
     def optimize(
-        self, db: Session, config: ProductionScheduleConfig
+        self,
+        db: Session,
+        config: ProductionScheduleConfig,
+        commit: bool = True,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> ProductionScheduleResult:
         """Build and solve the multi-period OR-Tools MILP production schedule."""
         version = (
@@ -908,7 +915,21 @@ class ProductionOptimizer:
                     "valuation_source": valuation_source,
                     "warnings": [],
                 }
-                db.commit()
+                if cancel_check is not None and cancel_check():
+                    db.rollback()
+                    return ProductionScheduleResult(
+                        success=False,
+                        solver_status="CANCELLED",
+                        schedule_version_id=config.schedule_version_id,
+                        resolved_calendar_id=selected_cal.calendar_id,
+                        resolved_horizon_start_period_id=periods[0].period_id,
+                        resolved_horizon_end_period_id=periods[-1].period_id,
+                        diagnostics=["Optimization cancelled before commit."],
+                    )
+                if commit:
+                    db.commit()
+                else:
+                    db.flush()
                 return ProductionScheduleResult(
                     success=True,
                     solver_status="PINNED_ONLY",
@@ -926,6 +947,9 @@ class ProductionOptimizer:
                     mass_conservation_verified=pin_mass_ok,
                     valuation_source=valuation_source,
                     explanation_count=1,
+                    resolved_calendar_id=selected_cal.calendar_id,
+                    resolved_horizon_start_period_id=periods[0].period_id,
+                    resolved_horizon_end_period_id=periods[-1].period_id,
                     diagnostics=[msg],
                 )
             return ProductionScheduleResult(
@@ -1500,7 +1524,21 @@ class ProductionOptimizer:
             "warnings": diagnostics_list[1:],
         }
 
-        db.commit()
+        if cancel_check is not None and cancel_check():
+            db.rollback()
+            return ProductionScheduleResult(
+                success=False,
+                solver_status="CANCELLED",
+                schedule_version_id=config.schedule_version_id,
+                resolved_calendar_id=selected_cal.calendar_id,
+                resolved_horizon_start_period_id=periods[0].period_id,
+                resolved_horizon_end_period_id=periods[-1].period_id,
+                diagnostics=["Optimization cancelled before commit."],
+            )
+        if commit:
+            db.commit()
+        else:
+            db.flush()
 
         return ProductionScheduleResult(
             success=True,
@@ -1521,6 +1559,9 @@ class ProductionOptimizer:
             mass_conservation_verified=mass_conservation_verified,
             valuation_source=valuation_source,
             explanation_count=explanations_added,
+            resolved_calendar_id=selected_cal.calendar_id,
+            resolved_horizon_start_period_id=periods[0].period_id,
+            resolved_horizon_end_period_id=periods[-1].period_id,
             diagnostics=diagnostics_list,
         )
 
