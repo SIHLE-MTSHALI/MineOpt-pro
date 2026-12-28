@@ -19,6 +19,11 @@ router = APIRouter(prefix="/schedule", tags=["Schedule Export Suite"])
 @router.get("/versions/{version_id}/export/formats")
 def list_schedule_export_formats(version_id: str, db: Session = Depends(get_db)):
     """List supported multi-format stakeholder & engineering schedule exports and PDF engine status."""
+    from ..domain.models_scheduling import ScheduleVersion
+
+    sv = db.query(ScheduleVersion).filter(ScheduleVersion.version_id == version_id).first()
+    if not sv:
+        raise HTTPException(status_code=404, detail=f"Schedule version '{version_id}' not found")
     wp_ok = weasyprint_available()
     return {
         "schedule_version_id": version_id,

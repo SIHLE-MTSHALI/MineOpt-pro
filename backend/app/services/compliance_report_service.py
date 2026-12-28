@@ -239,11 +239,12 @@ class ComplianceReportService:
             ttis = gtis * (1.0 - geo_loss_frac)
             mtis = ttis
             # Only report resource-derived candidate tonnes when confidence classes are present;
-            # never fabricate an 85% probable split from unclassified tonnage.
+            # apply geological loss discount so Reserves never exceed MTIS before dilution.
             conf_tot = meas + ind + inf
             if conf_tot > 0:
-                proved = rom * (meas / conf_tot)
-                probable = rom * (ind / conf_tot)
+                net_rom = rom * (1.0 - geo_loss_frac)
+                proved = net_rom * (meas / conf_tot)
+                probable = net_rom * (ind / conf_tot)
             else:
                 proved = 0.0
                 probable = 0.0
@@ -324,7 +325,7 @@ class ComplianceReportService:
         # 3. Build 4-Section JORC (2012) & SAMREC (2016) Table 1 Disclosure Matrix
         # Never emit affirmative claims, hardcoded quality fields, or 'Data Populated' when evidence is absent.
         grid_sp = (strat or {}).get("grid_spacing_m", 180.0)
-        bow_m = (strat or {}).get("bow_depth_m", 3.5)
+        bow_m = (strat or {}).get("bow_depth_m", 4.0)
         meas_r = mod_factors.get("measured_radius_m", 450.0)
         ind_r = mod_factors.get("indicated_radius_m", 950.0)
         roof_l = mod_factors.get("roof_loss_m", 0.05)
@@ -335,7 +336,7 @@ class ComplianceReportService:
         waste_rd = mod_factors.get("waste_density", 2.30)
         dilution_rd = mod_factors.get("dilution_density", 2.35)
         dilution_ash_val = mod_factors.get("dilution_ash", 75.0)
-        min_thk = mod_factors.get("min_mining_thickness_m", 0.8)
+        min_thk = mod_factors.get("min_mining_thickness_m", 0.5)
         # FIN-R4 / FIN-F02: Canonical per-factor provenance (value + source); never drop dilution_ash/waste_density/bow_depth.
         mod_factors_src_map = (strat or {}).get("modifying_factors_source") or {}
         strat_prov_map = (strat or {}).get("modifying_factors_provenance") or {}
@@ -902,9 +903,10 @@ class ComplianceReportService:
   <table>
     <tbody>
       <tr><th>Geological Loss Discount</th><td>{mod['geological_loss_pct']:.1f}% <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('geological_loss_pct', {}).get('source', prov.get('geological_loss_pct', 'default'))))}</span></td><th>Mining Loss (Roof + Floor)</th><td>{mod['roof_loss_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('roof_loss_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> + {mod['floor_loss_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('floor_loss_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td></tr>
-      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('roof_dilution_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> + {mod['floor_dilution_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('floor_dilution_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Ash {mod.get('dilution_ash', 75.0):.1f}% <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('dilution_ash', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Effective CHPP Yield</th><td>{f"{mod['chpp_yield_pct']:.2f}%" if mod['chpp_yield_pct'] is not None else 'Not Available'} ({esc(str(mod['moisture_basis']))}) <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('chpp_yield_pct', {}).get('source', prov.get('chpp_yield_pct', 'not_assessed'))))}</span></td></tr>
-      <tr><th>Drillhole QA/QC Population</th><td>{q['total_holes']} holes / {q['total_intervals']} intervals ({q['coal_intercepts']} coal)</td><th>QA/QC Flagged Issues</th><td>Dups: {q['duplicate_collars']} · Overlaps: {q['interval_overlaps']} · Gaps: {q['interval_gaps']}</td></tr>
-      <tr><th>Reconciliation Factors</th><td>F1={rec.get('f1_model_to_mine') if rec.get('f1_model_to_mine') is not None else '—'} · F2={rec.get('f2_mine_to_plant') if rec.get('f2_mine_to_plant') is not None else '—'} · F3={rec.get('f3_model_to_plant') if rec.get('f3_model_to_plant') is not None else '—'}</td><th>Spatial Compliance</th><td>{rec.get('spatial_compliance_pct') if rec.get('spatial_compliance_pct') is not None else '—'}%</td></tr>
+      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('roof_dilution_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> + {mod['floor_dilution_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('floor_dilution_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Density {mod['dilution_density_t_m3']:.2f} t/m3 <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('dilution_density', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Ash {mod.get('dilution_ash', 75.0):.1f}% <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('dilution_ash', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Effective CHPP Yield</th><td>{f"{mod['chpp_yield_pct']:.2f}%" if mod['chpp_yield_pct'] is not None else 'Not Available'} ({esc(str(mod['moisture_basis']))}) <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('chpp_yield_pct', {}).get('source', prov.get('chpp_yield_pct', 'not_assessed'))))}</span></td></tr>
+      <tr><th>Densities (Coal / Waste)</th><td>Coal {mod['coal_density_t_m3']:.2f} t/m3 <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('coal_density', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Waste {mod['waste_density_t_m3']:.2f} t/m3 <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('waste_density', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Cutoffs (Min Thk / BOW)</th><td>Min Thk {mod['min_mining_thickness_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('min_mining_thickness_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · BOW {mod['bow_depth_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('bow_depth_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td></tr>
+      <tr><th>Classification Radii</th><td>Measured &le; {mod['measured_radius_m']:.0f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('measured_radius_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Indicated &le; {mod['indicated_radius_m']:.0f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('indicated_radius_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Drillhole QA/QC Population</th><td>{q['total_holes']} holes / {q['total_intervals']} intervals ({q['coal_intercepts']} coal)</td></tr>
+      <tr><th>QA/QC Flagged Issues</th><td>Dups: {q['duplicate_collars']} · Overlaps: {q['interval_overlaps']} · Gaps: {q['interval_gaps']}</td><th>Reconciliation Factors</th><td>F1={rec.get('f1_model_to_mine') if rec.get('f1_model_to_mine') is not None else '—'} · F2={rec.get('f2_mine_to_plant') if rec.get('f2_mine_to_plant') is not None else '—'} · F3={rec.get('f3_model_to_plant') if rec.get('f3_model_to_plant') is not None else '—'} · Spatial {rec.get('spatial_compliance_pct') if rec.get('spatial_compliance_pct') is not None else '—'}%</td></tr>
     </tbody>
   </table>
 

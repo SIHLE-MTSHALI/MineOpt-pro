@@ -177,9 +177,18 @@ def _compute_irr_detailed(
     periods_per_year: float = 4.0,
     elapsed_years: Optional[List[float]] = None,
 ) -> Tuple[Optional[float], str]:
-    """Compute annualized IRR / dated XIRR (%) and explicit convergence status (FIN-F04)."""
+    """Compute annualized IRR / dated XIRR (%) and explicit convergence status (FIN-F04, FIN-7-07).
+
+    Periodic mode solves the exact polynomial in y = 1/(1+r) via companion-matrix eigenvalues
+    (``np.roots``) to recover closely spaced and multiple real roots that coarse grids miss.
+    Dated mode augments the base grid with derivative-based local extremum bracketing before
+    bisecting every sign change of NPV(r). When multiple roots exist in ``r > -1``, returns
+    the smallest finite root in ascending order with status ``"multiple_roots"``.
+    """
     if not cashflows or len(cashflows) < 2:
         return None, "no_sign_change"
+    if not all(c is not None and math.isfinite(float(c)) for c in cashflows):
+        return None, "non_finite_cashflows"
     has_pos = any(c > 0 for c in cashflows)
     has_neg = any(c < 0 for c in cashflows)
     if not (has_pos and has_neg):
@@ -192,42 +201,95 @@ def _compute_irr_detailed(
         -0.05, 0.0, 0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0,
     ]
 
-    use_dated = (
+    dated_valid = (
         elapsed_years is not None
         and len(elapsed_years) == len(cashflows)
         and all(t is not None and math.isfinite(float(t)) for t in elapsed_years)
-        and (max(float(t) for t in elapsed_years) - min(float(t) for t in elapsed_years)) > 1e-9
     )
-
-    if use_dated and elapsed_years is not None:
-        t0 = float(elapsed_years[0])
-        exps = [max(0.0, float(t) - t0) for t in elapsed_years]
-
-        def npv_fn(r_rate: float) -> float:
-            total = 0.0
-            base = 1.0 + r_rate
-            if base <= 1e-12:
-                return math.copysign(float("inf"), cashflows[-1])
-            for cf, t_yr in zip(cashflows, exps):
-                try:
-                    total += cf / (base ** t_yr)
-                except OverflowError:
-                    return math.copysign(float("inf"), cf)
-            return total
+    if dated_valid and elapsed_years is not None:
+        t_min = min(float(t) for t in elapsed_years)
+        t_max = max(float(t) for t in elapsed_years)
+        if (t_max - t_min) <= 1e-9:
+            return None, "degenerate_dates"
+        use_dated = True
     else:
-        def npv_fn(r_rate: float) -> float:
-            total = 0.0
-            base = 1.0 + r_rate
-            if base <= 1e-12:
-                return math.copysign(float("inf"), cashflows[-1])
-            for idx, cf in enumerate(cashflows):
-                try:
-                    total += cf / (base ** idx)
-                except OverflowError:
-                    return math.copysign(float("inf"), cf)
-            return total
+        use_dated = False
 
-    # Scan multi-segment bracket grid to collect ALL distinct roots (incl. deep negative & multiple roots)
+    # Aggregate net cashflows by exact timestamp / index and drop net-zero entries so
+    # duplicate dates never cancel catastrophically and leading zeros never shift t0.
+    raw_scale = max(1.0, sum(abs(float(c)) for c in cashflows))
+    nz_eps = 1e-12 * raw_scale
+    if use_dated and elapsed_years is not None:
+        net_by_t: Dict[float, float] = {}
+        for cf, t_raw in zip(cashflows, elapsed_years):
+            tk = float(t_raw)
+            net_by_t[tk] = net_by_t.get(tk, 0.0) + float(cf)
+        nz_items = sorted((t, c) for t, c in net_by_t.items() if abs(c) > nz_eps)
+    else:
+        nz_items = [(float(idx), float(c)) for idx, c in enumerate(cashflows) if abs(float(c)) > nz_eps]
+
+    if len(nz_items) < 2:
+        return None, "no_sign_change"
+    if use_dated and (nz_items[-1][0] - nz_items[0][0]) <= 1e-9:
+        return None, "degenerate_dates"
+    if not (any(c > 0.0 for _, c in nz_items) and any(c < 0.0 for _, c in nz_items)):
+        return None, "no_sign_change"
+
+    # Anchor t0 at the earliest non-zero cashflow so exponents start at 0 and IRR is invariant
+    t0 = nz_items[0][0]
+    exps = [t - t0 for t, _ in nz_items]
+    eff_cfs = [c for _, c in nz_items]
+    cf_scale = max(1.0, sum(abs(c) for c in eff_cfs))
+    tol = max(1e-6, 1e-9 * cf_scale)
+    dominant_cf = eff_cfs[-1]
+
+    def npv_fn(r_rate: float) -> float:
+        total = 0.0
+        base = 1.0 + r_rate
+        if base <= 1e-12:
+            return math.copysign(float("inf"), dominant_cf)
+        for cf, t_yr in zip(eff_cfs, exps):
+            if t_yr == 0.0:
+                total += cf
+                continue
+            try:
+                denom = base ** t_yr
+            except OverflowError:
+                if base >= 1.0:
+                    continue  # cf / +inf == 0.0
+                return math.copysign(float("inf"), dominant_cf)
+            if not math.isfinite(denom):
+                if base >= 1.0:
+                    continue
+                return math.copysign(float("inf"), dominant_cf)
+            if denom == 0.0:
+                return math.copysign(float("inf"), dominant_cf)
+            total += cf / denom
+        return total
+
+    def dnpv_fn(r_rate: float) -> float:
+        total = 0.0
+        base = 1.0 + r_rate
+        if base <= 1e-12:
+            return float("nan")
+        for cf, t_yr in zip(eff_cfs, exps):
+            if t_yr <= 0.0:
+                continue
+            try:
+                denom = base ** (t_yr + 1.0)
+            except OverflowError:
+                if base >= 1.0:
+                    continue  # term / +inf == 0.0
+                return math.copysign(float("inf"), -dominant_cf)
+            if not math.isfinite(denom):
+                if base >= 1.0:
+                    continue
+                return math.copysign(float("inf"), -dominant_cf)
+            if denom == 0.0:
+                return math.copysign(float("inf"), -dominant_cf)
+            total -= cf * t_yr / denom
+        return total
+
     def _to_annual_pct(r_rate: float) -> Optional[float]:
         ann = (
             r_rate * 100.0
@@ -239,31 +301,102 @@ def _compute_irr_detailed(
     found_roots: List[float] = []
 
     def _record_root(r_val: float) -> None:
-        if all(abs(r_val - prev) > 1e-4 for prev in found_roots):
+        if r_val <= -0.999999 or not math.isfinite(r_val):
+            return
+        if all(abs(r_val - prev) > 1e-5 for prev in found_roots):
             found_roots.append(r_val)
 
-    vals = [npv_fn(g) for g in grid]
-    for i in range(len(grid)):
-        if math.isfinite(vals[i]) and abs(vals[i]) <= tol:
-            _record_root(grid[i])
-    for i in range(len(grid) - 1):
-        fa, fb = vals[i], vals[i + 1]
-        if math.isfinite(fa) and math.isfinite(fb) and fa * fb < 0:
-            lo, hi, f_lo = grid[i], grid[i + 1], fa
-            for _ in range(100):
+    def _bisect(fn, a: float, b: float, fa: float, max_iter: int = 100) -> Optional[float]:
+        lo, hi, f_lo = a, b, fa
+        for _ in range(max_iter):
+            mid = 0.5 * (lo + hi)
+            f_mid = fn(mid)
+            if not math.isfinite(f_mid):
+                return None
+            if abs(f_mid) <= tol or abs(hi - lo) <= 1e-11:
+                return mid
+            if f_lo * f_mid <= 0:
+                hi = mid
+            else:
+                lo = mid
+                f_lo = f_mid
+        return 0.5 * (lo + hi)
+
+    # 1. Exact polynomial companion-matrix roots for periodic cashflows (y = 1 / (1 + r))
+    if not use_dated:
+        try:
+            import numpy as np
+
+            coeffs = [float(c) for c in reversed(cashflows)]
+            while len(coeffs) > 1 and abs(coeffs[0]) == 0.0:
+                coeffs.pop(0)
+            if len(coeffs) >= 2:
+                roots_y = np.roots(coeffs)
+                for y in roots_y:
+                    if abs(float(y.imag)) > 1e-6 * max(1.0, abs(float(y.real))):
+                        continue
+                    yr = float(y.real)
+                    if yr <= 1e-12:
+                        continue
+                    r_cand = (1.0 / yr) - 1.0
+                    if r_cand <= -0.999999 or not math.isfinite(r_cand):
+                        continue
+                    r_cur = r_cand
+                    for _ in range(8):
+                        fv = npv_fn(r_cur)
+                        if not math.isfinite(fv) or abs(fv) <= tol:
+                            break
+                        dfv = dnpv_fn(r_cur)
+                        if not math.isfinite(dfv) or abs(dfv) < 1e-15:
+                            break
+                        r_next = r_cur - fv / dfv
+                        if r_next <= -0.999999 or abs(r_next - r_cur) > 0.5 * max(1.0, abs(r_cur)):
+                            break
+                        r_cur = r_next
+                    if math.isfinite(npv_fn(r_cur)) and abs(npv_fn(r_cur)) <= max(tol * 100.0, 1e-4 * cf_scale):
+                        _record_root(r_cur)
+        except Exception:
+            pass
+
+    # 2. Derivative-based extremum bracketing (finds closely spaced roots even in dated XIRR mode)
+    d_grid_pts = sorted(set(
+        grid
+        + [round(-0.99 + 0.005 * i, 6) for i in range(400) if -0.99 + 0.005 * i < 1.0]
+        + [round(1.0 * (1.05 ** i), 6) for i in range(85) if 1.0 * (1.05 ** i) <= 50.0]
+    ))
+    extrema: List[float] = []
+    d_vals = [dnpv_fn(g) for g in d_grid_pts]
+    for i in range(len(d_grid_pts) - 1):
+        da, db = d_vals[i], d_vals[i + 1]
+        if math.isfinite(da) and math.isfinite(db) and da * db < 0:
+            lo, hi, f_lo = d_grid_pts[i], d_grid_pts[i + 1], da
+            for _ in range(60):
                 mid = 0.5 * (lo + hi)
-                f_mid = npv_fn(mid)
-                if not math.isfinite(f_mid):
-                    break
-                if abs(f_mid) <= tol or abs(hi - lo) <= 1e-10:
-                    lo = hi = mid
+                f_mid = dnpv_fn(mid)
+                if not math.isfinite(f_mid) or abs(hi - lo) <= 1e-11:
                     break
                 if f_lo * f_mid <= 0:
                     hi = mid
                 else:
                     lo = mid
                     f_lo = f_mid
-            _record_root(0.5 * (lo + hi))
+            ext_r = 0.5 * (lo + hi)
+            extrema.append(ext_r)
+            if math.isfinite(npv_fn(ext_r)) and abs(npv_fn(ext_r)) <= tol:
+                _record_root(ext_r)
+
+    # 3. Bracketed bisection across base grid + discovered local extrema
+    bracket_pts = sorted(set(grid + extrema))
+    vals = [npv_fn(g) for g in bracket_pts]
+    for i in range(len(bracket_pts)):
+        if math.isfinite(vals[i]) and abs(vals[i]) <= tol:
+            _record_root(bracket_pts[i])
+    for i in range(len(bracket_pts) - 1):
+        fa, fb = vals[i], vals[i + 1]
+        if math.isfinite(fa) and math.isfinite(fb) and fa * fb < 0:
+            root = _bisect(npv_fn, bracket_pts[i], bracket_pts[i + 1], fa)
+            if root is not None:
+                _record_root(root)
 
     if not found_roots:
         return None, "no_root_in_bracket"
@@ -303,8 +436,16 @@ class BudgetService:
         if rows or not auto_seed:
             return rows
 
-        # Auto-seed initial scenario using live WashPlant yield efficiency factor if configured
-        chpp = self.db.query(WashPlantConfig).first()
+        # Auto-seed initial scenario using live site-scoped WashPlant yield efficiency factor if configured
+        from ..domain.models_flow import FlowNetwork, FlowNode
+
+        chpp = (
+            self.db.query(WashPlantConfig)
+            .join(FlowNode, WashPlantConfig.node_id == FlowNode.node_id)
+            .join(FlowNetwork, FlowNode.network_id == FlowNetwork.network_id)
+            .filter(FlowNetwork.site_id == site_id)
+            .first()
+        )
         y_factor = float(chpp.yield_adjustment_factor) if (chpp and chpp.yield_adjustment_factor) else 1.0
         init_yield = round(max(40.0, min(98.0, 86.5 * y_factor)), 2)
         ver = (
@@ -762,6 +903,7 @@ class BudgetService:
         payback_period = None
 
         tot_rev = tot_opex = tot_capex = tot_depr = tot_ebitda = tot_tax = tot_fcf = tot_npv = 0.0
+        tot_waste_opex = 0.0
         tot_rom_coal = tot_saleable = tot_waste_bcm = tot_waste_tonnes = 0.0
         tot_mining_cost = tot_db_cost = tot_haul_cost = tot_chpp_cost = tot_rehab_cost = tot_overhead_cost = tot_labor_cost = tot_royalty = 0.0
 
@@ -846,6 +988,12 @@ class BudgetService:
             tot_mining_cost += waste_mine + coal_mine
             tot_db_cost += drill_blast
             tot_haul_cost += haulage
+            tot_waste_opex += (
+                waste_mine
+                + drill_blast
+                + rehab
+                + waste_tonnes * float(sc.avg_haul_distance_km) * float(sc.haulage_cost_per_t_km) * mining_cost_mult
+            )
             tot_chpp_cost += chpp
             tot_rehab_cost += rehab
             tot_labor_cost += labor
@@ -904,8 +1052,19 @@ class BudgetService:
         non_roy_aisc = (tot_opex - tot_royalty + tot_capex) / max(1.0, tot_saleable) if tot_saleable > 0 else 0.0
         breakeven_price = non_roy_aisc / max(0.5, 1.0 - royalty_rate)
         avg_waste_dens = (tot_waste_tonnes / tot_waste_bcm) if tot_waste_bcm > 0 else 2.30
-        margin_before_waste = (tot_rev - (tot_opex - tot_waste_bcm * (float(sc.waste_mining_cost_per_bcm) + float(sc.drill_blast_cost_per_bcm) + float(sc.rehab_closure_cost_per_bcm)))) / max(1.0, tot_rom_coal)
-        waste_unit_cost = max(0.5, float(sc.waste_mining_cost_per_bcm) + float(sc.drill_blast_cost_per_bcm) + float(sc.rehab_closure_cost_per_bcm) + avg_waste_dens * float(sc.avg_haul_distance_km) * float(sc.haulage_cost_per_t_km))
+        margin_before_waste = (tot_rev - (tot_opex - tot_waste_opex)) / max(1.0, tot_rom_coal)
+        if tot_waste_bcm > 0:
+            waste_unit_cost = max(0.5, tot_waste_opex / tot_waste_bcm)
+        else:
+            waste_unit_cost = max(
+                0.5,
+                (
+                    float(sc.waste_mining_cost_per_bcm)
+                    + float(sc.drill_blast_cost_per_bcm)
+                    + float(sc.rehab_closure_cost_per_bcm)
+                    + avg_waste_dens * float(sc.avg_haul_distance_km) * float(sc.haulage_cost_per_t_km)
+                ) * mining_cost_mult,
+            )
         breakeven_sr = max(0.0, margin_before_waste / waste_unit_cost)
 
         return {

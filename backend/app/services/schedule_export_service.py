@@ -38,6 +38,7 @@ from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_shift_scheduling import EquipmentUnit, ShiftAssignment
 from ..domain.models_wash_table import WashPlantOperatingPoint
 from .csv_safety import sanitize_csv_cell
+from .material_classification import parse_strict_bool
 from .playback_4d_service import Playback4DService
 from .report_branding import REPORT_BRAND_CSS, render_brand_footer, render_brand_header
 
@@ -284,19 +285,39 @@ class ScheduleExportService:
         site = self.db.query(Site).filter(Site.site_id == sv.site_id).first()
         pb = Playback4DService(self.db).build_playback_4d(version_id)
 
+        all_pb_pids = [p["period_id"] for p in pb["periods"]]
         if period_ids:
-            pset = set(period_ids)
-            pb["periods"] = [p for p in pb["periods"] if p["period_id"] in pset]
-            pb["period_frames"] = [f for f in pb["period_frames"] if f["period_id"] in pset]
+            req_pset = set(period_ids)
+            valid_pset = set(all_pb_pids)
+            unknown_pids = sorted(req_pset - valid_pset)
+            if unknown_pids:
+                raise ValueError(
+                    f"Period ID(s) not found in schedule version '{version_id}': {', '.join(unknown_pids)}"
+                )
+            active_pids = [pid for pid in all_pb_pids if pid in req_pset]
+            active_pset = set(active_pids)
+            pb["periods"] = [p for p in pb["periods"] if p["period_id"] in active_pset]
+            pb["period_frames"] = [f for f in pb["period_frames"] if f["period_id"] in active_pset]
+        else:
+            active_pids = list(all_pb_pids)
+            active_pset = set(active_pids)
 
         tasks_q = self.db.query(Task).filter(Task.schedule_version_id == version_id)
         if period_ids:
-            tasks_q = tasks_q.filter(Task.period_id.in_(period_ids))
+            tasks_q = tasks_q.filter(Task.period_id.in_(active_pids))
         tasks = tasks_q.all()
 
         resources = {r.resource_id: r for r in self.db.query(Resource).filter(Resource.site_id == sv.site_id).all()}
-        flows = self.db.query(FlowResult).filter(FlowResult.schedule_version_id == version_id).all()
-        decs = self.db.query(DecisionExplanation).filter(DecisionExplanation.schedule_version_id == version_id).all()
+        flows_q = self.db.query(FlowResult).filter(FlowResult.schedule_version_id == version_id)
+        if period_ids:
+            flows_q = flows_q.filter(FlowResult.period_id.in_(active_pids))
+        flows = flows_q.all()
+
+        decs_q = self.db.query(DecisionExplanation).filter(DecisionExplanation.schedule_version_id == version_id)
+        if period_ids:
+            decs_q = decs_q.filter(DecisionExplanation.period_id.in_(active_pids))
+        decs = decs_q.all()
+
         node_map = {
             n.node_id: n.name
             for n in (
@@ -306,24 +327,45 @@ class ScheduleExportService:
                 .all()
             )
         }
-        wp_ops = (
-            self.db.query(WashPlantOperatingPoint)
-            .filter(WashPlantOperatingPoint.schedule_version_id == version_id)
-            .all()
-            if include_chpp
-            else []
-        )
-        shifts = (
-            self.db.query(ShiftAssignment)
-            .filter(ShiftAssignment.site_id == sv.site_id)
-            .all()
-            if include_shifts
-            else []
-        )
+        if include_chpp:
+            wp_q = self.db.query(WashPlantOperatingPoint).filter(
+                WashPlantOperatingPoint.schedule_version_id == version_id
+            )
+            if period_ids:
+                wp_q = wp_q.filter(WashPlantOperatingPoint.period_id.in_(active_pids))
+            wp_ops = wp_q.all()
+        else:
+            wp_ops = []
+
+        if include_shifts and active_pids:
+            shifts = (
+                self.db.query(ShiftAssignment)
+                .filter(
+                    ShiftAssignment.site_id == sv.site_id,
+                    ShiftAssignment.period_id.in_(active_pids),
+                )
+                .all()
+            )
+        else:
+            shifts = []
+
         equip = {
             e.unit_id: f"{e.unit_code} ({e.name})"
             for e in self.db.query(EquipmentUnit).filter(EquipmentUnit.site_id == sv.site_id).all()
         }
+
+        # Filter areas to active subset when period_ids is specified so counts/GeoJSON stay consistent
+        if period_ids:
+            used_area_ids = {t.activity_area_id for t in tasks if t.activity_area_id}
+            active_areas = [a for a in pb["areas"] if a["area_id"] in used_area_ids]
+        else:
+            active_areas = list(pb["areas"])
+
+        def _bench_sort_key(bl: str) -> Tuple[int, float, str]:
+            m = re.search(r"-?\d+(?:\.\d+)?", str(bl or ""))
+            if m:
+                return (1, float(m.group(0)), str(bl or ""))
+            return (0, float("-inf"), str(bl or ""))
 
         # Bench summary
         area_map = {a["area_id"]: a for a in pb["areas"]}
@@ -331,7 +373,9 @@ class ScheduleExportService:
         for t in tasks:
             a = area_map.get(t.activity_area_id)
             bl = a["bench_level"] if a else "Unassigned"
-            is_c = bool((t.kpi_tags or {}).get("is_coal")) if isinstance(t.kpi_tags, dict) and "is_coal" in t.kpi_tags else bool(a and a["is_coal"])
+            tags = t.kpi_tags if isinstance(t.kpi_tags, dict) else {}
+            parsed_coal = parse_strict_bool(tags.get("is_coal")) if "is_coal" in tags else None
+            is_c = parsed_coal if parsed_coal is not None else bool(a and a["is_coal"])
             qty = max(0.0, float(t.planned_quantity or 0.0))
             rec = bench_agg.setdefault(bl, {"bench_level": bl, "coal_t": 0.0, "waste_t": 0.0, "task_count": 0, "areas": set()})
             if is_c:
@@ -351,7 +395,7 @@ class ScheduleExportService:
                 "total_t": round(v["coal_t"] + v["waste_t"], 2),
                 "strip_ratio": round(v["waste_t"] / v["coal_t"], 3) if v["coal_t"] > 0 else None,
             }
-            for v in sorted(bench_agg.values(), key=lambda x: x["bench_level"], reverse=True)
+            for v in sorted(bench_agg.values(), key=lambda x: _bench_sort_key(x["bench_level"]), reverse=True)
         ]
 
         coal_total = sum(float(f["kpis"]["period_coal_t"]) for f in pb["period_frames"])
@@ -360,6 +404,8 @@ class ScheduleExportService:
             "version": sv,
             "site": site,
             "playback": pb,
+            "active_areas": active_areas,
+            "period_filter": active_pids if period_ids else None,
             "tasks": tasks,
             "resources": resources,
             "flows": flows,
@@ -377,7 +423,7 @@ class ScheduleExportService:
                 "overall_sr": round(waste_total / coal_total, 3) if coal_total > 0 else None,
                 "period_count": len(pb["period_frames"]),
                 "task_count": len(tasks),
-                "area_count": len(pb["areas"]),
+                "area_count": len(active_areas),
                 "chpp_product_t": round(sum(float(o.product_tonnes or 0.0) for o in wp_ops), 2),
             },
             "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -432,7 +478,7 @@ class ScheduleExportService:
         pb = b["playback"]
         k = b["kpis"]
         frames = pb["period_frames"]
-        areas = pb["areas"]
+        areas = b.get("active_areas", pb["areas"])
         is_dark = (theme or "").lower() == "dark"
         bg = "#0b1220" if is_dark else "#f8fafc"
         card = "#111827" if is_dark else "#ffffff"
@@ -649,7 +695,7 @@ render(0);
         pb = b["playback"]
         k = b["kpis"]
         frames = pb["period_frames"]
-        areas = pb["areas"]
+        areas = b.get("active_areas", pb["areas"])
         site_name = b["site"].name if b["site"] else sv.site_id
 
         if weasyprint_available():
@@ -733,7 +779,9 @@ render(0);
         accent_fill = PatternFill(start_color="D97706", end_color="D97706", fill_type="solid")
 
         def _style_header(ws, row_idx: int, ncols: int):
-            ws.freeze_panes = ws.cell(row=row_idx + 1, column=1)
+            # EXP-7-02: Assign freeze_panes as an A1 coordinate string — never call ws.cell(row_idx + 1, 1),
+            # which instantiates an empty cell and shifts openpyxl max_row / chart data ranges!
+            ws.freeze_panes = f"A{row_idx + 1}"
             for c in range(1, ncols + 1):
                 cell = ws.cell(row=row_idx, column=c)
                 cell.fill = hdr_fill
@@ -801,15 +849,18 @@ render(0);
                 f["kpis"]["pct_complete"],
             ])
         if frames:
-            nrows = len(frames) + 1
+            header_row = 1
+            data_start_row = 2
+            data_end_row = header_row + len(frames)
+
             def _make_stacked_bar():
                 ch = BarChart()
                 ch.type = "col"
                 ch.grouping = "stacked"
                 ch.overlap = 100
                 ch.title = "Coal vs Waste by Period (t)"
-                ch.add_data(Reference(ws2, min_col=4, max_col=5, min_row=1, max_row=nrows), titles_from_data=True)
-                ch.set_categories(Reference(ws2, min_col=1, min_row=2, max_row=nrows))
+                ch.add_data(Reference(ws2, min_col=4, max_col=5, min_row=header_row, max_row=data_end_row), titles_from_data=True)
+                ch.set_categories(Reference(ws2, min_col=1, min_row=data_start_row, max_row=data_end_row))
                 ch.height = 9
                 ch.width = 18
                 return ch
@@ -819,8 +870,8 @@ render(0);
 
             sr_line = LineChart()
             sr_line.title = "Cumulative % Complete"
-            sr_line.add_data(Reference(ws2, min_col=9, max_col=9, min_row=1, max_row=nrows), titles_from_data=True)
-            sr_line.set_categories(Reference(ws2, min_col=1, min_row=2, max_row=nrows))
+            sr_line.add_data(Reference(ws2, min_col=9, max_col=9, min_row=header_row, max_row=data_end_row), titles_from_data=True)
+            sr_line.set_categories(Reference(ws2, min_col=1, min_row=data_start_row, max_row=data_end_row))
             sr_line.height = 8
             sr_line.width = 18
             ws2.add_chart(sr_line, "K20")
@@ -908,50 +959,276 @@ render(0);
 
     def _render_dxf(self, b: Dict[str, Any]) -> bytes:
         import ezdxf
+        from shapely.geometry import Polygon as ShapelyPolygon
+        from shapely.ops import triangulate
 
         doc = ezdxf.new("R2010")
         msp = doc.modelspace()
         pb = b["playback"]
-        last_frame = pb["period_frames"][-1] if pb["period_frames"] else None
+        frames = pb["period_frames"]
+        areas = b.get("active_areas", pb["areas"])
 
-        for a in pb["areas"]:
-            poly = a.get("polygon") or []
-            if len(poly) < 3:
-                continue
-            st = (last_frame["area_states"].get(a["area_id"]) if last_frame else {}) or {}
-            p_idx = st.get("first_mined_period_idx")
-            mat_tag = "COAL" if a["is_coal"] else "WASTE"
-            layer_name = f"SCHED_P{(p_idx + 1):02d}_{mat_tag}" if p_idx is not None else f"SCHED_UNSCHED_{mat_tag}"
+        def _ensure_ccw(pts: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+            # Deduplicate consecutive identical points
+            dedup: List[Tuple[float, float]] = []
+            for p in pts:
+                if not dedup or (abs(p[0] - dedup[-1][0]) > 1e-9 or abs(p[1] - dedup[-1][1]) > 1e-9):
+                    dedup.append(p)
+            if len(dedup) > 2 and abs(dedup[0][0] - dedup[-1][0]) <= 1e-9 and abs(dedup[0][1] - dedup[-1][1]) <= 1e-9:
+                dedup.pop()
+            if len(dedup) < 3:
+                return []
+            area2 = sum(
+                dedup[i][0] * dedup[(i + 1) % len(dedup)][1]
+                - dedup[(i + 1) % len(dedup)][0] * dedup[i][1]
+                for i in range(len(dedup))
+            )
+            return dedup if area2 >= 0.0 else list(reversed(dedup))
+
+        def _cap_triangles(pts_2d: List[Tuple[float, float]]) -> List[List[Tuple[float, float]]]:
+            if len(pts_2d) < 3:
+                return []
+            if len(pts_2d) == 3:
+                return [pts_2d]
+            try:
+                sp = ShapelyPolygon(pts_2d)
+                if not sp.is_valid:
+                    sp = sp.buffer(0)
+                if sp.is_empty:
+                    return []
+                from shapely import constrained_delaunay_triangles
+
+                tris_geom = constrained_delaunay_triangles(sp)
+                out = []
+                for g in getattr(tris_geom, "geoms", [tris_geom]):
+                    if g.geom_type == "Polygon" and len(g.exterior.coords) >= 4:
+                        coords = _ensure_ccw([(float(c[0]), float(c[1])) for c in list(g.exterior.coords)[:3]])
+                        if len(coords) == 3:
+                            out.append(coords)
+                if out:
+                    return out
+            except Exception:
+                pass
+            try:
+                sp = ShapelyPolygon(pts_2d)
+                if not sp.is_valid:
+                    sp = sp.buffer(0)
+                out_fb = []
+                for t in triangulate(sp):
+                    if sp.contains(t.centroid) and t.intersection(sp).area >= 0.99 * t.area:
+                        coords = _ensure_ccw([(float(c[0]), float(c[1])) for c in list(t.exterior.coords)[:3]])
+                        if len(coords) == 3:
+                            out_fb.append(coords)
+                return out_fb
+            except Exception:
+                return []
+
+        def _emit_3d_solid(layer_name: str, pts_2d: List[Tuple[float, float]], z_top: float, z_bot: float, label: str, color: int) -> None:
             if layer_name not in doc.layers:
-                doc.layers.add(layer_name, color=40 if a["is_coal"] else 140)
-            z_top = float(a["top_rl"])
-            pts_2d = [(float(p[0]), float(p[1])) for p in poly]
-            msp.add_lwpolyline(pts_2d, close=True, dxfattribs={"layer": layer_name, "elevation": z_top})
-            cx = sum(p[0] for p in pts_2d) / len(pts_2d)
-            cy = sum(p[1] for p in pts_2d) / len(pts_2d)
-            safe_dxf_text = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", f"{a['name']} ({a['bench_level']})").strip()
+                doc.layers.add(layer_name, color=color)
+            if z_bot >= z_top:
+                z_bot = z_top - 1.0
+            ccw = _ensure_ccw(pts_2d)
+            if len(ccw) < 3:
+                return
+            # Top (+Z outward) and bottom (-Z outward) 3DFACE caps
+            for tri in _cap_triangles(ccw):
+                msp.add_3dface(
+                    [(tri[0][0], tri[0][1], z_top), (tri[1][0], tri[1][1], z_top), (tri[2][0], tri[2][1], z_top)],
+                    dxfattribs={"layer": layer_name},
+                )
+                msp.add_3dface(
+                    [(tri[0][0], tri[0][1], z_bot), (tri[2][0], tri[2][1], z_bot), (tri[1][0], tri[1][1], z_bot)],
+                    dxfattribs={"layer": layer_name},
+                )
+            # Outward-facing vertical perimeter side wall 3DFACE quads (for CCW base ring)
+            n_pts = len(ccw)
+            for i in range(n_pts):
+                x0, y0 = ccw[i]
+                x1, y1 = ccw[(i + 1) % n_pts]
+                msp.add_3dface(
+                    [(x0, y0, z_top), (x0, y0, z_bot), (x1, y1, z_bot), (x1, y1, z_top)],
+                    dxfattribs={"layer": layer_name},
+                )
+            # 3D crest & toe polylines
+            crest_3d = [(x, y, z_top) for x, y in ccw] + [(ccw[0][0], ccw[0][1], z_top)]
+            toe_3d = [(x, y, z_bot) for x, y in ccw] + [(ccw[0][0], ccw[0][1], z_bot)]
+            msp.add_polyline3d(crest_3d, dxfattribs={"layer": layer_name})
+            msp.add_polyline3d(toe_3d, dxfattribs={"layer": layer_name})
+            cx = sum(p[0] for p in ccw) / n_pts
+            cy = sum(p[1] for p in ccw) / n_pts
+            safe_dxf_text = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", label).strip()
             msp.add_text(
                 safe_dxf_text,
                 height=3.0,
                 dxfattribs={"layer": layer_name, "insert": (cx, cy, z_top)},
             )
 
+        for a in areas:
+            poly = a.get("polygon") or []
+            if len(poly) < 3:
+                continue
+            pts_2d = _ensure_ccw([(float(p[0]), float(p[1])) for p in poly])
+            if len(pts_2d) < 3:
+                continue
+            z_top = float(a["top_rl"])
+            z_bot = float(a["bottom_rl"])
+            mat_tag = "COAL" if a["is_coal"] else "WASTE"
+            color = 40 if a["is_coal"] else 140
+            # Emit a 3D bench solid on EVERY period layer where this area is actively mined (EXP-7-04)
+            emitted_any = False
+            for f_idx, fr in enumerate(frames):
+                st = (fr.get("area_states") or {}).get(a["area_id"]) or {}
+                if float(st.get("period_tonnes") or 0.0) > 0.0 or st.get("state") in {"active_coal", "active_waste"}:
+                    p_num = int(fr.get("period_index", f_idx)) + 1
+                    layer_name = f"SCHED_P{p_num:02d}_{mat_tag}"
+                    _emit_3d_solid(
+                        layer_name,
+                        pts_2d,
+                        z_top,
+                        z_bot,
+                        f"{a['name']} ({a['bench_level']}) P{p_num}",
+                        color,
+                    )
+                    emitted_any = True
+            if not emitted_any:
+                layer_name = f"SCHED_UNSCHED_{mat_tag}"
+                _emit_3d_solid(
+                    layer_name,
+                    pts_2d,
+                    z_top,
+                    z_bot,
+                    f"{a['name']} ({a['bench_level']})",
+                    color,
+                )
+
         sbuf = io.StringIO()
         doc.write(sbuf)
         return sbuf.getvalue().encode("utf-8")
 
     def _render_geojson(self, b: Dict[str, Any]) -> bytes:
+        import math
+        from .crs_service import CRSService, PYPROJ_AVAILABLE
+
         pb = b["playback"]
-        last_frame = pb["period_frames"][-1] if pb["period_frames"] else None
+        frames = pb["period_frames"]
+        areas = b.get("active_areas", pb["areas"])
+        site = b.get("site")
+        src_epsg: Optional[int] = int(site.crs_epsg) if (site is not None and getattr(site, "crs_epsg", None)) else None
+        src_wkt: Optional[str] = (getattr(site, "crs_wkt", None) or "").strip() or None if site is not None else None
+
+        transformer = None
+        crs_meta: Dict[str, Any]
+        if src_epsg == 4326:
+            crs_meta = {"source_epsg": 4326, "reprojected_to": None, "rfc7946_wgs84": True}
+        elif src_epsg is not None and PYPROJ_AVAILABLE:
+            try:
+                transformer = CRSService()._get_transformer(src_epsg, 4326)
+                crs_meta = {"source_epsg": src_epsg, "reprojected_to": "EPSG:4326", "rfc7946_wgs84": True}
+            except Exception as exc:
+                crs_meta = {
+                    "source_epsg": src_epsg,
+                    "reprojected_to": None,
+                    "rfc7946_wgs84": False,
+                    "warning": f"Failed to initialize EPSG:{src_epsg} -> EPSG:4326 transform: {exc}",
+                }
+        elif src_wkt and PYPROJ_AVAILABLE:
+            try:
+                from pyproj import CRS, Transformer
+
+                transformer = Transformer.from_crs(CRS.from_wkt(src_wkt), CRS.from_epsg(4326), always_xy=True)
+                crs_meta = {"source_epsg": None, "source_wkt": True, "reprojected_to": "EPSG:4326", "rfc7946_wgs84": True}
+            except Exception as exc:
+                crs_meta = {
+                    "source_epsg": None,
+                    "source_wkt": True,
+                    "reprojected_to": None,
+                    "rfc7946_wgs84": False,
+                    "warning": f"Failed to initialize WKT -> EPSG:4326 transform: {exc}",
+                }
+        elif src_epsg is not None or src_wkt:
+            crs_meta = {
+                "source_epsg": src_epsg,
+                "source_wkt": bool(src_wkt),
+                "reprojected_to": None,
+                "rfc7946_wgs84": False,
+                "warning": "pyproj unavailable; coordinates exported in source projected CRS instead of WGS84.",
+            }
+        else:
+            crs_meta = {
+                "source_epsg": None,
+                "reprojected_to": None,
+                "rfc7946_wgs84": False,
+                "warning": "Local unprojected mine coordinates; configure site crs_epsg for RFC 7946 WGS84.",
+            }
+
+        # Aggregate tonnage-weighted quality & active planned tonnes per area across exported tasks
+        area_qual_acc: Dict[str, Dict[str, float]] = {}
+        area_task_tonnes: Dict[str, float] = {}
+        for t in b["tasks"]:
+            aid = t.activity_area_id
+            if not aid:
+                continue
+            qty = max(0.0, float(t.planned_quantity or 0.0))
+            area_task_tonnes[aid] = area_task_tonnes.get(aid, 0.0) + qty
+            qv = t.expected_quality_vector if isinstance(t.expected_quality_vector, dict) else {}
+            if qty <= 0.0 or not qv:
+                continue
+            acc = area_qual_acc.setdefault(aid, {"ash_num": 0.0, "ash_den": 0.0, "cv_num": 0.0, "cv_den": 0.0})
+            ash_raw = qv.get("Ash") if qv.get("Ash") is not None else qv.get("ash_pct")
+            cv_raw = qv.get("CV") if qv.get("CV") is not None else qv.get("cv_mj_kg")
+            if ash_raw is not None and math.isfinite(float(ash_raw)):
+                acc["ash_num"] += float(ash_raw) * qty
+                acc["ash_den"] += qty
+            if cv_raw is not None and math.isfinite(float(cv_raw)):
+                acc["cv_num"] += float(cv_raw) * qty
+                acc["cv_den"] += qty
+
+        is_filtered = bool(b.get("period_filter"))
+        last_frame = frames[-1] if frames else None
         features = []
-        for a in pb["areas"]:
+        for a in areas:
             poly = a.get("polygon") or []
             if len(poly) < 3:
                 continue
-            ring = [[float(p[0]), float(p[1])] for p in poly]
+            ring: List[List[float]] = []
+            for p in poly:
+                x, y = float(p[0]), float(p[1])
+                if transformer is not None:
+                    lon, lat = transformer.transform(x, y)
+                    lon_f, lat_f = float(lon), float(lat)
+                    if not (math.isfinite(lon_f) and math.isfinite(lat_f)):
+                        raise ValueError(
+                            f"GeoJSON reprojection produced non-finite coordinate ({lon_f}, {lat_f}) "
+                            f"for area '{a['name']}' from ({x}, {y})."
+                        )
+                    ring.append([round(lon_f, 8), round(lat_f, 8)])
+                else:
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        raise ValueError(
+                            f"GeoJSON coordinate ({x}, {y}) for area '{a['name']}' is non-finite."
+                        )
+                    ring.append([x, y])
             if ring[0] != ring[-1]:
                 ring.append(list(ring[0]))
             st = (last_frame["area_states"].get(a["area_id"]) if last_frame else {}) or {}
+            qa = area_qual_acc.get(a["area_id"])
+            ash_val = round(qa["ash_num"] / qa["ash_den"], 3) if (qa and qa["ash_den"] > 0) else st.get("ash_pct")
+            cv_val = round(qa["cv_num"] / qa["cv_den"], 3) if (qa and qa["cv_den"] > 0) else st.get("cv_mj_kg")
+            if is_filtered:
+                planned_t_out = round(area_task_tonnes.get(a["area_id"], 0.0), 2)
+                active_pidxs = [
+                    int(fr.get("period_index", fi))
+                    for fi, fr in enumerate(frames)
+                    if float(((fr.get("area_states") or {}).get(a["area_id"]) or {}).get("period_tonnes") or 0.0) > 0.0
+                    or ((fr.get("area_states") or {}).get(a["area_id"]) or {}).get("state") in {"active_coal", "active_waste"}
+                ]
+                first_pi = min(active_pidxs) if active_pidxs else None
+                last_pi = max(active_pidxs) if active_pidxs else None
+            else:
+                planned_t_out = a["total_planned_tonnes"]
+                first_pi = st.get("first_mined_period_idx")
+                last_pi = st.get("last_mined_period_idx")
             features.append({
                 "type": "Feature",
                 "geometry": {"type": "Polygon", "coordinates": [ring]},
@@ -962,19 +1239,20 @@ render(0);
                     "material": "Coal" if a["is_coal"] else "Waste",
                     "top_rl": a["top_rl"],
                     "bottom_rl": a["bottom_rl"],
-                    "planned_tonnes": a["total_planned_tonnes"],
-                    "first_period_idx": st.get("first_mined_period_idx"),
-                    "last_period_idx": st.get("last_mined_period_idx"),
-                    "ash_pct": st.get("ash_pct"),
-                    "cv_mj_kg": st.get("cv_mj_kg"),
+                    "planned_tonnes": planned_t_out,
+                    "first_period_idx": first_pi,
+                    "last_period_idx": last_pi,
+                    "ash_pct": ash_val,
+                    "cv_mj_kg": cv_val,
                 },
             })
         fc = {
             "type": "FeatureCollection",
             "name": b["version"].name,
+            "crs_metadata": crs_meta,
             "features": features,
         }
-        return json.dumps(fc, indent=2).encode("utf-8")
+        return json.dumps(fc, indent=2, allow_nan=False).encode("utf-8")
 
     def _render_msp_xml(self, b: Dict[str, Any]) -> bytes:
         def _xml_safe(val: Any) -> str:
@@ -1032,12 +1310,20 @@ render(0);
                 ET.SubElement(c_el, f"{{{ns}}}Name").text = _xml_safe(f"{a_name} ({float(task.planned_quantity or 0):,.0f}t)")
                 ET.SubElement(c_el, f"{{{ns}}}OutlineLevel").text = "2"
                 ET.SubElement(c_el, f"{{{ns}}}Summary").text = "0"
-                hrs = int(round(float(task.duration_hours or p["duration_hours"] or 8)))
-                ET.SubElement(c_el, f"{{{ns}}}Duration").text = f"PT{max(1, hrs)}H0M0S"
-                if p["start_datetime"]:
-                    ET.SubElement(c_el, f"{{{ns}}}Start").text = p["start_datetime"][:19]
-                if p["end_datetime"]:
-                    ET.SubElement(c_el, f"{{{ns}}}Finish").text = p["end_datetime"][:19]
+                raw_hrs = task.duration_hours
+                if (raw_hrs is None or float(raw_hrs) <= 0.0) and task.start_datetime and task.end_datetime:
+                    raw_hrs = max(0.0, (task.end_datetime - task.start_datetime).total_seconds() / 3600.0)
+                if raw_hrs is None or float(raw_hrs) <= 0.0:
+                    raw_hrs = float(p["duration_hours"] or 8.0)
+                total_mins = max(1, int(round(float(raw_hrs) * 60.0)))
+                d_h, d_m = divmod(total_mins, 60)
+                ET.SubElement(c_el, f"{{{ns}}}Duration").text = f"PT{d_h}H{d_m}M0S"
+                t_start = task.start_datetime.isoformat()[:19] if task.start_datetime else (p["start_datetime"][:19] if p["start_datetime"] else None)
+                t_end = task.end_datetime.isoformat()[:19] if task.end_datetime else (p["end_datetime"][:19] if p["end_datetime"] else None)
+                if t_start:
+                    ET.SubElement(c_el, f"{{{ns}}}Start").text = t_start
+                if t_end:
+                    ET.SubElement(c_el, f"{{{ns}}}Finish").text = t_end
                 if task.resource_id and task.resource_id in res_uid_map:
                     as_el = ET.SubElement(assignments_el, f"{{{ns}}}Assignment")
                     ET.SubElement(as_el, f"{{{ns}}}UID").text = str(a_uid)
@@ -1130,11 +1416,55 @@ render(0);
             inv_rows = []
             for f in b["playback"]["period_frames"]:
                 for nid, st in f["stockpile_balances"].items():
-                    inv_rows.append([f["period_id"], nid, st["opening_tonnes"], st["additions_tonnes"], st["reclaim_tonnes"], st["closing_tonnes"], st["utilization_pct"] or ""])
+                    util_val = st["utilization_pct"] if st["utilization_pct"] is not None else ""
+                    inv_rows.append([f["period_id"], nid, st["opening_tonnes"], st["additions_tonnes"], st["reclaim_tonnes"], st["closing_tonnes"], util_val])
             zf.writestr(
                 "inventory.csv",
                 _csv_bytes(["period_id", "node_id", "opening_t", "additions_t", "reclaim_t", "closing_t", "util_pct"], inv_rows),
             )
+            exported_files = ["periods.csv", "tasks.csv", "bench_summary.csv", "flows.csv", "inventory.csv", "decisions.csv"]
+            if b["wp_ops"]:
+                zf.writestr(
+                    "chpp.csv",
+                    _csv_bytes(
+                        ["period_id", "plant_node_id", "feed_t", "product_t", "reject_t", "yield_pct", "cutpoint_rd"],
+                        [
+                            [
+                                op.period_id or "",
+                                op.plant_node_id or "",
+                                float(getattr(op, "feed_tonnes", None) or 0.0),
+                                float(op.product_tonnes or 0.0),
+                                float(op.reject_tonnes or 0.0),
+                                round(
+                                    float(op.product_tonnes or 0.0) / float(getattr(op, "feed_tonnes", None) or 0.0) * 100.0,
+                                    2,
+                                )
+                                if float(getattr(op, "feed_tonnes", None) or 0.0) > 0
+                                else 0.0,
+                                op.selected_rd_cutpoint if op.selected_rd_cutpoint is not None else "",
+                            ]
+                            for op in b["wp_ops"]
+                        ],
+                    ),
+                )
+                exported_files.append("chpp.csv")
+            if b["shifts"]:
+                zf.writestr(
+                    "shifts.csv",
+                    _csv_bytes(
+                        ["period_id", "equipment_unit", "status", "productive_hours"],
+                        [
+                            [
+                                sh.period_id or "",
+                                b["equip_map"].get(sh.equipment_unit_id, sh.equipment_unit_id or ""),
+                                sh.status or "",
+                                float(sh.planned_productive_hours or 0.0),
+                            ]
+                            for sh in b["shifts"]
+                        ],
+                    ),
+                )
+                exported_files.append("shifts.csv")
             zf.writestr(
                 "manifest.json",
                 json.dumps(
@@ -1142,8 +1472,9 @@ render(0);
                         "schedule_version_id": b["version"].version_id,
                         "schedule_version_name": b["version"].name,
                         "generated_at": b["generated_at"],
+                        "period_filter": b.get("period_filter"),
                         "kpis": b["kpis"],
-                        "files": ["periods.csv", "tasks.csv", "bench_summary.csv", "flows.csv", "inventory.csv", "decisions.csv"],
+                        "files": exported_files,
                     },
                     indent=2,
                 ),

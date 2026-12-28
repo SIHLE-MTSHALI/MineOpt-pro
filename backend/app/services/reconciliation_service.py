@@ -264,90 +264,128 @@ class ReconciliationService:
 
         by_source: Dict[str, float] = {}
         count = 0
-        for row in reader:
-            norm = {str(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
-            tonnes_raw = norm.get("tonnes") or norm.get("actual_tonnes") or norm.get("qty") or ""
-            if not tonnes_raw:
-                continue
-            tonnes = float(tonnes_raw)
-            src = (norm.get("source_type") or norm.get("source") or "weighbridge").strip().lower()
-            if src not in {"survey", "weighbridge", "plant_feed", "lab_assay"}:
-                src = "weighbridge"
-
-            row_period_id = norm.get("period_id") or None
-            row_tz = resolve_site_timezone(self.db, site_id, period_id=row_period_id)
-            date_str = norm.get("record_date") or norm.get("date")
-            rdate = site_now_local_naive(row_tz)
-            if date_str:
+        try:
+            for row in reader:
+                if None in row:
+                    raise ValueError(
+                        "MALFORMED_CSV_ROW: Row contains more columns than the CSV header."
+                    )
+                norm = {
+                    str(k or "").strip().lower(): (str(v).strip() if v is not None else "")
+                    for k, v in row.items()
+                }
+                tonnes_raw = norm.get("tonnes") or norm.get("actual_tonnes") or norm.get("qty") or ""
+                if not tonnes_raw:
+                    continue
                 try:
-                    rdate = to_site_local_naive(date_str.replace("Z", "+00:00"), row_tz)
+                    tonnes = float(tonnes_raw)
                 except ValueError as exc:
                     raise ValueError(
-                        f"INVALID_RECORD_DATE: malformed record_date '{date_str}' in CSV row"
+                        f"INVALID_TONNES: tonnage '{tonnes_raw}' must be a finite non-negative number."
                     ) from exc
+                if not math.isfinite(tonnes) or tonnes < 0.0:
+                    raise ValueError(
+                        f"INVALID_TONNES: tonnage '{tonnes_raw}' must be a finite non-negative number."
+                    )
+                raw_src = (norm.get("source_type") or norm.get("source") or "").strip().lower()
+                if not raw_src:
+                    src = "weighbridge"
+                elif raw_src in {"survey", "weighbridge", "plant_feed", "lab_assay"}:
+                    src = raw_src
+                else:
+                    raise ValueError(
+                        f"INVALID_SOURCE_TYPE: unrecognized source_type '{raw_src}'. "
+                        "Expected one of survey, weighbridge, plant_feed, lab_assay."
+                    )
 
-            if row_period_id:
-                p_chk = self.db.query(Period).filter(Period.period_id == row_period_id).first()
-                if p_chk is None:
-                    raise ValueError(f"PERIOD_NOT_FOUND: period_id '{row_period_id}' not found")
-                from ..domain.models_calendar import Calendar as _Cal
+                row_period_id = norm.get("period_id") or None
+                p_chk = None
+                if row_period_id:
+                    p_chk = self.db.query(Period).filter(Period.period_id == row_period_id).first()
+                    if p_chk is None:
+                        raise ValueError(f"PERIOD_NOT_FOUND: period_id '{row_period_id}' not found")
+                    from ..domain.models_calendar import Calendar as _Cal
 
-                c_chk = self.db.query(_Cal).filter(_Cal.calendar_id == p_chk.calendar_id).first()
-                if c_chk is None or c_chk.site_id != site_id:
-                    raise ValueError(f"PERIOD_SITE_MISMATCH: period_id '{row_period_id}' does not belong to site '{site_id}'")
+                    c_chk = self.db.query(_Cal).filter(_Cal.calendar_id == p_chk.calendar_id).first()
+                    if c_chk is None or c_chk.site_id != site_id:
+                        raise ValueError(f"PERIOD_SITE_MISMATCH: period_id '{row_period_id}' does not belong to site '{site_id}'")
 
-            loc_name = (norm.get("area_or_node") or norm.get("area_name") or norm.get("node_name") or "").lower()
-            explicit_area = norm.get("area_id") or None
-            explicit_node = norm.get("node_id") or None
-            if explicit_area and explicit_node:
-                raise ValueError(
-                    f"DUAL_TAGGED_LOCATION: Row cannot specify both area_id='{explicit_area}' "
-                    f"and node_id='{explicit_node}' (SIX-15)."
-                )
-            if explicit_area or explicit_node:
-                if explicit_area and explicit_area not in set(areas.values()):
-                    raise ValueError(f"AREA_SITE_MISMATCH: area_id '{explicit_area}' does not belong to site '{site_id}'")
-                if explicit_node and explicit_node not in set(nodes.values()):
-                    raise ValueError(f"NODE_SITE_MISMATCH: node_id '{explicit_node}' does not belong to site '{site_id}'")
-                area_id = explicit_area
-                node_id = explicit_node
-            elif src == "survey":
-                area_id = areas.get(loc_name)
-                node_id = None if area_id else nodes.get(loc_name)
-            else:
-                node_id = nodes.get(loc_name)
-                area_id = None if node_id else areas.get(loc_name)
-
-            qvec: Dict[str, float] = {}
-            for qk, alias in (("Ash", "ash"), ("CV", "cv"), ("Moisture", "moisture"), ("Sulphur", "sulphur")):
-                val = norm.get(alias) or norm.get(qk.lower())
-                if val:
+                row_tz = resolve_site_timezone(self.db, site_id, period_id=row_period_id)
+                date_str = norm.get("record_date") or norm.get("date")
+                if date_str:
                     try:
-                        qvec[qk] = float(val)
-                    except ValueError:
-                        pass
+                        rdate = to_site_local_naive(date_str.replace("Z", "+00:00"), row_tz)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"INVALID_RECORD_DATE: malformed record_date '{date_str}' in CSV row"
+                        ) from exc
+                elif p_chk is not None and p_chk.start_datetime is not None:
+                    rdate = to_site_local_naive(p_chk.start_datetime, row_tz)
+                else:
+                    raise ValueError(
+                        "INVALID_RECORD_DATE: record_date is required when period_id is omitted."
+                    )
 
-            self.db.add(
-                ActualProductionRecord(
-                    record_id=str(uuid.uuid4()),
-                    site_id=site_id,
-                    period_id=norm.get("period_id") or None,
-                    source_type=src,
-                    record_date=rdate,
-                    area_id=area_id,
-                    node_id=node_id,
-                    actual_tonnes=round(tonnes, 3),
-                    actual_quality_vector=qvec,
-                    notes=norm.get("notes") or None,
+                loc_name = (norm.get("area_or_node") or norm.get("area_name") or norm.get("node_name") or "").lower()
+                explicit_area = norm.get("area_id") or None
+                explicit_node = norm.get("node_id") or None
+                if explicit_area and explicit_node:
+                    raise ValueError(
+                        f"DUAL_TAGGED_LOCATION: Row cannot specify both area_id='{explicit_area}' "
+                        f"and node_id='{explicit_node}' (SIX-15)."
+                    )
+                if explicit_area or explicit_node:
+                    if explicit_area and explicit_area not in set(areas.values()):
+                        raise ValueError(f"AREA_SITE_MISMATCH: area_id '{explicit_area}' does not belong to site '{site_id}'")
+                    if explicit_node and explicit_node not in set(nodes.values()):
+                        raise ValueError(f"NODE_SITE_MISMATCH: node_id '{explicit_node}' does not belong to site '{site_id}'")
+                    area_id = explicit_area
+                    node_id = explicit_node
+                elif src == "survey":
+                    area_id = areas.get(loc_name)
+                    node_id = None if area_id else nodes.get(loc_name)
+                else:
+                    node_id = nodes.get(loc_name)
+                    area_id = None if node_id else areas.get(loc_name)
+
+                qvec: Dict[str, float] = {}
+                for qk, alias in (("Ash", "ash"), ("CV", "cv"), ("Moisture", "moisture"), ("Sulphur", "sulphur")):
+                    val = norm.get(alias) or norm.get(qk.lower())
+                    if val:
+                        try:
+                            qf = float(val)
+                        except ValueError:
+                            continue
+                        if not math.isfinite(qf):
+                            raise ValueError(
+                                f"INVALID_ASSAY_VALUE: quality '{qk}' value '{val}' must be finite."
+                            )
+                        qvec[qk] = qf
+
+                self.db.add(
+                    ActualProductionRecord(
+                        record_id=str(uuid.uuid4()),
+                        site_id=site_id,
+                        period_id=norm.get("period_id") or None,
+                        source_type=src,
+                        record_date=rdate,
+                        area_id=area_id,
+                        node_id=node_id,
+                        actual_tonnes=round(tonnes, 3),
+                        actual_quality_vector=qvec,
+                        notes=norm.get("notes") or None,
+                    )
                 )
-            )
-            by_source[src] = round(by_source.get(src, 0.0) + tonnes, 2)
-            count += 1
+                by_source[src] = round(by_source.get(src, 0.0) + tonnes, 2)
+                count += 1
 
-        if count == 0:
-            raise ValueError("No valid actual production rows parsed from CSV")
+            if count == 0:
+                raise ValueError("No valid actual production rows parsed from CSV")
 
-        self.db.commit()
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
         return {"site_id": site_id, "records_imported": count, "by_source": by_source}
 
     def compute_kpis(
@@ -538,26 +576,39 @@ class ReconciliationService:
         }
 
         # H-09: Use ONE comparable source for mine actual tonnage, quality, and spatial comparison.
+        # FIN-7-06: Decouple lag vs span warnings and compare like-for-like sources (never negative lag).
+        def _check_source_coverage(
+            src_label: str,
+            src_recs: List[ActualProductionRecord],
+            ref_label: str,
+            ref_recs: List[ActualProductionRecord],
+        ) -> None:
+            s_ds = sorted(_local_naive(r.record_date) for r in src_recs if r.record_date is not None)
+            r_ds = sorted(_local_naive(r.record_date) for r in ref_recs if r.record_date is not None)
+            if not s_ds or not r_ds:
+                return
+            lag_days = (r_ds[-1] - s_ds[-1]).total_seconds() / 86400.0
+            if lag_days > 14.0:
+                warnings.append(
+                    f"STALE_{src_label.upper()}_COVERAGE: Latest {src_label} ({s_ds[-1].date().isoformat()}) lags "
+                    f"{ref_label} ({r_ds[-1].date().isoformat()}) by {lag_days:.1f} day(s)."
+                )
+            s_span = max(0.0, (s_ds[-1] - s_ds[0]).total_seconds())
+            r_span = max(0.0, (r_ds[-1] - r_ds[0]).total_seconds())
+            if r_span > 86400.0 and s_span < 0.5 * r_span:
+                cov_pct = (s_span / r_span) * 100.0
+                warnings.append(
+                    f"PARTIAL_{src_label.upper()}_SPAN: {src_label} date span covers only {cov_pct:.1f}% "
+                    f"of the {ref_label} reporting span ({s_ds[0].date().isoformat()} to {s_ds[-1].date().isoformat()})."
+                )
+
+        if weigh_t > 0 and plant_t > 0:
+            _check_source_coverage("weighbridge", weigh_records, "plant_feed", plant_records)
         if survey_t > 0:
             mine_source = "survey"
             mine_source_records = survey_records
             mine_actual_t = survey_t
-            # Detect stale survey compared against fresher weighbridge / plant_feed records (SIX-14)
-            surv_ds = sorted(_local_naive(r.record_date) for r in survey_records if r.record_date is not None)
-            other_ds = sorted(
-                _local_naive(r.record_date)
-                for r in (weigh_records + plant_records)
-                if r.record_date is not None
-            )
-            if surv_ds and other_ds:
-                lag_days = (other_ds[-1] - surv_ds[-1]).total_seconds() / 86400.0
-                surv_span = max(0.0, (surv_ds[-1] - surv_ds[0]).total_seconds())
-                other_span = max(0.0, (other_ds[-1] - other_ds[0]).total_seconds())
-                if lag_days > 14.0 or (other_span > 86400.0 and surv_span < 0.5 * other_span):
-                    warnings.append(
-                        f"STALE_SURVEY_COVERAGE: Latest survey ({surv_ds[-1].date().isoformat()}) lags "
-                        f"weighbridge/plant_feed ({other_ds[-1].date().isoformat()}) by {lag_days:.1f} day(s)."
-                    )
+            _check_source_coverage("survey", survey_records, "weighbridge/plant_feed", weigh_records + plant_records)
         else:
             mine_source = "weighbridge" if weigh_t > 0 else "none"
             mine_source_records = weigh_records
