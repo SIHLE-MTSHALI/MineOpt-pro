@@ -4,6 +4,16 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.45.0 — 2026-12-28 — Wave 34: Precedence Overhaul, Haulage Parity & Canonical Time/TZ Contract
+
+- **GitHub Issue:** `#216`
+- **Key Changes:**
+  - `backend/app/services/time_contract.py`, `backend/app/services/reconciliation_service.py`, `backend/app/services/budget_service.py`, `backend/app/routers/calendar_router.py`, `backend/app/services/shift_scheduling_service.py`: canonical site-local wall-clock TZ contract (`FIN-7-01`), cross-site `period_id`/`calendar_id` checks, DST spring-forward check, `Africa/Johannesburg` Q1/Q2 boundary fix, CSV date/ownership validation, `calendar_router` `Site.time_zone` defaults & blank `PUT` 400, `_align_dt` offset conversion, all 6 `tz_name`/`solve_tz` call sites, and cross-calendar UTC rest/fatigue comparisons.
+  - `backend/app/routers/precedence_router.py`: AND endpoint matching, cross-area validation, per-calendar `period_idx_by_cal`, `start_start`/lag/`min_completion_pct`/missing-predecessor/same-period missing-datetime checks, `schedule_version_id` param, `Site`/`Activity`/`ActivityArea` ownership checks, template/auto-generate cycle guards, and sentinel-based one-way wildcard cycle detection (`C-2r`, `M-2r`).
+  - `backend/app/services/haulage_service.py`, `backend/app/routers/haulage_router.py`: `FleetSizingRequest.calendar_id`, deterministic `CADString` order, `_parse_finite` reused with non-negative fixed times, strict site/calendar checks, `MIXED_CALENDAR_SCHEDULE`, `excluded_other_calendar_tonnes`/`unassigned_period_tonnes`, zero capacity & zero `haul_cost` on off/maintenance/zero-hour periods (`unmet_haul_cost`, `peak_trucks_required=None` when all active infeasible).
+  - Tests: `backend/tests/test_seventh_audit_wave34_precedence_haulage_time.py` (4/4 PASS); full related regressions 93/93 PASS.
+  - Self-audit rounds: Round 1 (3 Critical, 4 High, 5 Medium fixed; M-6 deferred to Wave 36), Round 2 (1 Critical regression `C-2r` + `M-2r` fixed), Round 3 (0 Critical/High/Medium findings — CLEAN).
+
 ## v2.44.0 — 2026-12-28 — Wave 33: Material Flow Coverage, CHPP Hardening & DB-Backed Jobs
 
 - **GitHub Issue:** `#215`

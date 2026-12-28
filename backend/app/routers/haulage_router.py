@@ -25,6 +25,7 @@ class EvaluateRouteRequest(FiniteBaseModel):
 class FleetSizingRequest(FiniteBaseModel):
     site_id: str
     schedule_version_id: Optional[str] = None
+    calendar_id: Optional[str] = None
     truck_model: str = "CAT_785D"
     rolling_resistance_pct: float = Field(3.0, ge=0.5, le=20.0)
     shift_hours: float = Field(11.5, gt=1.0, le=24.0)
@@ -72,6 +73,7 @@ def fleet_sizing(payload: FleetSizingRequest, db: Session = Depends(get_db)):
         return HaulageService(db).size_site_truck_fleet(
             site_id=payload.site_id,
             schedule_version_id=payload.schedule_version_id,
+            calendar_id=payload.calendar_id,
             truck_model=payload.truck_model,
             rolling_resistance_pct=payload.rolling_resistance_pct,
             shift_hours=payload.shift_hours,

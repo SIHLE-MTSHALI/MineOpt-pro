@@ -128,20 +128,22 @@ class HaulageService:
             if len(pt) < 2:
                 raise ValueError(f"Haul vertex {idx + 1} must have at least X and Y coordinates")
             for coord in pt[:3]:
-                if not math.isfinite(float(coord)):
-                    raise ValueError(f"Haul vertex {idx + 1} contains non-finite coordinate: {coord}")
+                self._parse_finite(coord, f"Haul vertex {idx + 1} coordinate")
         for name_p, val_p in (
             ("rolling_resistance_pct", rolling_resistance_pct),
             ("fixed_load_min", fixed_load_min),
             ("fixed_spot_turn_dump_min", fixed_spot_turn_dump_min),
             ("efficiency_factor", efficiency_factor),
         ):
-            if not math.isfinite(float(val_p)):
-                raise ValueError(f"{name_p} must be finite, got {val_p}")
+            self._parse_finite(val_p, name_p)
         if not (0.1 <= float(efficiency_factor) <= 1.0):
             raise ValueError(f"efficiency_factor must be in [0.1, 1.0], got {efficiency_factor}")
         if float(rolling_resistance_pct) < 0.0:
             raise ValueError(f"rolling_resistance_pct cannot be negative, got {rolling_resistance_pct}")
+        if float(fixed_load_min) < 0.0:
+            raise ValueError(f"fixed_load_min cannot be negative, got {fixed_load_min}")
+        if float(fixed_spot_turn_dump_min) < 0.0:
+            raise ValueError(f"fixed_spot_turn_dump_min cannot be negative, got {fixed_spot_turn_dump_min}")
         spec = TRUCK_LIBRARY[model_key]
         curve = spec["rimpull_curve"]
         max_kph = spec["max_speed_kph"]
@@ -229,6 +231,18 @@ class HaulageService:
             "segments": segments,
         }
 
+    @staticmethod
+    def _parse_finite(val: Any, label: str) -> float:
+        if isinstance(val, bool):
+            raise ValueError(f"{label} must be numeric, not boolean")
+        try:
+            fv = float(val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{label} must be a finite number") from exc
+        if not math.isfinite(fv):
+            raise ValueError(f"{label} must be finite, got {val!r}")
+        return fv
+
     def size_site_truck_fleet(
         self,
         site_id: str,
@@ -241,12 +255,27 @@ class HaulageService:
         calendar_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Compute period-by-period truck requirements across a scheduled version."""
+        for _lbl, _val in (
+            ("shift_hours", shift_hours),
+            ("availability", availability),
+            ("utilization", utilization),
+            ("rolling_resistance_pct", rolling_resistance_pct),
+        ):
+            self._parse_finite(_val, _lbl)
+        if float(shift_hours) <= 0.0 or float(shift_hours) > 24.0:
+            raise ValueError(f"shift_hours must be in (0, 24], got {shift_hours}")
+        if float(availability) <= 0.0 or float(availability) > 1.0:
+            raise ValueError(f"availability must be in (0, 1], got {availability}")
+        if float(utilization) <= 0.0 or float(utilization) > 1.0:
+            raise ValueError(f"utilization must be in (0, 1], got {utilization}")
+
         haul_strings = (
             self.db.query(CADString)
             .filter(
                 CADString.site_id == site_id,
                 CADString.string_type.in_(["haul_road", "ramp"]),
             )
+            .order_by(CADString.created_at.asc(), CADString.string_id.asc())
             .all()
         )
         route_pts = None
@@ -269,18 +298,27 @@ class HaulageService:
             rolling_resistance_pct=rolling_resistance_pct,
         )
         tph_per_truck = route_metrics["truck_productivity_tph"]
-        eff_shift_hrs = max(1.0, float(shift_hours) * float(availability) * float(utilization))
+        eff_shift_hrs = float(shift_hours) * float(availability) * float(utilization)
+        if not math.isfinite(eff_shift_hrs) or eff_shift_hrs <= 0.0:
+            raise ValueError("effective_hours_per_shift must be finite and positive")
         tonnes_per_truck_shift = tph_per_truck * eff_shift_hrs
 
-        # Load scheduled tasks by period
+        # Load scheduled tasks by period with strict site ownership checks (SOL-7-04)
         sv = None
         if schedule_version_id:
             sv = (
                 self.db.query(ScheduleVersion)
-                .filter(ScheduleVersion.version_id == schedule_version_id)
+                .filter(
+                    ScheduleVersion.version_id == schedule_version_id,
+                    ScheduleVersion.site_id == site_id,
+                )
                 .first()
             )
-        if not sv:
+            if sv is None:
+                raise ValueError(
+                    f"Schedule version '{schedule_version_id}' not found for site '{site_id}'"
+                )
+        else:
             sv = (
                 self.db.query(ScheduleVersion)
                 .filter(ScheduleVersion.site_id == site_id)
@@ -289,6 +327,10 @@ class HaulageService:
             )
 
         period_rows: List[Dict[str, Any]] = []
+        infeasible_periods: List[str] = []
+        excluded_other_calendar_tonnes = 0.0
+        unassigned_period_tonnes = 0.0
+        unmet_haul_cost = 0.0
         if sv:
             from .calendar_service import get_default_calendar
 
@@ -304,6 +346,10 @@ class HaulageService:
                     .filter(Calendar.calendar_id == calendar_id, Calendar.site_id == site_id)
                     .first()
                 )
+                if resolved_cal is None:
+                    raise ValueError(
+                        f"Calendar '{calendar_id}' not found for site '{site_id}'"
+                    )
             if resolved_cal is None:
                 task_pids = {t.period_id for t in tasks if t.period_id}
                 if task_pids:
@@ -319,45 +365,119 @@ class HaulageService:
                     )
                     if len(task_cals) == 1:
                         resolved_cal = task_cals[0]
+                    elif len(task_cals) > 1:
+                        raise ValueError(
+                            "MIXED_CALENDAR_SCHEDULE: Schedule tasks span multiple calendars; "
+                            "pass an explicit calendar_id."
+                        )
             if resolved_cal is None:
                 resolved_cal = get_default_calendar(self.db, site_id)
             periods = (
                 self.db.query(Period)
                 .filter(Period.calendar_id == resolved_cal.calendar_id)
-                .order_by(Period.start_datetime.asc())
+                .order_by(Period.start_datetime.asc(), Period.period_id.asc())
                 .all()
                 if resolved_cal is not None
                 else []
             )
+            valid_pids = {p.period_id for p in periods}
             by_pid: Dict[str, float] = {}
             for t in tasks:
-                if t.period_id:
-                    by_pid[t.period_id] = by_pid.get(t.period_id, 0.0) + float(t.planned_quantity or 0.0)
+                t_qty = float(t.planned_quantity or 0.0)
+                if not math.isfinite(t_qty) or t_qty <= 0.0:
+                    continue
+                if not t.period_id:
+                    unassigned_period_tonnes += t_qty
+                elif t.period_id not in valid_pids:
+                    excluded_other_calendar_tonnes += t_qty
+                else:
+                    by_pid[t.period_id] = by_pid.get(t.period_id, 0.0) + t_qty
 
             for p in periods:
                 qty = by_pid.get(p.period_id, 0.0)
                 if qty <= 0 and len(periods) > 14:
                     continue
-                p_dur = max(0.0, float(p.effective_working_hours or 0.0))
+
+                is_off = (
+                    (not bool(p.is_working_period))
+                    or bool(p.is_maintenance_window)
+                    or (p.working_hours is not None and float(p.working_hours) <= 0.0)
+                )
+                if is_off:
+                    p_dur = 0.0
+                else:
+                    raw_eff = p.effective_working_hours
+                    p_dur = float(raw_eff) if (raw_eff is not None and float(raw_eff) > 0.0) else 0.0
+
+                if not math.isfinite(p_dur) or p_dur < 0.0:
+                    p_dur = 0.0
+
                 if p_dur <= 0.0:
-                    p_dur = max(0.0, float(p.calculated_duration_hours or shift_hours))
-                shifts_in_period = max(1.0, p_dur / max(1.0, float(shift_hours)))
-                cap_per_truck_period = max(tonnes_per_truck_shift * shifts_in_period, 1.0)
-                req_trucks = math.ceil(qty / cap_per_truck_period) if qty > 0 else 0
+                    infeasible = qty > 0.0
+                    if infeasible:
+                        infeasible_periods.append(p.period_id)
+                        unmet_haul_cost += qty * route_metrics["haul_cost_per_tonne"]
+                    period_rows.append(
+                        {
+                            "period_id": p.period_id,
+                            "period_name": p.name,
+                            "scheduled_tonnes": round(qty, 1),
+                            "effective_hours": 0.0,
+                            "capacity_tonnes_per_truck": 0.0,
+                            "required_trucks": 0,
+                            "exact_trucks": None,
+                            "haul_cost": 0.0,
+                            "infeasible": infeasible,
+                            "unmet_tonnes": round(qty, 1) if infeasible else 0.0,
+                            "warning": (
+                                "Non-working/zero-hour period has zero haulage capacity"
+                                if infeasible
+                                else None
+                            ),
+                        }
+                    )
+                    continue
+
+                shifts_in_period = p_dur / float(shift_hours)
+                cap_per_truck_period = tonnes_per_truck_shift * shifts_in_period
+                if cap_per_truck_period <= 0.0 or not math.isfinite(cap_per_truck_period):
+                    infeasible = qty > 0.0
+                    if infeasible:
+                        infeasible_periods.append(p.period_id)
+                        unmet_haul_cost += qty * route_metrics["haul_cost_per_tonne"]
+                    req_trucks = 0
+                    exact_trucks = None
+                    row_cost = 0.0
+                else:
+                    infeasible = False
+                    exact_trucks = round(qty / cap_per_truck_period, 2)
+                    req_trucks = math.ceil(qty / cap_per_truck_period) if qty > 0 else 0
+                    row_cost = round(qty * route_metrics["haul_cost_per_tonne"], 2)
                 period_rows.append(
                     {
                         "period_id": p.period_id,
                         "period_name": p.name,
                         "scheduled_tonnes": round(qty, 1),
                         "effective_hours": round(p_dur, 2),
+                        "capacity_tonnes_per_truck": round(cap_per_truck_period, 1),
                         "required_trucks": req_trucks,
-                        "exact_trucks": round(qty / cap_per_truck_period, 2),
-                        "haul_cost": round(qty * route_metrics["haul_cost_per_tonne"], 2),
+                        "exact_trucks": exact_trucks,
+                        "haul_cost": row_cost,
+                        "infeasible": infeasible,
+                        "unmet_tonnes": round(qty, 1) if infeasible else 0.0,
+                        "warning": None,
                     }
                 )
 
-        peak_trucks = max((r["required_trucks"] for r in period_rows), default=0)
+        active_feasible_rows = [r for r in period_rows if not r["infeasible"] and r["scheduled_tonnes"] > 0]
+        all_active_infeasible = bool(infeasible_periods) and not active_feasible_rows
+        peak_trucks = None if all_active_infeasible else max((r["required_trucks"] for r in period_rows), default=0)
         total_cost = sum(r["haul_cost"] for r in period_rows)
+        is_feasible = (
+            len(infeasible_periods) == 0
+            and excluded_other_calendar_tonnes <= 0.0
+            and unassigned_period_tonnes <= 0.0
+        )
         return {
             "route_name": route_name,
             "is_synthetic_fallback": is_synthetic_fallback,
@@ -366,5 +486,10 @@ class HaulageService:
             "tonnes_per_truck_shift": round(tonnes_per_truck_shift, 1),
             "peak_trucks_required": peak_trucks,
             "total_haulage_cost": round(total_cost, 2),
+            "unmet_haul_cost": round(unmet_haul_cost, 2),
+            "excluded_other_calendar_tonnes": round(excluded_other_calendar_tonnes, 1),
+            "unassigned_period_tonnes": round(unassigned_period_tonnes, 1),
+            "feasible": is_feasible,
+            "infeasible_periods": infeasible_periods,
             "periods": period_rows,
         }

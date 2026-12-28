@@ -4,11 +4,11 @@ Precedence Router — Phase 2 Issue #17
 CRUD for precedence rules, template management, and validation.
 """
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel, Field
 from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -93,6 +93,45 @@ def create_rule(req: RuleCreate, db: Session = Depends(get_db)):
             status_code=422,
             detail="Self-area precedence rules (predecessor_area_id == successor_area_id) are not supported.",
         )
+    from ..domain.models_core import Site
+    from ..domain.models_resource import Activity, ActivityArea
+
+    if not db.query(Site).filter(Site.site_id == req.site_id).first():
+        raise HTTPException(status_code=404, detail=f"Site '{req.site_id}' not found")
+    for act_id in (req.predecessor_activity_id, req.successor_activity_id):
+        if act_id and not db.query(Activity).filter(Activity.activity_id == act_id, Activity.site_id == req.site_id).first():
+            raise HTTPException(status_code=404, detail=f"Activity '{act_id}' not found for site '{req.site_id}'")
+    for ar_id in (req.predecessor_area_id, req.successor_area_id):
+        if ar_id and not db.query(ActivityArea).filter(ActivityArea.area_id == ar_id, ActivityArea.site_id == req.site_id).first():
+            raise HTTPException(status_code=404, detail=f"ActivityArea '{ar_id}' not found for site '{req.site_id}'")
+
+    # Multi-hop cycle detection before persisting new rule (NEW-PREC-04 + wildcard subsumption)
+    existing_rules = (
+        db.query(PrecedenceRule)
+        .filter(PrecedenceRule.site_id == req.site_id, PrecedenceRule.is_active == True)
+        .all()
+    )
+    cand_node_p = (req.predecessor_area_id or "*", req.predecessor_activity_id or "*")
+    cand_node_s = (req.successor_area_id or "*", req.successor_activity_id or "*")
+    if cand_node_p != ("*", "*") and cand_node_s != ("*", "*"):
+        cycles = _detect_precedence_cycles(
+            existing_rules + [
+                PrecedenceRule(
+                    rule_id="__candidate__",
+                    site_id=req.site_id,
+                    rule_type=req.rule_type,
+                    predecessor_area_id=req.predecessor_area_id,
+                    predecessor_activity_id=req.predecessor_activity_id,
+                    successor_area_id=req.successor_area_id,
+                    successor_activity_id=req.successor_activity_id,
+                )
+            ]
+        )
+        if cycles:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Precedence rule introduces a dependency cycle: {cycles[0]['message']}",
+            )
     rule = PrecedenceRule(
         site_id=req.site_id,
         rule_type=req.rule_type,
@@ -134,13 +173,112 @@ def delete_rule(rule_id: str, db: Session = Depends(get_db)):
 
 # ── Validation endpoint ────────────────────────────────────────────────────
 
-@router.get("/validate/site/{site_id}")
-def validate_precedence(site_id: str, db: Session = Depends(get_db)):
-    """
-    Check all active precedence rules for a site and report violations.
+def _task_matches_endpoint(task, activity_id: Optional[str], area_id: Optional[str]) -> bool:
+    """AND semantics when both activity_id and area_id are specified (NEW-PREC-01)."""
+    if not activity_id and not area_id:
+        return False
+    if activity_id and task.activity_id != activity_id:
+        return False
+    if area_id and task.activity_area_id != area_id:
+        return False
+    return True
 
-    Returns list of violations found in the latest schedule version.
+
+def _detect_precedence_cycles(rules: List[PrecedenceRule]) -> List[Dict[str, Any]]:
+    """3-color DFS detecting direct, multi-hop, and wildcard-subsumption cycles.
+
+    Eliminates wildcard nodes via one-way expansion onto concrete axes + ``__ANY__``
+    sentinels so orthogonal rules (``A/* -> B/*`` and ``*/Drill -> */Blast``) remain
+    acyclic while subsumed cycles (``A/* -> B/*`` + ``B/Mine -> A/Mine``) are caught.
     """
+    active_rules = [
+        r for r in rules
+        if (r.predecessor_area_id or r.predecessor_activity_id)
+        and (r.successor_area_id or r.successor_activity_id)
+    ]
+    if not active_rules:
+        return []
+
+    concrete_areas = sorted({
+        x for r in active_rules for x in (r.predecessor_area_id, r.successor_area_id) if x
+    })
+    concrete_acts = sorted({
+        x for r in active_rules for x in (r.predecessor_activity_id, r.successor_activity_id) if x
+    })
+    areas = concrete_areas + ["__ANY__"]
+    acts = concrete_acts + ["__ANY__"]
+
+    adj: Dict[tuple, List[tuple]] = {}
+    for r in active_rules:
+        pa = r.predecessor_area_id
+        pact = r.predecessor_activity_id
+        sa = r.successor_area_id
+        sact = r.successor_activity_id
+
+        if pa is None and sa is None:
+            # Pure activity-only rule: applies within every area (never jumps across areas)
+            for a in areas:
+                adj.setdefault((a, pact), []).append(((a, sact), r.rule_id))
+        elif pact is None and sact is None:
+            # Pure area-only rule: applies within every activity (never jumps across activities)
+            for act in acts:
+                adj.setdefault((pa, act), []).append(((sa, act), r.rule_id))
+        else:
+            # One-way expansion of wildcard positions onto concrete domain + __ANY__ sentinel
+            p_as = [pa] if pa is not None else areas
+            p_acts = [pact] if pact is not None else acts
+            s_as = [sa] if sa is not None else areas
+            s_acts = [sact] if sact is not None else acts
+            for ua in p_as:
+                for uact in p_acts:
+                    for va in s_as:
+                        for vact in s_acts:
+                            adj.setdefault((ua, uact), []).append(((va, vact), r.rule_id))
+
+    color: Dict[tuple, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    stack: List[tuple] = []
+    cycles: List[Dict[str, Any]] = []
+    seen_sigs: set = set()
+
+    def _dfs(node: tuple) -> None:
+        color[node] = 1
+        stack.append(node)
+        for nxt, rid in adj.get(node, []):
+            c = color.get(nxt, 0)
+            if c == 1:
+                idx = stack.index(nxt)
+                cyc_nodes = [f"{a}/{act}" for a, act in stack[idx:]] + [f"{nxt[0]}/{nxt[1]}"]
+                sig = "->".join(sorted(cyc_nodes[:-1]))
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    cycles.append({
+                        "violation_type": "cycle",
+                        "rule_id": rid,
+                        "cycle_nodes": cyc_nodes,
+                        "message": f"Precedence cycle detected: {' -> '.join(cyc_nodes)}",
+                    })
+            elif c == 0:
+                _dfs(nxt)
+        stack.pop()
+        color[node] = 2
+
+    for start in sorted(adj.keys()):
+        if color.get(start, 0) == 0:
+            _dfs(start)
+    return cycles
+
+
+@router.get("/validate/site/{site_id}")
+def validate_precedence(
+    site_id: str,
+    schedule_version_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Validate all active precedence rules for a site (cross-area, AND semantics,
+    rule types, lag_periods, min_completion_pct, missing predecessors, and cycles).
+    """
+    from ..domain.models_calendar import Period
     from ..domain.models_scheduling import ScheduleVersion, Task
 
     rules = (
@@ -149,15 +287,41 @@ def validate_precedence(site_id: str, db: Session = Depends(get_db)):
         .all()
     )
 
-    # Get latest schedule version
-    version = (
-        db.query(ScheduleVersion)
-        .filter(ScheduleVersion.site_id == site_id)
-        .order_by(ScheduleVersion.created_at.desc())
-        .first()
-    )
+    if schedule_version_id:
+        version = (
+            db.query(ScheduleVersion)
+            .filter(
+                ScheduleVersion.version_id == schedule_version_id,
+                ScheduleVersion.site_id == site_id,
+            )
+            .first()
+        )
+        if not version:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Schedule version '{schedule_version_id}' not found for site '{site_id}'",
+            )
+    else:
+        version = (
+            db.query(ScheduleVersion)
+            .filter(ScheduleVersion.site_id == site_id)
+            .order_by(ScheduleVersion.created_at.desc())
+            .first()
+        )
+
+    violations: List[Dict[str, Any]] = []
+    # Always report active dependency cycles even when no schedule tasks exist yet
+    for cyc in _detect_precedence_cycles(rules):
+        violations.append(cyc)
+
     if not version:
-        return {"violations": [], "message": "No schedule version found"}
+        return {
+            "schedule_version_id": None,
+            "rules_checked": len(rules),
+            "violations": violations,
+            "valid": len(violations) == 0,
+            "message": "No schedule version found",
+        }
 
     tasks = (
         db.query(Task)
@@ -165,43 +329,294 @@ def validate_precedence(site_id: str, db: Session = Depends(get_db)):
         .all()
     )
 
-    violations = []
+    from ..domain.models_resource import ActivityArea
+    from ..services.time_contract import resolve_site_timezone, to_utc_aware
+
+    # Map periods PER calendar_id (never flatten mixed calendars into one lag index!)
+    period_ids = sorted({t.period_id for t in tasks if t.period_id})
+    period_map: Dict[str, Period] = {}
+    period_idx_by_cal: Dict[str, Dict[str, int]] = {}
+    cal_tz_map: Dict[str, str] = {}
+    site_default_tz = resolve_site_timezone(db, site_id)
+    if period_ids:
+        cal_ids = sorted({
+            p.calendar_id
+            for p in db.query(Period).filter(Period.period_id.in_(period_ids)).all()
+        })
+        for cid in cal_ids:
+            cal_tz_map[cid] = resolve_site_timezone(db, site_id, calendar_id=cid)
+            cal_periods = (
+                db.query(Period)
+                .filter(Period.calendar_id == cid)
+                .order_by(Period.start_datetime.asc(), Period.period_id.asc())
+                .all()
+            )
+            idx_map: Dict[str, int] = {}
+            for idx, p in enumerate(cal_periods):
+                period_map[p.period_id] = p
+                idx_map[p.period_id] = idx
+            period_idx_by_cal[cid] = idx_map
+
+    area_tonnes_map: Dict[str, float] = {}
+    referenced_areas = {r.predecessor_area_id for r in rules if r.predecessor_area_id}
+    if referenced_areas:
+        for ar in db.query(ActivityArea).filter(ActivityArea.area_id.in_(referenced_areas)).all():
+            tot_t = 0.0
+            if isinstance(ar.slice_states, list):
+                for sl in ar.slice_states:
+                    if isinstance(sl, dict) and sl.get("tonnes") is not None:
+                        try:
+                            tv = float(sl["tonnes"])
+                            if tv > 0.0:
+                                tot_t += tv
+                        except (TypeError, ValueError):
+                            pass
+            if tot_t > 0.0:
+                area_tonnes_map[ar.area_id] = tot_t
+
+    def _task_cal_and_idx(t: Task):
+        p = period_map.get(t.period_id) if t.period_id else None
+        if p is None:
+            return None, None
+        return p.calendar_id, period_idx_by_cal.get(p.calendar_id, {}).get(p.period_id)
+
+    def _task_utc(t: Task, attr: str) -> Optional[datetime]:
+        raw = getattr(t, attr, None)
+        if raw is None:
+            return None
+        p = period_map.get(t.period_id) if t.period_id else None
+        tz = cal_tz_map.get(p.calendar_id, site_default_tz) if p is not None else site_default_tz
+        return to_utc_aware(raw, tz, strict_dst=False)
+
+    def _task_sort_utc(t: Task) -> datetime:
+        u = _task_utc(t, "start_datetime")
+        if u is not None:
+            return u
+        p = period_map.get(t.period_id) if t.period_id else None
+        if p is not None and p.start_datetime is not None:
+            return to_utc_aware(p.start_datetime, cal_tz_map.get(p.calendar_id, site_default_tz), strict_dst=False)
+        return datetime.max.replace(tzinfo=timezone.utc)
+
+    from datetime import timezone
+
+    def _task_order_key(t: Task):
+        return (_task_sort_utc(t), t.task_id)
+
     for rule in rules:
-        # Find predecessor tasks
         pred_tasks = [
             t for t in tasks
-            if (rule.predecessor_activity_id and t.activity_id == rule.predecessor_activity_id)
-            or (rule.predecessor_area_id and t.activity_area_id == rule.predecessor_area_id)
+            if _task_matches_endpoint(t, rule.predecessor_activity_id, rule.predecessor_area_id)
+            and (t.period_id or t.start_datetime)
         ]
-        # Find successor tasks
         succ_tasks = [
             t for t in tasks
-            if (rule.successor_activity_id and t.activity_id == rule.successor_activity_id)
-            or (rule.successor_area_id and t.activity_area_id == rule.successor_area_id)
+            if _task_matches_endpoint(t, rule.successor_activity_id, rule.successor_area_id)
+            and (t.period_id or t.start_datetime)
         ]
 
-        # Check: successor should not appear in a period before predecessor completes
-        for st in succ_tasks:
-            if not st.period_id:
-                continue
-            for pt in pred_tasks:
-                if not pt.period_id:
-                    continue
-                # Simple check: if predecessor and successor share an area,
-                # successor must be in a later or same period
-                if st.activity_area_id == pt.activity_area_id:
-                    if st.start_datetime and pt.end_datetime:
-                        if st.start_datetime < pt.end_datetime:
+        if not succ_tasks:
+            continue
+
+        if not pred_tasks:
+            first_succ = min(succ_tasks, key=_task_order_key)
+            violations.append({
+                "violation_type": "missing_predecessor",
+                "rule_id": rule.rule_id,
+                "rule_name": rule.name,
+                "rule_type": rule.rule_type,
+                "predecessor_task_id": None,
+                "successor_task_id": first_succ.task_id,
+                "message": (
+                    f"Missing predecessor tasks required before successor '{first_succ.task_id}' "
+                    f"(rule: {rule.name or rule.rule_type})"
+                ),
+            })
+            continue
+
+        lag = max(0, int(rule.lag_periods or 0))
+        min_pct = max(0.0, min(100.0, float(rule.min_completion_pct if rule.min_completion_pct is not None else 100.0)))
+        succ_sorted = sorted(succ_tasks, key=_task_order_key)
+        pred_sorted = sorted(pred_tasks, key=_task_order_key)
+        first_succ = succ_sorted[0]
+        pred_cals = {c for c, _ in (_task_cal_and_idx(t) for t in pred_sorted) if c is not None}
+        succ_cals = {c for c, _ in (_task_cal_and_idx(t) for t in succ_sorted) if c is not None}
+        same_single_cal = len(pred_cals) == 1 and pred_cals == succ_cals
+        if pred_cals and succ_cals and not same_single_cal:
+            violations.append({
+                "violation_type": "mixed_calendar",
+                "rule_id": rule.rule_id,
+                "rule_name": rule.name,
+                "rule_type": rule.rule_type,
+                "predecessor_task_id": pred_sorted[0].task_id,
+                "successor_task_id": first_succ.task_id,
+                "message": (
+                    f"Mixed-calendar precedence rule cannot compare period lags reliably "
+                    f"(predecessor calendars={sorted(pred_cals)}, successor calendars={sorted(succ_cals)})."
+                ),
+            })
+            continue
+
+        _sc, succ_pidx = _task_cal_and_idx(first_succ)
+
+        if rule.rule_type == "start_start":
+            first_pred = pred_sorted[0]
+            _pc, pred_pidx = _task_cal_and_idx(first_pred)
+            first_pred_utc = _task_utc(first_pred, "start_datetime")
+            if same_single_cal and pred_pidx is not None and succ_pidx is not None:
+                if succ_pidx < pred_pidx + lag:
+                    violations.append({
+                        "violation_type": "precedence_violation",
+                        "rule_id": rule.rule_id,
+                        "rule_name": rule.name,
+                        "rule_type": rule.rule_type,
+                        "predecessor_task_id": first_pred.task_id,
+                        "successor_task_id": first_succ.task_id,
+                        "required_period_index": pred_pidx + lag,
+                        "actual_period_index": succ_pidx,
+                        "lag_periods": lag,
+                        "message": (
+                            f"Start-to-start violation: successor starts at period index {succ_pidx}, "
+                            f"expected >= {pred_pidx + lag} (lag={lag}, rule: {rule.name or rule.rule_type})"
+                        ),
+                    })
+                elif lag == 0 and first_pred_utc is not None:
+                    for st in succ_sorted:
+                        _stc, st_idx = _task_cal_and_idx(st)
+                        if st_idx != pred_pidx:
+                            continue
+                        st_utc = _task_utc(st, "start_datetime")
+                        if st_utc is not None and st_utc < first_pred_utc:
                             violations.append({
+                                "violation_type": "precedence_violation",
                                 "rule_id": rule.rule_id,
                                 "rule_name": rule.name,
+                                "rule_type": rule.rule_type,
+                                "predecessor_task_id": first_pred.task_id,
+                                "successor_task_id": st.task_id,
+                                "message": (
+                                    f"Start-to-start violation: successor starts before predecessor starts "
+                                    f"(rule: {rule.name or rule.rule_type})"
+                                ),
+                            })
+            elif first_pred_utc is not None:
+                for st in succ_sorted:
+                    st_utc = _task_utc(st, "start_datetime")
+                    if st_utc is not None and st_utc < first_pred_utc:
+                        violations.append({
+                            "violation_type": "precedence_violation",
+                            "rule_id": rule.rule_id,
+                            "rule_name": rule.name,
+                            "rule_type": rule.rule_type,
+                            "predecessor_task_id": first_pred.task_id,
+                            "successor_task_id": st.task_id,
+                            "message": (
+                                f"Start-to-start violation: successor starts before predecessor starts "
+                                f"(rule: {rule.name or rule.rule_type})"
+                            ),
+                        })
+            continue
+
+        # Finish/completion-based rules: activity_sequence, bench_sequence, custom
+        scheduled_pred_qty = sum(max(0.0, float(t.planned_quantity or 0.0)) for t in pred_sorted)
+        pred_total_qty = scheduled_pred_qty
+        if rule.rule_type == "bench_sequence" and rule.predecessor_area_id in area_tonnes_map:
+            pred_total_qty = max(scheduled_pred_qty, area_tonnes_map[rule.predecessor_area_id])
+        target_qty = (min_pct / 100.0) * pred_total_qty
+        cum_qty = 0.0
+        ready_task = pred_sorted[-1]
+        _rc, ready_pidx = _task_cal_and_idx(ready_task)
+        threshold_reached = pred_total_qty <= 0.0
+
+        if same_single_cal and pred_total_qty > 0.0:
+            qty_by_pidx: Dict[int, float] = {}
+            task_by_pidx: Dict[int, Task] = {}
+            for pt in pred_sorted:
+                _ptc, pidx = _task_cal_and_idx(pt)
+                if pidx is None:
+                    continue
+                qty_by_pidx[pidx] = qty_by_pidx.get(pidx, 0.0) + max(0.0, float(pt.planned_quantity or 0.0))
+                task_by_pidx[pidx] = pt
+            for pidx in sorted(qty_by_pidx.keys()):
+                cum_qty += qty_by_pidx[pidx]
+                if cum_qty >= target_qty - 1e-6:
+                    ready_pidx = pidx
+                    ready_task = task_by_pidx[pidx]
+                    threshold_reached = True
+                    break
+
+        if not threshold_reached and same_single_cal:
+            violations.append({
+                "violation_type": "precedence_violation",
+                "rule_id": rule.rule_id,
+                "rule_name": rule.name,
+                "rule_type": rule.rule_type,
+                "predecessor_task_id": ready_task.task_id,
+                "successor_task_id": first_succ.task_id,
+                "min_completion_pct": min_pct,
+                "message": (
+                    f"Predecessor completes only {cum_qty:,.1f} / {pred_total_qty:,.1f} t "
+                    f"(< {min_pct:.0f}% required before successor '{first_succ.task_id}')."
+                ),
+            })
+        elif same_single_cal and ready_pidx is not None and succ_pidx is not None:
+            if succ_pidx < ready_pidx + lag:
+                violations.append({
+                    "violation_type": "precedence_violation",
+                    "rule_id": rule.rule_id,
+                    "rule_name": rule.name,
+                    "rule_type": rule.rule_type,
+                    "predecessor_task_id": ready_task.task_id,
+                    "successor_task_id": first_succ.task_id,
+                    "required_period_index": ready_pidx + lag,
+                    "actual_period_index": succ_pidx,
+                    "lag_periods": lag,
+                    "min_completion_pct": min_pct,
+                    "message": (
+                        f"Successor starts at period index {succ_pidx} before predecessor reaches "
+                        f"{min_pct:.0f}% + lag {lag} (required >= {ready_pidx + lag}, "
+                        f"rule: {rule.name or rule.rule_type})"
+                    ),
+                })
+            elif lag == 0 and min_pct >= 100.0 - 1e-6:
+                for st in succ_tasks:
+                    _sc2, s_idx = _task_cal_and_idx(st)
+                    st_utc = _task_utc(st, "start_datetime")
+                    for pt in pred_tasks:
+                        _pc2, p_idx = _task_cal_and_idx(pt)
+                        if s_idx != p_idx:
+                            continue
+                        pt_end_utc = _task_utc(pt, "end_datetime")
+                        if st_utc is None or pt_end_utc is None or st_utc < pt_end_utc:
+                            violations.append({
+                                "violation_type": "precedence_violation",
+                                "rule_id": rule.rule_id,
+                                "rule_name": rule.name,
+                                "rule_type": rule.rule_type,
                                 "predecessor_task_id": pt.task_id,
                                 "successor_task_id": st.task_id,
                                 "message": (
                                     f"Successor task starts before predecessor completes "
-                                    f"(rule: {rule.name or rule.rule_type})"
+                                    f"(or same-period timestamps missing; rule: {rule.name or rule.rule_type})"
                                 ),
                             })
+        else:
+            for st in succ_tasks:
+                st_utc = _task_utc(st, "start_datetime")
+                for pt in pred_tasks:
+                    pt_end_utc = _task_utc(pt, "end_datetime")
+                    if st_utc is not None and pt_end_utc is not None and st_utc < pt_end_utc:
+                        violations.append({
+                            "violation_type": "precedence_violation",
+                            "rule_id": rule.rule_id,
+                            "rule_name": rule.name,
+                            "rule_type": rule.rule_type,
+                            "predecessor_task_id": pt.task_id,
+                            "successor_task_id": st.task_id,
+                            "message": (
+                                f"Successor task starts before predecessor completes "
+                                f"(rule: {rule.name or rule.rule_type})"
+                            ),
+                        })
 
     return {
         "schedule_version_id": version.version_id,
@@ -242,7 +657,18 @@ def apply_template(req: ApplyTemplateRequest, db: Session = Depends(get_db)):
     activities = db.query(Activity).filter(Activity.site_id == req.site_id).all()
     activity_map = {a.name.lower(): a.activity_id for a in activities}
 
+    existing_rules = (
+        db.query(PrecedenceRule)
+        .filter(PrecedenceRule.site_id == req.site_id, PrecedenceRule.is_active == True)
+        .all()
+    )
+    existing_act_pairs = {
+        (r.predecessor_activity_id, r.successor_activity_id)
+        for r in existing_rules
+        if r.predecessor_area_id is None and r.successor_area_id is None
+    }
     created = 0
+    candidate_rules = list(existing_rules)
     for rule_def in template.template_rules:
         pred_name = rule_def.get("predecessor_activity", "").lower()
         succ_name = rule_def.get("successor_activity", "").lower()
@@ -251,17 +677,31 @@ def apply_template(req: ApplyTemplateRequest, db: Session = Depends(get_db)):
         pred_id = activity_map.get(pred_name)
         succ_id = activity_map.get(succ_name)
 
-        if pred_id and succ_id:
-            rule = PrecedenceRule(
-                site_id=req.site_id,
-                rule_type="activity_sequence",
-                name=f"{rule_def.get('predecessor_activity')} → {rule_def.get('successor_activity')}",
-                predecessor_activity_id=pred_id,
-                successor_activity_id=succ_id,
-                lag_periods=lag,
+        if not pred_id or not succ_id:
+            continue
+        # Skip self-activity-only template entries (e.g. Mining -> Mining without area IDs)
+        if pred_id == succ_id:
+            continue
+        if (pred_id, succ_id) in existing_act_pairs:
+            continue
+        rule = PrecedenceRule(
+            site_id=req.site_id,
+            rule_type="activity_sequence",
+            name=f"{rule_def.get('predecessor_activity')} → {rule_def.get('successor_activity')}",
+            predecessor_activity_id=pred_id,
+            successor_activity_id=succ_id,
+            lag_periods=lag,
+        )
+        if _detect_precedence_cycles(candidate_rules + [rule]):
+            db.rollback()
+            raise HTTPException(
+                status_code=422,
+                detail=f"Template '{template.name}' introduces a precedence cycle.",
             )
-            db.add(rule)
-            created += 1
+        db.add(rule)
+        candidate_rules.append(rule)
+        existing_act_pairs.add((pred_id, succ_id))
+        created += 1
 
     db.commit()
     return {"template": template.name, "rules_created": created}
@@ -429,6 +869,20 @@ def auto_generate_precedence(req: AutoPrecedenceRequest, db: Session = Depends(g
                     created_rules.append(rule)
                     strip_count += 1
 
+    if created_rules:
+        db.flush()
+        all_site_rules = (
+            db.query(PrecedenceRule)
+            .filter(PrecedenceRule.site_id == req.site_id, PrecedenceRule.is_active == True)
+            .all()
+        )
+        cycles = _detect_precedence_cycles(all_site_rules)
+        if cycles:
+            db.rollback()
+            raise HTTPException(
+                status_code=422,
+                detail=f"Auto-generated precedence rules conflict with existing rules: {cycles[0]['message']}",
+            )
     db.commit()
     for r in created_rules:
         db.refresh(r)
