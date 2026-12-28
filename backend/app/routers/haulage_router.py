@@ -3,6 +3,7 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -12,7 +13,7 @@ from ..services.haulage_service import TRUCK_LIBRARY, HaulageService
 router = APIRouter(prefix="/haulage", tags=["Haulage & Fleet Sizing"])
 
 
-class EvaluateRouteRequest(BaseModel):
+class EvaluateRouteRequest(FiniteBaseModel):
     vertices_3d: List[List[float]] = Field(..., min_length=2)
     truck_model: str = "CAT_785D"
     rolling_resistance_pct: float = Field(3.0, ge=0.5, le=20.0)
@@ -21,7 +22,7 @@ class EvaluateRouteRequest(BaseModel):
     efficiency_factor: float = Field(0.88, ge=0.3, le=1.0)
 
 
-class FleetSizingRequest(BaseModel):
+class FleetSizingRequest(FiniteBaseModel):
     site_id: str
     schedule_version_id: Optional[str] = None
     truck_model: str = "CAT_785D"

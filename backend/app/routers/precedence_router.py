@@ -6,6 +6,7 @@ CRUD for precedence rules, template management, and validation.
 
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any
 from datetime import datetime
 from sqlalchemy.orm import Session
@@ -18,7 +19,7 @@ router = APIRouter(prefix="/precedence", tags=["Precedence"])
 
 # ── Schemas ─────────────────────────────────────────────────────────────────
 
-class RuleCreate(BaseModel):
+class RuleCreate(FiniteBaseModel):
     site_id: str
     rule_type: str = Field("activity_sequence", pattern="^(activity_sequence|bench_sequence|start_start|custom)$")
     name: Optional[str] = None
@@ -31,7 +32,7 @@ class RuleCreate(BaseModel):
     min_completion_pct: float = Field(100.0, ge=0.0, le=100.0)
 
 
-class RuleResponse(BaseModel):
+class RuleResponse(FiniteBaseModel):
     rule_id: str
     site_id: str
     rule_type: str
@@ -46,7 +47,7 @@ class RuleResponse(BaseModel):
     created_at: datetime
 
 
-class TemplateResponse(BaseModel):
+class TemplateResponse(FiniteBaseModel):
     template_id: str
     name: str
     description: Optional[str]
@@ -54,12 +55,12 @@ class TemplateResponse(BaseModel):
     is_builtin: bool
 
 
-class ApplyTemplateRequest(BaseModel):
+class ApplyTemplateRequest(FiniteBaseModel):
     site_id: str
     template_id: str
 
 
-class AutoPrecedenceRequest(BaseModel):
+class AutoPrecedenceRequest(FiniteBaseModel):
     site_id: str
     advance_azimuth_deg: Optional[float] = None
     vertical_xy_tolerance: float = 50.0

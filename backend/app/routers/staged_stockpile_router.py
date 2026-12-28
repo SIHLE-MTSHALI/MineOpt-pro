@@ -15,7 +15,8 @@ from ..domain.models_staged_stockpile import (
     StagedStockpileConfig, BuildSpec, StagedPileState
 )
 from ..services.staged_stockpile_service import StagedStockpileService
-from pydantic import BaseModel
+from pydantic import Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Optional, Dict
 import uuid
 
@@ -26,7 +27,7 @@ router = APIRouter(prefix="/staged-stockpiles", tags=["Staged Stockpiles"])
 # Pydantic Models
 # =============================================================================
 
-class PileStatusResponse(BaseModel):
+class PileStatusResponse(FiniteBaseModel):
     """Status of a single pile."""
     pile_index: int
     pile_name: str
@@ -38,7 +39,7 @@ class PileStatusResponse(BaseModel):
     progress_percent: float
 
 
-class StagedStockpileStatusResponse(BaseModel):
+class StagedStockpileStatusResponse(FiniteBaseModel):
     """Overall staged stockpile status."""
     node_id: str
     node_name: str
@@ -50,27 +51,27 @@ class StagedStockpileStatusResponse(BaseModel):
     active_build_spec: Optional[str]
 
 
-class AcceptMaterialRequest(BaseModel):
+class AcceptMaterialRequest(FiniteBaseModel):
     """Request to accept material."""
-    quantity_tonnes: float
-    quality_vector: Dict[str, float]
+    quantity_tonnes: float = Field(..., gt=0.0)
+    quality_vector: Dict[str, Optional[float]]
     source_reference: Optional[str] = None
     period_id: Optional[str] = None
 
 
-class ReclaimRequest(BaseModel):
+class ReclaimRequest(FiniteBaseModel):
     """Request to reclaim material."""
-    quantity_tonnes: float
+    quantity_tonnes: float = Field(..., gt=0.0)
     period_id: Optional[str] = None
 
 
-class BuildSpecCreate(BaseModel):
+class BuildSpecCreate(FiniteBaseModel):
     """Request to create a build spec."""
     build_name: str
     sequence: int
-    target_tonnes: float
-    min_threshold_tonnes: Optional[float] = None
-    max_capacity_tonnes: Optional[float] = None
+    target_tonnes: float = Field(..., gt=0.0)
+    min_threshold_tonnes: Optional[float] = Field(None, ge=0.0)
+    max_capacity_tonnes: Optional[float] = Field(None, ge=0.0)
     quality_targets: Optional[List[Dict]] = None
     switching_rule: str = "tonnage_reached"
 
@@ -159,13 +160,16 @@ def accept_material(
     Material is added to the pile currently in "Building" state.
     """
     service = StagedStockpileService(db)
-    result = service.accept_material(
-        node_id=node_id,
-        quantity_tonnes=request.quantity_tonnes,
-        quality_vector=request.quality_vector,
-        source_reference=request.source_reference,
-        period_id=request.period_id
-    )
+    try:
+        result = service.accept_material(
+            node_id=node_id,
+            quantity_tonnes=request.quantity_tonnes,
+            quality_vector=request.quality_vector,
+            source_reference=request.source_reference,
+            period_id=request.period_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     
     if not result.accepted:
         raise HTTPException(status_code=400, detail=result.reason)

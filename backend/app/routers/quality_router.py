@@ -19,6 +19,7 @@ from ..services.quality_service import (
     THERMAL_COAL_QUALITY_FIELDS
 )
 from pydantic import BaseModel, Field, field_validator
+from ..schemas.base import FiniteBaseModel
 from typing import Any, Dict, List, Optional
 import math
 import uuid
@@ -30,7 +31,7 @@ router = APIRouter(prefix="/quality", tags=["Quality Management"])
 # Pydantic Models
 # =============================================================================
 
-class QualityFieldCreate(BaseModel):
+class QualityFieldCreate(FiniteBaseModel):
     """Request body for creating a quality field."""
     site_id: str
     name: str
@@ -44,7 +45,7 @@ class QualityFieldCreate(BaseModel):
     display_precision: int = 2
 
 
-class QualityFieldUpdate(BaseModel):
+class QualityFieldUpdate(FiniteBaseModel):
     """Request body for updating a quality field."""
     display_name: Optional[str] = None
     unit: Optional[str] = None
@@ -56,12 +57,12 @@ class QualityFieldUpdate(BaseModel):
     display_precision: Optional[int] = None
 
 
-class BlendRequest(BaseModel):
+class BlendRequest(FiniteBaseModel):
     """Request body for blend calculation."""
     sources: List[Dict]  # Each: {quality_vector: {...}, quantity_tonnes: float}
 
 
-class ConstraintCheckRequest(BaseModel):
+class ConstraintCheckRequest(FiniteBaseModel):
     """Request body for constraint evaluation."""
     quality_vector: Dict[str, Optional[float]]
     constraints: List[Dict]
@@ -85,7 +86,7 @@ class ConstraintCheckRequest(BaseModel):
         return out
 
 
-class BasisConversionRequest(BaseModel):
+class BasisConversionRequest(FiniteBaseModel):
     """Request body for basis conversion."""
     value: float
     start_basis: str  # ARB, ADB, DB, DAF
@@ -418,7 +419,7 @@ def get_basis_types():
 # Monte Carlo Simulation Endpoints
 # =============================================================================
 
-class SimulationSource(BaseModel):
+class SimulationSource(FiniteBaseModel):
     """Source for simulation."""
     parcel_id: str
     source_reference: str = ""
@@ -427,7 +428,7 @@ class SimulationSource(BaseModel):
     uncertainty_factors: Optional[Dict[str, float]] = None  # field -> relative std dev
 
 
-class SimulationSpec(BaseModel):
+class SimulationSpec(FiniteBaseModel):
     """Quality specification for compliance check."""
     field_name: str
     min_value: Optional[float] = None
@@ -435,7 +436,7 @@ class SimulationSpec(BaseModel):
     is_hard_constraint: bool = True
 
 
-class SimulationRequest(BaseModel):
+class SimulationRequest(FiniteBaseModel):
     """Request body for Monte Carlo simulation."""
     sources: List[SimulationSource]
     specs: Optional[List[SimulationSpec]] = None

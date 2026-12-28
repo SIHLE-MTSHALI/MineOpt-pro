@@ -4,6 +4,16 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.43.0 — 2026-12-28 — Wave 32: Tenant Guard Hardening & Global Finite-Number Schema Boundary
+
+- **GitHub Issue:** `#214`
+- **Key Changes:**
+  - `backend/app/services/tenant_guard.py`: 3-round adversarial hardening closing all Core/ORM/bulk/subquery/ON-CONFLICT/raw-SQL/bindparam bypasses (`_rewritten` post-order recursion, `db_only=True` + `no_autoflush`, `INSERT ... SELECT` real-table + secondary FK + bindparam checks, cloned `ON CONFLICT` clause + `update_whereclause`, `TextClause`/`TextAsFrom`/`TableClause`/`literal_column` guards, `Alias(Join)` fail-closed, `bulk_update_mappings`/`bulk_save_objects` guards, `GLOBAL_TABLES` DML subquery filtering, `multi_values`/executemany checks).
+  - `backend/app/schemas/base.py`, `backend/app/main.py`, 29 numeric routers + `settings_router.py` + `reporting_router.py` + 3 schema files: `FiniteBaseModel` + non-finite-safe `RequestValidationError` handler.
+  - `backend/app/services/stockpile_service.py`, `backend/app/routers/stockpile_router.py`, `backend/app/services/staged_stockpile_service.py`, `backend/app/routers/staged_stockpile_router.py`: pre-query/pre-mutation finite checks, `OverflowError` -> `422`, `capacity` query bounds, `create_balance_record` overflow/type checks.
+  - Tests: `backend/tests/test_seventh_audit_wave32_tenant_guard_and_finite_schemas.py` (7/7 PASS).
+  - Self-audit rounds: Round 1 (17 findings), Round 2 (15 findings), Round 3 (8 findings) — all resolved.
+
 ## v2.42.0 — 2026-12-28 — Wave 31: Artifact Security, Viewer Purity & Per-Site RBAC
 
 - **GitHub Issue:** `#213`

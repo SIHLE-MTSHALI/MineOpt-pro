@@ -6,6 +6,7 @@ CRUD endpoints for planning horizons + target propagation and variance.
 
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any
 from datetime import datetime
 from sqlalchemy.orm import Session
@@ -18,7 +19,7 @@ router = APIRouter(prefix="/planning-horizons", tags=["Planning Horizons"])
 
 # ── Request / Response Models ───────────────────────────────────────────────
 
-class HorizonCreate(BaseModel):
+class HorizonCreate(FiniteBaseModel):
     site_id: str
     name: str
     granularity: str = Field(
@@ -33,7 +34,7 @@ class HorizonCreate(BaseModel):
     auto_generate_periods: bool = True
 
 
-class TargetUpdate(BaseModel):
+class TargetUpdate(FiniteBaseModel):
     period_id: Optional[str] = None
     target_total_tonnes: Optional[float] = None
     target_ore_tonnes: Optional[float] = None
@@ -42,7 +43,7 @@ class TargetUpdate(BaseModel):
     quality_targets: Optional[Dict[str, Any]] = None
 
 
-class TargetActualsUpdate(BaseModel):
+class TargetActualsUpdate(FiniteBaseModel):
     actual_total_tonnes: Optional[float] = None
     actual_ore_tonnes: Optional[float] = None
     actual_waste_tonnes: Optional[float] = None
@@ -50,7 +51,7 @@ class TargetActualsUpdate(BaseModel):
     actual_quality: Optional[Dict[str, Any]] = None
 
 
-class HorizonResponse(BaseModel):
+class HorizonResponse(FiniteBaseModel):
     horizon_id: str
     site_id: str
     name: str
@@ -63,7 +64,7 @@ class HorizonResponse(BaseModel):
     created_at: datetime
 
 
-class TargetResponse(BaseModel):
+class TargetResponse(FiniteBaseModel):
     target_id: str
     period_id: Optional[str] = None
     period_label: Optional[str]

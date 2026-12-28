@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -28,7 +29,7 @@ DEFAULT_PREFS: Dict[str, Any] = {
 }
 
 
-class SiteSettingsUpdate(BaseModel):
+class SiteSettingsUpdate(FiniteBaseModel):
     name: Optional[str] = None
     time_zone: Optional[str] = None
     unit_system: Optional[str] = None
@@ -37,7 +38,7 @@ class SiteSettingsUpdate(BaseModel):
     default_quality_basis_preferences: Optional[Dict[str, Any]] = None
 
 
-class UserPreferencesUpdate(BaseModel):
+class UserPreferencesUpdate(FiniteBaseModel):
     theme: Optional[str] = None
     sidebar_collapsed: Optional[bool] = None
     default_site_id: Optional[str] = None

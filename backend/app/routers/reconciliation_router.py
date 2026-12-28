@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -15,7 +16,7 @@ from ..services.security import UserContext, get_current_user, user_can_write_si
 router = APIRouter(prefix="/reconciliation", tags=["Reconciliation"])
 
 
-class SurveyDepleteRequest(BaseModel):
+class SurveyDepleteRequest(FiniteBaseModel):
     site_id: str
     period_id: Optional[str] = None
     surface_id: Optional[str] = None
@@ -23,7 +24,7 @@ class SurveyDepleteRequest(BaseModel):
     density_t_m3: float = Field(1.45, gt=0.5, le=6.0)
 
 
-class StockpileAdjustRequest(BaseModel):
+class StockpileAdjustRequest(FiniteBaseModel):
     node_id: str
     surveyed_tonnes: float = Field(..., ge=0.0)
     reason: str = Field(..., min_length=2)

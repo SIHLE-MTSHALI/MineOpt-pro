@@ -6,6 +6,7 @@ REST API endpoints for surface creation, querying, and export.
 
 from fastapi import APIRouter, HTTPException, Query, File, Form, UploadFile, Depends
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any, Tuple
 from datetime import datetime
 
@@ -26,14 +27,14 @@ router = APIRouter(prefix="/surfaces", tags=["Surfaces"])
 # Request/Response Models
 # =============================================================================
 
-class PointInput(BaseModel):
+class PointInput(FiniteBaseModel):
     """A 3D point input."""
     x: float
     y: float
     z: float
 
 
-class CreateFromPointsRequest(BaseModel):
+class CreateFromPointsRequest(FiniteBaseModel):
     """Request to create TIN from points."""
     site_id: str
     name: str
@@ -42,7 +43,7 @@ class CreateFromPointsRequest(BaseModel):
     seam_name: Optional[str] = None
 
 
-class CreateFromBoreholesRequest(BaseModel):
+class CreateFromBoreholesRequest(FiniteBaseModel):
     """Request to create surface from borehole data."""
     site_id: str
     name: str
@@ -51,7 +52,7 @@ class CreateFromBoreholesRequest(BaseModel):
     seam_name: Optional[str] = None
 
 
-class VolumeRequest(BaseModel):
+class VolumeRequest(FiniteBaseModel):
     """Request to calculate volume between surfaces."""
     upper_surface_id: str
     lower_surface_id: str
@@ -61,7 +62,7 @@ class VolumeRequest(BaseModel):
     swell_factor: float = 1.0
 
 
-class SeamTonnageRequest(BaseModel):
+class SeamTonnageRequest(FiniteBaseModel):
     """Request to calculate seam tonnage."""
     roof_surface_id: str
     floor_surface_id: str
@@ -72,7 +73,7 @@ class SeamTonnageRequest(BaseModel):
     boundary: Optional[List[List[float]]] = None
 
 
-class SurfaceResponse(BaseModel):
+class SurfaceResponse(FiniteBaseModel):
     """Response containing surface data."""
     surface_id: str
     name: str
@@ -94,7 +95,7 @@ class SurfaceDetailResponse(SurfaceResponse):
     triangles: List[List[int]]
 
 
-class VolumeResponse(BaseModel):
+class VolumeResponse(FiniteBaseModel):
     """Volume calculation response."""
     volume_m3: float
     tonnage: float
@@ -106,7 +107,7 @@ class VolumeResponse(BaseModel):
     swell_factor: float
 
 
-class SeamTonnageResponse(BaseModel):
+class SeamTonnageResponse(FiniteBaseModel):
     """Seam tonnage calculation response."""
     in_situ_tonnes: float
     rom_tonnes: float
@@ -119,14 +120,14 @@ class SeamTonnageResponse(BaseModel):
     volume_m3: float
 
 
-class ContourResponse(BaseModel):
+class ContourResponse(FiniteBaseModel):
     """Contour line response."""
     elevation: float
     points: List[List[float]]
     is_closed: bool
 
 
-class ElevationQueryResponse(BaseModel):
+class ElevationQueryResponse(FiniteBaseModel):
     """Elevation query response."""
     x: float
     y: float
@@ -545,7 +546,7 @@ def delete_surface(
 # =============================================================================
 
 
-class CreateWithBreaklinesRequest(BaseModel):
+class CreateWithBreaklinesRequest(FiniteBaseModel):
     """Request to create TIN with breakline-honored triangulation."""
     site_id: str
     name: str
@@ -554,7 +555,7 @@ class CreateWithBreaklinesRequest(BaseModel):
     breaklines: List[List[List[float]]]  # [[[x, y, z], ...], ...]
 
 
-class CreateFromContoursRequest(BaseModel):
+class CreateFromContoursRequest(FiniteBaseModel):
     """Request to create a TIN surface from contour lines via interpolation."""
     site_id: str
     name: str
@@ -563,7 +564,7 @@ class CreateFromContoursRequest(BaseModel):
     grid_spacing: float = 5.0
 
 
-class CreateFromGridRequest(BaseModel):
+class CreateFromGridRequest(FiniteBaseModel):
     """Request to create TIN from regular grid data."""
     site_id: str
     name: str

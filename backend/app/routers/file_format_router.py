@@ -16,6 +16,7 @@ Endpoints:
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any, Tuple
 from enum import Enum
 import io
@@ -48,14 +49,14 @@ class FileFormat(str, Enum):
     ASCII = "ascii"
 
 
-class ParseRequest(BaseModel):
+class ParseRequest(FiniteBaseModel):
     """Request parameters for file parsing."""
     delimiter: Optional[str] = None  # For CSV/TXT, None = auto-detect
     has_header: bool = True
     encoding: str = "utf-8"
 
 
-class PreviewRequest(BaseModel):
+class PreviewRequest(FiniteBaseModel):
     """Request parameters for file preview."""
     max_rows: int = Field(default=10, ge=1, le=100)
     delimiter: Optional[str] = None
@@ -69,7 +70,7 @@ class ExportFormat(str, Enum):
     CSV = "csv"
 
 
-class ExportRequest(BaseModel):
+class ExportRequest(FiniteBaseModel):
     """Request for exporting data."""
     format: ExportFormat
     data: List[Dict[str, Any]]
@@ -81,7 +82,7 @@ class ExportRequest(BaseModel):
 
 # Response Models
 
-class FormatInfo(BaseModel):
+class FormatInfo(FiniteBaseModel):
     """Information about a supported format."""
     format: str
     name: str
@@ -91,7 +92,7 @@ class FormatInfo(BaseModel):
     supports_write: bool
 
 
-class DXFEntityResponse(BaseModel):
+class DXFEntityResponse(FiniteBaseModel):
     """DXF entity in response."""
     entity_type: str
     layer: str
@@ -99,7 +100,7 @@ class DXFEntityResponse(BaseModel):
     is_closed: bool
 
 
-class CRSMetadata(BaseModel):
+class CRSMetadata(FiniteBaseModel):
     """CRS information attached to parsed file data."""
     source_crs: Optional[int] = None
     target_crs: Optional[int] = None
@@ -109,7 +110,7 @@ class CRSMetadata(BaseModel):
     transform_errors: List[str] = []
 
 
-class DXFParseResponse(BaseModel):
+class DXFParseResponse(FiniteBaseModel):
     """Response from parsing a DXF file."""
     success: bool
     filename: Optional[str]
@@ -127,7 +128,7 @@ class DXFParseResponse(BaseModel):
     crs: Optional[CRSMetadata] = None
 
 
-class SurpacStringResponse(BaseModel):
+class SurpacStringResponse(FiniteBaseModel):
     """Surpac string in response."""
     string_number: int
     point_count: int
@@ -135,7 +136,7 @@ class SurpacStringResponse(BaseModel):
     first_descriptor: Optional[str]
 
 
-class SurpacParseResponse(BaseModel):
+class SurpacParseResponse(FiniteBaseModel):
     """Response from parsing a Surpac file."""
     success: bool
     filename: Optional[str]
@@ -150,7 +151,7 @@ class SurpacParseResponse(BaseModel):
     crs: Optional[CRSMetadata] = None
 
 
-class ColumnInfoResponse(BaseModel):
+class ColumnInfoResponse(FiniteBaseModel):
     """Column info in response."""
     index: int
     name: str
@@ -161,7 +162,7 @@ class ColumnInfoResponse(BaseModel):
     suggested_mapping: Optional[str]
 
 
-class TabularParseResponse(BaseModel):
+class TabularParseResponse(FiniteBaseModel):
     """Response from parsing a tabular file."""
     success: bool
     filename: Optional[str]
@@ -177,7 +178,7 @@ class TabularParseResponse(BaseModel):
     crs: Optional[CRSMetadata] = None
 
 
-class TemplateResponse(BaseModel):
+class TemplateResponse(FiniteBaseModel):
     """Import template response."""
     name: str
     purpose: str
@@ -651,7 +652,7 @@ def export_dxf(request: ExportRequest):
 @router.post("/export/dxf/contours")
 def export_dxf_contours(
     contours: List[Dict[str, Any]] = [],
-    major_interval: float = Query(10.0, description="Major contour interval in Z units"),
+    major_interval: float = Query(10.0, gt=0.0, allow_inf_nan=False, description="Major contour interval in Z units"),
     version: str = Query("R2018", description="DXF version", pattern="^(R12|R2000|R2004|R2007|R2010|R2013|R2018)$"),
 ):
     """
@@ -663,7 +664,11 @@ def export_dxf_contours(
     Contours at multiples of major_interval are placed on a CONTOUR_MAJOR layer.
     """
     try:
-        from pydantic import BaseModel as _Body
+        from ..schemas.base import _assert_finite_recursive
+        _assert_finite_recursive(contours, "$.contours")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
         service = get_dxf_service()
         config = DXFExportConfig(version=version)
 
@@ -677,7 +682,7 @@ def export_dxf_contours(
         return StreamingResponse(
             io.BytesIO(dxf_bytes),
             media_type="application/dxf",
-            headers={"Content-Disposition": "attachment; filename=contours.dxf"}
+            headers={"Content-Disposition": 'attachment; filename="contours.dxf"'}
         )
     except ImportError as e:
         raise HTTPException(500, f"DXF contour export unavailable: {str(e)}")
@@ -685,10 +690,10 @@ def export_dxf_contours(
         raise HTTPException(500, f"Contour export failed: {str(e)}")
 
 
-class DXFContourExportBody(BaseModel):
+class DXFContourExportBody(FiniteBaseModel):
     """Body for contour export from a list of contour dicts."""
     contours: List[Dict[str, Any]]
-    major_interval: float = 10.0
+    major_interval: float = Field(10.0, gt=0.0)
     version: str = "R2018"
 
 

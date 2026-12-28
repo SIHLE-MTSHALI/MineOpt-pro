@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime
 from pydantic import BaseModel
+from ..schemas.base import FiniteBaseModel
 
 from app.database import get_db
 from app.services.surface_history_service import (
@@ -20,7 +21,7 @@ router = APIRouter(prefix="/surfaces", tags=["Surface History"])
 
 
 # Schemas
-class VersionCreate(BaseModel):
+class VersionCreate(FiniteBaseModel):
     surface_id: str
     version_date: datetime
     version_name: Optional[str] = None
@@ -30,7 +31,7 @@ class VersionCreate(BaseModel):
     notes: Optional[str] = None
 
 
-class VersionResponse(BaseModel):
+class VersionResponse(FiniteBaseModel):
     version_id: str
     surface_id: str
     version_number: int
@@ -47,7 +48,7 @@ class VersionResponse(BaseModel):
         from_attributes = True
 
 
-class VersionStatsUpdate(BaseModel):
+class VersionStatsUpdate(FiniteBaseModel):
     point_count: int
     triangle_count: int
     min_elevation: float
@@ -55,7 +56,7 @@ class VersionStatsUpdate(BaseModel):
     area_m2: float
 
 
-class CompareRequest(BaseModel):
+class CompareRequest(FiniteBaseModel):
     base_version_id: str
     compare_version_id: str
     comparison_name: Optional[str] = None
@@ -63,7 +64,7 @@ class CompareRequest(BaseModel):
     boundary_geojson: Optional[dict] = None
 
 
-class ComparisonResponse(BaseModel):
+class ComparisonResponse(FiniteBaseModel):
     comparison_id: str
     comparison_name: Optional[str]
     net_volume_bcm: Optional[float]
@@ -77,7 +78,7 @@ class ComparisonResponse(BaseModel):
         from_attributes = True
 
 
-class ProgressRecord(BaseModel):
+class ProgressRecord(FiniteBaseModel):
     site_id: str
     period_date: datetime
     period_cut_bcm: float
@@ -87,7 +88,7 @@ class ProgressRecord(BaseModel):
     period_type: str = "daily"
 
 
-class ProgressResponse(BaseModel):
+class ProgressResponse(FiniteBaseModel):
     progress_id: str
     period_date: datetime
     period_cut_bcm: Optional[float]

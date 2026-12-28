@@ -9,6 +9,7 @@ from typing import List, Optional
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -20,7 +21,7 @@ router = APIRouter(prefix="/demand", tags=["Demand Chain"])
 
 # ── Schemas ─────────────────────────────────────────────────────────
 
-class DemandScheduleCreate(BaseModel):
+class DemandScheduleCreate(FiniteBaseModel):
     site_id: str
     product_id: str
     product_name: str
@@ -34,7 +35,7 @@ class DemandScheduleCreate(BaseModel):
     penalty_per_tonne_over: float = 0
     revenue_per_tonne: float = 0
 
-class DemandScheduleUpdate(BaseModel):
+class DemandScheduleUpdate(FiniteBaseModel):
     target_tonnes: Optional[float] = None
     min_tonnes: Optional[float] = None
     max_tonnes: Optional[float] = None
@@ -44,7 +45,7 @@ class DemandScheduleUpdate(BaseModel):
     penalty_per_tonne_over: Optional[float] = None
     revenue_per_tonne: Optional[float] = None
 
-class OrderCreate(BaseModel):
+class OrderCreate(FiniteBaseModel):
     site_id: str
     customer_name: str
     product_id: str
@@ -57,7 +58,7 @@ class OrderCreate(BaseModel):
     penalty_if_missed: float = 0
     notes: Optional[str] = None
 
-class OrderUpdate(BaseModel):
+class OrderUpdate(FiniteBaseModel):
     status: Optional[str] = None
     allocated_tonnes: Optional[float] = None
     notes: Optional[str] = None

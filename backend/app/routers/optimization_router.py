@@ -17,12 +17,13 @@ from ..services.job_manager import job_manager
 from ..domain.models_scheduling import ScheduleVersion
 from ..domain.models_schedule_results import ScheduleRunRequest, DecisionExplanation
 from pydantic import BaseModel
+from ..schemas.base import FiniteBaseModel
 from typing import Optional, List
 
 router = APIRouter(prefix="/optimization", tags=["Optimization"])
 
 
-class OptimizationRequest(BaseModel):
+class OptimizationRequest(FiniteBaseModel):
     """Request body for optimization runs."""
     site_id: str
     schedule_version_id: str
@@ -38,7 +39,7 @@ class OptimizationRequest(BaseModel):
     enforce_full_extraction: bool = False
 
 
-class OptimizationResponse(BaseModel):
+class OptimizationResponse(FiniteBaseModel):
     """Response from optimization run."""
     success: bool
     schedule_version_id: str
@@ -58,7 +59,7 @@ class OptimizationResponse(BaseModel):
     solver_objective_value: float = 0.0
 
 
-class RunStatusResponse(BaseModel):
+class RunStatusResponse(FiniteBaseModel):
     """Status of an async optimization run."""
     request_id: str
     status: str
@@ -66,7 +67,7 @@ class RunStatusResponse(BaseModel):
     schedule_type: str
 
 
-class AsyncJobRequest(BaseModel):
+class AsyncJobRequest(FiniteBaseModel):
     """Request to launch an asynchronous OR-Tools optimization job."""
     site_id: str
     schedule_version_id: str

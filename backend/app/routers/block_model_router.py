@@ -11,6 +11,7 @@ REST API endpoints for block model management:
 
 from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any
 from sqlalchemy.orm import Session
 
@@ -30,7 +31,7 @@ router = APIRouter(prefix="/blockmodels", tags=["Block Models"])
 
 # Request/Response Models
 
-class CreateBlockModelRequest(BaseModel):
+class CreateBlockModelRequest(FiniteBaseModel):
     """Request to create a block model."""
     site_id: str
     name: str
@@ -48,7 +49,7 @@ class CreateBlockModelRequest(BaseModel):
     description: str = ""
 
 
-class EstimateGradesRequest(BaseModel):
+class EstimateGradesRequest(FiniteBaseModel):
     """Request to estimate grades."""
     collar_ids: List[str]
     quality_field: str
@@ -66,7 +67,7 @@ class EstimateGradesRequest(BaseModel):
     azimuth_deg: float = 0.0
 
 
-class BlockModelSummary(BaseModel):
+class BlockModelSummary(FiniteBaseModel):
     """Summary of a block model."""
     model_id: str
     name: str
@@ -77,7 +78,7 @@ class BlockModelSummary(BaseModel):
     latest_run: Optional[Dict[str, Any]]
 
 
-class BlockVisualizationData(BaseModel):
+class BlockVisualizationData(FiniteBaseModel):
     """Block data for visualization."""
     block_id: str
     i: int
@@ -92,7 +93,7 @@ class BlockVisualizationData(BaseModel):
     is_mineable: bool
 
 
-class EstimationResultResponse(BaseModel):
+class EstimationResultResponse(FiniteBaseModel):
     """Response from grade estimation."""
     success: bool
     model_id: str
@@ -394,7 +395,7 @@ def delete_block_model(
     return {"message": f"Block model {model.name} deleted"}
 
 
-class VariogramRequest(BaseModel):
+class VariogramRequest(FiniteBaseModel):
     site_id: str
     quality_field: str
     seam_name: Optional[str] = None
@@ -402,14 +403,14 @@ class VariogramRequest(BaseModel):
     lag_distance: Optional[float] = None
 
 
-class SubblockSeamRequest(BaseModel):
+class SubblockSeamRequest(FiniteBaseModel):
     roof_surface_id: str
     floor_surface_id: str
     density_t_m3: float = Field(1.45, gt=0.5, le=6.0)
     material_type_id: Optional[str] = None
 
 
-class ReserveStatementRequest(BaseModel):
+class ReserveStatementRequest(FiniteBaseModel):
     cutoff_field: Optional[str] = None
     min_cutoff: Optional[float] = None
     max_cutoff: Optional[float] = None

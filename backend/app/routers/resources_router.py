@@ -8,6 +8,7 @@ Provides endpoints for:
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_core, models_resource
@@ -16,7 +17,7 @@ from ..services.security import UserContext, get_current_user, scope_query_to_us
 router = APIRouter(prefix="/resources", tags=["Resources"])
 
 
-class ResourceCreateRequest(BaseModel):
+class ResourceCreateRequest(FiniteBaseModel):
     site_id: str
     name: str = Field(..., min_length=1, max_length=160)
     resource_type: str = "Excavator"
@@ -30,7 +31,7 @@ class ResourceCreateRequest(BaseModel):
     max_rate_factor: float = 1.0
 
 
-class ResourceUpdateRequest(BaseModel):
+class ResourceUpdateRequest(FiniteBaseModel):
     name: Optional[str] = None
     resource_type: Optional[str] = None
     capacity_type: Optional[str] = None

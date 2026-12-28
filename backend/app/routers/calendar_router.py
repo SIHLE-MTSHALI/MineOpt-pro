@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from ..schemas.base import FiniteBaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -17,7 +18,7 @@ from ..services.security import UserContext, get_current_user, scope_query_to_us
 router = APIRouter(prefix="/calendar", tags=["Calendar"])
 
 
-class CalendarCreateRequest(BaseModel):
+class CalendarCreateRequest(FiniteBaseModel):
     name: str
     site_id: str
     period_type: Optional[str] = "Shift"
@@ -28,7 +29,7 @@ class CalendarCreateRequest(BaseModel):
     is_default: bool = False
 
 
-class CalendarUpdateRequest(BaseModel):
+class CalendarUpdateRequest(FiniteBaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     fiscal_year_start_month: Optional[int] = Field(None, ge=1, le=12)
@@ -37,7 +38,7 @@ class CalendarUpdateRequest(BaseModel):
     is_default: Optional[bool] = None
 
 
-class CalendarGenerateRequest(BaseModel):
+class CalendarGenerateRequest(FiniteBaseModel):
     site_id: str
     name: str
     start_date: str = Field(..., description="ISO date or datetime string")
@@ -63,7 +64,7 @@ class CalendarGenerateRequest(BaseModel):
     description: Optional[str] = None
 
 
-class PeriodCreateRequest(BaseModel):
+class PeriodCreateRequest(FiniteBaseModel):
     name: str
     start_datetime: str
     end_datetime: str
@@ -72,7 +73,7 @@ class PeriodCreateRequest(BaseModel):
     notes: Optional[str] = None
 
 
-class PeriodUpdateRequest(BaseModel):
+class PeriodUpdateRequest(FiniteBaseModel):
     name: Optional[str] = None
     start_datetime: Optional[str] = None
     end_datetime: Optional[str] = None
@@ -81,13 +82,13 @@ class PeriodUpdateRequest(BaseModel):
     notes: Optional[str] = None
 
 
-class PeriodSplitRequest(BaseModel):
+class PeriodSplitRequest(FiniteBaseModel):
     target_granularity: str
     shift_hours: float = Field(12.0, ge=0.5, le=24.0)
     shifts_per_day: int = Field(2, ge=1, le=4)
 
 
-class PeriodMergeRequest(BaseModel):
+class PeriodMergeRequest(FiniteBaseModel):
     period_ids: List[str] = Field(..., min_length=2)
     new_name: Optional[str] = None
     allow_heterogeneous: bool = False
