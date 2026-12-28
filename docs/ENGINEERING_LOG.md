@@ -4,6 +4,18 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.46.0 — 2026-12-28 — Wave 35: True 4D Playback, Clipped CDT EOP TIN & Watertight Pit/Cut-Fill Geometry
+
+- **GitHub Issue:** `#217`
+- **Key Changes:**
+  - `backend/app/services/playback_4d_service.py`: Option A unified multi-calendar timeline with `calendar_id`/`calendar_name`, `SOL-7-03` horizon intersection + `site_id` check + null bounds, `PLAY-7-04` strict bool + `MaterialType`, `PLAY-7-01` actual-fraction state, `PLAY-7-03` `STRtree` + clipped CDT + inward-facing vertical bench walls with per-sub-segment staggered-block seam splitting.
+  - `backend/app/services/pit_design_service.py`, `backend/app/services/surface_service.py`: `GEO-7-01` CDT floor/base cap + `1e-2m` snap + watertight 1-to-3 terrain refinement, `GEO-7-02` `_tri_is_cap` tagging + outward `-Z` upward-dump base cap + `cap_normals_consistent_ok`/`cap_coverage_basis`, `GEO-7-03` Shapely clipped-cell cut/fill with `prep()` + empty-boundary guard, `cell_size_y` validation.
+  - `backend/app/routers/surface_router.py`: GeoTIFF no double-flip, rotated transform `422`, `transform.e > 0` flip, half-pixel `dx`/`dy`, `source_type`/`source_reference` returned (`GEO-7-05`).
+  - `backend/app/services/cad_string_service.py`, `backend/app/routers/cad_string_router.py`: Shapely `_net_polygon_areas`, `delete_string` sibling promotion protecting from `ON DELETE CASCADE`, `/strings/{id}/area` hole & multi-part fixes (`GEO-7-04`).
+  - `backend/app/services/kriging_service.py`, `backend/app/services/block_model_service.py`: pre-filtered finite samples + forwarded params & `allow_idw_fallback` in `cross_validate` (`GEO-7-06`).
+  - Tests: `backend/tests/test_seventh_audit_wave35_playback_and_geometry.py` (4/4 PASS), `test_wave29_4d_playback_and_eop_surface.py` updated to elevation queries (PASS), full geometry regressions 97/97 + 9/9 Round-2 PASS.
+  - Self-audit rounds: Round 1 (2 Critical, 5 High, 4 Medium fixed), Round 2 (2 Medium fixed), Round 3 (0 Critical/High/Medium findings — CLEAN).
+
 ## v2.45.0 — 2026-12-28 — Wave 34: Precedence Overhaul, Haulage Parity & Canonical Time/TZ Contract
 
 - **GitHub Issue:** `#216`

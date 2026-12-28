@@ -1,14 +1,15 @@
-"""4D Excavation Playback & End-of-Period (EOP) Dynamic Pit Surface Service (Wave 29).
+"""4D Excavation Playback & End-of-Period (EOP) Dynamic Pit Surface Service (Wave 29 / Wave 35).
 
 Provides:
-- ``build_playback_4d(version_id)``: Ordered calendar periods, canonicalized
-  ActivityArea geometry/material metadata, per-period 5-state excavation frames
-  (``active_coal`` | ``active_waste`` | ``partial`` | ``mined`` | ``future``),
-  cumulative production/strip-ratio KPIs, and stockpile inventory balances.
-- ``build_eop_surface(version_id, period_id)``: Depresses the site's original
-  non-carved terrain TIN vertices inside mined/partially-mined block polygons
-  down to each block's end-of-period ``current_top_rl`` (or ``bottom_rl`` when
-  fully mined), returning an excavated TIN mesh for live 3D rendering.
+- ``build_playback_4d(version_id)``: Unified chronological timeline merging all
+  task-referenced calendar periods (Option A — with per-period ``calendar_id`` /
+  ``calendar_name`` metadata), intersected with inclusive schedule horizon bounds
+  (SOL-7-03), strict boolean / MaterialType coal classification (PLAY-7-04),
+  actual-tonnage 5-state excavation frames (PLAY-7-01), cumulative KPIs, and
+  stockpile inventory balances.
+- ``build_eop_surface(version_id, period_id)``: True clipped Constrained Delaunay
+  (CDT) + vertical bench-wall End-of-Period TIN surface preserving untouched
+  outer terrain exactly (PLAY-7-03).
 """
 
 from __future__ import annotations
@@ -17,15 +18,19 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from shapely.geometry import Point, Polygon
+from shapely import constrained_delaunay_triangles
+from shapely.geometry import GeometryCollection, MultiPolygon, Point, Polygon
+from shapely.ops import unary_union
 from shapely.prepared import prep
 from sqlalchemy.orm import Session
 
 from ..domain.models_calendar import Calendar, Period
-from ..domain.models_resource import ActivityArea, Resource
+from ..domain.models_resource import ActivityArea, MaterialType, Resource
 from ..domain.models_schedule_results import InventoryBalance
 from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_surface import Surface
+from .material_classification import parse_strict_bool
+from .time_contract import resolve_site_timezone, to_utc_aware
 
 _COAL_NAME_RE = re.compile(
     r"seam|coal|anderson|dietz|canyon|smith|roland|rom|bituminous|thermal|coking",
@@ -37,7 +42,21 @@ def _is_finite_num(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
-def _infer_is_coal(area: ActivityArea, task_coal_hint: Optional[bool] = None) -> bool:
+def _strict_optional_bool(val: Any) -> Optional[bool]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    try:
+        return parse_strict_bool(val)
+    except ValueError:
+        return None
+
+
+def _infer_is_coal(
+    area: ActivityArea,
+    task_coal_hint: Optional[bool] = None,
+) -> bool:
     if task_coal_hint is True:
         return True
     if task_coal_hint is False:
@@ -48,7 +67,8 @@ def _infer_is_coal(area: ActivityArea, task_coal_hint: Optional[bool] = None) ->
         for s in area.slice_states:
             if not isinstance(s, dict):
                 continue
-            if s.get("is_coal") is True:
+            sb = _strict_optional_bool(s.get("is_coal"))
+            if sb is True:
                 return True
             if _COAL_NAME_RE.search(str(s.get("material") or s.get("material_name") or "")):
                 return True
@@ -82,7 +102,6 @@ def _canonicalize_area(
     else:
         bench_h = 8.0
 
-    # Derive world (easting, northing, top_rl, bottom_rl) consistently across producers
     if _is_finite_num(geom.get("top_rl")):
         top_rl = float(geom["top_rl"])
     elif _is_finite_num(geom.get("bottom_rl")):
@@ -90,7 +109,6 @@ def _canonicalize_area(
     elif _is_finite_num(area.elevation_rl):
         top_rl = float(area.elevation_rl)
     elif pos and len(pos) >= 3 and _is_finite_num(pos[1]):
-        # Three.js Y-up [easting, elev, northing]
         top_rl = float(pos[1]) + bench_h * 0.5
     else:
         top_rl = 0.0
@@ -104,7 +122,6 @@ def _canonicalize_area(
         top_rl = bottom_rl + max(0.5, bench_h)
     bench_h = top_rl - bottom_rl
 
-    # Fallback rectangle polygon from box position + size [w_x, h_y, d_z] for EOP carving
     if polygon is None and pos and len(pos) >= 2 and _is_finite_num(pos[0]):
         cx = float(pos[0])
         cy = float(pos[2]) if len(pos) >= 3 and _is_finite_num(pos[2]) else float(pos[1])
@@ -118,7 +135,6 @@ def _canonicalize_area(
             [cx - hw, cy + hd],
         ]
 
-    # Slice reserve total fallback when no tasks exist yet
     slice_tonnes = 0.0
     if isinstance(area.slice_states, list):
         for s in area.slice_states:
@@ -146,44 +162,145 @@ def _canonicalize_area(
     }
 
 
-def _resolve_schedule_calendar(
+def _resolve_schedule_calendars_and_periods(
     db: Session,
     sv: ScheduleVersion,
     tasks: List[Task],
-) -> Tuple[Optional[Calendar], List[Period]]:
-    """Resolve the ordered calendar periods covering a schedule version."""
-    task_pids = {t.period_id for t in tasks if t.period_id}
-    cal: Optional[Calendar] = None
+) -> Tuple[List[Calendar], List[Period]]:
+    """Resolve Option A unified chronological timeline across ALL task calendars + horizon.
 
+    - Merges all distinct calendars referenced by tasks (or horizon bounds).
+    - Falls back to site default calendar only when neither tasks nor horizon reference one.
+    - Intersects inclusively with ``horizon_start_period_id`` .. ``horizon_end_period_id``
+      when set (SOL-7-03).
+    """
+    site_default_tz = resolve_site_timezone(db, sv.site_id)
+    cal_map: Dict[str, Calendar] = {}
+    task_pids = sorted({t.period_id for t in tasks if t.period_id})
+
+    h_start_p: Optional[Period] = None
+    h_end_p: Optional[Period] = None
     if sv.horizon_start_period_id:
-        p0 = db.query(Period).filter(Period.period_id == sv.horizon_start_period_id).first()
-        if p0:
-            cal = db.query(Calendar).filter(Calendar.calendar_id == p0.calendar_id).first()
+        h_start_p = db.query(Period).filter(Period.period_id == sv.horizon_start_period_id).first()
+        if h_start_p is None:
+            raise ValueError(
+                f"Horizon start period '{sv.horizon_start_period_id}' not found for schedule version '{sv.version_id}'"
+            )
+        hs_cal = db.query(Calendar).filter(Calendar.calendar_id == h_start_p.calendar_id).first()
+        if hs_cal is None or hs_cal.site_id != sv.site_id:
+            raise ValueError(
+                f"Horizon start period '{sv.horizon_start_period_id}' does not belong to site '{sv.site_id}'"
+            )
+    if sv.horizon_end_period_id:
+        h_end_p = db.query(Period).filter(Period.period_id == sv.horizon_end_period_id).first()
+        if h_end_p is None:
+            raise ValueError(
+                f"Horizon end period '{sv.horizon_end_period_id}' not found for schedule version '{sv.version_id}'"
+            )
+        he_cal = db.query(Calendar).filter(Calendar.calendar_id == h_end_p.calendar_id).first()
+        if he_cal is None or he_cal.site_id != sv.site_id:
+            raise ValueError(
+                f"Horizon end period '{sv.horizon_end_period_id}' does not belong to site '{sv.site_id}'"
+            )
 
-    if cal is None and task_pids:
-        sample_p = db.query(Period).filter(Period.period_id.in_(list(task_pids))).first()
-        if sample_p:
-            cal = db.query(Calendar).filter(Calendar.calendar_id == sample_p.calendar_id).first()
+    referenced_cal_ids = set()
+    if task_pids:
+        for (cid,) in db.query(Period.calendar_id).filter(Period.period_id.in_(task_pids)).distinct().all():
+            if cid:
+                referenced_cal_ids.add(cid)
+    if h_start_p and h_start_p.calendar_id:
+        referenced_cal_ids.add(h_start_p.calendar_id)
+    if h_end_p and h_end_p.calendar_id:
+        referenced_cal_ids.add(h_end_p.calendar_id)
 
-    if cal is None:
+    if referenced_cal_ids:
+        for c in (
+            db.query(Calendar)
+            .filter(Calendar.calendar_id.in_(sorted(referenced_cal_ids)), Calendar.site_id == sv.site_id)
+            .all()
+        ):
+            cal_map[c.calendar_id] = c
+    if not cal_map:
         cal = (
             db.query(Calendar)
             .filter(Calendar.site_id == sv.site_id, Calendar.is_default.is_(True))
             .first()
+            or db.query(Calendar).filter(Calendar.site_id == sv.site_id).first()
         )
-    if cal is None:
-        cal = db.query(Calendar).filter(Calendar.site_id == sv.site_id).first()
+        if cal is not None:
+            cal_map[cal.calendar_id] = cal
 
-    if cal is None:
-        return None, []
+    if not cal_map:
+        return [], []
 
-    periods = (
+    tz_by_cal: Dict[str, str] = {}
+    for cid, c in cal_map.items():
+        tz_by_cal[cid] = resolve_site_timezone(db, sv.site_id, calendar=c) if c.timezone else site_default_tz
+
+    all_periods = (
         db.query(Period)
-        .filter(Period.calendar_id == cal.calendar_id)
-        .order_by(Period.start_datetime.asc(), Period.period_id.asc())
+        .filter(Period.calendar_id.in_(sorted(cal_map.keys())))
         .all()
     )
-    return cal, periods
+
+    def _p_sort_utc(p: Period):
+        tz = tz_by_cal.get(p.calendar_id, site_default_tz)
+        sdt = to_utc_aware(p.start_datetime, tz, strict_dst=False) if p.start_datetime is not None else None
+        edt = to_utc_aware(p.end_datetime, tz, strict_dst=False) if p.end_datetime is not None else None
+        return (sdt, edt)
+
+    # Sort unified chronological timeline
+    from datetime import datetime as _dt, timezone as _tz
+
+    _max_utc = _dt.max.replace(tzinfo=_tz.utc)
+    all_periods.sort(key=lambda p: (_p_sort_utc(p)[0] or _max_utc, p.calendar_id, p.period_id))
+
+    # Apply inclusive horizon bounds (SOL-7-03)
+    if h_start_p is not None or h_end_p is not None:
+        h_s_utc = _p_sort_utc(h_start_p)[0] if h_start_p is not None else None
+        h_e_utc = _p_sort_utc(h_end_p)[1] if h_end_p is not None else None
+        if h_e_utc is None and h_end_p is not None:
+            h_e_utc = _p_sort_utc(h_end_p)[0]
+        if h_s_utc is not None and h_e_utc is not None and h_e_utc < h_s_utc:
+            raise ValueError("Horizon end period precedes horizon start period")
+
+        filtered: List[Period] = []
+        for p in all_periods:
+            if len(cal_map) == 1 and (
+                (h_start_p is None or p.calendar_id == h_start_p.calendar_id)
+                and (h_end_p is None or p.calendar_id == h_end_p.calendar_id)
+            ):
+                ps, pe = _p_sort_utc(p)
+                if h_start_p is not None and p.period_id == h_start_p.period_id:
+                    filtered.append(p)
+                    continue
+                if h_end_p is not None and p.period_id == h_end_p.period_id:
+                    filtered.append(p)
+                    continue
+                if h_s_utc is not None and ps is not None and ps < h_s_utc:
+                    continue
+                if h_e_utc is not None and ps is not None and ps >= h_e_utc:
+                    continue
+                filtered.append(p)
+            else:
+                # Multi-calendar horizon: bound missing endpoints cleanly so unbounded rows never leak
+                ps, pe = _p_sort_utc(p)
+                if (h_start_p and p.period_id == h_start_p.period_id) or (h_end_p and p.period_id == h_end_p.period_id):
+                    filtered.append(p)
+                    continue
+                eff_ps = ps if ps is not None else pe
+                eff_pe = pe if pe is not None else ps
+                if eff_ps is None and eff_pe is None:
+                    continue
+                if h_s_utc is not None and eff_pe is not None and eff_pe <= h_s_utc:
+                    continue
+                if h_e_utc is not None and eff_ps is not None and eff_ps >= h_e_utc:
+                    continue
+                filtered.append(p)
+        all_periods = filtered
+
+    ordered_cals = [cal_map[cid] for cid in sorted(cal_map.keys())]
+    return ordered_cals, all_periods
 
 
 def _weighted_quality(entries: List[Tuple[float, Optional[float]]]) -> Optional[float]:
@@ -196,8 +313,63 @@ def _weighted_quality(entries: List[Tuple[float, Optional[float]]]) -> Optional[
     return round(num / den, 3) if den > 0 else None
 
 
+def _extract_polygons(geom: Any) -> List[Polygon]:
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom] if geom.area > 1e-6 else []
+    if isinstance(geom, (MultiPolygon, GeometryCollection)):
+        out: List[Polygon] = []
+        for sub in geom.geoms:
+            out.extend(_extract_polygons(sub))
+        return out
+    return []
+
+
+def _triangulate_polygon_cdt(poly: Polygon) -> List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]]:
+    """Triangulate any simple/holed/concave Polygon using Shapely Constrained Delaunay."""
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    tris: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+    for pg in _extract_polygons(poly):
+        pp = prep(pg)
+        cdt = constrained_delaunay_triangles(pg)
+        for sub in _extract_polygons(cdt):
+            coords = list(sub.exterior.coords)[:-1]
+            if len(coords) < 3:
+                continue
+            rp = sub.representative_point()
+            if not pp.covers(rp):
+                continue
+            # Ensure counter-clockwise (upward +Z) winding
+            p0, p1, p2 = (float(coords[0][0]), float(coords[0][1])), (float(coords[1][0]), float(coords[1][1])), (float(coords[2][0]), float(coords[2][1]))
+            cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+            if abs(cross) <= 1e-10:
+                continue
+            if cross < 0.0:
+                p1, p2 = p2, p1
+            tris.append((p0, p1, p2))
+    return tris
+
+
+def _bary_interp_z(
+    x: float,
+    y: float,
+    a: Tuple[float, float, float],
+    b: Tuple[float, float, float],
+    c: Tuple[float, float, float],
+) -> float:
+    denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+    if abs(denom) <= 1e-12:
+        return (a[2] + b[2] + c[2]) / 3.0
+    w0 = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / denom
+    w1 = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / denom
+    w2 = 1.0 - w0 - w1
+    return w0 * a[2] + w1 * b[2] + w2 * c[2]
+
+
 class Playback4DService:
-    """Computes structured 4D excavation playback frames and EOP pit surfaces."""
+    """Computes structured 4D excavation playback frames and clipped CDT EOP pit surfaces."""
 
     def __init__(self, db: Session):
         self.db = db
@@ -225,24 +397,45 @@ class Playback4DService:
             r.resource_id: r.name
             for r in self.db.query(Resource).filter(Resource.site_id == sv.site_id).all()
         }
-        cal, periods = _resolve_schedule_calendar(self.db, sv, tasks)
+        mat_is_coal: Dict[str, bool] = {
+            m.material_type_id: ((m.category or "").strip().lower() == "coal")
+            for m in self.db.query(MaterialType).filter(MaterialType.site_id == sv.site_id).all()
+        }
+        cals, periods = _resolve_schedule_calendars_and_periods(self.db, sv, tasks)
+        cal_by_id = {c.calendar_id: c for c in cals}
 
         # Group tasks by (period_id, area_id) and compute per-area totals
         planned_by_area: Dict[str, float] = {}
         coal_hint_by_area: Dict[str, bool] = {}
         tasks_by_period_area: Dict[Tuple[str, str], List[Task]] = {}
-        period_coal_t: Dict[str, float] = {}
-        period_waste_t: Dict[str, float] = {}
         first_idx_by_area: Dict[str, int] = {}
         last_idx_by_area: Dict[str, int] = {}
 
         pid_to_idx = {p.period_id: i for i, p in enumerate(periods)}
+        valid_site_pids = set(pid_to_idx.keys())
+        if tasks:
+            all_t_pids = sorted({t.period_id for t in tasks if t.period_id})
+            if all_t_pids:
+                for (pid,) in (
+                    self.db.query(Period.period_id)
+                    .join(Calendar, Calendar.calendar_id == Period.calendar_id)
+                    .filter(Period.period_id.in_(all_t_pids), Calendar.site_id == sv.site_id)
+                    .all()
+                ):
+                    valid_site_pids.add(pid)
         for t in tasks:
+            if t.period_id and t.period_id not in valid_site_pids:
+                continue
             qty = max(0.0, float(t.planned_quantity or 0.0))
             if qty <= 0.0:
                 continue
             tags = t.kpi_tags if isinstance(t.kpi_tags, dict) else {}
-            is_coal_task = bool(tags.get("is_coal")) if "is_coal" in tags else None
+            if "is_coal" in tags:
+                is_coal_task = _strict_optional_bool(tags.get("is_coal"))
+            elif t.material_type_id and t.material_type_id in mat_is_coal:
+                is_coal_task = mat_is_coal[t.material_type_id]
+            else:
+                is_coal_task = None
 
             if t.activity_area_id:
                 planned_by_area[t.activity_area_id] = planned_by_area.get(t.activity_area_id, 0.0) + qty
@@ -260,13 +453,6 @@ class Playback4DService:
                     )
                     tasks_by_period_area.setdefault((t.period_id, t.activity_area_id), []).append(t)
 
-            if t.period_id:
-                if is_coal_task:
-                    period_coal_t[t.period_id] = period_coal_t.get(t.period_id, 0.0) + qty
-                else:
-                    # Refine using area name if tag missing
-                    period_waste_t[t.period_id] = period_waste_t.get(t.period_id, 0.0) + qty
-
         canon_areas = [
             _canonicalize_area(
                 a,
@@ -277,7 +463,7 @@ class Playback4DService:
         ]
         canon_by_id = {c["area_id"]: c for c in canon_areas}
 
-        # Recompute period coal/waste using canonical area material when task lacks explicit is_coal tag
+        # Recompute period coal/waste using strict bool -> MaterialType -> area fallback
         p_coal_exact: Dict[str, float] = {p.period_id: 0.0 for p in periods}
         p_waste_exact: Dict[str, float] = {p.period_id: 0.0 for p in periods}
         for t in tasks:
@@ -287,8 +473,11 @@ class Playback4DService:
             if qty <= 0.0:
                 continue
             tags = t.kpi_tags if isinstance(t.kpi_tags, dict) else {}
-            if "is_coal" in tags:
-                is_c = bool(tags["is_coal"])
+            parsed_tag = _strict_optional_bool(tags.get("is_coal")) if "is_coal" in tags else None
+            if parsed_tag is not None:
+                is_c = parsed_tag
+            elif t.material_type_id and t.material_type_id in mat_is_coal:
+                is_c = mat_is_coal[t.material_type_id]
             elif t.activity_area_id and t.activity_area_id in canon_by_id:
                 is_c = bool(canon_by_id[t.activity_area_id]["is_coal"])
             else:
@@ -300,7 +489,6 @@ class Playback4DService:
 
         lom_total_t = sum(p_coal_exact.values()) + sum(p_waste_exact.values())
 
-        # Preload stockpile inventory balances by period_id
         inv_rows = (
             self.db.query(InventoryBalance)
             .filter(InventoryBalance.schedule_version_id == version_id)
@@ -310,7 +498,11 @@ class Playback4DService:
         for row in inv_rows:
             cap = float(row.capacity_tonnes) if _is_finite_num(row.capacity_tonnes) and float(row.capacity_tonnes) > 0 else None
             closing = max(0.0, float(row.closing_tonnes or 0.0))
-            util = round((closing / cap) * 100.0, 1) if cap else (round(float(row.utilization_percent), 1) if _is_finite_num(row.utilization_percent) else None)
+            util = (
+                round((closing / cap) * 100.0, 1)
+                if cap
+                else (round(float(row.utilization_percent), 1) if _is_finite_num(row.utilization_percent) else None)
+            )
             inv_by_period.setdefault(row.period_id, {})[row.node_id] = {
                 "opening_tonnes": round(float(row.opening_tonnes or 0.0), 2),
                 "additions_tonnes": round(float(row.additions_tonnes or 0.0), 2),
@@ -320,7 +512,6 @@ class Playback4DService:
                 "utilization_pct": util,
             }
 
-        # Build sequential period frames
         cum_by_area: Dict[str, float] = {c["area_id"]: 0.0 for c in canon_areas}
         cum_coal = 0.0
         cum_waste = 0.0
@@ -328,11 +519,14 @@ class Playback4DService:
         period_frames: List[Dict[str, Any]] = []
 
         for idx, p in enumerate(periods):
+            p_cal = cal_by_id.get(p.calendar_id)
             wk_hrs = getattr(p, "working_hours", None)
             period_meta.append({
                 "period_id": p.period_id,
                 "index": idx,
                 "name": p.name,
+                "calendar_id": p.calendar_id,
+                "calendar_name": p_cal.name if p_cal else None,
                 "start_datetime": p.start_datetime.isoformat() if p.start_datetime else None,
                 "end_datetime": p.end_datetime.isoformat() if p.end_datetime else None,
                 "duration_hours": round(float(p.duration_hours or 0.0), 2),
@@ -360,29 +554,27 @@ class Playback4DService:
                 new_cum = prev_cum + p_tonnes
                 cum_by_area[aid] = new_cum
 
-                denom = max(ca["total_effective_tonnes"], new_cum, 0.0)
-                if denom > 0.0:
-                    mined_frac = max(0.0, min(1.0, new_cum / denom))
-                else:
-                    mined_frac = 0.0
+                # PLAY-7-01: Keep actual reserve denominator (do not inflate above total_effective_tonnes
+                # unless reserve metadata is absent); never overwrite partial fraction with 1.0 after last_i.
+                base_reserve = ca["total_effective_tonnes"]
+                denom = base_reserve if base_reserve > 0.0 else new_cum
+                mined_frac = max(0.0, min(1.0, new_cum / denom)) if denom > 0.0 else 0.0
 
                 is_coal = ca["is_coal"]
                 first_i = first_idx_by_area.get(aid)
                 last_i = last_idx_by_area.get(aid)
 
                 if p_tonnes > 1e-6:
-                    # Active in this period (if partially mined across periods, report partial when < 98% and multi-period, or active_coal/active_waste)
                     active_benches_set.add(ca["bench_level"])
-                    if mined_frac < 0.985 and first_i is not None and last_i is not None and first_i < last_i:
+                    if mined_frac < 0.985:
                         state = "partial"
                         partial_cnt += 1
                     else:
                         state = "active_coal" if is_coal else "active_waste"
                     active_cnt += 1
-                elif mined_frac >= 0.985 or (last_i is not None and idx > last_i):
+                elif mined_frac >= 0.985:
                     state = "mined"
                     mined_cnt += 1
-                    mined_frac = 1.0
                 elif mined_frac > 1e-4:
                     state = "partial"
                     partial_cnt += 1
@@ -432,6 +624,8 @@ class Playback4DService:
                 "period_id": p.period_id,
                 "period_index": idx,
                 "period_name": p.name,
+                "calendar_id": p.calendar_id,
+                "calendar_name": p_cal.name if p_cal else None,
                 "start_datetime": p.start_datetime.isoformat() if p.start_datetime else None,
                 "end_datetime": p.end_datetime.isoformat() if p.end_datetime else None,
                 "kpis": {
@@ -457,8 +651,11 @@ class Playback4DService:
             "schedule_version_id": sv.version_id,
             "schedule_version_name": sv.name,
             "site_id": sv.site_id,
-            "calendar_id": cal.calendar_id if cal else None,
-            "calendar_name": cal.name if cal else None,
+            "calendar_id": cals[0].calendar_id if len(cals) == 1 else (cals[0].calendar_id if cals else None),
+            "calendar_name": cals[0].name if len(cals) == 1 else ("Unified Multi-Calendar" if len(cals) > 1 else None),
+            "calendar_ids": [c.calendar_id for c in cals],
+            "calendar_names": [c.name for c in cals],
+            "is_multi_calendar": len(cals) > 1,
             "lom_total_tonnes": round(lom_total_t, 2),
             "periods": period_meta,
             "areas": canon_areas,
@@ -466,7 +663,7 @@ class Playback4DService:
         }
 
     def build_eop_surface(self, version_id: str, period_id: str) -> Dict[str, Any]:
-        """Depress the original non-carved terrain TIN to EOP block elevations."""
+        """Build a true clipped CDT + vertical bench-wall EOP TIN preserving outer terrain exactly."""
         playback = self.build_playback_4d(version_id)
         frame = next(
             (f for f in playback["period_frames"] if f["period_id"] == period_id),
@@ -482,7 +679,6 @@ class Playback4DService:
             .order_by(Surface.created_at.asc())
             .all()
         )
-        # Prefer original non-carved terrain surface (SIX-06 parity)
         source = next(
             (
                 s
@@ -495,8 +691,13 @@ class Playback4DService:
         if source is None or not source.vertex_data or not source.triangle_data:
             raise LookupError(f"No terrain surface available for site '{site_id}'")
 
-        # Build prepared polygons for areas mined/partially mined up to this period
-        excav_polys: List[Tuple[Any, float, Tuple[float, float, float, float]]] = []
+        src_verts: List[Tuple[float, float, float]] = [
+            (float(v[0]), float(v[1]), float(v[2])) for v in source.vertex_data
+        ]
+        src_tris = list(source.triangle_data)
+
+        # Collect excavated polygons with their target RL
+        excav_items: List[Tuple[Polygon, float]] = []
         area_by_id = {a["area_id"]: a for a in playback["areas"]}
         for aid, st in frame["area_states"].items():
             if st["state"] not in ("mined", "partial", "active_coal", "active_waste"):
@@ -510,45 +711,255 @@ class Playback4DService:
                 poly = Polygon(poly_pts)
                 if not poly.is_valid:
                     poly = poly.buffer(0)
-                if poly.is_empty:
+                if poly.is_empty or poly.area <= 1e-6:
                     continue
                 target_z = float(st["bottom_rl"] if st["state"] == "mined" else st["current_top_rl"])
-                excav_polys.append((prep(poly), target_z, poly.bounds))
+                excav_items.append((poly, target_z))
             except Exception:
                 continue
 
-        out_verts: List[List[float]] = []
-        depressed_count = 0
-        min_rl = float("inf")
-        max_rl = float("-inf")
-        for v in source.vertex_data:
-            x, y, z = float(v[0]), float(v[1]), float(v[2])
-            new_z = z
-            if excav_polys:
-                pt = Point(x, y)
-                for ppoly, target_z, (mnx, mny, mxx, mxy) in excav_polys:
-                    if x < mnx or x > mxx or y < mny or y > mxy:
-                        continue
-                    if ppoly.covers(pt) and target_z < new_z:
-                        new_z = target_z
-            if new_z < z - 1e-4:
-                depressed_count += 1
-            if new_z < min_rl:
-                min_rl = new_z
-            if new_z > max_rl:
-                max_rl = new_z
-            out_verts.append([round(x, 3), round(y, 3), round(new_z, 3)])
+        if not excav_items:
+            zs = [v[2] for v in src_verts]
+            return {
+                "period_id": frame["period_id"],
+                "period_name": frame["period_name"],
+                "source_surface_id": source.surface_id,
+                "source_surface_name": source.name,
+                "vertices": [[round(x, 3), round(y, 3), round(z, 3)] for x, y, z in src_verts],
+                "triangles": src_tris,
+                "vertex_count": len(src_verts),
+                "triangle_count": len(src_tris),
+                "depressed_vertex_count": 0,
+                "min_rl": round(min(zs), 3) if zs else None,
+                "max_rl": round(max(zs), 3) if zs else None,
+            }
 
+        # Sort deepest target_z first so overlapping blocks keep the deepest cut floor
+        excav_items.sort(key=lambda it: it[1])
+        union_all = unary_union([it[0] for it in excav_items])
+        union_prep = prep(union_all)
+        u_minx, u_miny, u_maxx, u_maxy = union_all.bounds
+
+        # Spatial index + pure-arithmetic barycentric lookup for fast terrain queries (O(log N))
+        from shapely.strtree import STRtree
+
+        src_tri_polys: List[Polygon] = []
+        src_tri_data: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = []
+        for t in src_tris:
+            a, b, c = src_verts[t[0]], src_verts[t[1]], src_verts[t[2]]
+            src_tri_polys.append(Polygon([(a[0], a[1]), (b[0], b[1]), (c[0], c[1])]))
+            src_tri_data.append((a, b, c))
+        src_tree = STRtree(src_tri_polys)
+
+        def _point_in_tri_2d(px: float, py: float, a, b, c) -> bool:
+            denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+            if abs(denom) <= 1e-12:
+                return False
+            w0 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) / denom
+            w1 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) / denom
+            w2 = 1.0 - w0 - w1
+            return w0 >= -1e-6 and w1 >= -1e-6 and w2 >= -1e-6
+
+        def _query_src_z(px: float, py: float, fallback_z: float = 0.0) -> Optional[float]:
+            pt = Point(px, py)
+            for idx in src_tree.query(pt):
+                a, b, c = src_tri_data[int(idx)]
+                if _point_in_tri_2d(px, py, a, b, c):
+                    return _bary_interp_z(px, py, a, b, c)
+            return fallback_z
+
+        # Only cut where excavated floor is strictly BELOW original terrain (no floating caps!)
+        cut_items: List[Tuple[Polygon, float]] = []
+        for poly, target_z in excav_items:
+            rp = poly.representative_point()
+            sz = _query_src_z(float(rp.x), float(rp.y), fallback_z=target_z)
+            if sz is None or target_z < sz - 1e-4:
+                cut_items.append((poly, target_z))
+
+        if not cut_items:
+            zs = [v[2] for v in src_verts]
+            return {
+                "period_id": frame["period_id"],
+                "period_name": frame["period_name"],
+                "source_surface_id": source.surface_id,
+                "source_surface_name": source.name,
+                "vertices": [[round(x, 3), round(y, 3), round(z, 3)] for x, y, z in src_verts],
+                "triangles": src_tris,
+                "vertex_count": len(src_verts),
+                "triangle_count": len(src_tris),
+                "depressed_vertex_count": 0,
+                "min_rl": round(min(zs), 3) if zs else None,
+                "max_rl": round(max(zs), 3) if zs else None,
+            }
+
+        excav_items = cut_items
+        union_all = unary_union([it[0] for it in excav_items])
+        union_prep = prep(union_all)
+        u_minx, u_miny, u_maxx, u_maxy = union_all.bounds
+
+        # Deduplicated vertex emitter
+        out_verts: List[List[float]] = []
+        v_cache: Dict[Tuple[int, int, int], int] = {}
+        out_tris: List[List[int]] = []
+
+        def _emit_v(x: float, y: float, z: float) -> int:
+            key = (int(round(x * 1000.0)), int(round(y * 1000.0)), int(round(z * 1000.0)))
+            idx = v_cache.get(key)
+            if idx is None:
+                idx = len(out_verts)
+                out_verts.append([round(x, 3), round(y, 3), round(z, 3)])
+                v_cache[key] = idx
+            return idx
+
+        # Collect boundary breakpoints where terrain triangle edges cross the pit boundary
+        boundary_pts: List[Tuple[float, float]] = []
+
+        # 1. Preserve untouched terrain verbatim; clip only intersecting triangles via STRtree + CDT
+        hit_tri_idxs = {int(i) for i in src_tree.query(union_all)}
+        for ti, (a, b, c) in enumerate(src_tri_data):
+            if ti not in hit_tri_idxs:
+                out_tris.append([_emit_v(*a), _emit_v(*b), _emit_v(*c)])
+                continue
+            tri_pg = src_tri_polys[ti]
+            if not union_prep.intersects(tri_pg):
+                out_tris.append([_emit_v(*a), _emit_v(*b), _emit_v(*c)])
+                continue
+            rem = tri_pg.difference(union_all)
+            for pg in _extract_polygons(rem):
+                for p0, p1, p2 in _triangulate_polygon_cdt(pg):
+                    z0 = _bary_interp_z(p0[0], p0[1], a, b, c)
+                    z1 = _bary_interp_z(p1[0], p1[1], a, b, c)
+                    z2 = _bary_interp_z(p2[0], p2[1], a, b, c)
+                    out_tris.append([_emit_v(p0[0], p0[1], z0), _emit_v(p1[0], p1[1], z1), _emit_v(p2[0], p2[1], z2)])
+                for bx, by in list(pg.exterior.coords)[:-1]:
+                    boundary_pts.append((float(bx), float(by)))
+
+        # Build pre-indexed neighbor floor lookup for shared interior walls (never shoot through shallower blocks!)
+        from shapely.geometry import LineString
+
+        eff_items: List[Tuple[Polygon, float]] = []
+        claimed = None
+        for poly, target_z in excav_items:
+            eff_poly = poly if claimed is None else poly.difference(claimed)
+            for pg in _extract_polygons(eff_poly):
+                eff_items.append((pg, target_z))
+            claimed = poly if claimed is None else unary_union([claimed, poly])
+
+        # 2. Emit exact CDT floor caps & inward-facing vertical bench walls (subdivided at terrain breakpoints)
+        depressed_count = 0
+        for pg, target_z in eff_items:
+            for p0, p1, p2 in _triangulate_polygon_cdt(pg):
+                out_tris.append([
+                    _emit_v(p0[0], p0[1], target_z),
+                    _emit_v(p1[0], p1[1], target_z),
+                    _emit_v(p2[0], p2[1], target_z),
+                ])
+                depressed_count += 1
+
+            # Inward-facing vertical bench walls (CCW exterior -> interior is to the LEFT; CW hole -> interior is to the LEFT)
+            rings = [pg.exterior] + list(pg.interiors)
+            for r_idx, ring in enumerate(rings):
+                rc = list(ring.coords)
+                if len(rc) < 2:
+                    continue
+                is_ext = r_idx == 0
+                # Ensure CCW for exterior and CW for interior hole so pit interior is always to the LEFT of edge P0->P1
+                signed_a = 0.0
+                for k in range(len(rc) - 1):
+                    signed_a += float(rc[k][0]) * float(rc[k + 1][1]) - float(rc[k + 1][0]) * float(rc[k][1])
+                if (is_ext and signed_a < 0.0) or ((not is_ext) and signed_a > 0.0):
+                    rc = list(reversed(rc))
+
+                for i in range(len(rc) - 1):
+                    x0, y0 = float(rc[i][0]), float(rc[i][1])
+                    x1, y1 = float(rc[i + 1][0]), float(rc[i + 1][1])
+                    dx, dy = x1 - x0, y1 - y0
+                    elen = math.hypot(dx, dy)
+                    if elen <= 1e-6:
+                        continue
+                    # Outward unit normal points to the RIGHT of directed edge P0->P1
+                    nx_out, ny_out = dy / elen, -dx / elen
+                    seg_ls = LineString([(x0, y0), (x1, y1)])
+                    mnx, mxx = min(x0, x1) - 1e-3, max(x0, x1) + 1e-3
+                    mny, mxy = min(y0, y1) - 1e-3, max(y0, y1) + 1e-3
+
+                    # Collect ALL split points along this edge from neighboring blocks AND terrain crossings
+                    raw_splits: List[Tuple[float, float, float]] = [(0.0, x0, y0), (1.0, x1, y1)]
+                    for other_pg, _other_z in eff_items:
+                        if other_pg is pg:
+                            continue
+                        ob = other_pg.bounds
+                        if ob[2] < mnx or ob[0] > mxx or ob[3] < mny or ob[1] > mxy:
+                            continue
+                        for oring in [other_pg.exterior] + list(other_pg.interiors):
+                            for ox, oy in list(oring.coords)[:-1]:
+                                ox_f, oy_f = float(ox), float(oy)
+                                if mnx <= ox_f <= mxx and mny <= oy_f <= mxy:
+                                    if seg_ls.distance(Point(ox_f, oy_f)) <= 1e-3:
+                                        t_par = ((ox_f - x0) * dx + (oy_f - y0) * dy) / (elen * elen)
+                                        if 1e-4 < t_par < 1.0 - 1e-4:
+                                            raw_splits.append((t_par, ox_f, oy_f))
+                    for bx, by in boundary_pts:
+                        if mnx <= bx <= mxx and mny <= by <= mxy:
+                            if seg_ls.distance(Point(bx, by)) <= 1e-3:
+                                t_par = ((bx - x0) * dx + (by - y0) * dy) / (elen * elen)
+                                if 1e-4 < t_par < 1.0 - 1e-4:
+                                    raw_splits.append((t_par, bx, by))
+
+                    raw_splits.sort(key=lambda sp: sp[0])
+                    seg_pts: List[Tuple[float, float, float]] = [raw_splits[0]]
+                    for sp in raw_splits[1:]:
+                        if sp[0] - seg_pts[-1][0] > 1e-4:
+                            seg_pts.append(sp)
+
+                    # Probe EACH sub-segment independently so staggered block seams never hole or spike
+                    for k in range(len(seg_pts) - 1):
+                        sx0, sy0 = seg_pts[k][1], seg_pts[k][2]
+                        sx1, sy1 = seg_pts[k + 1][1], seg_pts[k + 1][2]
+                        if math.hypot(sx1 - sx0, sy1 - sy0) <= 1e-6:
+                            continue
+                        mx = 0.5 * (sx0 + sx1) + nx_out * 1e-3
+                        my = 0.5 * (sy0 + sy1) + ny_out * 1e-3
+                        probe_pt = Point(mx, my)
+
+                        opp_z_override: Optional[float] = None
+                        adjacent_to_deeper = False
+                        for other_pg, other_z in eff_items:
+                            if other_pg is pg:
+                                continue
+                            if other_pg.covers(probe_pt):
+                                if other_z <= target_z + 1e-4:
+                                    adjacent_to_deeper = True
+                                    break
+                                opp_z_override = other_z if opp_z_override is None else min(opp_z_override, other_z)
+                        if adjacent_to_deeper:
+                            continue
+
+                        top0 = opp_z_override if opp_z_override is not None else max(target_z, _query_src_z(sx0, sy0, target_z) or target_z)
+                        top1 = opp_z_override if opp_z_override is not None else max(target_z, _query_src_z(sx1, sy1, target_z) or target_z)
+                        if top0 <= target_z + 1e-4 and top1 <= target_z + 1e-4:
+                            continue
+                        i_t0 = _emit_v(sx0, sy0, top0)
+                        i_t1 = _emit_v(sx1, sy1, top1)
+                        i_b0 = _emit_v(sx0, sy0, target_z)
+                        i_b1 = _emit_v(sx1, sy1, target_z)
+                        # Inward-facing winding: normal points LEFT of P0->P1 (into open pit air!)
+                        if i_t0 != i_b0 or i_t1 != i_b1:
+                            out_tris.append([i_t0, i_b1, i_b0])
+                            out_tris.append([i_t0, i_t1, i_b1])
+
+        min_rl = min((v[2] for v in out_verts), default=None)
+        max_rl = max((v[2] for v in out_verts), default=None)
         return {
             "period_id": frame["period_id"],
             "period_name": frame["period_name"],
             "source_surface_id": source.surface_id,
             "source_surface_name": source.name,
             "vertices": out_verts,
-            "triangles": source.triangle_data,
+            "triangles": out_tris,
             "vertex_count": len(out_verts),
-            "triangle_count": len(source.triangle_data),
+            "triangle_count": len(out_tris),
             "depressed_vertex_count": depressed_count,
-            "min_rl": round(min_rl, 3) if math.isfinite(min_rl) else None,
-            "max_rl": round(max_rl, 3) if math.isfinite(max_rl) else None,
+            "min_rl": round(min_rl, 3) if min_rl is not None and math.isfinite(min_rl) else None,
+            "max_rl": round(max_rl, 3) if max_rl is not None and math.isfinite(max_rl) else None,
         }

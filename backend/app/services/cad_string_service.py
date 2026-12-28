@@ -334,11 +334,25 @@ class CADStringService:
         return string
     
     def delete_string(self, string_id: str) -> bool:
-        """Delete a CAD string."""
+        """Delete a CAD string (preserving sibling boolean component parts instead of cascading)."""
         string = self.get_string(string_id)
         if not string:
             return False
-        
+
+        # Detach non-hole sibling parts before deleting root so ON DELETE CASCADE only removes this string's holes
+        siblings = (
+            self.db.query(CADString)
+            .filter(CADString.parent_string_id == string.string_id, CADString.string_type != "hole")
+            .order_by(CADString.created_at.asc(), CADString.string_id.asc())
+            .all()
+        )
+        if siblings:
+            new_root = siblings[0]
+            new_root.parent_string_id = string.parent_string_id
+            for other in siblings[1:]:
+                other.parent_string_id = new_root.string_id
+            self.db.flush()
+
         self.db.delete(string)
         self.db.commit()
         return True
@@ -950,16 +964,51 @@ class CADStringService:
         geom = StringGeometry(vertices=vertices, is_closed=bool(getattr(string, "is_closed", False)))
         return geom.length_3d
     
+    @staticmethod
+    def _net_polygon_areas(
+        outer_verts: List[Tuple[float, float, float]],
+        hole_verts_list: List[List[Tuple[float, float, float]]],
+    ) -> Tuple[float, float, float]:
+        """Compute (gross_area_m2, hole_area_m2, net_area_m2) via Shapely (no overlapping-hole double subtraction)."""
+        gross = float(StringGeometry(vertices=outer_verts, is_closed=True).area or 0.0)
+        valid_holes = [[(float(p[0]), float(p[1])) for p in hv] for hv in hole_verts_list if len(hv) >= 3]
+        if not valid_holes:
+            return gross, 0.0, gross
+        try:
+            from shapely.geometry import Polygon as _ShPoly
+            from shapely.ops import unary_union as _sh_union
+
+            ext_poly = _ShPoly([(float(p[0]), float(p[1])) for p in outer_verts])
+            if not ext_poly.is_valid:
+                ext_poly = ext_poly.buffer(0)
+            h_polys = []
+            for hr in valid_holes:
+                hp = _ShPoly(hr)
+                if not hp.is_valid:
+                    hp = hp.buffer(0)
+                if not hp.is_empty and hp.area > 1e-9:
+                    h_polys.append(hp)
+            if not h_polys:
+                return float(ext_poly.area), 0.0, float(ext_poly.area)
+            net_poly = ext_poly.difference(_sh_union(h_polys))
+            net_a = max(0.0, float(net_poly.area))
+            gross_a = float(ext_poly.area)
+            return gross_a, max(0.0, gross_a - net_a), net_a
+        except Exception:
+            hole_a = sum(float(StringGeometry(vertices=hv, is_closed=True).area or 0.0) for hv in hole_verts_list if len(hv) >= 3)
+            return gross, hole_a, max(0.0, gross - hole_a)
+
     def calculate_area(self, string_id: str) -> Optional[float]:
         """Calculate net area of closed polygon (subtracting linked interior hole rings)."""
         string = self.get_string(string_id)
         if not string or not string.is_closed:
             return None
 
-        geom = StringGeometry(vertices=self._get_vertices(string), is_closed=True)
-        outer_area = float(geom.area)
+        outer_verts = self._get_vertices(string)
+        if len(outer_verts) < 3:
+            return 0.0
         if getattr(string, "string_type", None) == "hole":
-            return outer_area
+            return float(StringGeometry(vertices=outer_verts, is_closed=True).area or 0.0)
         holes = (
             self.db.query(CADString)
             .filter(
@@ -968,11 +1017,8 @@ class CADStringService:
             )
             .all()
         )
-        hole_area = sum(
-            float(StringGeometry(vertices=self._get_vertices(h), is_closed=True).area)
-            for h in holes
-        )
-        return max(0.0, outer_area - hole_area)
+        _gross, _hole, net = self._net_polygon_areas(outer_verts, [self._get_vertices(h) for h in holes])
+        return net
     
     def calculate_gradient(self, string_id: str) -> Optional[GradientInfo]:
         """
@@ -1272,7 +1318,16 @@ class CADStringService:
             return None
         verts = self._get_vertices(string)
         geom = StringGeometry(vertices=verts, is_closed=bool(string.is_closed))
-        area_m2 = geom.area or 0.0
+        gross_area_m2 = geom.area or 0.0
+        hole_area_m2 = 0.0
+        area_m2 = gross_area_m2
+        if string.is_closed and len(verts) >= 3 and getattr(string, "string_type", None) != "hole":
+            holes = (
+                self.db.query(CADString)
+                .filter(CADString.parent_string_id == string.string_id, CADString.string_type == "hole")
+                .all()
+            )
+            gross_area_m2, hole_area_m2, area_m2 = self._net_polygon_areas(verts, [self._get_vertices(h) for h in holes])
 
         segs = []
         n = len(verts)
@@ -1314,6 +1369,8 @@ class CADStringService:
             "length_3d_m": round(geom.length_3d, 2),
             "area_m2": round(area_m2, 2),
             "area_ha": round(area_m2 / 10000.0, 4),
+            "gross_area_m2": round(gross_area_m2, 2),
+            "hole_area_m2": round(hole_area_m2, 2),
             "centroid": [round(cx, 2), round(cy, 2), round(cz, 2)],
             "min_z_m": round(min((v[2] for v in verts), default=0.0), 2),
             "max_z_m": round(max((v[2] for v in verts), default=0.0), 2),
@@ -1450,6 +1507,7 @@ class CADStringService:
                 layer=base_layer,
                 color=base_color,
                 elevation=round(p_mean_z, 2),
+                parent_string_id=(created_strings[0].string_id if idx > 0 else None),
             )
             created_strings.append(comp_str)
             for h_idx, ring in enumerate(pg.interiors):

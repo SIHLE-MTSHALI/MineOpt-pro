@@ -871,13 +871,22 @@ def import_surface_file(
                 arr = src.read(1, out_shape=(out_h, out_w)).astype(float)
                 if src.nodata is not None:
                     arr = np.where(arr == src.nodata, np.nan, arr)
+                if abs(float(src.transform.b)) > 1e-6 or abs(float(src.transform.d)) > 1e-6:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Rotated/sheared GeoTIFF transforms are not supported for direct grid import; reproject to north-up first.",
+                    )
+                if float(src.transform.e) > 0:
+                    arr = np.flipud(arr)
                 b = src.bounds
-                dx = (b.right - b.left) / max(out_w, 1)
+                dx = abs(float(b.right - b.left)) / max(out_w, 1)
+                dy = abs(float(b.top - b.bottom)) / max(out_h, 1)
                 tin = svc.create_tin_from_grid(
-                    grid_data=np.flipud(arr),
-                    x_origin=float(b.left),
-                    y_origin=float(b.bottom),
-                    cell_size=float(dx),
+                    grid_data=arr,
+                    x_origin=float(b.left) + 0.5 * dx,
+                    y_origin=float(b.bottom) + 0.5 * dy,
+                    cell_size=dx,
+                    cell_size_y=dy,
                     nodata=float(-9999.0),
                     name=surf_name,
                     surface_type=surface_type,
@@ -917,6 +926,8 @@ def import_surface_file(
         area_m2=svc.calculate_surface_area(tin),
         extent_min=[extent_min.x, extent_min.y, extent_min.z],
         extent_max=[extent_max.x, extent_max.y, extent_max.z],
+        source_type=ext.lstrip("."),
+        source_reference=filename,
         created_at=datetime.utcnow(),
     )
 
