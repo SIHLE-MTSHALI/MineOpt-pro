@@ -20,6 +20,7 @@ from ..domain.models_resource import ActivityArea, MaterialType
 from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_shift_scheduling import ShiftAssignment
 from .report_branding import REPORT_BRAND_CSS, render_brand_footer, render_brand_header
+from .time_contract import resolve_site_timezone, to_site_local_naive
 
 
 DEFAULT_CAPEX = [
@@ -488,6 +489,9 @@ class BudgetService:
         shift_hours_source = "shift_assignments" if shift_hours_by_period else "none"
         labor_modeled = False
 
+        # Resolve effective site/calendar timezone BEFORE bucketing period_id=None actuals (FIN-7-01)
+        cal_tz = resolve_site_timezone(self.db, site_id, calendar_id=selected_cal_id)
+
         # Actual production records filtered strictly to a single reporting basis & calendar (FIN-04 / CAL-F10)
         actuals = (
             self.db.query(ActualProductionRecord)
@@ -509,11 +513,11 @@ class BudgetService:
                 actuals_excluded_count += 1
                 continue
             if not act.period_id:
-                # Date-match period_id=None actuals into the enclosing period [start, end)
+                # Date-match period_id=None actuals into the enclosing period [start, end) in site-local time
                 matched_pid = None
                 r_dt = getattr(act, "record_date", None)
                 if r_dt is not None and periods:
-                    r_naive = r_dt.astimezone(datetime.timezone.utc).replace(tzinfo=None) if r_dt.tzinfo is not None else r_dt
+                    r_naive = to_site_local_naive(r_dt, cal_tz)
                     for p_cand in periods:
                         if (
                             p_cand.start_datetime is not None
@@ -534,12 +538,6 @@ class BudgetService:
             else:
                 actuals_excluded_other_cal_count += 1
                 actuals_excluded_other_cal_tonnes += max(0.0, float(act.actual_tonnes or 0.0))
-
-        cal_tz = "UTC"
-        if selected_cal_id is not None:
-            cal_obj = self.db.query(Calendar).filter(Calendar.calendar_id == selected_cal_id).first()
-            if cal_obj is not None and getattr(cal_obj, "timezone", None):
-                cal_tz = str(cal_obj.timezone)
 
         if tasks and periods:
             from .calendar_service import elapsed_hours as _cal_elapsed_hours

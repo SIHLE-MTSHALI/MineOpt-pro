@@ -28,6 +28,12 @@ from ..domain.models_reconciliation import ActualProductionRecord, Reconciliatio
 from ..domain.models_resource import ActivityArea
 from ..domain.models_scheduling import ScheduleVersion, Task
 from .surface_service import get_surface_service
+from .time_contract import (
+    elapsed_hours_between,
+    resolve_site_timezone,
+    site_now_local_naive,
+    to_site_local_naive,
+)
 
 
 def _polygon_area_2d(pts: List[List[float]]) -> float:
@@ -134,17 +140,18 @@ class ReconciliationService:
             .filter(ActivityArea.site_id == site_id, ActivityArea.is_locked.is_(False))
             .all()
         )
+        site_tz = resolve_site_timezone(self.db, site_id, period_id=period_id)
         if record_date is not None:
-            rdate = record_date
+            rdate = to_site_local_naive(record_date, site_tz)
         elif period_id:
             per = self.db.query(Period).filter(Period.period_id == period_id).first()
             rdate = (
-                per.start_datetime
+                to_site_local_naive(per.start_datetime, site_tz)
                 if per is not None and per.start_datetime is not None
-                else datetime.now(timezone.utc).replace(tzinfo=None)
+                else site_now_local_naive(site_tz)
             )
         else:
-            rdate = datetime.now(timezone.utc).replace(tzinfo=None)
+            rdate = site_now_local_naive(site_tz)
         total_depleted = 0.0
         blocks_updated: List[Dict[str, Any]] = []
 
@@ -267,18 +274,27 @@ class ReconciliationService:
             if src not in {"survey", "weighbridge", "plant_feed", "lab_assay"}:
                 src = "weighbridge"
 
+            row_period_id = norm.get("period_id") or None
+            row_tz = resolve_site_timezone(self.db, site_id, period_id=row_period_id)
             date_str = norm.get("record_date") or norm.get("date")
-            rdate = datetime.now(timezone.utc).replace(tzinfo=None)
+            rdate = site_now_local_naive(row_tz)
             if date_str:
                 try:
-                    parsed_dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-                    rdate = (
-                        parsed_dt.astimezone(timezone.utc).replace(tzinfo=None)
-                        if parsed_dt.tzinfo is not None
-                        else parsed_dt
-                    )
-                except ValueError:
-                    pass
+                    rdate = to_site_local_naive(date_str.replace("Z", "+00:00"), row_tz)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"INVALID_RECORD_DATE: malformed record_date '{date_str}' in CSV row"
+                    ) from exc
+
+            if row_period_id:
+                p_chk = self.db.query(Period).filter(Period.period_id == row_period_id).first()
+                if p_chk is None:
+                    raise ValueError(f"PERIOD_NOT_FOUND: period_id '{row_period_id}' not found")
+                from ..domain.models_calendar import Calendar as _Cal
+
+                c_chk = self.db.query(_Cal).filter(_Cal.calendar_id == p_chk.calendar_id).first()
+                if c_chk is None or c_chk.site_id != site_id:
+                    raise ValueError(f"PERIOD_SITE_MISMATCH: period_id '{row_period_id}' does not belong to site '{site_id}'")
 
             loc_name = (norm.get("area_or_node") or norm.get("area_name") or norm.get("node_name") or "").lower()
             explicit_area = norm.get("area_id") or None
@@ -289,6 +305,10 @@ class ReconciliationService:
                     f"and node_id='{explicit_node}' (SIX-15)."
                 )
             if explicit_area or explicit_node:
+                if explicit_area and explicit_area not in set(areas.values()):
+                    raise ValueError(f"AREA_SITE_MISMATCH: area_id '{explicit_area}' does not belong to site '{site_id}'")
+                if explicit_node and explicit_node not in set(nodes.values()):
+                    raise ValueError(f"NODE_SITE_MISMATCH: node_id '{explicit_node}' does not belong to site '{site_id}'")
                 area_id = explicit_area
                 node_id = explicit_node
             elif src == "survey":
@@ -371,27 +391,12 @@ class ReconciliationService:
         horizon_end: Optional[datetime] = end_date
         warnings: List[str] = []
 
-        def _naive_utc(d: Optional[datetime]) -> Optional[datetime]:
-            if d is None:
-                return None
-            if d.tzinfo is not None:
-                return d.astimezone(timezone.utc).replace(tzinfo=None)
-            return d
-
-        # SIX-13: Strictly reject reversed or zero-length reconciliation windows!
-        if start_date is not None and end_date is not None:
-            sd_chk = _naive_utc(start_date)
-            ed_chk = _naive_utc(end_date)
-            if sd_chk is not None and ed_chk is not None and sd_chk >= ed_chk:
-                raise ValueError(
-                    f"INVALID_HORIZON: start_date ({sd_chk.isoformat()}) must be strictly before "
-                    f"end_date ({ed_chk.isoformat()})."
-                )
-
+        site_tz = resolve_site_timezone(self.db, site_id)
+        tasks: List[Task] = []
+        period_map: Dict[str, Period] = {}
         if sv:
             tasks = self.db.query(Task).filter(Task.schedule_version_id == sv.version_id).all()
             period_ids = [t.period_id for t in tasks if t.period_id]
-            period_map: Dict[str, Period] = {}
             if period_ids:
                 periods = (
                     self.db.query(Period)
@@ -399,32 +404,60 @@ class ReconciliationService:
                     .all()
                 )
                 period_map = {p.period_id: p for p in periods}
-                starts = [p.start_datetime for p in periods if p.start_datetime is not None]
-                ends = [p.end_datetime for p in periods if p.end_datetime is not None]
+                cal_ids_in_plan = sorted({p.calendar_id for p in periods if p.calendar_id})
+                if len(cal_ids_in_plan) == 1:
+                    site_tz = resolve_site_timezone(self.db, site_id, calendar_id=cal_ids_in_plan[0])
+                elif len(cal_ids_in_plan) > 1:
+                    warnings.append(
+                        f"MIXED_CALENDAR_PLAN: Schedule references {len(cal_ids_in_plan)} calendars; "
+                        f"using site default timezone '{site_tz}' for horizon comparison."
+                    )
+
+        def _local_naive(d: Optional[datetime]) -> Optional[datetime]:
+            if d is None:
+                return None
+            return to_site_local_naive(d, site_tz)
+
+        # SIX-13: Strictly reject reversed or zero-length reconciliation windows!
+        if start_date is not None and end_date is not None:
+            sd_chk = _local_naive(start_date)
+            ed_chk = _local_naive(end_date)
+            if sd_chk is not None and ed_chk is not None and sd_chk >= ed_chk:
+                raise ValueError(
+                    f"INVALID_HORIZON: start_date ({sd_chk.isoformat()}) must be strictly before "
+                    f"end_date ({ed_chk.isoformat()})."
+                )
+
+        if sv:
+            if period_map:
+                starts = [p.start_datetime for p in period_map.values() if p.start_datetime is not None]
+                ends = [p.end_datetime for p in period_map.values() if p.end_datetime is not None]
                 if horizon_start is None and starts:
                     horizon_start = min(starts)
                 if horizon_end is None and ends:
                     horizon_end = max(ends)
 
-            hs_plan = _naive_utc(horizon_start)
-            he_plan = _naive_utc(horizon_end)
+            hs_plan = _local_naive(horizon_start)
+            he_plan = _local_naive(horizon_end)
             prorated_tasks = 0
             for t in tasks:
                 qty = float(t.planned_quantity or 0.0)
                 if qty <= 0.0:
                     continue
                 p_obj = period_map.get(t.period_id) if t.period_id else None
-                t_s = _naive_utc(p_obj.start_datetime if p_obj else t.start_datetime)
-                t_e = _naive_utc(p_obj.end_datetime if p_obj else t.end_datetime)
+                t_s = _local_naive(p_obj.start_datetime if p_obj else t.start_datetime)
+                t_e = _local_naive(p_obj.end_datetime if p_obj else t.end_datetime)
                 frac = 1.0
                 if (hs_plan is not None or he_plan is not None) and t_s is not None and t_e is not None and t_e > t_s:
                     ov_s = max(t_s, hs_plan) if hs_plan is not None else t_s
                     ov_e = min(t_e, he_plan) if he_plan is not None else t_e
                     if ov_e <= ov_s:
                         continue
-                    total_s = (t_e - t_s).total_seconds()
-                    ov_sec = (ov_e - ov_s).total_seconds()
-                    frac = max(0.0, min(1.0, ov_sec / total_s))
+                    total_h = elapsed_hours_between(t_s, t_e, site_tz)
+                    ov_h = elapsed_hours_between(ov_s, ov_e, site_tz)
+                    if total_h <= 0.0:
+                        continue
+                    frac = max(0.0, min(1.0, ov_h / total_h))
                     if 0.0 < frac < 1.0 - 1e-6:
                         prorated_tasks += 1
                 elif (hs_plan is not None or he_plan is not None) and t_s is not None:
@@ -457,13 +490,13 @@ class ReconciliationService:
             .all()
         )
 
-        hs = _naive_utc(horizon_start)
-        he = _naive_utc(horizon_end)
+        hs = _local_naive(horizon_start)
+        he = _local_naive(horizon_end)
         records: List[ActualProductionRecord] = []
         excluded_out_of_horizon_records = 0
         excluded_out_of_horizon_tonnes = 0.0
         for r in all_records:
-            rd = _naive_utc(r.record_date)
+            rd = _local_naive(r.record_date)
             in_window = True
             if hs is not None and rd is not None and rd < hs:
                 in_window = False
@@ -493,7 +526,7 @@ class ReconciliationService:
 
         # SIX-14: Compute per-source date coverage & flag stale/partial survey vintages!
         def _cov_span(recs: List[ActualProductionRecord]) -> Optional[List[str]]:
-            ds = sorted(_naive_utc(r.record_date) for r in recs if r.record_date is not None)
+            ds = sorted(_local_naive(r.record_date) for r in recs if r.record_date is not None)
             if not ds:
                 return None
             return [ds[0].isoformat(), ds[-1].isoformat()]
@@ -510,9 +543,9 @@ class ReconciliationService:
             mine_source_records = survey_records
             mine_actual_t = survey_t
             # Detect stale survey compared against fresher weighbridge / plant_feed records (SIX-14)
-            surv_ds = sorted(_naive_utc(r.record_date) for r in survey_records if r.record_date is not None)
+            surv_ds = sorted(_local_naive(r.record_date) for r in survey_records if r.record_date is not None)
             other_ds = sorted(
-                _naive_utc(r.record_date)
+                _local_naive(r.record_date)
                 for r in (weigh_records + plant_records)
                 if r.record_date is not None
             )
@@ -672,7 +705,7 @@ class ReconciliationService:
                     record_id=str(uuid.uuid4()),
                     site_id=site_id,
                     source_type="survey",
-                    record_date=datetime.now(timezone.utc).replace(tzinfo=None),
+                    record_date=site_now_local_naive(resolve_site_timezone(self.db, site_id)),
                     node_id=node_id,
                     actual_tonnes=round(float(surveyed_tonnes), 2),
                     notes=f"Stockpile survey adjustment ({delta:+.1f} t): {reason}",

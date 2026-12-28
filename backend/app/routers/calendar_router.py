@@ -25,7 +25,7 @@ class CalendarCreateRequest(FiniteBaseModel):
     description: Optional[str] = None
     fiscal_year_start_month: int = Field(1, ge=1, le=12)
     week_start_day: int = Field(0, ge=0, le=6)
-    timezone: str = "UTC"
+    timezone: Optional[str] = None
     is_default: bool = False
 
 
@@ -54,7 +54,7 @@ class CalendarGenerateRequest(FiniteBaseModel):
     working_days_of_week: Optional[List[int]] = None
     fiscal_year_start_month: int = Field(1, ge=1, le=12)
     week_start_day: int = Field(0, ge=0, le=6)
-    timezone: str = "UTC"
+    timezone: Optional[str] = None
     is_default: bool = False
     custom_hours: Optional[float] = Field(None, gt=0.0)
     custom_days: Optional[int] = Field(None, ge=1)
@@ -100,6 +100,7 @@ def generate_calendar(payload: CalendarGenerateRequest, db: Session = Depends(ge
     site = db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first()
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")
+    effective_tz = (payload.timezone or "").strip() or (getattr(site, "time_zone", None) or "UTC")
     try:
         return calendar_service.generate_flexible_calendar(
             db=db,
@@ -115,7 +116,7 @@ def generate_calendar(payload: CalendarGenerateRequest, db: Session = Depends(ge
             working_days_of_week=payload.working_days_of_week,
             fiscal_year_start_month=payload.fiscal_year_start_month,
             week_start_day=payload.week_start_day,
-            timezone=payload.timezone,
+            timezone=effective_tz,
             is_default=payload.is_default,
             custom_hours=payload.custom_hours,
             custom_days=payload.custom_days,
@@ -156,8 +157,9 @@ def create_calendar(payload: CalendarCreateRequest, db: Session = Depends(get_db
             models_calendar.Calendar.site_id == payload.site_id
         ).update({"is_default": False}, synchronize_session=False)
 
+    effective_tz = (payload.timezone or "").strip() or (getattr(site, "time_zone", None) or "UTC")
     try:
-        tz_name = calendar_service.validate_timezone(payload.timezone)
+        tz_name = calendar_service.validate_timezone(effective_tz)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -235,8 +237,11 @@ def update_calendar(
         cal.week_start_day = payload.week_start_day
         settings_changed = True
     if payload.timezone is not None:
+        raw_tz = payload.timezone.strip()
+        if not raw_tz:
+            raise HTTPException(status_code=400, detail="timezone cannot be blank")
         try:
-            new_tz = calendar_service.validate_timezone(payload.timezone)
+            new_tz = calendar_service.validate_timezone(raw_tz)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if new_tz != cal.timezone:
