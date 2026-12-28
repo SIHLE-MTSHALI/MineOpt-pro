@@ -298,6 +298,12 @@ class ReportGeneratorService:
         options: Dict
     ) -> GeneratedReport:
         """Generate equipment utilisation report."""
+        version = self._get_schedule(schedule_version_id)
+        if not version:
+            return self._generate_error_report('equipment_utilisation', 'Schedule version not found')
+
+        from .time_contract import elapsed_hours_between, resolve_site_timezone
+
         task_query = self.db.query(Task)\
             .filter(Task.schedule_version_id == schedule_version_id)
         if period_ids:
@@ -311,39 +317,69 @@ class ReportGeneratorService:
             if rid not in resource_stats:
                 resource_stats[rid] = {
                     'resource_id': rid,
-                    'scheduled_hours': 0,
-                    'total_tonnes': 0,
+                    'scheduled_hours': 0.0,
+                    'total_tonnes': 0.0,
                     'task_count': 0
                 }
             resource_stats[rid]['scheduled_hours'] += float(task.duration_hours or 0.0)
-            resource_stats[rid]['total_tonnes'] += task.planned_quantity or 0
+            resource_stats[rid]['total_tonnes'] += float(task.planned_quantity or 0.0)
             resource_stats[rid]['task_count'] += 1
         
-        # Calculate utilisation from actual Period working_hours / duration_hours
-        pids = list({t.period_id for t in tasks if t.period_id})
+        # Calculate utilisation from actual site-scoped Period effective_working_hours (never invent 12h/100%)
+        from ..domain.models_calendar import Calendar
+
+        pids = list(dict.fromkeys(period_ids)) if period_ids else list({t.period_id for t in tasks if t.period_id})
         shift_hours = 0.0
+        non_working_period_count = 0
         if pids:
-            p_rows = self.db.query(Period).filter(Period.period_id.in_(pids)).all()
+            p_rows = (
+                self.db.query(Period)
+                .join(Calendar, Period.calendar_id == Calendar.calendar_id)
+                .filter(Period.period_id.in_(pids), Calendar.site_id == version.site_id)
+                .all()
+            )
+            tz_by_cal: Dict[str, str] = {}
             for p_row in p_rows:
-                wh = getattr(p_row, 'working_hours', None)
-                dh = getattr(p_row, 'duration_hours', None)
-                if wh is not None:
-                    shift_hours += float(wh)
-                elif dh is not None:
-                    shift_hours += float(dh)
+                if not p_row.is_working_period or p_row.is_maintenance_window:
+                    non_working_period_count += 1
+                    continue
+                if p_row.calendar_id not in tz_by_cal:
+                    tz_by_cal[p_row.calendar_id] = resolve_site_timezone(
+                        self.db, version.site_id, calendar_id=p_row.calendar_id
+                    )
+                cal_tz = tz_by_cal[p_row.calendar_id]
+                if p_row.duration_hours is not None and float(p_row.duration_hours) > 0.0:
+                    dur_h = float(p_row.duration_hours)
                 elif p_row.start_datetime and p_row.end_datetime:
-                    shift_hours += max(0.0, (p_row.end_datetime - p_row.start_datetime).total_seconds() / 3600.0)
-        if shift_hours <= 0.0 and pids:
-            shift_hours = float(len(pids)) * 12.0
+                    try:
+                        dur_h = max(0.0, elapsed_hours_between(p_row.start_datetime, p_row.end_datetime, cal_tz))
+                    except ValueError:
+                        dur_h = max(0.0, (p_row.end_datetime - p_row.start_datetime).total_seconds() / 3600.0)
+                else:
+                    dur_h = 0.0
+                if p_row.working_hours is not None:
+                    eff_h = max(0.0, min(float(p_row.working_hours), dur_h))
+                else:
+                    eff_h = dur_h
+                if eff_h <= 0.0:
+                    non_working_period_count += 1
+                else:
+                    shift_hours += eff_h
+
         resource_data = []
         for rs in resource_stats.values():
-            utilisation = (rs['scheduled_hours'] / shift_hours * 100) if shift_hours > 0 else 0
+            utilisation: Optional[float] = (
+                round(rs['scheduled_hours'] / shift_hours * 100.0, 1)
+                if shift_hours > 0.0
+                else None
+            )
             resource_data.append({
                 'resource': rs['resource_id'],
                 'scheduled_hours': round(rs['scheduled_hours'], 1),
+                'effective_available_hours': round(shift_hours, 1),
                 'total_tonnes': round(rs['total_tonnes'], 0),
                 'task_count': rs['task_count'],
-                'utilisation_pct': round(utilisation, 1)
+                'utilisation_pct': utilisation,
             })
         
         sections = [
@@ -355,14 +391,19 @@ class ReportGeneratorService:
             )
         ]
         
-        avg_utilisation = sum(r['utilisation_pct'] for r in resource_data) / len(resource_data) if resource_data else 0
+        valid_utils = [r['utilisation_pct'] for r in resource_data if r['utilisation_pct'] is not None]
+        avg_utilisation: Optional[float] = (
+            round(sum(valid_utils) / len(valid_utils), 1) if valid_utils else None
+        )
         
         return GeneratedReport(
             metadata=self._create_metadata('equipment_utilisation', 'Equipment Utilisation Report', schedule_version_id),
             sections=sections,
             summary={
                 'resource_count': len(resource_stats),
-                'average_utilisation': round(avg_utilisation, 1)
+                'effective_available_hours': round(shift_hours, 1),
+                'non_working_periods': non_working_period_count,
+                'average_utilisation': avg_utilisation,
             }
         )
     
@@ -476,8 +517,10 @@ class ReportGeneratorService:
     ) -> GeneratedReport:
         """Generate ROM and product stockpile balance report."""
         balance_query = self.db.query(InventoryBalance)\
-            .filter(InventoryBalance.schedule_version_id == schedule_version_id)\
-            .order_by(InventoryBalance.node_id, InventoryBalance.period_id)
+            .filter(InventoryBalance.schedule_version_id == schedule_version_id)
+        if period_ids:
+            balance_query = balance_query.filter(InventoryBalance.period_id.in_(period_ids))
+        balance_query = balance_query.order_by(InventoryBalance.node_id, InventoryBalance.period_id)
         balances = balance_query.all()
         
         # Group by stockpile
@@ -570,6 +613,8 @@ class ReportGeneratorService:
         """Generate quality compliance report."""
         op_query = self.db.query(WashPlantOperatingPoint)\
             .filter(WashPlantOperatingPoint.schedule_version_id == schedule_version_id)
+        if period_ids:
+            op_query = op_query.filter(WashPlantOperatingPoint.period_id.in_(period_ids))
         ops = op_query.all()
         
         compliance_data = []
@@ -618,24 +663,106 @@ class ReportGeneratorService:
             task_query = task_query.filter(Task.period_id.in_(period_ids))
         tasks = task_query.all()
         
-        # Get comparable real actuals (ActualProductionRecord), never conflating FlowResult with actuals
+        # Get comparable real actuals (ActualProductionRecord), never dropping period_id=None records
+        from .calendar_service import get_default_calendar
         from .reconciliation_service import is_comparable_mine_survey_record
+        from .time_contract import resolve_site_timezone, to_site_local_naive
 
-        act_query = self.db.query(ActualProductionRecord).filter(
+        from ..domain.models_calendar import Calendar
+
+        period_filter = set(period_ids) if period_ids else None
+        task_pids = {t.period_id for t in tasks if t.period_id}
+        ref_pids = task_pids | (period_filter or set())
+        cal_ids: List[str] = []
+        if ref_pids:
+            cal_ids = sorted({
+                cid
+                for (cid,) in (
+                    self.db.query(Period.calendar_id)
+                    .join(Calendar, Period.calendar_id == Calendar.calendar_id)
+                    .filter(Period.period_id.in_(ref_pids), Calendar.site_id == version.site_id)
+                    .distinct()
+                    .all()
+                )
+                if cid
+            })
+        if not cal_ids:
+            def_cal = get_default_calendar(self.db, version.site_id)
+            if def_cal is not None:
+                cal_ids = [def_cal.calendar_id]
+
+        cal_periods_by_tz: List[Tuple[str, List[Period]]] = []
+        for cid in cal_ids:
+            c_tz = resolve_site_timezone(self.db, version.site_id, calendar_id=cid)
+            c_pers = (
+                self.db.query(Period)
+                .filter(Period.calendar_id == cid)
+                .order_by(Period.start_datetime.asc())
+                .all()
+            )
+            cal_periods_by_tz.append((c_tz, c_pers))
+
+        coverage_warnings: List[str] = []
+        if len(cal_ids) > 1:
+            coverage_warnings.append(
+                f"MULTI_CALENDAR_SCHEDULE: Schedule references {len(cal_ids)} calendars ({', '.join(cal_ids)}); "
+                "date-matching period_id=None actuals checks each referenced calendar in its own timezone."
+            )
+
+        all_actuals = self.db.query(ActualProductionRecord).filter(
             ActualProductionRecord.site_id == version.site_id
-        )
-        if period_ids:
-            act_query = act_query.filter(ActualProductionRecord.period_id.in_(period_ids))
-        all_actuals = act_query.all()
-        survey_actuals = [a for a in all_actuals if is_comparable_mine_survey_record(a)]
-        chosen_actuals = survey_actuals if survey_actuals else [
-            a for a in all_actuals if (getattr(a, 'source_type', None) or '').strip().lower() == 'weighbridge'
-        ]
+        ).all()
 
-        # Aggregate by period
-        planned_by_period = {}
-        actual_by_period = {}
-        
+        # Assign period_id using explicit value or site-local date-boundary resolver across referenced calendars
+        survey_by_period: Dict[str, List[ActualProductionRecord]] = {}
+        weigh_by_period: Dict[str, List[ActualProductionRecord]] = {}
+        unassigned_actuals = 0
+
+        for act in all_actuals:
+            is_survey = is_comparable_mine_survey_record(act)
+            is_weigh = (getattr(act, 'source_type', None) or '').strip().lower() == 'weighbridge'
+            if not is_survey and not is_weigh:
+                continue
+            matched_pid = act.period_id
+            if not matched_pid:
+                r_dt = getattr(act, 'record_date', None)
+                if r_dt is not None and cal_periods_by_tz:
+                    candidate_pids: List[str] = []
+                    for c_tz, c_pers in cal_periods_by_tz:
+                        r_naive = to_site_local_naive(r_dt, c_tz)
+                        for p_cand in c_pers:
+                            if (
+                                p_cand.start_datetime is not None
+                                and p_cand.end_datetime is not None
+                                and p_cand.start_datetime <= r_naive < p_cand.end_datetime
+                            ):
+                                candidate_pids.append(p_cand.period_id)
+                                break
+                    if candidate_pids:
+                        if period_filter is not None:
+                            matched_pid = next(
+                                (pid for pid in candidate_pids if pid in task_pids),
+                                next((pid for pid in candidate_pids if pid in period_filter), candidate_pids[0]),
+                            )
+                        else:
+                            matched_pid = next((pid for pid in candidate_pids if pid in task_pids), candidate_pids[0])
+                if not matched_pid:
+                    unassigned_actuals += 1
+                    continue
+            if period_filter is not None and matched_pid not in period_filter:
+                continue
+            if is_survey:
+                survey_by_period.setdefault(matched_pid, []).append(act)
+            else:
+                weigh_by_period.setdefault(matched_pid, []).append(act)
+
+        if unassigned_actuals > 0:
+            coverage_warnings.append(
+                f"UNASSIGNED_ACTUALS: {unassigned_actuals} actual production record(s) could not be matched to any calendar period."
+            )
+
+        # Aggregate planned by period
+        planned_by_period: Dict[str, Dict[str, Any]] = {}
         for task in tasks:
             pid = task.period_id
             if not pid:
@@ -644,36 +771,61 @@ class ReportGeneratorService:
                 planned_by_period[pid] = {'tonnes': 0.0, 'tasks': 0}
             planned_by_period[pid]['tonnes'] += float(task.planned_quantity or 0.0)
             planned_by_period[pid]['tasks'] += 1
-        
-        for act in chosen_actuals:
-            pid = act.period_id
-            if not pid:
-                continue
-            if pid not in actual_by_period:
-                actual_by_period[pid] = {'tonnes': 0.0, 'flows': 0}
-            actual_by_period[pid]['tonnes'] += float(act.actual_tonnes or 0.0)
-            actual_by_period[pid]['flows'] += 1
-        
+
+        # Select source PER PERIOD: survey preferred, weighbridge fallback for periods without survey
+        actual_by_period: Dict[str, Dict[str, Any]] = {}
+        source_by_period: Dict[str, str] = {}
+        all_act_pids = set(survey_by_period.keys()) | set(weigh_by_period.keys())
+        for pid in all_act_pids:
+            s_recs = survey_by_period.get(pid) or []
+            w_recs = weigh_by_period.get(pid) or []
+            if s_recs:
+                chosen = s_recs
+                source_by_period[pid] = 'survey'
+            else:
+                chosen = w_recs
+                source_by_period[pid] = 'weighbridge'
+            actual_by_period[pid] = {
+                'tonnes': sum(float(r.actual_tonnes or 0.0) for r in chosen),
+                'records': len(chosen),
+            }
+
+        distinct_sources = sorted(set(source_by_period.values()))
+        if len(distinct_sources) > 1:
+            coverage_warnings.append(
+                f"MIXED_ACTUAL_SOURCES: Periods use mixed sources ({', '.join(distinct_sources)}); "
+                "survey is preferred per period with weighbridge fallback where survey is absent."
+            )
+
         # Build variance table
         all_periods = sorted(set(list(planned_by_period.keys()) + list(actual_by_period.keys())))
         
         variance_data = []
-        total_planned = 0
-        total_actual = 0
+        total_planned = 0.0
+        total_actual = 0.0
         
         for period_id in all_periods:
-            planned = planned_by_period.get(period_id, {}).get('tonnes', 0)
-            actual = actual_by_period.get(period_id, {}).get('tonnes', 0)
+            planned = float(planned_by_period.get(period_id, {}).get('tonnes', 0.0))
+            actual = float(actual_by_period.get(period_id, {}).get('tonnes', 0.0))
             variance = actual - planned
-            variance_pct = (variance / planned * 100) if planned > 0 else 0
+            if planned > 0.0:
+                variance_pct: Optional[float] = round(variance / planned * 100.0, 1)
+                status = 'on_target' if abs(variance_pct) < 5.0 else ('over' if variance > 0.0 else 'under')
+            elif actual > 0.0:
+                variance_pct = None
+                status = 'no_plan'
+            else:
+                variance_pct = None
+                status = 'no_activity'
             
             variance_data.append({
                 'period_id': period_id,
                 'planned_tonnes': round(planned, 1),
                 'actual_tonnes': round(actual, 1),
                 'variance_tonnes': round(variance, 1),
-                'variance_percent': round(variance_pct, 1),
-                'status': 'on_target' if abs(variance_pct) < 5 else ('over' if variance > 0 else 'under')
+                'variance_percent': variance_pct,
+                'status': status,
+                'actual_source': source_by_period.get(period_id, 'none'),
             })
             
             total_planned += planned
@@ -681,18 +833,22 @@ class ReportGeneratorService:
         
         # Summary statistics
         total_variance = total_actual - total_planned
-        total_variance_pct = (total_variance / total_planned * 100) if total_planned > 0 else 0
+        if total_planned > 0.0:
+            total_variance_pct: Optional[float] = round(total_variance / total_planned * 100.0, 1)
+        elif total_actual > 0.0:
+            total_variance_pct = None
+        else:
+            total_variance_pct = 0.0
         
         # Build chart data for waterfall visualization
         waterfall_data = []
-        running_total = total_planned
         waterfall_data.append({'label': 'Planned', 'value': total_planned, 'type': 'total'})
         
         for row in variance_data:
             waterfall_data.append({
                 'label': row['period_id'],
                 'value': row['variance_tonnes'],
-                'type': 'increase' if row['variance_tonnes'] > 0 else 'decrease'
+                'type': 'increase' if row['variance_tonnes'] > 0 else ('decrease' if row['variance_tonnes'] < 0 else 'flat')
             })
         
         waterfall_data.append({'label': 'Actual', 'value': total_actual, 'type': 'total'})
@@ -707,11 +863,13 @@ class ReportGeneratorService:
                     'total_planned': round(total_planned, 1),
                     'total_actual': round(total_actual, 1),
                     'total_variance': round(total_variance, 1),
-                    'variance_percent': round(total_variance_pct, 1),
+                    'variance_percent': total_variance_pct,
                     'periods_analyzed': len(all_periods),
                     'on_target_periods': len([v for v in variance_data if v['status'] == 'on_target']),
                     'over_periods': len([v for v in variance_data if v['status'] == 'over']),
-                    'under_periods': len([v for v in variance_data if v['status'] == 'under'])
+                    'under_periods': len([v for v in variance_data if v['status'] == 'under']),
+                    'no_plan_periods': len([v for v in variance_data if v['status'] == 'no_plan']),
+                    'warnings': coverage_warnings,
                 }
             ),
             ReportSection(
@@ -719,15 +877,16 @@ class ReportGeneratorService:
                 title='Period Variance Details',
                 content_type='table',
                 data={
-                    'columns': ['Period', 'Planned (t)', 'Actual (t)', 'Variance (t)', 'Variance %', 'Status'],
+                    'columns': ['Period', 'Planned (t)', 'Actual (t)', 'Variance (t)', 'Variance %', 'Status', 'Source'],
                     'rows': [
                         [
                             v['period_id'],
                             v['planned_tonnes'],
                             v['actual_tonnes'],
                             v['variance_tonnes'],
-                            f"{v['variance_percent']:+.1f}%",
-                            v['status']
+                            f"{v['variance_percent']:+.1f}%" if v['variance_percent'] is not None else "N/A",
+                            v['status'],
+                            v['actual_source'],
                         ]
                         for v in variance_data
                     ]
@@ -763,7 +922,9 @@ class ReportGeneratorService:
             summary={
                 'total_planned': round(total_planned, 1),
                 'total_actual': round(total_actual, 1),
-                'variance_percent': round(total_variance_pct, 1)
+                'variance_percent': total_variance_pct,
+                'no_plan_periods': len([v for v in variance_data if v['status'] == 'no_plan']),
+                'sources_used': ', '.join(distinct_sources) if distinct_sources else 'none',
             }
         )
     
@@ -852,6 +1013,10 @@ class ReportGeneratorService:
                     for row in section.data['rows']:
                         doc += "<tr>"
                         for val in row:
+                            if isinstance(val, dict):
+                                val = json.dumps(val)
+                            elif val is None:
+                                val = "N/A"
                             doc += f"<td>{_esc(val)}</td>"
                         doc += "</tr>"
                 elif isinstance(section.data, list) and section.data and isinstance(section.data[0], dict):
@@ -865,17 +1030,34 @@ class ReportGeneratorService:
                             val = row.get(h, '')
                             if isinstance(val, dict):
                                 val = json.dumps(val)
+                            elif val is None:
+                                val = "N/A"
                             doc += f"<td>{_esc(val)}</td>"
                         doc += "</tr>"
                 else:
                     doc += "</tr>"
                 doc += "</table>"
             elif section.content_type == 'summary':
-                doc += f"<p>{_esc(section.data)}</p>"
+                if isinstance(section.data, dict):
+                    doc += '<div class="summary"><ul>'
+                    for k, v in section.data.items():
+                        label = _esc(str(k).replace('_', ' ').title())
+                        if isinstance(v, list):
+                            val_str = '; '.join(_esc(item) for item in v) if v else 'None'
+                        elif v is None:
+                            val_str = 'N/A'
+                        elif isinstance(v, float):
+                            val_str = _esc(f"{v:,.2f}")
+                        else:
+                            val_str = _esc(v)
+                        doc += f"<li><strong>{label}:</strong> {val_str}</li>"
+                    doc += '</ul></div>'
+                else:
+                    doc += f"<p>{_esc(section.data)}</p>"
         
         doc += '<div class="summary"><h2>Summary</h2><ul>'
         for k, v in report.summary.items():
-            doc += f"<li><strong>{_esc(k)}:</strong> {_esc(v)}</li>"
+            doc += f"<li><strong>{_esc(k)}:</strong> {_esc('N/A' if v is None else v)}</li>"
         doc += f"</ul></div>{footer_html}</body></html>"
         
         return doc
@@ -1004,26 +1186,62 @@ class ReportGeneratorService:
             doc += f'<h2>{_esc(section.title)}</h2>'
             
             if section.content_type == 'table' and section.data:
-                doc += '<table><thead><tr>'
-                headers = list(section.data[0].keys())
-                for h in headers:
-                    doc += f'<th>{_esc(h.replace("_", " ").title())}</th>'
-                doc += '</tr></thead><tbody>'
-                
-                for row in section.data:
-                    doc += '<tr>'
+                if isinstance(section.data, dict) and 'columns' in section.data and 'rows' in section.data:
+                    headers = list(section.data['columns'])
+                    doc += '<table><thead><tr>'
                     for h in headers:
-                        val = row.get(h, '')
-                        if isinstance(val, dict):
-                            val = json.dumps(val)
-                        elif isinstance(val, float):
-                            val = f"{val:,.2f}"
-                        doc += f'<td>{_esc(val)}</td>'
-                    doc += '</tr>'
-                doc += '</tbody></table>'
+                        doc += f'<th>{_esc(h)}</th>'
+                    doc += '</tr></thead><tbody>'
+                    for row in section.data['rows']:
+                        doc += '<tr>'
+                        for val in row:
+                            if isinstance(val, dict):
+                                val = json.dumps(val)
+                            elif isinstance(val, float):
+                                val = f"{val:,.2f}"
+                            elif val is None:
+                                val = 'N/A'
+                            doc += f'<td>{_esc(val)}</td>'
+                        doc += '</tr>'
+                    doc += '</tbody></table>'
+                elif isinstance(section.data, list) and section.data and isinstance(section.data[0], dict):
+                    doc += '<table><thead><tr>'
+                    headers = list(section.data[0].keys())
+                    for h in headers:
+                        doc += f'<th>{_esc(h.replace("_", " ").title())}</th>'
+                    doc += '</tr></thead><tbody>'
+                    
+                    for row in section.data:
+                        doc += '<tr>'
+                        for h in headers:
+                            val = row.get(h, '')
+                            if isinstance(val, dict):
+                                val = json.dumps(val)
+                            elif isinstance(val, float):
+                                val = f"{val:,.2f}"
+                            elif val is None:
+                                val = 'N/A'
+                            doc += f'<td>{_esc(val)}</td>'
+                        doc += '</tr>'
+                    doc += '</tbody></table>'
                 
             elif section.content_type == 'summary':
-                doc += f'<p>{_esc(section.data)}</p>'
+                if isinstance(section.data, dict):
+                    doc += '<div class="summary-box"><ul>'
+                    for k, v in section.data.items():
+                        label = _esc(str(k).replace('_', ' ').title())
+                        if isinstance(v, list):
+                            val_str = '; '.join(_esc(item) for item in v) if v else 'None'
+                        elif v is None:
+                            val_str = 'N/A'
+                        elif isinstance(v, float):
+                            val_str = _esc(f"{v:,.2f}")
+                        else:
+                            val_str = _esc(v)
+                        doc += f'<li><strong>{label}:</strong> {val_str}</li>'
+                    doc += '</ul></div>'
+                else:
+                    doc += f'<p>{_esc(section.data)}</p>'
                 
             elif section.content_type == 'kpi':
                 doc += '<div class="kpi-grid">'
@@ -1042,7 +1260,9 @@ class ReportGeneratorService:
                 <h2>Summary</h2>
                 <ul>'''
             for k, v in report.summary.items():
-                if isinstance(v, float):
+                if v is None:
+                    v = "N/A"
+                elif isinstance(v, float):
                     v = f"{v:,.2f}"
                 doc += f'<li><strong>{_esc(k.replace("_", " ").title())}:</strong> {_esc(v)}</li>'
             doc += '''

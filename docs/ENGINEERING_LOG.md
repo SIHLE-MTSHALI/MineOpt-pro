@@ -4,6 +4,18 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.47.0 — 2026-12-28 — Wave 36: Reports, Reconciliation, Budget IRR, SANS 10320 Compliance & Multi-Format Exports
+
+- **GitHub Issue:** `#218`
+- **Key Changes:**
+  - `backend/app/services/report_generator_service.py`: `FIN-7-02..05` site-scoped `Period.effective_working_hours` with DST fallback (no fabricated 12h/100%), multi-calendar `period_id=None` date-matching (preferring `task_pids` then `period_filter`), per-period survey/weighbridge source selection, `no_plan` status (`variance_percent=None`), `{columns, rows}` print-HTML/PDF fix & clean summary formatting, `period_ids` filtering in `stockpile_balance` & `quality_compliance`.
+  - `backend/app/services/reconciliation_service.py`: `FIN-7-06` decoupled `STALE_*_COVERAGE` (positive lag only) vs `PARTIAL_*_SPAN`, `weighbridge` vs `plant_feed` staleness check, strict CSV hardening (`MALFORMED_CSV_ROW`, `INVALID_SOURCE_TYPE`, `INVALID_TONNES`, `INVALID_ASSAY_VALUE`, `INVALID_RECORD_DATE`, ownership-before-TZ, full `try/except rollback`).
+  - `backend/app/services/budget_service.py`: `FIN-7-07` exact polynomial `np.roots` (periodic) + derivative extremum bracketing (dated XIRR), net-by-timestamp aggregation anchored at earliest non-zero cashflow, floating-point zero cancellation threshold, post-netting `degenerate_dates`, overflow/underflow safety on long horizons, site-scoped `WashPlantConfig`, exact `breakeven_strip_ratio` waste haulage & `mining_cost_mult`.
+  - `backend/app/services/compliance_report_service.py`: `FIN-7-08` `(1 - geo_loss_frac)` applied to Proved/Probable Reserves, defaults aligned (`4.0`/`0.5`), all 12 modifying factors + provenance badges rendered in HTML.
+  - `backend/app/services/schedule_export_service.py`, `backend/app/routers/schedule_export_router.py`: `EXP-7-08` `/export/formats` 404, `FLOW-7-05` strict `period_ids` validation & filtering across every family & output format, `EXP-7-02` string `freeze_panes` fixing blank row 2 + exact chart ranges, `EXP-7-03` GeoJSON `crs_epsg`/`crs_wkt` WGS84 reprojection + `allow_nan=False` + lifetime weighted quality, `EXP-7-04` true 3D per-period `3DFACE` solids preserving original `period_index` and CCW outward normals (no idle `"partial"` phantoms), `SOL-7-05` exact task `Start`/`Finish`/`Duration` (`PT{h}H{m}M0S`), `EXP-7-05` `0.0` utilization preserved + `chpp.csv`/`shifts.csv`.
+  - Tests: `backend/tests/test_seventh_audit_wave36_reports_budget_compliance_exports.py` + 40/40 regressions PASS.
+  - Self-audit rounds: Round 1 (2 High, 7 Medium fixed), Round 2 (1 High, 3 Medium fixed), Round 3 (4 Medium fixed), Round 4 (2 Medium fixed, verified clean).
+
 ## v2.46.0 — 2026-12-28 — Wave 35: True 4D Playback, Clipped CDT EOP TIN & Watertight Pit/Cut-Fill Geometry
 
 - **GitHub Issue:** `#217`
