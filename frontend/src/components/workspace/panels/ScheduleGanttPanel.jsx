@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart2,
   CalendarClock,
@@ -24,6 +24,7 @@ import {
 } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
+import { parseStrictBool } from '../../../cad/miningGeometry';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
 
 const SUB_TABS = [
@@ -41,7 +42,11 @@ export default function ScheduleGanttPanel() {
   const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
   const setActiveScheduleVersionId = useWorkspaceStore((s) => s.setActiveScheduleVersionId);
   const activePeriodIndex = useWorkspaceStore((s) => s.activePeriodIndex);
+  const activePeriodId = useWorkspaceStore((s) => s.activePeriodId);
   const setActivePeriodIndex = useWorkspaceStore((s) => s.setActivePeriodIndex);
+  const setActivePeriodId = useWorkspaceStore((s) => s.setActivePeriodId);
+  const setActivePeriodSelection = useWorkspaceStore((s) => s.setActivePeriodSelection);
+  const setActiveCalendarId = useWorkspaceStore((s) => s.setActiveCalendarId);
   const selectedEntity = useWorkspaceStore((s) => s.selectedEntity);
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
@@ -54,18 +59,79 @@ export default function ScheduleGanttPanel() {
   const [horizonStartPeriodId, setHorizonStartPeriodId] = useState('');
   const [horizonEndPeriodId, setHorizonEndPeriodId] = useState('');
   const [periods, setPeriods] = useState([]);
+  const [playbackPeriods, setPlaybackPeriods] = useState([]);
+  const [playbackVersionId, setPlaybackVersionId] = useState(null);
+  const [playbackCalendarId, setPlaybackCalendarId] = useState(null);
+  const [isMultiCalendar, setIsMultiCalendar] = useState(false);
   const [resources, setResources] = useState([]);
   const [areas, setAreas] = useState([]);
   const [diagnostics, setDiagnostics] = useState(null);
+  const [diagnosticsVersionId, setDiagnosticsVersionId] = useState(null);
   const [activeSubTab, setActiveSubTab] = useState('gantt');
   const [solverMode, setSolverMode] = useState('fast');
   const [loading, setLoading] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [activeJob, setActiveJob] = useState(null);
+  const [runningVersionIds, setRunningVersionIds] = useState({});
+  const [activeJobsByVersion, setActiveJobsByVersion] = useState({});
   const [lastOptMeta, setLastOptMeta] = useState(null);
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareData, setCompareData] = useState(null);
   const [comparing, setComparing] = useState(false);
+  const pollTimersByVersionRef = useRef({});
+  const pollSeqByVersionRef = useRef({});
+  const calSeqRef = useRef(0);
+  const userCalPickSeqRef = useRef(0);
+  const selectedCalRef = useRef(selectedCalendarId);
+  const mountedRef = useRef(true);
+  const activeVerRef = useRef(activeScheduleVersionId);
+
+  useEffect(() => {
+    selectedCalRef.current = selectedCalendarId;
+  }, [selectedCalendarId]);
+
+  useEffect(() => {
+    activeVerRef.current = activeScheduleVersionId;
+  }, [activeScheduleVersionId]);
+
+  const setVersionRunning = useCallback((versionId, isBusy) => {
+    if (!versionId) return;
+    setRunningVersionIds((prev) => {
+      if (isBusy) {
+        if (prev[versionId]) return prev;
+        return { ...prev, [versionId]: true };
+      }
+      if (!prev[versionId]) return prev;
+      const next = { ...prev };
+      delete next[versionId];
+      return next;
+    });
+  }, []);
+
+  const clearPollTimerForVersion = useCallback((versionId) => {
+    if (!versionId) return;
+    pollSeqByVersionRef.current[versionId] = (pollSeqByVersionRef.current[versionId] || 0) + 1;
+    const timer = pollTimersByVersionRef.current[versionId];
+    if (timer != null) {
+      clearTimeout(timer);
+      delete pollTimersByVersionRef.current[versionId];
+    }
+  }, []);
+
+  const clearAllPollTimers = useCallback(() => {
+    const timers = pollTimersByVersionRef.current;
+    for (const vid of Object.keys(timers)) {
+      pollSeqByVersionRef.current[vid] = (pollSeqByVersionRef.current[vid] || 0) + 1;
+      if (timers[vid] != null) clearTimeout(timers[vid]);
+      delete timers[vid];
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearAllPollTimers();
+    };
+  }, [clearAllPollTimers]);
 
   useEffect(() => {
     if (activeSubTabIntent?.mode === 'schedule' && activeSubTabIntent?.subTab) {
@@ -76,6 +142,9 @@ export default function ScheduleGanttPanel() {
   const loadSiteContext = useCallback(
     async (siteId) => {
       if (!siteId) return;
+      const verAtStart = activeVerRef.current;
+      const calSeqAtStart = calSeqRef.current;
+      const userPickAtStart = userCalPickSeqRef.current;
       setLoading(true);
       try {
         const [versRes, resRes, areasRes, calsRes] = await Promise.allSettled([
@@ -84,12 +153,13 @@ export default function ScheduleGanttPanel() {
           configAPI.getActivityAreas(siteId),
           calendarAPI.getCalendars(siteId),
         ]);
+        if (!mountedRef.current || activeVerRef.current !== verAtStart) return;
         const list =
           versRes.status === 'fulfilled' && Array.isArray(versRes.value)
             ? versRes.value
             : [];
         setVersions(list);
-        if (list.length > 0 && !list.some((v) => v.version_id === activeScheduleVersionId)) {
+        if (list.length > 0 && !list.some((v) => v.version_id === verAtStart)) {
           setActiveScheduleVersionId(list[0].version_id);
         }
         setResources(
@@ -103,27 +173,48 @@ export default function ScheduleGanttPanel() {
         const cals =
           calsRes.status === 'fulfilled' && Array.isArray(calsRes.value) ? calsRes.value : [];
         setCalendars(cals);
+        if (calSeqRef.current !== calSeqAtStart || userCalPickSeqRef.current !== userPickAtStart) {
+          return;
+        }
         const preferredCal =
-          cals.find((c) => c.calendar_id === selectedCalendarId) ||
+          cals.find((c) => c.calendar_id === selectedCalRef.current) ||
           cals.find((c) => c.is_default) ||
           cals[0] ||
           null;
         if (preferredCal && calendarAPI.getPeriods) {
+          const myCalSeq = calSeqRef.current + 1;
+          calSeqRef.current = myCalSeq;
+          selectedCalRef.current = preferredCal.calendar_id;
           setSelectedCalendarId(preferredCal.calendar_id);
           const perData = await calendarAPI.getPeriods(preferredCal.calendar_id).catch(() => []);
-          setPeriods(Array.isArray(perData) ? perData : []);
+          if (
+            mountedRef.current &&
+            activeVerRef.current === verAtStart &&
+            calSeqRef.current === myCalSeq &&
+            userCalPickSeqRef.current === userPickAtStart
+          ) {
+            setPeriods(Array.isArray(perData) ? perData : []);
+          }
         } else {
+          calSeqRef.current += 1;
+          selectedCalRef.current = '';
           setSelectedCalendarId('');
+          setHorizonStartPeriodId('');
+          setHorizonEndPeriodId('');
           setPeriods([]);
         }
       } finally {
-        setLoading(false);
+        if (mountedRef.current) setLoading(false);
       }
     },
-    [activeScheduleVersionId, selectedCalendarId, setActiveScheduleVersionId]
+    [setActiveScheduleVersionId]
   );
 
   const handleSelectCalendar = useCallback(async (calId) => {
+    const myCalSeq = calSeqRef.current + 1;
+    calSeqRef.current = myCalSeq;
+    userCalPickSeqRef.current += 1;
+    selectedCalRef.current = calId;
     setSelectedCalendarId(calId);
     setHorizonStartPeriodId('');
     setHorizonEndPeriodId('');
@@ -132,12 +223,16 @@ export default function ScheduleGanttPanel() {
       return;
     }
     const perData = await calendarAPI.getPeriods(calId).catch(() => []);
-    setPeriods(Array.isArray(perData) ? perData : []);
+    if (mountedRef.current && calSeqRef.current === myCalSeq) {
+      setPeriods(Array.isArray(perData) ? perData : []);
+    }
   }, []);
 
   useEffect(() => {
     if (!currentSiteId) return undefined;
     let cancelled = false;
+    const siteCalSeqStart = calSeqRef.current;
+    const siteUserPickStart = userCalPickSeqRef.current;
     Promise.allSettled([
       scheduleAPI.listVersions(currentSiteId),
       resourcesAPI.listBySite(currentSiteId),
@@ -148,7 +243,7 @@ export default function ScheduleGanttPanel() {
       const list =
         versRes.status === 'fulfilled' && Array.isArray(versRes.value) ? versRes.value : [];
       setVersions(list);
-      if (list.length > 0 && !list.some((v) => v.version_id === activeScheduleVersionId)) {
+      if (list.length > 0 && !list.some((v) => v.version_id === activeVerRef.current)) {
         setActiveScheduleVersionId(list[0].version_id);
       }
       setResources(
@@ -162,14 +257,27 @@ export default function ScheduleGanttPanel() {
       const cals =
         calsRes.status === 'fulfilled' && Array.isArray(calsRes.value) ? calsRes.value : [];
       setCalendars(cals);
+      if (
+        calSeqRef.current !== siteCalSeqStart ||
+        userCalPickSeqRef.current !== siteUserPickStart
+      ) {
+        return;
+      }
       const preferredCal = cals.find((c) => c.is_default) || cals[0] || null;
       if (preferredCal && calendarAPI.getPeriods) {
+        const myCalSeq = calSeqRef.current + 1;
+        calSeqRef.current = myCalSeq;
+        selectedCalRef.current = preferredCal.calendar_id;
         setSelectedCalendarId(preferredCal.calendar_id);
         setHorizonStartPeriodId('');
         setHorizonEndPeriodId('');
         const perData = await calendarAPI.getPeriods(preferredCal.calendar_id).catch(() => []);
-        if (!cancelled) setPeriods(Array.isArray(perData) ? perData : []);
+        if (!cancelled && calSeqRef.current === myCalSeq) {
+          setPeriods(Array.isArray(perData) ? perData : []);
+        }
       } else if (!cancelled) {
+        calSeqRef.current += 1;
+        selectedCalRef.current = '';
         setSelectedCalendarId('');
         setHorizonStartPeriodId('');
         setHorizonEndPeriodId('');
@@ -179,7 +287,7 @@ export default function ScheduleGanttPanel() {
     return () => {
       cancelled = true;
     };
-  }, [currentSiteId, activeScheduleVersionId, setActiveScheduleVersionId]);
+  }, [currentSiteId, setActiveScheduleVersionId]);
 
   const visibleVersions = useMemo(
     () => (currentSiteId ? versions : []),
@@ -194,27 +302,74 @@ export default function ScheduleGanttPanel() {
 
   const loadVersionDetails = useCallback(async (versionId) => {
     if (!versionId) return;
-    const [tasksRes, diagRes] = await Promise.allSettled([
+    const userPickAtStart = userCalPickSeqRef.current;
+    const [tasksRes, diagRes, pbRes] = await Promise.allSettled([
       scheduleAPI.getTasks(versionId),
       scheduleAPI.getDiagnostics
         ? scheduleAPI.getDiagnostics(versionId)
         : Promise.resolve(null),
+      scheduleAPI.getPlayback4D
+        ? scheduleAPI.getPlayback4D(versionId)
+        : Promise.resolve(null),
     ]);
+    if (!mountedRef.current || activeVerRef.current !== versionId) return;
     setTasks(
       tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value) ? tasksRes.value : []
     );
     setDiagnostics(diagRes.status === 'fulfilled' ? diagRes.value : null);
-  }, []);
+    setDiagnosticsVersionId(versionId);
+    const pbVal = pbRes.status === 'fulfilled' ? pbRes.value : null;
+    if (pbVal && Array.isArray(pbVal.periods) && pbVal.periods.length > 0 && pbVal.schedule_version_id === versionId) {
+      setPlaybackPeriods(pbVal.periods);
+      setPlaybackVersionId(versionId);
+      setPlaybackCalendarId(pbVal.calendar_id || null);
+      setIsMultiCalendar(Boolean(pbVal.is_multi_calendar));
+      if (pbVal.calendar_id) {
+        setActiveCalendarId?.(pbVal.calendar_id);
+        if (!selectedCalRef.current && userCalPickSeqRef.current === userPickAtStart) {
+          const myCalSeq = calSeqRef.current + 1;
+          calSeqRef.current = myCalSeq;
+          selectedCalRef.current = pbVal.calendar_id;
+          setSelectedCalendarId(pbVal.calendar_id);
+          if (calendarAPI.getPeriods) {
+            calendarAPI.getPeriods(pbVal.calendar_id).then((perData) => {
+              if (mountedRef.current && activeVerRef.current === versionId && calSeqRef.current === myCalSeq && Array.isArray(perData)) {
+                setPeriods(perData);
+              }
+            }).catch(() => {});
+          }
+        }
+      }
+      const curPid = useWorkspaceStore.getState().activePeriodId;
+      if (curPid && !pbVal.periods.some((p) => p.period_id === curPid)) {
+        const firstPid = pbVal.periods[0].period_id;
+        if (setActivePeriodSelection) setActivePeriodSelection(0, firstPid);
+        else {
+          setActivePeriodIndex(0);
+          setActivePeriodId?.(firstPid);
+        }
+      }
+    } else {
+      setPlaybackPeriods([]);
+      setPlaybackVersionId(null);
+      setPlaybackCalendarId(null);
+      setIsMultiCalendar(false);
+    }
+  }, [setActiveCalendarId, setActivePeriodSelection, setActivePeriodIndex, setActivePeriodId]);
 
   useEffect(() => {
     if (!effectiveVersionId) return undefined;
     let cancelled = false;
+    const verUserPickStart = userCalPickSeqRef.current;
     Promise.allSettled([
       scheduleAPI.getTasks(effectiveVersionId),
       scheduleAPI.getDiagnostics
         ? scheduleAPI.getDiagnostics(effectiveVersionId)
         : Promise.resolve(null),
-    ]).then(([tasksRes, diagRes]) => {
+      scheduleAPI.getPlayback4D
+        ? scheduleAPI.getPlayback4D(effectiveVersionId)
+        : Promise.resolve(null),
+    ]).then(([tasksRes, diagRes, pbRes]) => {
       if (cancelled) return;
       setTasks(
         tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value)
@@ -222,11 +377,65 @@ export default function ScheduleGanttPanel() {
           : []
       );
       setDiagnostics(diagRes.status === 'fulfilled' ? diagRes.value : null);
+      setDiagnosticsVersionId(effectiveVersionId);
+      const pbVal = pbRes.status === 'fulfilled' ? pbRes.value : null;
+      const userPickedCal = userCalPickSeqRef.current !== verUserPickStart;
+      if (pbVal && Array.isArray(pbVal.periods) && pbVal.periods.length > 0 && pbVal.schedule_version_id === effectiveVersionId) {
+        setPlaybackPeriods(pbVal.periods);
+        setPlaybackVersionId(effectiveVersionId);
+        setPlaybackCalendarId(pbVal.calendar_id || null);
+        setIsMultiCalendar(Boolean(pbVal.is_multi_calendar));
+        if (!userPickedCal) {
+          setHorizonStartPeriodId('');
+          setHorizonEndPeriodId('');
+        }
+        if (pbVal.calendar_id) {
+          setActiveCalendarId?.(pbVal.calendar_id);
+          if (!userPickedCal) {
+            const myCalSeq = calSeqRef.current + 1;
+            calSeqRef.current = myCalSeq;
+            selectedCalRef.current = pbVal.calendar_id;
+            setSelectedCalendarId(pbVal.calendar_id);
+            if (calendarAPI.getPeriods) {
+              calendarAPI.getPeriods(pbVal.calendar_id).then((perData) => {
+                if (!cancelled && calSeqRef.current === myCalSeq && Array.isArray(perData)) {
+                  setPeriods(perData);
+                }
+              }).catch(() => {});
+            }
+          }
+        }
+        const curPid = useWorkspaceStore.getState().activePeriodId;
+        if (curPid && !pbVal.periods.some((p) => p.period_id === curPid)) {
+          const firstPid = pbVal.periods[0].period_id;
+          if (setActivePeriodSelection) setActivePeriodSelection(0, firstPid);
+          else {
+            setActivePeriodIndex(0);
+            setActivePeriodId?.(firstPid);
+          }
+        }
+      } else {
+        setPlaybackPeriods([]);
+        setPlaybackVersionId(null);
+        setPlaybackCalendarId(null);
+        setIsMultiCalendar(false);
+        if (!userPickedCal) {
+          setHorizonStartPeriodId('');
+          setHorizonEndPeriodId('');
+        }
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [effectiveVersionId]);
+  }, [effectiveVersionId, setActiveCalendarId, setActivePeriodSelection, setActivePeriodIndex, setActivePeriodId]);
+
+  const effectivePeriods = useMemo(() => {
+    if (playbackVersionId === effectiveVersionId && playbackPeriods.length > 0) {
+      return playbackPeriods;
+    }
+    return periods;
+  }, [playbackVersionId, effectiveVersionId, playbackPeriods, periods]);
 
   const visibleTasks = useMemo(
     () => (effectiveVersionId ? tasks : []),
@@ -240,11 +449,11 @@ export default function ScheduleGanttPanel() {
   }, [areas]);
 
   const ganttColumns = useMemo(() => {
-    if (periods.length > 0) {
-      let filtered = periods;
+    if (effectivePeriods.length > 0) {
+      let filtered = effectivePeriods;
       if (horizonStartPeriodId) {
-        const sIdx = periods.findIndex((p) => p.period_id === horizonStartPeriodId);
-        if (sIdx >= 0) filtered = periods.slice(sIdx);
+        const sIdx = effectivePeriods.findIndex((p) => p.period_id === horizonStartPeriodId);
+        if (sIdx >= 0) filtered = effectivePeriods.slice(sIdx);
       }
       if (horizonEndPeriodId) {
         const eIdx = filtered.findIndex((p) => p.period_id === horizonEndPeriodId);
@@ -261,7 +470,7 @@ export default function ScheduleGanttPanel() {
       }
     }
     return uniquePids;
-  }, [periods, visibleTasks, horizonStartPeriodId, horizonEndPeriodId]);
+  }, [effectivePeriods, visibleTasks, horizonStartPeriodId, horizonEndPeriodId]);
 
   const ganttRows = useMemo(() => {
     const usedResIds = new Set(visibleTasks.map((t) => t.resource_id).filter(Boolean));
@@ -296,7 +505,9 @@ export default function ScheduleGanttPanel() {
     for (const t of visibleTasks) {
       const q = Number(t.planned_quantity || 0);
       totalTonnes += q;
-      if (t.kpi_tags?.is_coal) coalTonnes += q;
+      const parsedCoal = parseStrictBool(t.kpi_tags?.is_coal);
+      const isCoal = parsedCoal !== null ? parsedCoal : Boolean(areaById[t.activity_area_id]?.is_coal);
+      if (isCoal) coalTonnes += q;
       else wasteTonnes += q;
     }
     return {
@@ -305,7 +516,7 @@ export default function ScheduleGanttPanel() {
       wasteTonnes: Math.round(wasteTonnes),
       taskCount: visibleTasks.length,
     };
-  }, [visibleTasks]);
+  }, [visibleTasks, areaById]);
 
   const blendingRows = useMemo(() => {
     const areaMap = {};
@@ -327,7 +538,8 @@ export default function ScheduleGanttPanel() {
       const pid = t.period_id || ganttColumns[0]?.period_id;
       if (!pid || !perMap[pid]) continue;
       const qty = Number(t.planned_quantity || 0);
-      const isCoal = Boolean(t.kpi_tags?.is_coal);
+      const parsedCoal = parseStrictBool(t.kpi_tags?.is_coal);
+      const isCoal = parsedCoal !== null ? parsedCoal : Boolean(areaMap[t.activity_area_id]?.is_coal);
       if (isCoal) {
         const area = areaMap[t.activity_area_id];
         const slices = area?.slice_states || [];
@@ -439,37 +651,46 @@ export default function ScheduleGanttPanel() {
 
   const handleRunOptimize = async () => {
     if (!currentSiteId || !effectiveVersionId || isPublished) return;
-    setRunning(true);
+    const optVersionId = effectiveVersionId;
+    const optSiteId = currentSiteId;
+    const optCalId = selectedCalendarId || null;
+    const optStartPid = horizonStartPeriodId || null;
+    const optEndPid = horizonEndPeriodId || null;
+    setVersionRunning(optVersionId, true);
     try {
       const payload = {
-        site_id: currentSiteId,
-        schedule_version_id: effectiveVersionId,
-        ...(selectedCalendarId ? { calendar_id: selectedCalendarId } : {}),
-        ...(horizonStartPeriodId ? { horizon_start_period_id: horizonStartPeriodId } : {}),
-        ...(horizonEndPeriodId ? { horizon_end_period_id: horizonEndPeriodId } : {}),
+        site_id: optSiteId,
+        schedule_version_id: optVersionId,
+        ...(optCalId ? { calendar_id: optCalId } : {}),
+        ...(optStartPid ? { horizon_start_period_id: optStartPid } : {}),
+        ...(optEndPid ? { horizon_end_period_id: optEndPid } : {}),
       };
       const res =
         solverMode === 'full'
           ? await optimizationAPI.runFull(payload)
           : await optimizationAPI.runFast(payload);
 
-      await loadVersionDetails(effectiveVersionId);
-      await loadSiteContext(currentSiteId);
+      if (!mountedRef.current || activeVerRef.current !== optVersionId) return;
+      await loadVersionDetails(optVersionId);
+      if (!mountedRef.current || activeVerRef.current !== optVersionId) return;
+      await loadSiteContext(optSiteId);
+      if (!mountedRef.current || activeVerRef.current !== optVersionId) return;
       bumpSceneRevision();
 
       const tasksCreated = res.tasks_created ?? res.result?.tasks_created ?? 0;
       const totalTonnes = res.total_tonnes ?? res.result?.total_tonnes ?? 0;
       const ok = res.success ?? res.status === 'Complete';
       setLastOptMeta({
+        version_id: optVersionId,
         valuation_source: res.valuation_source ?? res.result?.valuation_source ?? null,
         mass_conservation_verified: res.mass_conservation_verified ?? res.result?.mass_conservation_verified ?? null,
         opening_tonnes: res.opening_tonnes ?? res.result?.opening_tonnes ?? null,
         unmined_closing_tonnes: res.unmined_closing_tonnes ?? res.result?.unmined_closing_tonnes ?? null,
         total_penalty: res.total_penalty ?? res.result?.total_penalty ?? null,
         effective_params: {
-          calendar_id: selectedCalendarId || null,
-          horizon_start_period_id: horizonStartPeriodId || null,
-          horizon_end_period_id: horizonEndPeriodId || null,
+          calendar_id: optCalId,
+          horizon_start_period_id: optStartPid,
+          horizon_end_period_id: optEndPid,
         },
       });
       showToast(
@@ -477,9 +698,11 @@ export default function ScheduleGanttPanel() {
         ok ? 'success' : 'warning'
       );
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Optimization failed', 'error');
+      if (mountedRef.current && activeVerRef.current === optVersionId) {
+        showToast(err?.response?.data?.detail || 'Optimization failed', 'error');
+      }
     } finally {
-      setRunning(false);
+      if (mountedRef.current) setVersionRunning(optVersionId, false);
     }
   };
 
@@ -503,29 +726,62 @@ export default function ScheduleGanttPanel() {
     if (!currentSiteId || !effectiveVersionId || isPublished || !optimizationAPI?.submitJob) {
       return;
     }
-    setRunning(true);
+    const solveVersionId = effectiveVersionId;
+    const solveSiteId = currentSiteId;
+    clearPollTimerForVersion(solveVersionId);
+    const mySeq = pollSeqByVersionRef.current[solveVersionId] || 0;
+    const isCurrentPoll = () =>
+      mountedRef.current && (pollSeqByVersionRef.current[solveVersionId] || 0) === mySeq;
+    setVersionRunning(solveVersionId, true);
     try {
       const job = await optimizationAPI.submitJob({
-        site_id: currentSiteId,
-        schedule_version_id: effectiveVersionId,
+        site_id: solveSiteId,
+        schedule_version_id: solveVersionId,
         mode: solverMode,
         ...(selectedCalendarId ? { calendar_id: selectedCalendarId } : {}),
         ...(horizonStartPeriodId ? { horizon_start_period_id: horizonStartPeriodId } : {}),
         ...(horizonEndPeriodId ? { horizon_end_period_id: horizonEndPeriodId } : {}),
       });
-      setActiveJob(job);
+      if (!isCurrentPoll()) return;
+      setActiveJobsByVersion((prev) => ({ ...prev, [solveVersionId]: job }));
       const poll = async () => {
+        if (!isCurrentPoll()) return;
         const cur = await optimizationAPI.getJob(job.job_id);
-        setActiveJob(cur);
+        if (!isCurrentPoll()) return;
+        setActiveJobsByVersion((prev) => ({ ...prev, [solveVersionId]: cur }));
         if (cur.status === 'queued' || cur.status === 'running') {
-          setTimeout(() => {
-            poll().catch(() => setRunning(false));
+          pollTimersByVersionRef.current[solveVersionId] = setTimeout(() => {
+            poll().catch(() => {
+              if (isCurrentPoll()) {
+                delete pollTimersByVersionRef.current[solveVersionId];
+                pollSeqByVersionRef.current[solveVersionId] = mySeq + 1;
+                setVersionRunning(solveVersionId, false);
+                setActiveJobsByVersion((prev) => {
+                  if (!prev[solveVersionId]) return prev;
+                  const next = { ...prev };
+                  delete next[solveVersionId];
+                  return next;
+                });
+                if (activeVerRef.current === solveVersionId) {
+                  showToast('Optimization job polling failed — refresh to check status', 'warning');
+                }
+              }
+            });
           }, 500);
           return;
         }
-        setRunning(false);
+        delete pollTimersByVersionRef.current[solveVersionId];
+        const finishSeq = mySeq + 1;
+        pollSeqByVersionRef.current[solveVersionId] = finishSeq;
+        const isCurrentFinish = () =>
+          mountedRef.current &&
+          pollSeqByVersionRef.current[solveVersionId] === finishSeq &&
+          activeVerRef.current === solveVersionId;
+        setVersionRunning(solveVersionId, false);
+        if (!isCurrentFinish()) return;
         if (cur.result) {
           setLastOptMeta({
+            version_id: solveVersionId,
             valuation_source: cur.result.valuation_source ?? null,
             mass_conservation_verified: cur.result.mass_conservation_verified ?? null,
             opening_tonnes: cur.result.opening_tonnes ?? null,
@@ -534,32 +790,71 @@ export default function ScheduleGanttPanel() {
             effective_params: cur.effective_params || null,
           });
         }
-        await loadVersionDetails(effectiveVersionId);
-        await loadSiteContext(currentSiteId);
+        await loadVersionDetails(solveVersionId);
+        if (!isCurrentFinish()) return;
+        await loadSiteContext(solveSiteId);
+        if (!isCurrentFinish()) return;
         bumpSceneRevision();
         showToast(
           cur.message || `Async solve ${cur.status}`,
           cur.status === 'completed' ? 'success' : 'warning'
         );
       };
-      setTimeout(() => {
-        poll().catch(() => setRunning(false));
+      pollTimersByVersionRef.current[solveVersionId] = setTimeout(() => {
+        poll().catch(() => {
+          if (isCurrentPoll()) {
+            delete pollTimersByVersionRef.current[solveVersionId];
+            pollSeqByVersionRef.current[solveVersionId] = mySeq + 1;
+            setVersionRunning(solveVersionId, false);
+            setActiveJobsByVersion((prev) => {
+              if (!prev[solveVersionId]) return prev;
+              const next = { ...prev };
+              delete next[solveVersionId];
+              return next;
+            });
+            if (activeVerRef.current === solveVersionId) {
+              showToast('Optimization job polling failed — refresh to check status', 'warning');
+            }
+          }
+        });
       }, 350);
     } catch (err) {
-      setRunning(false);
-      showToast(err?.response?.data?.detail || 'Async job submission failed', 'error');
+      if (isCurrentPoll()) {
+        setVersionRunning(solveVersionId, false);
+        if (activeVerRef.current === solveVersionId) {
+          showToast(err?.response?.data?.detail || 'Async job submission failed', 'error');
+        }
+      }
     }
   };
 
   const handleCancelJob = async () => {
-    if (!activeJob?.job_id || !optimizationAPI?.cancelJob) return;
+    const cancelVersionId = effectiveVersionId;
+    const jobToCancel = cancelVersionId ? activeJobsByVersion[cancelVersionId] : null;
+    if (!cancelVersionId || !jobToCancel?.job_id || !optimizationAPI?.cancelJob) return;
+    const seqBefore = pollSeqByVersionRef.current[cancelVersionId] || 0;
     try {
-      const res = await optimizationAPI.cancelJob(activeJob.job_id);
-      setActiveJob(res);
-      setRunning(false);
-      showToast('Optimization job cancelled', 'warning');
+      const res = await optimizationAPI.cancelJob(jobToCancel.job_id);
+      if (
+        !mountedRef.current ||
+        (pollSeqByVersionRef.current[cancelVersionId] || 0) !== seqBefore
+      ) {
+        return;
+      }
+      clearPollTimerForVersion(cancelVersionId);
+      setActiveJobsByVersion((prev) => ({ ...prev, [cancelVersionId]: res }));
+      setVersionRunning(cancelVersionId, false);
+      if (activeVerRef.current === cancelVersionId) {
+        showToast('Optimization job cancelled', 'warning');
+      }
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to cancel job', 'error');
+      if (
+        mountedRef.current &&
+        (pollSeqByVersionRef.current[cancelVersionId] || 0) === seqBefore &&
+        activeVerRef.current === cancelVersionId
+      ) {
+        showToast(err?.response?.data?.detail || 'Failed to cancel job', 'error');
+      }
     }
   };
 
@@ -598,8 +893,14 @@ export default function ScheduleGanttPanel() {
     }
   };
 
-  const explanations = diagnostics?.decisions || [];
-  const bindingConstraints = diagnostics?.bindingConstraints || [];
+  const visibleDiagnostics =
+    diagnosticsVersionId === effectiveVersionId ? diagnostics : null;
+  const explanations = visibleDiagnostics?.decisions || [];
+  const bindingConstraints = visibleDiagnostics?.bindingConstraints || [];
+  const visibleLastOptMeta =
+    lastOptMeta && lastOptMeta.version_id === effectiveVersionId ? lastOptMeta : null;
+  const running = Boolean(effectiveVersionId && runningVersionIds[effectiveVersionId]);
+  const activeJob = effectiveVersionId ? activeJobsByVersion[effectiveVersionId] || null : null;
 
   return (
     <div className="flex h-full flex-col bg-[var(--surface-1)] text-[var(--text-primary)] text-xs">
@@ -735,7 +1036,7 @@ export default function ScheduleGanttPanel() {
             className="h-6 max-w-[100px] rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 text-[11px]"
           >
             <option value="">Start: All</option>
-            {periods.map((p) => (
+            {effectivePeriods.map((p) => (
               <option key={p.period_id} value={p.period_id}>
                 {p.name}
               </option>
@@ -749,7 +1050,7 @@ export default function ScheduleGanttPanel() {
             className="h-6 max-w-[100px] rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1 text-[11px]"
           >
             <option value="">End: All</option>
-            {periods.map((p) => (
+            {effectivePeriods.map((p) => (
               <option key={p.period_id} value={p.period_id}>
                 {p.name}
               </option>
@@ -808,30 +1109,30 @@ export default function ScheduleGanttPanel() {
         </div>
       )}
 
-      {lastOptMeta && (lastOptMeta.valuation_source != null || lastOptMeta.mass_conservation_verified != null || lastOptMeta.total_penalty != null) && (
+      {visibleLastOptMeta && (visibleLastOptMeta.valuation_source != null || visibleLastOptMeta.mass_conservation_verified != null || visibleLastOptMeta.total_penalty != null) && (
         <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--surface-1)] px-3 py-1 text-[10px] text-[var(--text-secondary)]">
-          {lastOptMeta.valuation_source != null && (
+          {visibleLastOptMeta.valuation_source != null && (
             <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5">
-              Valuation: <strong className="text-[var(--text-primary)]">{lastOptMeta.valuation_source}</strong>
+              Valuation: <strong className="text-[var(--text-primary)]">{visibleLastOptMeta.valuation_source}</strong>
             </span>
           )}
-          {lastOptMeta.mass_conservation_verified != null && (
-            <span className={`rounded px-1.5 py-0.5 ${lastOptMeta.mass_conservation_verified ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
-              {lastOptMeta.mass_conservation_verified ? 'Mass Balanced' : 'Unmined Remainder'}
+          {visibleLastOptMeta.mass_conservation_verified != null && (
+            <span className={`rounded px-1.5 py-0.5 ${visibleLastOptMeta.mass_conservation_verified ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
+              {visibleLastOptMeta.mass_conservation_verified ? 'Mass Balanced' : 'Unmined Remainder'}
             </span>
           )}
-          {lastOptMeta.total_penalty != null && (
+          {visibleLastOptMeta.total_penalty != null && (
             <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5">
-              Penalty: <strong className="text-[var(--text-primary)]">{Number(lastOptMeta.total_penalty).toLocaleString()}</strong>
+              Penalty: <strong className="text-[var(--text-primary)]">{Number(visibleLastOptMeta.total_penalty).toLocaleString()}</strong>
             </span>
           )}
-          {lastOptMeta.effective_params?.calendar_id && (
+          {visibleLastOptMeta.effective_params?.calendar_id && (
             <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5">
               Cal: <strong className="text-[var(--text-primary)]">
-                {calendars.find((c) => c.calendar_id === lastOptMeta.effective_params.calendar_id)?.name || lastOptMeta.effective_params.calendar_id.slice(0, 8)}
+                {calendars.find((c) => c.calendar_id === visibleLastOptMeta.effective_params.calendar_id)?.name || visibleLastOptMeta.effective_params.calendar_id.slice(0, 8)}
               </strong>
-              {lastOptMeta.effective_params.horizon_start_period_id || lastOptMeta.effective_params.horizon_end_period_id
-                ? ` · ${periods.find((p) => p.period_id === lastOptMeta.effective_params.horizon_start_period_id)?.name || 'Start'}→${periods.find((p) => p.period_id === lastOptMeta.effective_params.horizon_end_period_id)?.name || 'End'}`
+              {visibleLastOptMeta.effective_params.horizon_start_period_id || visibleLastOptMeta.effective_params.horizon_end_period_id
+                ? ` · ${effectivePeriods.find((p) => p.period_id === visibleLastOptMeta.effective_params.horizon_start_period_id)?.name || 'Start'}→${effectivePeriods.find((p) => p.period_id === visibleLastOptMeta.effective_params.horizon_end_period_id)?.name || 'End'}`
                 : ''}
             </span>
           )}
@@ -850,7 +1151,17 @@ export default function ScheduleGanttPanel() {
           Waste: <strong>{kpis.wasteTonnes.toLocaleString()} t</strong>
         </span>
         <span className="ml-auto text-[var(--text-muted)]">
-          {kpis.taskCount} tasks · Active 3D period: P{activePeriodIndex + 1}
+          {isMultiCalendar ? 'Multi-Cal · ' : ''}
+          {playbackCalendarId && calendars.find((c) => c.calendar_id === playbackCalendarId)?.name
+            ? `${calendars.find((c) => c.calendar_id === playbackCalendarId).name} · `
+            : ''}
+          {kpis.taskCount} tasks · Active 3D period: P{(() => {
+            if (activePeriodId && effectivePeriods.length > 0) {
+              const g = effectivePeriods.findIndex((p) => p.period_id === activePeriodId);
+              if (g >= 0) return g + 1;
+            }
+            return Math.max(0, Math.min(activePeriodIndex, Math.max(0, effectivePeriods.length - 1))) + 1;
+          })()}
         </span>
       </div>
 
@@ -872,11 +1183,19 @@ export default function ScheduleGanttPanel() {
                       Resource Fleet
                     </th>
                     {ganttColumns.map((p, idx) => {
-                      const active = idx === activePeriodIndex;
+                      const globalIdx = effectivePeriods.findIndex((ep) => ep.period_id === p.period_id);
+                      const resolvedIdx = globalIdx >= 0 ? globalIdx : idx;
+                      const active = activePeriodId ? p.period_id === activePeriodId : resolvedIdx === activePeriodIndex;
                       return (
                         <th
                           key={p.period_id}
-                          onClick={() => setActivePeriodIndex(idx)}
+                          onClick={() => {
+                            if (setActivePeriodSelection) setActivePeriodSelection(resolvedIdx, p.period_id);
+                            else {
+                              setActivePeriodIndex(resolvedIdx);
+                              setActivePeriodId?.(p.period_id);
+                            }
+                          }}
                           className={`py-1.5 px-2 font-medium whitespace-nowrap cursor-pointer transition-colors ${
                             active
                               ? 'bg-[var(--accent-primary)]/20 text-[var(--accent-primary)]'
@@ -904,7 +1223,9 @@ export default function ScheduleGanttPanel() {
                       {ganttColumns.map((p, idx) => {
                         const cellTasks =
                           taskCellMap.map[`${res.resource_id}::${p.period_id}`] || [];
-                        const activeCol = idx === activePeriodIndex;
+                        const globalIdx = effectivePeriods.findIndex((ep) => ep.period_id === p.period_id);
+                        const resolvedIdx = globalIdx >= 0 ? globalIdx : idx;
+                        const activeCol = activePeriodId ? p.period_id === activePeriodId : resolvedIdx === activePeriodIndex;
                         const totalQ = cellTasks.reduce(
                           (acc, item) => acc + Number(item.planned_quantity || 0),
                           0
@@ -931,7 +1252,8 @@ export default function ScheduleGanttPanel() {
                                     areaById[t.activity_area_id]?.name ||
                                     t.activity_area_id?.slice(0, 8) ||
                                     'Task';
-                                  const isCoal = Boolean(t.kpi_tags?.is_coal);
+                                  const parsedCoal = parseStrictBool(t.kpi_tags?.is_coal);
+                                  const isCoal = parsedCoal !== null ? parsedCoal : Boolean(areaById[t.activity_area_id]?.is_coal);
                                   const isPinned = (t.status || '').toLowerCase() === 'pinned';
                                   const isSel =
                                     selectedEntity?.id === (t.activity_area_id || t.task_id);
@@ -940,7 +1262,13 @@ export default function ScheduleGanttPanel() {
                                       key={t.task_id}
                                       type="button"
                                       onClick={() => {
-                                        setActivePeriodIndex(idx);
+                                        const globalIdx = effectivePeriods.findIndex((ep) => ep.period_id === p.period_id);
+                                        const resolvedIdx = globalIdx >= 0 ? globalIdx : idx;
+                                        if (setActivePeriodSelection) setActivePeriodSelection(resolvedIdx, p.period_id);
+                                        else {
+                                          setActivePeriodIndex(resolvedIdx);
+                                          setActivePeriodId?.(p.period_id);
+                                        }
                                         setSelectedEntity({
                                           type: 'Schedule Task',
                                           id: t.activity_area_id || t.task_id,
@@ -1328,7 +1656,7 @@ export default function ScheduleGanttPanel() {
         onClose={() => setExportModalOpen(false)}
         versionId={effectiveVersionId}
         versionName={activeVersion?.name || 'Schedule'}
-        periods={periods}
+        periods={effectivePeriods}
       />
     </div>
   );

@@ -53,6 +53,31 @@ function isFiniteNum(v) {
 }
 
 /**
+ * Strict boolean parser so string literals like "false" or "0" never evaluate truthy.
+ * Returns true, false, or null when absent/unrecognized.
+ */
+export function parseStrictBool(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (val === 1) return true;
+    if (val === 0) return false;
+    return null;
+  }
+  if (typeof val === 'string') {
+    const norm = val.trim().toLowerCase();
+    if (norm === 'true' || norm === '1' || norm === 'yes' || norm === 'y' || norm === 't') {
+      return true;
+    }
+    if (norm === 'false' || norm === '0' || norm === 'no' || norm === 'n' || norm === 'f' || norm === '') {
+      return false;
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
  * Deterministic hash-based color for a resource id/name.
  */
 function colorForResource(resourceKey) {
@@ -161,7 +186,7 @@ export function normalizeActivityAreaGeometry(area, idx = 0) {
     COAL_REGEX.test(area?.name || '') ||
     COAL_REGEX.test(area?.bench_level || '') ||
     (Array.isArray(area?.slice_states) &&
-      area.slice_states.some((s) => s?.is_coal === true || COAL_REGEX.test(s?.material || '')));
+      area.slice_states.some((s) => parseStrictBool(s?.is_coal) === true || COAL_REGEX.test(s?.material || '')));
 
   return {
     polygon: poly && poly.length >= 3 ? poly : null,
@@ -191,9 +216,10 @@ export function resolveAreaVisualStyle({
   activeBenchLevels = null,
   baseOpacity = 0.88,
 }) {
-  const isCoal = areaState?.is_coal ?? (
-    COAL_REGEX.test(area?.name || '') || COAL_REGEX.test(area?.bench_level || '')
-  );
+  const parsedStateCoal = parseStrictBool(areaState?.is_coal);
+  const isCoal = parsedStateCoal !== null
+    ? parsedStateCoal
+    : (COAL_REGEX.test(area?.name || '') || COAL_REGEX.test(area?.bench_level || ''));
   const state = areaState?.state || 'future';
   const minedFraction = Math.max(0, Math.min(1, Number(areaState?.mined_fraction) || 0));
   const benchLevel = area?.bench_level || '';
