@@ -664,10 +664,12 @@ def get_executive_pack(
         ]
         for rr in raw_rows:
             w.writerow([sanitize_csv_cell(c) for c in rr])
+        import re as _re
+        _safe_sid = _re.sub(r"[^A-Za-z0-9_-]", "", str(site_id)[:8]) or "export"
         return PlainTextResponse(
             content=buf.getvalue(),
             media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename=executive_pack_{site_id[:8]}.csv"},
+            headers={"Content-Disposition": f'attachment; filename="executive_pack_{_safe_sid}.csv"'},
         )
 
     site_name = html_lib.escape(pack["site"]["name"])
@@ -700,9 +702,11 @@ def get_executive_pack(
 <td class="n">{f"{pack['reconciliation']['f3_model_to_plant']:.3f}" if pack['reconciliation']['f3_model_to_plant'] is not None else '—'}</td></tr></table>
 {footer_html}
 </body></html>"""
+    import re as _re
+    _safe_sid = _re.sub(r"[^A-Za-z0-9_-]", "", str(site_id)[:8]) or "export"
     return HTMLResponse(
         content=html_doc,
-        headers={"Content-Disposition": f"attachment; filename=executive_pack_{site_id[:8]}.html"},
+        headers={"Content-Disposition": f'attachment; filename="executive_pack_{_safe_sid}.html"'},
     )
 
 
@@ -728,17 +732,19 @@ def generate_compliance_report(
         code = 404 if "not found" in msg.lower() else 422
         raise HTTPException(status_code=code, detail=msg) from exc
 
+    import re as _re
+    _safe_sid = _re.sub(r"[^A-Za-z0-9_-]", "", str(site_id)[:8]) or "export"
     fmt = (payload.format or "json").strip().lower()
     if fmt == "html":
         return HTMLResponse(
             content=svc.render_html(report),
-            headers={"Content-Disposition": f"attachment; filename=samrec_jorc_report_{site_id[:8]}.html"},
+            headers={"Content-Disposition": f'attachment; filename="samrec_jorc_report_{_safe_sid}.html"'},
         )
     if fmt == "csv":
         return PlainTextResponse(
             content=svc.render_csv(report),
             media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename=samrec_jorc_report_{site_id[:8]}.csv"},
+            headers={"Content-Disposition": f'attachment; filename="samrec_jorc_report_{_safe_sid}.csv"'},
         )
     return report
 

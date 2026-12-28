@@ -440,29 +440,34 @@ class ScheduleExportService:
         muted = "#94a3b8" if is_dark else "#475569"
         border = "#1e293b" if is_dark else "#e2e8f0"
 
-        deck_payload = json.dumps(
-            {
-                "areas": [
-                    {
-                        "area_id": a["area_id"],
-                        "name": a["name"],
-                        "bench_level": a["bench_level"],
-                        "is_coal": a["is_coal"],
-                        "polygon": a["polygon"],
-                    }
-                    for a in areas
-                ],
-                "frames": [
-                    {
-                        "name": f["period_name"],
-                        "kpis": f["kpis"],
-                        "states": {aid: st["state"] for aid, st in f["area_states"].items()},
-                    }
-                    for f in frames
-                ],
-            },
-            default=str,
-        ).replace("</", "<\\/")
+        deck_payload = (
+            json.dumps(
+                {
+                    "areas": [
+                        {
+                            "area_id": a["area_id"],
+                            "name": a["name"],
+                            "bench_level": a["bench_level"],
+                            "is_coal": a["is_coal"],
+                            "polygon": a["polygon"],
+                        }
+                        for a in areas
+                    ],
+                    "frames": [
+                        {
+                            "name": f["period_name"],
+                            "kpis": f["kpis"],
+                            "states": {aid: st["state"] for aid, st in f["area_states"].items()},
+                        }
+                        for f in frames
+                    ],
+                },
+                default=str,
+            )
+            .replace("<", "\\u003c")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
 
         p_rows = "".join(
             f"<tr><td>{_esc(f['period_name'])}</td>"
@@ -495,6 +500,7 @@ class ScheduleExportService:
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';"/>
 <title>MineOpt Pro — {_esc(sv.name)} Stakeholder Deck</title>
 <style>
 {REPORT_BRAND_CSS}
@@ -572,10 +578,21 @@ const playBtn = document.getElementById('playBtn');
 const titleEl = document.getElementById('periodTitle');
 const statsEl = document.getElementById('periodStats');
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function svgMessage(text) {{
+  const t = document.createElementNS(SVG_NS, 'text');
+  t.setAttribute('x', '400');
+  t.setAttribute('y', '160');
+  t.setAttribute('fill', '#94a3b8');
+  t.setAttribute('text-anchor', 'middle');
+  t.setAttribute('font-size', '14');
+  t.textContent = text;
+  svg.replaceChildren(t);
+}}
 function render(idx) {{
   const f = DECK.frames[idx];
   if (!f) {{
-    svg.innerHTML = '<text x="400" y="160" fill="#94a3b8" text-anchor="middle" font-size="14">No scheduled periods</text>';
+    svgMessage('No scheduled periods');
     return;
   }}
   titleEl.textContent = `P${{idx + 1}}/${{DECK.frames.length}} · ${{f.name}}`;
@@ -584,7 +601,7 @@ function render(idx) {{
   let pts = [];
   for (const a of DECK.areas) for (const p of (a.polygon || [])) pts.push(p);
   if (!pts.length) {{
-    svg.innerHTML = '<text x="400" y="160" fill="#94a3b8" text-anchor="middle" font-size="14">No spatial polygons</text>';
+    svgMessage('No spatial polygons');
     return;
   }}
   const mnx = Math.min(...pts.map(p => p[0])), mxx = Math.max(...pts.map(p => p[0]));
@@ -593,15 +610,24 @@ function render(idx) {{
   const sx = Math.max(1, mxx - mnx), sy = Math.max(1, mxy - mny);
   const sc = Math.min((W - 2*pad)/sx, (H - 2*pad)/sy);
   const ox = (W - sx*sc)*0.5, oy = (H - sy*sc)*0.5;
-  let out = '';
+  const frag = document.createDocumentFragment();
   for (const a of DECK.areas) {{
     if (!a.polygon || a.polygon.length < 3) continue;
     const st = f.states[a.area_id] || 'future';
     const [fill, stroke, op] = COLORS[st] || COLORS.future;
     const d = a.polygon.map(p => `${{(ox + (p[0]-mnx)*sc).toFixed(1)}},${{(H - (oy + (p[1]-mny)*sc)).toFixed(1)}}`).join(' ');
-    out += `<polygon points="${{d}}" fill="${{fill}}" fill-opacity="${{op}}" stroke="${{stroke}}" stroke-width="1"><title>${{a.name}} (${{a.bench_level}}) — ${{st}}</title></polygon>`;
+    const poly = document.createElementNS(SVG_NS, 'polygon');
+    poly.setAttribute('points', d);
+    poly.setAttribute('fill', fill);
+    poly.setAttribute('fill-opacity', String(op));
+    poly.setAttribute('stroke', stroke);
+    poly.setAttribute('stroke-width', '1');
+    const title = document.createElementNS(SVG_NS, 'title');
+    title.textContent = `${{a.name}} (${{a.bench_level}}) — ${{st}}`;
+    poly.appendChild(title);
+    frag.appendChild(poly);
   }}
-  svg.innerHTML = out;
+  svg.replaceChildren(frag);
 }}
 let timer = null;
 range.addEventListener('input', () => render(Number(range.value)));
@@ -718,6 +744,18 @@ render(0);
                 mx = max((len(str(cell.value or "")) for cell in col_cells), default=10)
                 ws.column_dimensions[get_column_letter(col_idx)].width = min(42, max(12, mx + 3))
 
+        def _safe_append(ws, values):
+            row_idx = ws.max_row + 1 if not (ws.max_row == 1 and ws.max_column == 1 and ws.cell(1, 1).value is None) else 1
+            for c_idx, raw in enumerate(values, start=1):
+                if isinstance(raw, str):
+                    val = sanitize_csv_cell(raw)
+                    cell = ws.cell(row=row_idx, column=c_idx, value=val)
+                    cell.data_type = "s"
+                    if val != raw:
+                        cell.quotePrefix = True
+                else:
+                    ws.cell(row=row_idx, column=c_idx, value=raw)
+
         sv = b["version"]
         pb = b["playback"]
         k = b["kpis"]
@@ -726,15 +764,15 @@ render(0);
         # Sheet 1: Executive Summary
         ws1 = wb.active
         ws1.title = "1. Executive Summary"
-        ws1.append(["MineOpt Pro — Schedule Export Pack", sv.name])
+        _safe_append(ws1, ["MineOpt Pro — Schedule Export Pack", sv.name])
         ws1.cell(row=1, column=1).fill = accent_fill
         ws1.cell(row=1, column=1).font = Font(color="FFFFFF", bold=True, size=12)
-        ws1.append(["Metric", "Value"])
+        _safe_append(ws1, ["Metric", "Value"])
         _style_header(ws1, 2, 2)
         for lbl, val in [
-            ("Site", sanitize_csv_cell(b["site"].name if b["site"] else sv.site_id)),
-            ("Schedule Version", sanitize_csv_cell(sv.name)),
-            ("Status", sanitize_csv_cell(sv.status)),
+            ("Site", b["site"].name if b["site"] else sv.site_id),
+            ("Schedule Version", sv.name),
+            ("Status", sv.status),
             ("Total Material (t)", k["total_t"]),
             ("Coal (t)", k["coal_total_t"]),
             ("Waste / Overburden (t)", k["waste_total_t"]),
@@ -743,16 +781,16 @@ render(0);
             ("Tasks", k["task_count"]),
             ("CHPP Product (t)", k["chpp_product_t"]),
         ]:
-            ws1.append([lbl, val])
+            _safe_append(ws1, [lbl, val])
         _autofit(ws1)
 
         # Sheet 2: Period Schedule (+ native BarChart & LineChart)
         ws2 = wb.create_sheet("2. Period Schedule")
-        ws2.append(["Period", "Start", "End", "Coal (t)", "Waste (t)", "Total (t)", "Strip Ratio", "Cum Total (t)", "Cum %"])
+        _safe_append(ws2, ["Period", "Start", "End", "Coal (t)", "Waste (t)", "Total (t)", "Strip Ratio", "Cum Total (t)", "Cum %"])
         _style_header(ws2, 1, 9)
         for f in frames:
-            ws2.append([
-                sanitize_csv_cell(f["period_name"]),
+            _safe_append(ws2, [
+                f["period_name"],
                 (f["start_datetime"] or "")[:10],
                 (f["end_datetime"] or "")[:10],
                 f["kpis"]["period_coal_t"],
@@ -790,30 +828,30 @@ render(0);
 
         # Sheet 3: Task Detail
         ws3 = wb.create_sheet("3. Task Detail")
-        ws3.append(["Task ID", "Period ID", "Area", "Resource", "Type", "Planned (t)", "Duration (h)", "Status"])
+        _safe_append(ws3, ["Task ID", "Period ID", "Area", "Resource", "Type", "Planned (t)", "Duration (h)", "Status"])
         _style_header(ws3, 1, 8)
         for t in b["tasks"]:
             a_name = (b["area_map"].get(t.activity_area_id) or {}).get("name", t.activity_area_id or "")
             r_obj = b["resources"].get(t.resource_id)
-            ws3.append([
+            _safe_append(ws3, [
                 t.task_id[:12],
                 t.period_id or "",
-                sanitize_csv_cell(a_name),
-                sanitize_csv_cell(r_obj.name if r_obj else (t.resource_id or "")),
-                sanitize_csv_cell(t.task_type or ""),
+                a_name,
+                r_obj.name if r_obj else (t.resource_id or ""),
+                t.task_type or "",
                 float(t.planned_quantity or 0.0),
                 float(t.duration_hours or 0.0),
-                sanitize_csv_cell(t.status or ""),
+                t.status or "",
             ])
         _autofit(ws3)
 
         # Sheet 4: Bench & Pit Summary
         ws4 = wb.create_sheet("4. Bench & Pit Summary")
-        ws4.append(["Bench Level", "Blocks", "Tasks", "Coal (t)", "Waste (t)", "Total (t)", "Strip Ratio"])
+        _safe_append(ws4, ["Bench Level", "Blocks", "Tasks", "Coal (t)", "Waste (t)", "Total (t)", "Strip Ratio"])
         _style_header(ws4, 1, 7)
         for r in b["bench_rows"]:
-            ws4.append([
-                sanitize_csv_cell(r["bench_level"]),
+            _safe_append(ws4, [
+                r["bench_level"],
                 r["area_count"],
                 r["task_count"],
                 r["coal_t"],
@@ -825,13 +863,13 @@ render(0);
 
         # Sheet 5: Material Flow & Stockpiles
         ws5 = wb.create_sheet("5. Material Flow & Stockpiles")
-        ws5.append(["Period ID", "From Node", "To Node", "Tonnes", "Cost", "Benefit", "Net Value"])
+        _safe_append(ws5, ["Period ID", "From Node", "To Node", "Tonnes", "Cost", "Benefit", "Net Value"])
         _style_header(ws5, 1, 7)
         for fl in b["flows"]:
-            ws5.append([
+            _safe_append(ws5, [
                 fl.period_id or "",
-                sanitize_csv_cell(b["node_map"].get(fl.from_node_id, fl.from_node_id or "")),
-                sanitize_csv_cell(b["node_map"].get(fl.to_node_id, fl.to_node_id or "")),
+                b["node_map"].get(fl.from_node_id, fl.from_node_id or ""),
+                b["node_map"].get(fl.to_node_id, fl.to_node_id or ""),
                 float(fl.tonnes or 0.0),
                 float(fl.cost or 0.0),
                 float(fl.benefit or 0.0),
@@ -841,25 +879,25 @@ render(0);
 
         # Sheet 6: Wash Plant (CHPP)
         ws6 = wb.create_sheet("6. Wash Plant (CHPP)")
-        ws6.append(["Period ID", "Feed (t)", "Product (t)", "Reject (t)", "Yield %"])
+        _safe_append(ws6, ["Period ID", "Feed (t)", "Product (t)", "Reject (t)", "Yield %"])
         _style_header(ws6, 1, 5)
         for op in b["wp_ops"]:
             feed_t = float(getattr(op, "feed_tonnes", None) or 0.0)
             prod_t = float(op.product_tonnes or 0.0)
             rej_t = float(op.reject_tonnes or 0.0)
             yld = round(prod_t / feed_t * 100.0, 2) if feed_t > 0 else 0.0
-            ws6.append([op.period_id or "", feed_t, prod_t, rej_t, yld])
+            _safe_append(ws6, [op.period_id or "", feed_t, prod_t, rej_t, yld])
         _autofit(ws6)
 
         # Sheet 7: Shift & Equipment
         ws7 = wb.create_sheet("7. Shift & Equipment")
-        ws7.append(["Period ID", "Equipment Unit", "Status", "Productive Hours"])
+        _safe_append(ws7, ["Period ID", "Equipment Unit", "Status", "Productive Hours"])
         _style_header(ws7, 1, 4)
         for sh in b["shifts"]:
-            ws7.append([
+            _safe_append(ws7, [
                 sh.period_id or "",
-                sanitize_csv_cell(b["equip_map"].get(sh.equipment_unit_id, sh.equipment_unit_id or "")),
-                sanitize_csv_cell(sh.status or ""),
+                b["equip_map"].get(sh.equipment_unit_id, sh.equipment_unit_id or ""),
+                sh.status or "",
                 float(sh.planned_productive_hours or 0.0),
             ])
         _autofit(ws7)
@@ -891,8 +929,9 @@ render(0);
             msp.add_lwpolyline(pts_2d, close=True, dxfattribs={"layer": layer_name, "elevation": z_top})
             cx = sum(p[0] for p in pts_2d) / len(pts_2d)
             cy = sum(p[1] for p in pts_2d) / len(pts_2d)
+            safe_dxf_text = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", f"{a['name']} ({a['bench_level']})").strip()
             msp.add_text(
-                f"{a['name']} ({a['bench_level']})",
+                safe_dxf_text,
                 height=3.0,
                 dxfattribs={"layer": layer_name, "insert": (cx, cy, z_top)},
             )
@@ -938,15 +977,18 @@ render(0);
         return json.dumps(fc, indent=2).encode("utf-8")
 
     def _render_msp_xml(self, b: Dict[str, Any]) -> bytes:
+        def _xml_safe(val: Any) -> str:
+            return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", str(val or ""))
+
         ns = "http://schemas.microsoft.com/project"
         ET.register_namespace("", ns)
         proj = ET.Element(f"{{{ns}}}Project")
-        ET.SubElement(proj, f"{{{ns}}}Name").text = b["version"].name
-        ET.SubElement(proj, f"{{{ns}}}CreationDate").text = b["generated_at"][:19]
+        ET.SubElement(proj, f"{{{ns}}}Name").text = _xml_safe(b["version"].name)
+        ET.SubElement(proj, f"{{{ns}}}CreationDate").text = _xml_safe(b["generated_at"][:19])
         cal_el = ET.SubElement(proj, f"{{{ns}}}Calendars")
         c1 = ET.SubElement(cal_el, f"{{{ns}}}Calendar")
         ET.SubElement(c1, f"{{{ns}}}UID").text = "1"
-        ET.SubElement(c1, f"{{{ns}}}Name").text = b["playback"].get("calendar_name") or "MineOpt Calendar"
+        ET.SubElement(c1, f"{{{ns}}}Name").text = _xml_safe(b["playback"].get("calendar_name") or "MineOpt Calendar")
 
         tasks_el = ET.SubElement(proj, f"{{{ns}}}Tasks")
         uid = 1
@@ -963,7 +1005,7 @@ render(0);
             res_uid_map[rid] = r_uid
             r_el = ET.SubElement(resources_el, f"{{{ns}}}Resource")
             ET.SubElement(r_el, f"{{{ns}}}UID").text = str(r_uid)
-            ET.SubElement(r_el, f"{{{ns}}}Name").text = res.name
+            ET.SubElement(r_el, f"{{{ns}}}Name").text = _xml_safe(res.name)
             r_uid += 1
 
         assignments_el = ET.SubElement(proj, f"{{{ns}}}Assignments")
@@ -974,7 +1016,7 @@ render(0);
             t_el = ET.SubElement(tasks_el, f"{{{ns}}}Task")
             ET.SubElement(t_el, f"{{{ns}}}UID").text = str(p_uid)
             ET.SubElement(t_el, f"{{{ns}}}ID").text = str(p_uid)
-            ET.SubElement(t_el, f"{{{ns}}}Name").text = p["name"]
+            ET.SubElement(t_el, f"{{{ns}}}Name").text = _xml_safe(p["name"])
             ET.SubElement(t_el, f"{{{ns}}}OutlineLevel").text = "1"
             ET.SubElement(t_el, f"{{{ns}}}Summary").text = "1"
             if p["start_datetime"]:
@@ -987,7 +1029,7 @@ render(0);
                 ET.SubElement(c_el, f"{{{ns}}}UID").text = str(uid)
                 ET.SubElement(c_el, f"{{{ns}}}ID").text = str(uid)
                 a_name = (b["area_map"].get(task.activity_area_id) or {}).get("name", task.task_type or "Task")
-                ET.SubElement(c_el, f"{{{ns}}}Name").text = f"{a_name} ({float(task.planned_quantity or 0):,.0f}t)"
+                ET.SubElement(c_el, f"{{{ns}}}Name").text = _xml_safe(f"{a_name} ({float(task.planned_quantity or 0):,.0f}t)")
                 ET.SubElement(c_el, f"{{{ns}}}OutlineLevel").text = "2"
                 ET.SubElement(c_el, f"{{{ns}}}Summary").text = "0"
                 hrs = int(round(float(task.duration_hours or p["duration_hours"] or 8)))

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..services.reconciliation_service import ReconciliationService
+from ..services.security import UserContext, get_current_user, user_can_write_site
 
 router = APIRouter(prefix="/reconciliation", tags=["Reconciliation"])
 
@@ -80,14 +81,54 @@ def get_reconciliation_kpis(
     save_snapshot: bool = Query(default=False),
     start_date: Optional[datetime] = Query(default=None),
     end_date: Optional[datetime] = Query(default=None),
+    current_user: UserContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Return F1 (Model-to-Mine), F2 (Mine-to-Plant), F3, spatial compliance & quality variances."""
+    if save_snapshot and not user_can_write_site(db, current_user, site_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Saving reconciliation snapshots requires write access to this site",
+        )
     try:
         return ReconciliationService(db).compute_kpis(
             site_id=site_id,
             schedule_version_id=schedule_version_id,
             save_snapshot=save_snapshot,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if "SCHEDULE_VERSION_NOT_FOUND" in msg:
+            status_code = 404
+        elif "INVALID_HORIZON" in msg:
+            status_code = 422
+        else:
+            status_code = 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
+
+
+@router.post("/site/{site_id}/snapshots")
+def create_reconciliation_snapshot(
+    site_id: str,
+    schedule_version_id: Optional[str] = Query(default=None),
+    start_date: Optional[datetime] = Query(default=None),
+    end_date: Optional[datetime] = Query(default=None),
+    current_user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Compute and persist a reconciliation KPI snapshot (write-authorized users only)."""
+    if not user_can_write_site(db, current_user, site_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Saving reconciliation snapshots requires write access to this site",
+        )
+    try:
+        return ReconciliationService(db).compute_kpis(
+            site_id=site_id,
+            schedule_version_id=schedule_version_id,
+            save_snapshot=True,
             start_date=start_date,
             end_date=end_date,
         )

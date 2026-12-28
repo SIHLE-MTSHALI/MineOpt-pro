@@ -852,15 +852,17 @@ def export_site_strings(
     strings = cad_svc.list_strings(site_id=site_id)
     fmt = format.lower().strip()
 
+    import re as _re
     if fmt == "str":
-        lines = [f"MINEOPT_EXPORT, , , , "]
+        lines = ["MINEOPT_EXPORT, , , , "]
         for idx, st in enumerate(strings, start=1):
+            safe_name = _re.sub(r"[\r\n\x00-\x1f\x7f,]+", " ", str(st.name or "")).strip()
             verts = st.vertices
             for vx, vy, vz in verts:
-                lines.append(f"{idx}, {vy:.4f}, {vx:.4f}, {vz:.4f}, {st.name}")
+                lines.append(f"{idx}, {vy:.4f}, {vx:.4f}, {vz:.4f}, {safe_name}")
             if st.is_closed and verts:
                 vx, vy, vz = verts[0]
-                lines.append(f"{idx}, {vy:.4f}, {vx:.4f}, {vz:.4f}, {st.name}")
+                lines.append(f"{idx}, {vy:.4f}, {vx:.4f}, {vz:.4f}, {safe_name}")
             lines.append("0, 0.0, 0.0, 0.0, ")
         lines.append("0, 0.0, 0.0, 0.0, END")
         return Response(
@@ -873,7 +875,8 @@ def export_site_strings(
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
     for st in strings:
-        layer = (st.layer or "DEFAULT")[:31]
+        raw_layer = _re.sub(r'[<>/\\":;?*|=,`\r\n\x00-\x1f\x7f]+', "_", (st.layer or "DEFAULT")).strip(" .") or "DEFAULT"
+        layer = raw_layer[:31].strip(" .") or "DEFAULT"
         if layer not in doc.layers:
             doc.layers.add(layer)
         verts = st.vertices

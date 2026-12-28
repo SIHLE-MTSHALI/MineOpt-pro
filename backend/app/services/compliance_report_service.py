@@ -858,7 +858,7 @@ class ComplianceReportService:
           f"<strong>Effective Date:</strong> {esc(str(cp['effective_date'] or 'Not Set'))} &middot; <strong>Attributable Share:</strong> {cp['attribution_pct']:.1f}% &middot; <strong>Schedule Baseline:</strong> {esc(str(sch['version_name'] or 'N/A'))}",
           f"<span style='font-size:10px;color:#475569;'>Payload SHA-256: <code>{esc(report['sha256_digest'])}</code> &middot; Status: <strong>{esc(report.get('readiness_status', 'INCOMPLETE_DRAFT'))}</strong></span>",
       ],
-      doc_ref=f"DRAFT · {esc(str(cp['effective_date'] or 'PENDING'))}",
+      doc_ref=f"DRAFT · {str(cp['effective_date'] or 'PENDING')}",
   )}
 
   <div class="illustrative-banner">{esc(banner)}</div>

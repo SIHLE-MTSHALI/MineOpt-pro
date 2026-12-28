@@ -634,10 +634,13 @@ def export_dxf(request: ExportRequest):
             config=DXFExportConfig(**request.options) if request.options else None
         )
         
+        import os as _os
+        import re as _re
+        _slug = _re.sub(r"[^A-Za-z0-9._-]+", "_", _os.path.basename(str(request.filename or "export").replace("\\", "/"))).strip("._-") or "export"
         return StreamingResponse(
             io.BytesIO(dxf_bytes),
             media_type="application/dxf",
-            headers={"Content-Disposition": f"attachment; filename={request.filename}.dxf"}
+            headers={"Content-Disposition": f'attachment; filename="{_slug[:80]}.dxf"'}
         )
     except ImportError as e:
         raise HTTPException(500, f"DXF export unavailable: {str(e)}")
@@ -797,10 +800,13 @@ def export_surpac(request: ExportRequest):
             location_code=request.options.get("location_code", "MINEOPT")
         )
         
+        import os as _os
+        import re as _re
+        _slug = _re.sub(r"[^A-Za-z0-9._-]+", "_", _os.path.basename(str(request.filename or "export").replace("\\", "/"))).strip("._-") or "export"
         return StreamingResponse(
             io.BytesIO(content_bytes),
             media_type="text/plain",
-            headers={"Content-Disposition": f"attachment; filename={request.filename}.str"}
+            headers={"Content-Disposition": f'attachment; filename="{_slug[:80]}.str"'}
         )
     except Exception as e:
         raise HTTPException(500, f"Export failed: {str(e)}")
@@ -817,10 +823,13 @@ def export_csv(request: ExportRequest):
         columns = request.options.get("columns")
         content = parser.export_to_csv(request.data, columns)
         
+        import os as _os
+        import re as _re
+        _slug = _re.sub(r"[^A-Za-z0-9._-]+", "_", _os.path.basename(str(request.filename or "export").replace("\\", "/"))).strip("._-") or "export"
         return StreamingResponse(
             io.BytesIO(content.encode('utf-8')),
             media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename={request.filename}.csv"}
+            headers={"Content-Disposition": f'attachment; filename="{_slug[:80]}.csv"'}
         )
     except Exception as e:
         raise HTTPException(500, f"Export failed: {str(e)}")

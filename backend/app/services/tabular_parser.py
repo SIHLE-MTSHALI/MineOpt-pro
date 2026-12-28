@@ -589,13 +589,16 @@ class TabularParser:
         if not data:
             return ""
         
+        from .csv_safety import sanitize_csv_cell
+
         if columns is None:
             columns = list(data[0].keys())
         
         output = io.StringIO()
-        writer = csv.DictWriter(output, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(data)
+        writer = csv.writer(output)
+        writer.writerow([sanitize_csv_cell(c) for c in columns])
+        for row in data:
+            writer.writerow([sanitize_csv_cell(row.get(c, "")) for c in columns])
         
         return output.getvalue()
     

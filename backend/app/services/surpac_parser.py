@@ -398,11 +398,15 @@ class SurpacParser:
         Returns:
             String content in .str format
         """
+        import re as _re
+        def _clean_str_field(val: Any) -> str:
+            return _re.sub(r"[\r\n\x00-\x1f\x7f,]+", " ", str(val or "")).strip()
+
         lines = []
         
         # Header line
         date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        lines.append(f"{location_code}, {date_str}, {header_purpose}")
+        lines.append(f"{_clean_str_field(location_code)}, {date_str}, {_clean_str_field(header_purpose)}")
         
         # Axis line (zeros if not defined)
         lines.append("0, 0, 0, 0,")
@@ -420,7 +424,7 @@ class SurpacParser:
                 
                 # Add descriptors
                 for desc in point.descriptors:
-                    parts.append(desc if desc else "")
+                    parts.append(_clean_str_field(desc) if desc else "")
                 
                 lines.append(", ".join(parts))
             

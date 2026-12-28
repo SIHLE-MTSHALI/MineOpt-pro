@@ -464,15 +464,23 @@ def export_surface(
     if not tin:
         raise HTTPException(status_code=404, detail="Surface not found")
 
+    import os as _os
+    import re as _re
+
+    def _safe_cd_name(raw_name: str, ext: str) -> str:
+        base = _os.path.basename(str(raw_name or "surface").replace("\\", "/")).strip()
+        slug = _re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-") or "surface"
+        return f"{slug[:80]}.{ext}"
+
     if format == "dxf":
         content = service.export_to_dxf(tin)
-        filename = f"{tin.name}.dxf"
+        filename = _safe_cd_name(tin.name, "dxf")
         media_type = "application/dxf"
     elif format == "xyz":
         content = service.export_to_xyz(tin)
         if content:
             content = content.encode('utf-8')
-        filename = f"{tin.name}.xyz"
+        filename = _safe_cd_name(tin.name, "xyz")
         media_type = "text/plain"
     elif format == "landxml":
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in (tin.name or "surface"))
@@ -497,7 +505,7 @@ def export_surface(
             '  </Surfaces>\n'
             '</LandXML>\n'
         ).encode("utf-8")
-        filename = f"{safe_name}.xml"
+        filename = _safe_cd_name(safe_name, "xml")
         media_type = "application/xml"
     else:
         raise HTTPException(status_code=400, detail="ASC export not yet supported for TIN")
@@ -508,7 +516,7 @@ def export_surface(
     return Response(
         content=content,
         media_type=media_type,
-        headers={"Content-Disposition": f"attachment; filename={filename}"}
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
 

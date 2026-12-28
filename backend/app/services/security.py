@@ -761,18 +761,98 @@ def scope_query_to_user_sites(
 
 
 _WRITE_ROLES = {"admin", "planner", "geologist", "operator"}
+_SITE_WRITE_ACCESS_LEVELS = {"write", "planner", "geologist", "operator", "admin"}
+
+
+def user_can_write_site(
+    db: Session,
+    user: UserContext,
+    site_id: Optional[str] = None,
+) -> bool:
+    """Return True iff `user` has effective write permission on `site_id`.
+
+    Effective permission is the intersection (minimum) of global role and per-site
+    `UserSiteAccess.access_level`, so a global planner with site `access_level="viewer"`
+    or `"read"` is read-only on that site.
+    """
+    if user.is_admin:
+        return True
+    if not any(r in _WRITE_ROLES for r in user.roles):
+        return False
+    if not site_id:
+        return True
+    from .tenant_guard import tenant_bypass
+
+    with tenant_bypass(db):
+        entry = (
+            db.query(models_core.UserSiteAccess)
+            .filter(
+                models_core.UserSiteAccess.user_id == user.user_id,
+                models_core.UserSiteAccess.site_id == site_id,
+            )
+            .first()
+        )
+    if entry is not None:
+        return str(entry.access_level or "").strip().lower() in _SITE_WRITE_ACCESS_LEVELS
+    return "*" in user.site_access
+
+
 _READ_ONLY_POST_PATHS = {
     "/reporting/query",
-    "/reporting/generate",
     "/reporting/pack",
+    "/quality/blend",
     "/quality/calculate-blend",
+    "/quality/check-constraints",
+    "/quality/convert-basis",
+    "/quality/simulate",
+    "/quality/simulate/quick",
     "/csv/export/batch",
+    "/crs/transform",
+    "/crs/transform-point",
+    "/crs/validate",
+    "/crs/transform-file",
+    "/files/parse/dxf",
+    "/files/parse/dxf/preview",
+    "/files/parse/surpac",
+    "/files/parse/tabular",
+    "/files/export/dxf",
+    "/files/export/dxf/contours",
+    "/files/export/dxf/contours-body",
+    "/files/export/surpac",
+    "/files/export/csv",
+    "/flow/wash-plants/simulate-circuit",
+    "/geology/reserves/evaluate-polygon",
+    "/geology/grid-math",
+    "/haulage/evaluate-route",
+    "/haulage/fleet-sizing",
+    "/design/cut-fill-volume",
+    "/design/section-slice",
+    "/design/audit-ramp",
+    "/design/pit-optimizer/run",
+    "/surfaces/volume-between",
+    "/surfaces/seam-tonnage",
+    "/surface-tools/profile",
+    "/surface-tools/isopach",
+    "/surface-tools/drape",
+    "/surface-tools/sample-line",
+    "/surface-tools/sample-points",
+    "/raster/sample-line",
+    "/raster/sample-points",
+    "/blockmodels/variogram",
+    "/boreholes/fence-correlation",
 }
 _READ_ONLY_POST_PATTERNS = (
+    re.compile(r"^/reporting/generate/[^/]+$"),
+    re.compile(r"^/reporting/export/(?:json|csv|html|pdf)/[^/]+$"),
     re.compile(r"^/reporting/site/[^/]+/compliance-report$"),
     re.compile(r"^/budget/scenarios/[^/]+/evaluate$"),
+    re.compile(r"^/budget/scenarios/[^/]+/monte-carlo$"),
     re.compile(r"^/budget/site/[^/]+/compare$"),
-    re.compile(r"^/schedule/versions/[^/]+/export"),
+    re.compile(r"^/blockmodels/[^/]+/reserves$"),
+    re.compile(r"^/flow/wash-plants/[^/]+/simulate-circuit$"),
+    re.compile(r"^/wash-plants/tables/[^/]+/interpolate$"),
+    re.compile(r"^/wash-plants/tables/[^/]+/find-cutpoint-target$"),
+    re.compile(r"^/wash-plants/tables/[^/]+/optimize-cutpoint$"),
 )
 _SELF_SERVICE_PATHS = {"/settings/preferences"}
 
@@ -1385,7 +1465,7 @@ async def enforce_site_scope(
         return current_user
 
     path = request.url.path.rstrip("/")
-    if (
+    is_write_request = (
         request.method in {"POST", "PUT", "PATCH", "DELETE"}
         and not (
             request.method == "POST"
@@ -1395,8 +1475,8 @@ async def enforce_site_scope(
             )
         )
         and path not in _SELF_SERVICE_PATHS
-        and not any(r in _WRITE_ROLES for r in current_user.roles)
-    ):
+    )
+    if is_write_request and not any(r in _WRITE_ROLES for r in current_user.roles):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Write access requires planner, geologist, operator, or admin role",
@@ -1456,6 +1536,22 @@ async def enforce_site_scope(
         resolved_sites = _resolve_candidate_site_ids(db, id_pairs)
     for sid in resolved_sites:
         assert_site_access(db, current_user, sid, resource_type="site", resource_id=sid)
+        if is_write_request and not user_can_write_site(db, current_user, sid):
+            increment_metric("cross_site_denied_total")
+            audit_logger.log(
+                db=db,
+                user_id=current_user.user_id,
+                username=current_user.username,
+                action="write_denied_site_readonly",
+                resource_type="site",
+                resource_id=sid,
+                site_id=sid,
+                success=False,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Write access denied for site {sid} (site access is read-only)",
+            )
 
     return current_user
 

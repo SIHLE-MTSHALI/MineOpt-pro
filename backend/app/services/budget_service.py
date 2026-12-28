@@ -292,14 +292,14 @@ class BudgetService:
     def __init__(self, db: Session):
         self.db = db
 
-    def list_scenarios(self, site_id: str) -> List[MineBudgetScenario]:
+    def list_scenarios(self, site_id: str, auto_seed: bool = True) -> List[MineBudgetScenario]:
         rows = (
             self.db.query(MineBudgetScenario)
             .filter(MineBudgetScenario.site_id == site_id)
             .order_by(MineBudgetScenario.created_at.asc())
             .all()
         )
-        if rows:
+        if rows or not auto_seed:
             return rows
 
         # Auto-seed initial scenario using live WashPlant yield efficiency factor if configured
@@ -1045,6 +1045,7 @@ class BudgetService:
         scenario_id: str,
         actuals_source_type: str = "survey",
         calendar_id: Optional[str] = None,
+        persist: bool = True,
     ) -> Dict[str, Any]:
         sc = self.get_scenario(scenario_id)
         if not sc:
@@ -1167,14 +1168,15 @@ class BudgetService:
             "capex_items": sc.capex_items or [],
             "evaluated_at": datetime.datetime.utcnow().isoformat() + "Z",
         }
-        sc.last_eval_summary = {
-            "npv": kpis["npv"],
-            "irr_pct": kpis["irr_pct"],
-            "lom_ebitda": kpis["lom_ebitda"],
-            "aisc_per_saleable_t": kpis["aisc_per_saleable_t"],
-            "is_bankable": is_bankable,
-        }
-        self.db.commit()
+        if persist:
+            sc.last_eval_summary = {
+                "npv": kpis["npv"],
+                "irr_pct": kpis["irr_pct"],
+                "lom_ebitda": kpis["lom_ebitda"],
+                "aisc_per_saleable_t": kpis["aisc_per_saleable_t"],
+                "is_bankable": is_bankable,
+            }
+            self.db.commit()
         return summary
 
     def run_monte_carlo(
@@ -1369,10 +1371,10 @@ class BudgetService:
 
     def compare_scenarios(self, site_id: str, calendar_id: Optional[str] = None) -> Dict[str, Any]:
         """Evaluate and compare all saved budget scenarios for a site side-by-side."""
-        rows = self.list_scenarios(site_id)
+        rows = self.list_scenarios(site_id, auto_seed=False)
         compared = []
         for sc in rows:
-            ev = self.evaluate_scenario(sc.scenario_id, calendar_id=calendar_id)
+            ev = self.evaluate_scenario(sc.scenario_id, calendar_id=calendar_id, persist=False)
             k = ev["kpis"]
             min_cum = min((p["cumulative_cashflow"] for p in ev["periods"]), default=0.0)
             compared.append({
@@ -1408,7 +1410,12 @@ class BudgetService:
     def export_csv(self, scenario_id: str, actuals_source_type: str = "survey", calendar_id: Optional[str] = None) -> str:
         from .csv_safety import sanitize_csv_cell
 
-        rep = self.evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id)
+        rep = self.evaluate_scenario(
+            scenario_id,
+            actuals_source_type=actuals_source_type,
+            calendar_id=calendar_id,
+            persist=False,
+        )
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["MineOpt Pro Mine Budget & LOM Cashflow Model"])
@@ -1440,7 +1447,12 @@ class BudgetService:
         return buf.getvalue()
 
     def export_html(self, scenario_id: str, actuals_source_type: str = "survey", calendar_id: Optional[str] = None) -> str:
-        rep = self.evaluate_scenario(scenario_id, actuals_source_type=actuals_source_type, calendar_id=calendar_id)
+        rep = self.evaluate_scenario(
+            scenario_id,
+            actuals_source_type=actuals_source_type,
+            calendar_id=calendar_id,
+            persist=False,
+        )
         k = rep["kpis"]
         cur = html.escape(rep["currency"])
         warnings_html = ""
@@ -1476,7 +1488,7 @@ class BudgetService:
             ],
             doc_ref=f"Evaluated {rep['evaluated_at'][:10]}",
         )
-        footer_html = render_brand_footer(f"Discount Rate {rep['discount_rate_pct']}% · Currency {cur} · Tax: Depreciation + Loss CF")
+        footer_html = render_brand_footer(f"Discount Rate {rep['discount_rate_pct']}% · Currency {rep['currency']} · Tax: Depreciation + Loss CF")
         return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Mine Budget Report — {html.escape(rep['scenario_name'])}</title>
 <style>

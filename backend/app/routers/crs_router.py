@@ -408,9 +408,16 @@ def transform_file(
     if z_column in df.columns:
         df[z_column] = [p[2] for p in result.transformed_points]
     
-    # Return as CSV
+    # Return as formula-sanitized CSV (positional indexing avoids duplicate-column collisions)
+    from ..services.csv_safety import sanitize_csv_cell
+    safe_df = df.copy()
+    for i in range(safe_df.shape[1]):
+        series = safe_df.iloc[:, i]
+        if pd.api.types.is_string_dtype(series) or series.dtype == object:
+            safe_df.iloc[:, i] = series.map(lambda v: sanitize_csv_cell(v) if isinstance(v, str) else v)
+    safe_df.columns = [sanitize_csv_cell(str(c)) for c in safe_df.columns]
     output = io.StringIO()
-    df.to_csv(output, index=False)
+    safe_df.to_csv(output, index=False)
     
     return {
         "success": True,
