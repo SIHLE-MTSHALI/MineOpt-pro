@@ -101,8 +101,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     bind = op.get_bind()
 
+    as_sql = bool(op.get_context().as_sql)
     for idx_name, tbl_name, _cols in reversed(_FK_INDEXES):
-        if _has_index(bind, tbl_name, idx_name):
+        if as_sql or _has_index(bind, tbl_name, idx_name):
             op.drop_index(idx_name, table_name=tbl_name)
 
     if bind.dialect.name == "postgresql":
@@ -120,6 +121,6 @@ def downgrade() -> None:
                 existing_nullable=False,
             )
 
-    if _has_check(bind, "periods", "ck_periods_valid_bounds"):
+    if as_sql or _has_check(bind, "periods", "ck_periods_valid_bounds"):
         with op.batch_alter_table("periods") as batch_op:
             batch_op.drop_constraint("ck_periods_valid_bounds", type_="check")

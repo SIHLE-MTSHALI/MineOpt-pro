@@ -1,8 +1,13 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
-*.db
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.venv/
+venv/
+*.db*
 *.sqlite*
 storage/
 tests/
-.env
+.env*

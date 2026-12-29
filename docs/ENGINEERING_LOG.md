@@ -4,6 +4,16 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.50.0 — 2026-12-29 — Wave 39: Container Integrity, Pool Safety, Nginx/CLI Hardening & Container Smoke CI
+
+- **GitHub Issue:** `#229`
+- **Key Changes:**
+  - `backend/app/version.py`, `backend/app/routers/health_router.py`, `backend/Dockerfile`, `.dockerignore`, `backend/.dockerignore`, `frontend/.dockerignore`: `DEP-8-01/02` single-source fail-loud `VERSION` (`/app/VERSION` + `<repo>/VERSION`), root build context, clean reproducible Dockerignore rules.
+  - `backend/docker-entrypoint.sh`, `docker-compose.yml`, `docker-compose.prod.yml`, `backend/app/database.py`: `DEP-8-03/05` discrete `POSTGRES_*` + URL-encoded `DATABASE_URL` in entrypoint, whitespace/case-insensitive DB URL validation, `DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=10`, `DB_POOL_RECYCLE=1800`.
+  - `backend/migrations/versions/a7b1c2d3e4f5`, `b8c2d3e4f5a6`, `e1f5a6b7c8d9`: `DEP-8-04` Option A single `MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true` opt-in; offline `--sql` `downgrade()` fix for Wave 23.
+  - `backend/app/cli.py`, `frontend/nginx.conf`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`: prod `create_all` guard + `AUTOCOMMIT` lock + `--password-stdin`, Nginx `server_tokens off`/maps/gzip/`no-cache`/no duplicate `/api/` headers, `release.yml` safe `if !` API retries + `VERSION` asset + `container-smoke` binding, real full-stack `container-smoke` CI job with special-char passwords & WeasyPrint check.
+  - Tests: `backend/tests/test_eighth_audit_wave39_deploy_container_cli.py` (8 tests); Wave 39 Round-1 caught 1 Medium (`release.yml` `gh api` error JSON concatenation) — fixed + Round-2 `CLEAN`.
+
 ## v2.49.0 — 2026-12-28 — Wave 38: Production Deploy Hardening, Strict Migrations, Bound Provenance, Property Tests & Ops Runbook
 
 - **GitHub Issue:** `#220`

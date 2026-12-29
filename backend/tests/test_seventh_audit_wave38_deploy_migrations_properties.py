@@ -50,7 +50,7 @@ def _make_alembic_cfg(db_url: str) -> Config:
 
 def _extract_entrypoint_redis_script() -> str:
     ep = (BACKEND_DIR / "docker-entrypoint.sh").read_text(encoding="utf-8")
-    m = re.search(r"python -c '\n(.*?)\n'", ep, re.DOTALL)
+    m = re.search(r"REDIS_URL=\"\$\(python -c '\n(.*?)\n'\)\"", ep, re.DOTALL)
     assert m, "Could not locate inline REDIS_URL password injection Python snippet"
     return m.group(1)
 

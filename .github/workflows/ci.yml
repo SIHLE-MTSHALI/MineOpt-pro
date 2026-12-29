@@ -139,8 +139,8 @@ jobs:
       - name: Validate Docker Compose dev and production overlays
         working-directory: .
         run: |
-          PG_TEST_VAL="$(python -c "import secrets; print(secrets.token_hex(16))")"
-          REDIS_TEST_VAL="$(python -c "import secrets; print(secrets.token_hex(16))")"
+          PG_TEST_VAL="p@ss:$(python -c "import secrets; print(secrets.token_hex(8))")/a#b?c%20"
+          REDIS_TEST_VAL="r@d:$(python -c "import secrets; print(secrets.token_hex(8))")/x#y?"
           SK_TEST_VAL="$(python -c "import secrets; print(secrets.token_urlsafe(48))")"
           POSTGRES_PASSWORD="$PG_TEST_VAL" SECRET_KEY="$SK_TEST_VAL" \
             docker compose config --format json > /tmp/compose_dev.json
@@ -149,16 +149,20 @@ jobs:
             CORS_ORIGINS=https://mineopt.example.com \
             TRUSTED_PROXY_IPS=172.18.0.10 \
             docker compose -f docker-compose.yml -f docker-compose.prod.yml config --format json > /tmp/compose_prod.json
-          REDIS_TEST_VAL="$REDIS_TEST_VAL" python - <<'PY'
+          REDIS_TEST_VAL="$REDIS_TEST_VAL" PG_TEST_VAL="$PG_TEST_VAL" python - <<'PY'
           import json, os
           dev = json.load(open("/tmp/compose_dev.json", encoding="utf-8"))
           prod = json.load(open("/tmp/compose_prod.json", encoding="utf-8"))
           assert dev["services"]["backend"]["environment"]["ENVIRONMENT"] == "development"
           assert "REDIS_PASSWORD" in dev["services"]["backend"]["environment"]
+          assert "DATABASE_URL" not in dev["services"]["backend"]["environment"]
+          assert dev["services"]["backend"]["environment"]["POSTGRES_PASSWORD"] == os.environ["PG_TEST_VAL"]
           prod_be = prod["services"]["backend"]
           assert prod_be["environment"]["ENVIRONMENT"] == "production"
           assert prod_be["environment"]["COOKIE_SECURE"] == "true"
           assert prod_be["environment"]["REDIS_PASSWORD"] == os.environ["REDIS_TEST_VAL"]
+          assert "DATABASE_URL" not in prod_be["environment"]
+          assert prod_be["environment"]["POSTGRES_PASSWORD"] == os.environ["PG_TEST_VAL"]
           assert not prod_be.get("ports"), f"Prod backend must not publish ports: {prod_be.get('ports')}"
           assert not prod["services"]["postgres"].get("ports"), "Prod postgres must not publish ports"
           assert not prod["services"]["redis"].get("ports"), "Prod redis must not publish ports"
@@ -354,3 +358,59 @@ jobs:
         run: npm audit --omit=dev --audit-level=moderate
       - name: Audit full dependency tree (high/critical gate)
         run: npm audit --audit-level=high
+
+  container-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build images and run full-stack runtime smoke test
+        run: |
+          set -euo pipefail
+          EXPECTED_VER="$(tr -d '[:space:]' < VERSION)"
+          export POSTGRES_PASSWORD="p@ss:$(python3 -c 'import secrets; print(secrets.token_hex(8))')/a#b?c%20"
+          export REDIS_PASSWORD="r@d:$(python3 -c 'import secrets; print(secrets.token_hex(8))')/x#y?"
+          export SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          export ENVIRONMENT=development
+          export COOKIE_SECURE=false
+          export CORS_ORIGINS=http://127.0.0.1:3000
+
+          # Seed a decoy frontend/.env to prove frontend/.dockerignore blocks host leakage
+          echo "VITE_API_BASE_URL=http://decoy-host.invalid:9999" > frontend/.env
+
+          trap 'docker compose logs --no-color || true; docker compose down -v --remove-orphans || true; rm -f frontend/.env' EXIT
+
+          docker compose build
+          docker compose up -d --wait
+
+          EXPECTED_VER="$EXPECTED_VER" python3 - <<'PY'
+          import json, os, urllib.request
+          exp = os.environ["EXPECTED_VER"]
+          with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=10) as r:
+              data = json.loads(r.read().decode())
+              assert data["version"] == exp, f"/health version mismatch: {data['version']} != {exp}"
+          with urllib.request.urlopen("http://127.0.0.1:8000/openapi.json", timeout=10) as r:
+              spec = json.loads(r.read().decode())
+              assert spec["info"]["version"] == exp, f"OpenAPI version mismatch: {spec['info']['version']} != {exp}"
+          with urllib.request.urlopen("http://127.0.0.1:8000/health/ready", timeout=10) as r:
+              ready = json.loads(r.read().decode())
+              assert ready["checks"]["database"] == "ok", ready
+              assert ready["checks"]["redis"] == "ok", ready
+              assert ready["checks"]["solver"] == "ok", ready
+          with urllib.request.urlopen("http://127.0.0.1:3000/api/health", timeout=10) as r:
+              proxied = json.loads(r.read().decode())
+              assert proxied["version"] == exp, f"Proxied /api/health mismatch: {proxied['version']} != {exp}"
+              csp_vals = r.headers.get_all("Content-Security-Policy") or []
+              assert len(csp_vals) == 1, f"Expected single CSP header on /api/health, got {len(csp_vals)}: {csp_vals}"
+          with urllib.request.urlopen("http://127.0.0.1:3000/", timeout=10) as r:
+              html = r.read().decode()
+              assert "decoy-host.invalid" not in html, "Host frontend/.env leaked into image!"
+              cc = (r.headers.get("Cache-Control") or "").lower()
+              assert "no-cache" in cc, f"Expected Cache-Control: no-cache on /, got {cc}"
+          print(f"Container smoke HTTP assertions OK (version={exp})")
+          PY
+
+          # Verify single migration execution & live WeasyPrint PDF rendering inside backend container
+          MIG_COUNT="$(docker compose logs backend --no-color | grep -c "Database migrations applied to head." || true)"
+          echo "Migration log count: $MIG_COUNT"
+          test "$MIG_COUNT" -eq 1
+          docker compose exec -T backend python -c "import weasyprint; pdf=weasyprint.HTML(string='<h1>MineOpt</h1>').write_pdf(); assert pdf.startswith(b'%PDF') and len(pdf) > 500; print('WeasyPrint PDF OK:', len(pdf))"
