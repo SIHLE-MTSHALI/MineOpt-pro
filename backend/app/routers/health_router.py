@@ -17,11 +17,9 @@ from ..services.observability import get_metrics_snapshot, render_prometheus_met
 from ..services.auth_service import get_jwt_secret_key
 from ..services.security import UserContext, get_current_user, require_role
 
-from ..version import APP_VERSION as _REPO_VERSION
+from ..version import APP_VERSION
 
 router = APIRouter(prefix="/health", tags=["Health"])
-
-APP_VERSION = os.getenv("APP_VERSION", _REPO_VERSION)
 
 
 @router.get("")

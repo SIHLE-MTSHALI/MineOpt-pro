@@ -69,7 +69,7 @@ jobs:
           CI_EVENT=""
           CI_RUN_URL=""
           CI_JOB_IDS_JSON="{}"
-          for attempt in $(seq 1 36); do
+          for attempt in $(seq 1 48); do
             RUN_JSON="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&per_page=100" 2>/dev/null | jq -c --arg sha "$TARGET_SHA" '
               [.workflow_runs[]?
                 | select(.head_sha == $sha)
@@ -90,11 +90,13 @@ jobs:
                 elif .conclusion == "success" then "ok"
                 else "failed" end
               ' <<< "$RUN_JSON")"
-              JOBS_PAYLOAD="$(gh api "repos/$REPO/actions/runs/$CI_RUN_ID/attempts/$CI_RUN_ATTEMPT/jobs?per_page=100")"
+              if ! JOBS_PAYLOAD="$(gh api "repos/$REPO/actions/runs/$CI_RUN_ID/attempts/$CI_RUN_ATTEMPT/jobs?per_page=100" 2>/dev/null)"; then
+                JOBS_PAYLOAD='{}'
+              fi
               JOB_RESULT="$(jq -c '
                 [.jobs[]?
-                  | select(.name == "backend" or .name == "frontend" or .name == "postgres-migrations")] as $req |
-                if ([$req[] | .name] | sort) != ["backend", "frontend", "postgres-migrations"] then
+                  | select(.name == "backend" or .name == "container-smoke" or .name == "frontend" or .name == "postgres-migrations")] as $req |
+                if ([$req[] | .name] | sort) != ["backend", "container-smoke", "frontend", "postgres-migrations"] then
                   {status: "missing", ids: {}}
                 elif any($req[]; .status != "completed") then
                   {status: "pending", ids: {}}
@@ -107,24 +109,31 @@ jobs:
               JOB_STATUS="$(jq -r '.status' <<< "$JOB_RESULT")"
               CI_JOB_IDS_JSON="$(jq -c '.ids' <<< "$JOB_RESULT")"
               # Cross-verify check-runs on TARGET_SHA match exact job IDs from this ci.yml run attempt
-              CHK_STATUS="$(gh api --paginate "repos/$REPO/commits/$TARGET_SHA/check-runs" | jq -rs --argjson ids "$CI_JOB_IDS_JSON" '
-                [.[].check_runs[]?
-                  | select(.app.slug == "github-actions")
-                  | select(.name == "backend" or .name == "frontend" or .name == "postgres-migrations")] as $all |
-                if ($ids | length) != 3 then
-                  "pending"
-                else
-                  (["backend", "frontend", "postgres-migrations"] | map(
-                    . as $name |
-                    ($ids[$name] | tonumber) as $jid |
-                    ($all | map(select(.id == $jid and .name == $name)) | first)
-                  )) as $matched |
-                  if any($matched[]; . == null) then "missing"
-                  elif any($matched[]; .status != "completed") then "pending"
-                  elif all($matched[]; .conclusion == "success") then "ok"
-                  else "failed" end
-                end
-              ')"
+              if ! CHK_RAW="$(gh api --paginate "repos/$REPO/commits/$TARGET_SHA/check-runs?per_page=100" 2>/dev/null)"; then
+                CHK_RAW=""
+              fi
+              if [[ -z "$CHK_RAW" ]]; then
+                CHK_STATUS="pending"
+              else
+                CHK_STATUS="$(jq -rs --argjson ids "$CI_JOB_IDS_JSON" '
+                  [.[].check_runs[]?
+                    | select(.app.slug == "github-actions")
+                    | select(.name == "backend" or .name == "container-smoke" or .name == "frontend" or .name == "postgres-migrations")] as $all |
+                  if ($ids | length) != 4 then
+                    "pending"
+                  else
+                    (["backend", "container-smoke", "frontend", "postgres-migrations"] | map(
+                      . as $name |
+                      ($ids[$name] | tonumber) as $jid |
+                      ($all | map(select(.id == $jid and .name == $name)) | first)
+                    )) as $matched |
+                    if any($matched[]; . == null) then "missing"
+                    elif any($matched[]; .status != "completed") then "pending"
+                    elif all($matched[]; .conclusion == "success") then "ok"
+                    else "failed" end
+                  end
+                ' <<< "$CHK_RAW")"
+              fi
               if [[ "$JOB_STATUS" == "failed" ]]; then
                 WF_STATUS="failed"
               elif [[ "$JOB_STATUS" != "ok" && "$WF_STATUS" == "ok" ]]; then
@@ -142,11 +151,11 @@ jobs:
             else
               CI_STATUS="missing"
             fi
-            echo "Attempt $attempt/36: workflow=$WF_STATUS checks=$CHK_STATUS — waiting 15s..."
+            echo "Attempt $attempt/48: workflow=$WF_STATUS checks=$CHK_STATUS — waiting 15s..."
             sleep 15
           done
           if [[ "$CI_STATUS" != "ok" ]]; then
-            echo "Required ci.yml workflow and check runs (backend, postgres-migrations, frontend) are not green for $TARGET_SHA (status=$CI_STATUS)." >&2
+            echo "Required ci.yml workflow and check runs (backend, postgres-migrations, frontend, container-smoke) are not green for $TARGET_SHA (status=$CI_STATUS)." >&2
             exit 1
           fi
 
@@ -223,7 +232,7 @@ jobs:
               require_signed_tags: $require_signed_tags,
               required_workflow: ".github/workflows/ci.yml",
               required_checks_app: "github-actions",
-              required_checks: ["backend", "postgres-migrations", "frontend"],
+              required_checks: ["backend", "postgres-migrations", "frontend", "container-smoke"],
               ci_workflow_run_id: $ci_workflow_run_id,
               ci_workflow_run_attempt: $ci_workflow_run_attempt,
               ci_workflow_event: $ci_workflow_event,
@@ -245,6 +254,7 @@ jobs:
         with:
           subject-path: |
             ${{ env.MANIFEST_DIR }}/provenance.json
+            ${{ env.MANIFEST_DIR }}/VERSION
             ${{ env.MANIFEST_DIR }}/SHA256SUMS.txt
 
       - name: Publish or update GitHub Release with attested manifests
@@ -257,10 +267,11 @@ jobs:
             gh release edit "$RELEASE_TAG" \
               --title "$RELEASE_TITLE" \
               --notes-file "$NOTES_FILE"
-            gh release upload "$RELEASE_TAG" "$MANIFEST_DIR/provenance.json" "$MANIFEST_DIR/SHA256SUMS.txt" --clobber
+            gh release upload "$RELEASE_TAG" "$MANIFEST_DIR/provenance.json" "$MANIFEST_DIR/VERSION" "$MANIFEST_DIR/SHA256SUMS.txt" --clobber
           else
             gh release create "$RELEASE_TAG" \
               "$MANIFEST_DIR/provenance.json" \
+              "$MANIFEST_DIR/VERSION" \
               "$MANIFEST_DIR/SHA256SUMS.txt" \
               --title "$RELEASE_TITLE" \
               --notes-file "$NOTES_FILE" \

@@ -32,7 +32,6 @@ def upgrade() -> None:
     bind = op.get_bind()
     allow_destructive = (
         os.environ.get("MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE", "false").lower() == "true"
-        or os.environ.get("MINEOPT_MIGRATION_STRICT", "true").lower() == "false"
     )
     strict = not allow_destructive
 
@@ -54,8 +53,8 @@ def upgrade() -> None:
             )
             if strict:
                 raise RuntimeError(
-                    f"{msg} Clean orphan rows or set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
-                    "(or MINEOPT_MIGRATION_STRICT=false) before upgrading."
+                    f"{msg} Clean orphan rows or explicitly set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
+                    "before upgrading."
                 )
             _logger.warning("%s Nulling period_id to preserve rows as global rules.", msg)
             bind.execute(
@@ -83,8 +82,8 @@ def upgrade() -> None:
             )
             if strict:
                 raise RuntimeError(
-                    f"{msg} Clean orphan rows or set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
-                    "(or MINEOPT_MIGRATION_STRICT=false) before upgrading."
+                    f"{msg} Clean orphan rows or explicitly set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
+                    "before upgrading."
                 )
             _logger.warning("%s Deleting orphaned demand_fulfillments rows before FK enforcement.", msg)
             bind.execute(
@@ -121,7 +120,6 @@ def downgrade() -> None:
         bind = op.get_bind()
         allow_destructive = (
             os.environ.get("MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE", "false").lower() == "true"
-            or os.environ.get("MINEOPT_MIGRATION_STRICT", "true").lower() == "false"
         )
         null_req_count = (
             bind.execute(

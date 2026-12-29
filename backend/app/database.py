@@ -10,29 +10,25 @@ def validate_database_config(
     env: Optional[str] = None,
     db_url: Optional[str] = None,
 ) -> None:
-    """Refuse SQLite or missing DATABASE_URL when running in production."""
+    """Refuse non-PostgreSQL or missing DATABASE_URL when running in production."""
     resolved_env = (env if env is not None else os.environ.get("ENVIRONMENT", "development")).strip().lower()
     resolved_url = db_url if db_url is not None else os.environ.get("DATABASE_URL")
     if resolved_env == "production":
-        if not resolved_url or not str(resolved_url).strip():
+        norm = str(resolved_url or "").strip().lower()
+        if not norm or not norm.startswith(("postgres://", "postgresql://", "postgresql+")):
             raise RuntimeError(
                 "Production deployment requires a PostgreSQL DATABASE_URL; SQLite is not permitted in production."
             )
-        if str(resolved_url).strip().lower().startswith("sqlite"):
-            raise RuntimeError(
-                "Production deployment requires a PostgreSQL DATABASE_URL; SQLite is not permitted in production."
-            )
-
-# Get database URL from environment or use SQLite for local development/tests
-DATABASE_URL = os.environ.get("DATABASE_URL")
 
 
 def _normalize_db_url(raw_url: str) -> str:
-    """Ensure SQLAlchemy 2.1+ resolves psycopg2 when psycopg v3 is not installed."""
-    url = raw_url
-    if url.startswith("postgres://"):
+    """Strip whitespace and ensure SQLAlchemy 2.1+ resolves psycopg2 when psycopg v3 is not installed."""
+    url = raw_url.strip()
+    low = url.lower()
+    if low.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://"):]
-    if url.startswith("postgresql://"):
+        low = url.lower()
+    if low.startswith("postgresql://"):
         try:
             import psycopg  # noqa: F401
         except ImportError:
@@ -40,18 +36,34 @@ def _normalize_db_url(raw_url: str) -> str:
     return url
 
 
+def _int_env(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    val = int(raw)
+    if val < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {val}")
+    return val
+
+
+# Get database URL from environment or use SQLite for local development/tests
+_RAW_DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+DATABASE_URL: Optional[str] = _RAW_DATABASE_URL or None
+
 if DATABASE_URL:
     DATABASE_URL = _normalize_db_url(DATABASE_URL)
-    if DATABASE_URL.startswith("sqlite"):
+    if DATABASE_URL.lower().startswith("sqlite"):
         engine = create_engine(
             DATABASE_URL,
             connect_args={"check_same_thread": False},
         )
     else:
+        # Sized for 4 Uvicorn workers against PG default max_connections=100 (4*(5+10)=60 << 97).
         engine = create_engine(
             DATABASE_URL,
-            pool_size=10,
-            max_overflow=20,
+            pool_size=_int_env("DB_POOL_SIZE", 5, minimum=1),
+            max_overflow=_int_env("DB_MAX_OVERFLOW", 10, minimum=0),
+            pool_recycle=_int_env("DB_POOL_RECYCLE", 1800, minimum=0),
             pool_pre_ping=True,
         )
 else:

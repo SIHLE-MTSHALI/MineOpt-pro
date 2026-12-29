@@ -54,7 +54,7 @@ def _dedupe_horizon_targets_portable(bind: sa.Connection, allow_destructive: boo
                 f"Wave 17 preflight: found {len(dup_keys)} duplicate (horizon_id, period_id) group(s) "
                 f"in horizon_targets ({len(delete_ids)} row(s) would be deleted; sample keys: {dup_keys[:10]}, "
                 f"sample target_ids: {delete_ids[:10]}). Deduplicate manually or explicitly set "
-                "MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true (or MINEOPT_MIGRATION_QUARANTINE=true)."
+                "MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true."
             )
         _logger.warning(
             "Wave 17 preflight: deduplicating %d duplicate horizon_targets row(s) "
@@ -74,8 +74,6 @@ def upgrade() -> None:
     bind = op.get_bind()
     allow_destructive = (
         os.environ.get("MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE", "false").lower() == "true"
-        or os.environ.get("MINEOPT_MIGRATION_QUARANTINE", "false").lower() == "true"
-        or os.environ.get("MINEOPT_MIGRATION_STRICT", "true").lower() == "false"
     )
 
     if not op.get_context().as_sql:
@@ -105,8 +103,8 @@ def upgrade() -> None:
             )
             if not allow_destructive:
                 raise RuntimeError(
-                    f"{msg} Fix invalid rows or set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
-                    "(or MINEOPT_MIGRATION_QUARANTINE=true) to remove them."
+                    f"{msg} Fix invalid rows or explicitly set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
+                    "to remove them."
                 )
             _logger.warning("%s Removing invalid rows under explicit destructive migration opt-in.", msg)
             for wid in bad_windows:
@@ -137,8 +135,7 @@ def upgrade() -> None:
             )
             if not allow_destructive:
                 raise RuntimeError(
-                    f"{msg} Resolve duplicate assignments or set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true "
-                    "(or MINEOPT_MIGRATION_QUARANTINE=true)."
+                    f"{msg} Resolve duplicate assignments or explicitly set MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true."
                 )
             _logger.warning("%s Deduplicating shift_assignments under explicit destructive migration opt-in.", msg)
             for pid, pers_id, _cnt in dup_pairs:

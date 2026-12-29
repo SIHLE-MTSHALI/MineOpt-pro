@@ -1,6 +1,21 @@
 #!/bin/sh
 set -eu
 
+if [ -z "${DATABASE_URL:-}" ] && [ -n "${POSTGRES_HOST:-}" ] && [ -n "${POSTGRES_PASSWORD:-}" ]; then
+  DATABASE_URL="$(python -c '
+import os, urllib.parse
+user = urllib.parse.quote(os.environ.get("POSTGRES_USER", "mineopt"), safe="")
+pw = urllib.parse.quote(os.environ["POSTGRES_PASSWORD"], safe="")
+host = os.environ["POSTGRES_HOST"]
+if ":" in host and not host.startswith("["):
+    host = f"[{host}]"
+port = os.environ.get("POSTGRES_PORT", "5432")
+db = urllib.parse.quote(os.environ.get("POSTGRES_DB", "mineopt_pro"), safe="")
+print(f"postgresql://{user}:{pw}@{host}:{port}/{db}")
+')"
+  export DATABASE_URL
+fi
+
 if [ -n "${REDIS_PASSWORD:-}" ] && [ -n "${REDIS_URL:-}" ]; then
   REDIS_URL="$(python -c '
 import os, urllib.parse
