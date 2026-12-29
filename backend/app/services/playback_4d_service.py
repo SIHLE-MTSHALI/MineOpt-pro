@@ -732,51 +732,180 @@ class Playback4DService:
                 "depressed_vertex_count": 0,
                 "min_rl": round(min(zs), 3) if zs else None,
                 "max_rl": round(max(zs), 3) if zs else None,
+                "manifold_audit": {
+                    "degenerate_triangles": 0,
+                    "duplicate_index_triangles": 0,
+                    "non_manifold_edges": 0,
+                    "t_junction_count": 0,
+                    "boundary_edges": 0,
+                    "is_conformal": True,
+                },
             }
 
         # Sort deepest target_z first so overlapping blocks keep the deepest cut floor
         excav_items.sort(key=lambda it: it[1])
-        union_all = unary_union([it[0] for it in excav_items])
-        union_prep = prep(union_all)
-        u_minx, u_miny, u_maxx, u_maxy = union_all.bounds
 
-        # Spatial index + pure-arithmetic barycentric lookup for fast terrain queries (O(log N))
+        from shapely.geometry import LineString
         from shapely.strtree import STRtree
 
         src_tri_polys: List[Polygon] = []
         src_tri_data: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = []
+        n_src_v = len(src_verts)
         for t in src_tris:
+            if any(idx < 0 or idx >= n_src_v for idx in (t[0], t[1], t[2])):
+                continue
             a, b, c = src_verts[t[0]], src_verts[t[1]], src_verts[t[2]]
+            denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+            if abs(denom) <= 1e-12:
+                continue  # Skip degenerate terrain triangles
             src_tri_polys.append(Polygon([(a[0], a[1]), (b[0], b[1]), (c[0], c[1])]))
             src_tri_data.append((a, b, c))
         src_tree = STRtree(src_tri_polys)
 
-        def _point_in_tri_2d(px: float, py: float, a, b, c) -> bool:
+        def _point_in_tri_2d(px: float, py: float, a, b, c, tol: float = 1e-4) -> bool:
             denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
             if abs(denom) <= 1e-12:
                 return False
             w0 = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) / denom
             w1 = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) / denom
             w2 = 1.0 - w0 - w1
-            return w0 >= -1e-6 and w1 >= -1e-6 and w2 >= -1e-6
+            return w0 >= -tol and w1 >= -tol and w2 >= -tol
+
+        # Canonical source vertex Z registry from referenced valid triangles only (Round-3 M1, Round-4 M1/Low A)
+        src_v_z: Dict[Tuple[int, int], float] = {}
+        src_v_ambig: set = set()
+        for a, b, c in src_tri_data:
+            for sv in (a, b, c):
+                sk = (int(round(sv[0] * 1000.0)), int(round(sv[1] * 1000.0)))
+                if sk in src_v_ambig:
+                    continue
+                if sk in src_v_z and abs(src_v_z[sk] - sv[2]) > 1e-6:
+                    src_v_ambig.add(sk)
+                    src_v_z.pop(sk, None)
+                else:
+                    src_v_z[sk] = float(sv[2])
 
         def _query_src_z(px: float, py: float, fallback_z: float = 0.0) -> Optional[float]:
+            exact = src_v_z.get((int(round(px * 1000.0)), int(round(py * 1000.0))))
+            if exact is not None:
+                return exact
             pt = Point(px, py)
-            for idx in src_tree.query(pt):
+            for idx in src_tree.query(pt.buffer(1e-3)):
                 a, b, c = src_tri_data[int(idx)]
-                if _point_in_tri_2d(px, py, a, b, c):
+                if _point_in_tri_2d(px, py, a, b, c, tol=1e-6):
                     return _bary_interp_z(px, py, a, b, c)
-            return fallback_z
+            best_d = 1.5e-3
+            best_z: Optional[float] = None
+            for idx in src_tree.query(pt.buffer(1.5e-3)):
+                tri_pg = src_tri_polys[int(idx)]
+                d = tri_pg.distance(pt)
+                if d <= best_d:
+                    best_d = d
+                    a, b, c = src_tri_data[int(idx)]
+                    best_z = _bary_interp_z(px, py, a, b, c)
+            return best_z if best_z is not None else fallback_z
 
-        # Only cut where excavated floor is strictly BELOW original terrain (no floating caps!)
-        cut_items: List[Tuple[Polygon, float]] = []
+        def _clip_poly_above_plane(
+            poly: Polygon,
+            a: Tuple[float, float, float],
+            b: Tuple[float, float, float],
+            c: Tuple[float, float, float],
+            z_cut: float,
+            eps: float = 1e-4,
+        ) -> List[Polygon]:
+            """Exact linear half-plane clip of `poly` to where triangle plane z_i(x, y) >= z_cut (GEO-8-02)."""
+            denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+            if abs(denom) <= 1e-12:
+                return []
+            # Fast check over polygon vertices
+            ext_pts = list(poly.exterior.coords)[:-1]
+            vals = [_bary_interp_z(float(px), float(py), a, b, c) - z_cut for px, py in ext_pts]
+            if max(vals) <= eps:
+                return []
+            if min(vals) >= -eps:
+                return [poly] if poly.area > 1e-6 else []
+
+            # Solve exact half-plane in local coordinates via Sutherland-Hodgman on exterior ring
+            # (Caller passes convex triangle intersected with poly; handle arbitrary rings via clip box)
+            def _clip_ring_halfplane(ring_coords: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+                out_r: List[Tuple[float, float]] = []
+                n = len(ring_coords)
+                if n < 3:
+                    return out_r
+                for i_e in range(n):
+                    p0 = (float(ring_coords[i_e][0]), float(ring_coords[i_e][1]))
+                    p1 = (float(ring_coords[(i_e + 1) % n][0]), float(ring_coords[(i_e + 1) % n][1]))
+                    d0 = _bary_interp_z(p0[0], p0[1], a, b, c) - z_cut
+                    d1 = _bary_interp_z(p1[0], p1[1], a, b, c) - z_cut
+                    in0 = d0 >= 0.0
+                    in1 = d1 >= 0.0
+                    if in0 and in1:
+                        out_r.append(p1)
+                    elif in0 and not in1:
+                        if abs(d0 - d1) > 1e-12:
+                            t = d0 / (d0 - d1)
+                            out_r.append((p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])))
+                    elif (not in0) and in1:
+                        if abs(d1 - d0) > 1e-12:
+                            t = d0 / (d0 - d1)
+                            out_r.append((p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])))
+                        out_r.append(p1)
+                return out_r
+
+            # Exact analytical half-plane polygon covering poly's bounding box for arbitrary concave/holed polys
+            minx, miny, maxx, maxy = poly.bounds
+            pad = max(1.0, max(maxx - minx, maxy - miny)) * 0.5
+            bbox_ring = [
+                (minx - pad, miny - pad),
+                (maxx + pad, miny - pad),
+                (maxx + pad, maxy + pad),
+                (minx - pad, maxy + pad),
+            ]
+            hp_ring = _clip_ring_halfplane(bbox_ring)
+            if len(hp_ring) < 3:
+                return []
+            hp_poly = Polygon(hp_ring)
+            if not hp_poly.is_valid:
+                hp_poly = hp_poly.buffer(0)
+            clipped = poly.intersection(hp_poly)
+            out_polys: List[Polygon] = []
+            for pg in _extract_polygons(clipped):
+                # Discard sliver strips whose max height above z_cut is <= eps
+                c_vals = [_bary_interp_z(float(px), float(py), a, b, c) - z_cut for px, py in list(pg.exterior.coords)[:-1]]
+                if pg.area > 1e-6 and max(c_vals) > eps:
+                    out_polys.append(pg)
+            return out_polys
+
+        # Exact per-triangle plane-clipped cut regions (deepest floor wins on overlaps)
+        # Never relies on single-point representative_point()!
+        cut_by_tri: Dict[int, List[Tuple[Polygon, float]]] = {}
+        eff_items: List[Tuple[Polygon, float]] = []
+        claimed_global = None
         for poly, target_z in excav_items:
-            rp = poly.representative_point()
-            sz = _query_src_z(float(rp.x), float(rp.y), fallback_z=target_z)
-            if sz is None or target_z < sz - 1e-4:
-                cut_items.append((poly, target_z))
+            eff_poly = poly if claimed_global is None else poly.difference(claimed_global)
+            cand_polys = _extract_polygons(eff_poly)
+            if not cand_polys:
+                continue
+            block_cuts: List[Polygon] = []
+            for cpg in cand_polys:
+                for ti_raw in src_tree.query(cpg):
+                    ti = int(ti_raw)
+                    tpg = src_tri_polys[ti]
+                    inter = cpg.intersection(tpg)
+                    for ipg in _extract_polygons(inter):
+                        a, b, c = src_tri_data[ti]
+                        above_pieces = _clip_poly_above_plane(ipg, a, b, c, target_z)
+                        for apg in above_pieces:
+                            cut_by_tri.setdefault(ti, []).append((apg, target_z))
+                            block_cuts.append(apg)
+            if block_cuts:
+                # Merge co-planar contiguous cut pieces for this block to eliminate internal seams
+                merged_blk = unary_union(block_cuts)
+                for mpg in _extract_polygons(merged_blk):
+                    eff_items.append((mpg, target_z))
+                claimed_global = merged_blk if claimed_global is None else unary_union([claimed_global, merged_blk])
 
-        if not cut_items:
+        if not eff_items:
             zs = [v[2] for v in src_verts]
             return {
                 "period_id": frame["period_id"],
@@ -790,164 +919,311 @@ class Playback4DService:
                 "depressed_vertex_count": 0,
                 "min_rl": round(min(zs), 3) if zs else None,
                 "max_rl": round(max(zs), 3) if zs else None,
+                "manifold_audit": {
+                    "degenerate_triangles": 0,
+                    "duplicate_index_triangles": 0,
+                    "non_manifold_edges": 0,
+                    "t_junction_count": 0,
+                    "boundary_edges": 0,
+                    "is_conformal": True,
+                },
             }
 
-        excav_items = cut_items
-        union_all = unary_union([it[0] for it in excav_items])
-        union_prep = prep(union_all)
-        u_minx, u_miny, u_maxx, u_maxy = union_all.bounds
-
-        # Deduplicated vertex emitter
+        # Canonical 2D/3D vertex registry (1 mm snapping across terrain, floors & walls)
         out_verts: List[List[float]] = []
         v_cache: Dict[Tuple[int, int, int], int] = {}
         out_tris: List[List[int]] = []
+
+        def _tri_area_3d(v0: List[float], v1: List[float], v2: List[float]) -> float:
+            abx, aby, abz = v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]
+            acx, acy, acz = v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]
+            cx = aby * acz - abz * acy
+            cy = abz * acx - abx * acz
+            cz = abx * acy - aby * acx
+            return 0.5 * math.sqrt(cx * cx + cy * cy + cz * cz)
 
         def _emit_v(x: float, y: float, z: float) -> int:
             key = (int(round(x * 1000.0)), int(round(y * 1000.0)), int(round(z * 1000.0)))
             idx = v_cache.get(key)
             if idx is None:
                 idx = len(out_verts)
-                out_verts.append([round(x, 3), round(y, 3), round(z, 3)])
+                out_verts.append([key[0] / 1000.0, key[1] / 1000.0, key[2] / 1000.0])
                 v_cache[key] = idx
             return idx
 
-        # Collect boundary breakpoints where terrain triangle edges cross the pit boundary
-        boundary_pts: List[Tuple[float, float]] = []
+        def _emit_tri(i0: int, i1: int, i2: int) -> bool:
+            if i0 == i1 or i1 == i2 or i2 == i0:
+                return False
+            if _tri_area_3d(out_verts[i0], out_verts[i1], out_verts[i2]) <= 1e-8:
+                return False
+            out_tris.append([i0, i1, i2])
+            return True
 
-        # 1. Preserve untouched terrain verbatim; clip only intersecting triangles via STRtree + CDT
-        hit_tri_idxs = {int(i) for i in src_tree.query(union_all)}
-        for ti, (a, b, c) in enumerate(src_tri_data):
-            if ti not in hit_tri_idxs:
-                out_tris.append([_emit_v(*a), _emit_v(*b), _emit_v(*c)])
-                continue
-            tri_pg = src_tri_polys[ti]
-            if not union_prep.intersects(tri_pg):
-                out_tris.append([_emit_v(*a), _emit_v(*b), _emit_v(*c)])
-                continue
-            rem = tri_pg.difference(union_all)
+        # Pass 1: Build terrain remainder polygons per hit triangle AND collect ALL canonical 2D split vertices
+        terrain_rem_by_tri: Dict[int, List[Polygon]] = {}
+        split_pts_2d: List[Tuple[float, float]] = []
+        split_seen: set = set()
+
+        def _reg_split(px: float, py: float) -> Tuple[float, float]:
+            kx, ky = int(round(px * 1000.0)), int(round(py * 1000.0))
+            sx, sy = kx / 1000.0, ky / 1000.0
+            if (kx, ky) not in split_seen:
+                split_seen.add((kx, ky))
+                split_pts_2d.append((sx, sy))
+            return (sx, sy)
+
+        def _snap_poly_coords(pg: Polygon) -> Polygon:
+            ext = [_reg_split(float(x), float(y)) for x, y in list(pg.exterior.coords)[:-1]]
+            if len(ext) < 3:
+                return Polygon()
+            ext.append(ext[0])
+            holes = []
+            for h in pg.interiors:
+                hc = [_reg_split(float(x), float(y)) for x, y in list(h.coords)[:-1]]
+                if len(hc) >= 3:
+                    hc.append(hc[0])
+                    holes.append(hc)
+            sp = Polygon(ext, holes)
+            if not sp.is_valid:
+                sp = sp.buffer(0)
+            return sp
+
+        for ti, cut_list in cut_by_tri.items():
+            tpg = src_tri_polys[ti]
+            cut_union = unary_union([cp for cp, _ in cut_list])
+            rem = tpg.difference(cut_union)
+            rems: List[Polygon] = []
             for pg in _extract_polygons(rem):
-                for p0, p1, p2 in _triangulate_polygon_cdt(pg):
-                    z0 = _bary_interp_z(p0[0], p0[1], a, b, c)
-                    z1 = _bary_interp_z(p1[0], p1[1], a, b, c)
-                    z2 = _bary_interp_z(p2[0], p2[1], a, b, c)
-                    out_tris.append([_emit_v(p0[0], p0[1], z0), _emit_v(p1[0], p1[1], z1), _emit_v(p2[0], p2[1], z2)])
-                for bx, by in list(pg.exterior.coords)[:-1]:
-                    boundary_pts.append((float(bx), float(by)))
+                sp = _snap_poly_coords(pg)
+                rems.extend(_extract_polygons(sp))
+            terrain_rem_by_tri[ti] = rems
 
-        # Build pre-indexed neighbor floor lookup for shared interior walls (never shoot through shallower blocks!)
-        from shapely.geometry import LineString
+        snapped_eff_items: List[Tuple[Polygon, float]] = []
+        for pg, tz in eff_items:
+            sp = _snap_poly_coords(pg)
+            for mpg in _extract_polygons(sp):
+                snapped_eff_items.append((mpg, tz))
+        eff_items = snapped_eff_items
 
-        eff_items: List[Tuple[Polygon, float]] = []
-        claimed = None
-        for poly, target_z in excav_items:
-            eff_poly = poly if claimed is None else poly.difference(claimed)
-            for pg in _extract_polygons(eff_poly):
-                eff_items.append((pg, target_z))
-            claimed = poly if claimed is None else unary_union([claimed, poly])
+        # Register all source triangle corners that touch cut zone too
+        for ti in cut_by_tri.keys():
+            a, b, c = src_tri_data[ti]
+            _reg_split(a[0], a[1])
+            _reg_split(b[0], b[1])
+            _reg_split(c[0], c[1])
 
-        # 2. Emit exact CDT floor caps & inward-facing vertical bench walls (subdivided at terrain breakpoints)
-        depressed_count = 0
+        split_tree = STRtree([Point(p) for p in split_pts_2d]) if split_pts_2d else None
+
+        def _subdivide_ring_ccw(coords: List[Tuple[float, float]], want_ccw: bool) -> List[Tuple[float, float]]:
+            if len(coords) < 4:
+                return coords
+            ring = [(_reg_split(float(p[0]), float(p[1]))) for p in coords[:-1]]
+            # Remove consecutive duplicates after snapping
+            dedup: List[Tuple[float, float]] = []
+            for p in ring:
+                if not dedup or p != dedup[-1]:
+                    dedup.append(p)
+            if len(dedup) >= 2 and dedup[0] == dedup[-1]:
+                dedup.pop()
+            if len(dedup) < 3:
+                return []
+
+            signed_a = sum(
+                dedup[k][0] * dedup[(k + 1) % len(dedup)][1] - dedup[(k + 1) % len(dedup)][0] * dedup[k][1]
+                for k in range(len(dedup))
+            )
+            if (want_ccw and signed_a < 0.0) or ((not want_ccw) and signed_a > 0.0):
+                dedup.reverse()
+
+            out_r: List[Tuple[float, float]] = []
+            n = len(dedup)
+            for idx_e in range(n):
+                p0 = dedup[idx_e]
+                p1 = dedup[(idx_e + 1) % n]
+                out_r.append(p0)
+                if split_tree is None:
+                    continue
+                # Canonicalize edge direction before t_min filtering so shared neighbor edges match symmetrically (Round-2 M1)
+                reversed_dir = p0 > p1
+                a_p, b_p = (p1, p0) if reversed_dir else (p0, p1)
+                x0, y0 = a_p
+                x1, y1 = b_p
+                dx, dy = x1 - x0, y1 - y0
+                elen = math.hypot(dx, dy)
+                if elen <= 1e-6:
+                    continue
+                seg = LineString([(x0, y0), (x1, y1)])
+                # Metric endpoint margin (M4): prevents T-junctions on long terrain edges
+                t_min = min(0.25, 1e-4 / elen)
+                mids: List[Tuple[float, float, float, float]] = []
+                for ci in split_tree.query(seg.buffer(1.5e-3)):
+                    px, py = split_pts_2d[int(ci)]
+                    if (px, py) == a_p or (px, py) == b_p:
+                        continue
+                    t_p = ((px - x0) * dx + (py - y0) * dy) / (elen * elen)
+                    if t_min < t_p < 1.0 - t_min:
+                        d_perp = seg.distance(Point(px, py))
+                        if d_perp <= 5e-4:
+                            mids.append((t_p, d_perp, px, py))
+                mids.sort(key=lambda sp: sp[0])
+                kept: List[Tuple[float, float, float, float]] = []
+                for sp in mids:
+                    if not kept or sp[0] - kept[-1][0] > t_min:
+                        kept.append(sp)
+                    elif sp[1] < kept[-1][1]:
+                        kept[-1] = sp
+                interior_pts = [(px, py) for _, _, px, py in kept]
+                if reversed_dir:
+                    interior_pts.reverse()
+                for ip in interior_pts:
+                    if ip != out_r[-1]:
+                        out_r.append(ip)
+            out_r.append(out_r[0])
+            return out_r
+
+        def _subdivide_polygon(pg: Polygon) -> List[Polygon]:
+            ext = _subdivide_ring_ccw(list(pg.exterior.coords), want_ccw=True)
+            if len(ext) < 4:
+                return []
+            holes = []
+            for h in pg.interiors:
+                hc = _subdivide_ring_ccw(list(h.coords), want_ccw=False)
+                if len(hc) >= 4:
+                    holes.append(hc)
+            sp = Polygon(ext, holes)
+            if not sp.is_valid:
+                sp = sp.buffer(0)
+            return _extract_polygons(sp)
+
+        def _terrain_z_at(px: float, py: float, a: Tuple[float, float, float], b: Tuple[float, float, float], c: Tuple[float, float, float]) -> float:
+            sk = (int(round(px * 1000.0)), int(round(py * 1000.0)))
+            exact = src_v_z.get(sk)
+            return exact if exact is not None else _bary_interp_z(px, py, a, b, c)
+
+        # Pass 2: Emit conformal terrain mesh (both clipped hit triangles AND untouched neighbors touching splits)
+        for ti, (a, b, c) in enumerate(src_tri_data):
+            if ti in terrain_rem_by_tri:
+                for pg in terrain_rem_by_tri[ti]:
+                    for spg in _subdivide_polygon(pg):
+                        for p0, p1, p2 in _triangulate_polygon_cdt(spg):
+                            z0 = _terrain_z_at(p0[0], p0[1], a, b, c)
+                            z1 = _terrain_z_at(p1[0], p1[1], a, b, c)
+                            z2 = _terrain_z_at(p2[0], p2[1], a, b, c)
+                            _emit_tri(_emit_v(p0[0], p0[1], z0), _emit_v(p1[0], p1[1], z1), _emit_v(p2[0], p2[1], z2))
+            else:
+                # Check if any split vertex lies on an edge of this untouched triangle to eliminate T-junctions
+                tpg = Polygon([(a[0], a[1]), (b[0], b[1]), (c[0], c[1])])
+                sub_list = _subdivide_polygon(tpg)
+                if len(sub_list) == 1 and len(sub_list[0].exterior.coords) == 4:
+                    # Emit at canonical snapped XY preserving exact source ridge/valley Z
+                    sa = _reg_split(a[0], a[1])
+                    sb = _reg_split(b[0], b[1])
+                    sc = _reg_split(c[0], c[1])
+                    _emit_tri(
+                        _emit_v(sa[0], sa[1], _terrain_z_at(sa[0], sa[1], a, b, c)),
+                        _emit_v(sb[0], sb[1], _terrain_z_at(sb[0], sb[1], a, b, c)),
+                        _emit_v(sc[0], sc[1], _terrain_z_at(sc[0], sc[1], a, b, c)),
+                    )
+                else:
+                    for spg in sub_list:
+                        for p0, p1, p2 in _triangulate_polygon_cdt(spg):
+                            z0 = _terrain_z_at(p0[0], p0[1], a, b, c)
+                            z1 = _terrain_z_at(p1[0], p1[1], a, b, c)
+                            z2 = _terrain_z_at(p2[0], p2[1], a, b, c)
+                            _emit_tri(_emit_v(p0[0], p0[1], z0), _emit_v(p1[0], p1[1], z1), _emit_v(p2[0], p2[1], z2))
+
+        # Pass 3: Subdivide ALL floor polygons onto the exact same canonical split vertices,
+        # build exact quantized shared-edge floor map (M5), emit floor caps & vertical bench walls
+        sub_eff_items: List[Tuple[Polygon, float]] = []
         for pg, target_z in eff_items:
-            for p0, p1, p2 in _triangulate_polygon_cdt(pg):
-                out_tris.append([
-                    _emit_v(p0[0], p0[1], target_z),
-                    _emit_v(p1[0], p1[1], target_z),
-                    _emit_v(p2[0], p2[1], target_z),
-                ])
-                depressed_count += 1
+            for spg in _subdivide_polygon(pg):
+                sub_eff_items.append((spg, target_z))
 
-            # Inward-facing vertical bench walls (CCW exterior -> interior is to the LEFT; CW hole -> interior is to the LEFT)
-            rings = [pg.exterior] + list(pg.interiors)
-            for r_idx, ring in enumerate(rings):
+        def _q2(px: float, py: float) -> Tuple[int, int]:
+            return (int(round(px * 1000.0)), int(round(py * 1000.0)))
+
+        edge_floors: Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[int, float]]] = {}
+        sub_eff_rings: List[List[Tuple[int, List[Tuple[float, float]]]]] = []
+        for f_idx, (pg, target_z) in enumerate(sub_eff_items):
+            p_rings: List[Tuple[int, List[Tuple[float, float]]]] = []
+            for r_idx, ring in enumerate([pg.exterior] + list(pg.interiors)):
                 rc = list(ring.coords)
                 if len(rc) < 2:
                     continue
                 is_ext = r_idx == 0
-                # Ensure CCW for exterior and CW for interior hole so pit interior is always to the LEFT of edge P0->P1
-                signed_a = 0.0
-                for k in range(len(rc) - 1):
-                    signed_a += float(rc[k][0]) * float(rc[k + 1][1]) - float(rc[k + 1][0]) * float(rc[k][1])
+                signed_a = sum(
+                    float(rc[k][0]) * float(rc[k + 1][1]) - float(rc[k + 1][0]) * float(rc[k][1])
+                    for k in range(len(rc) - 1)
+                )
                 if (is_ext and signed_a < 0.0) or ((not is_ext) and signed_a > 0.0):
                     rc = list(reversed(rc))
-
-                for i in range(len(rc) - 1):
-                    x0, y0 = float(rc[i][0]), float(rc[i][1])
-                    x1, y1 = float(rc[i + 1][0]), float(rc[i + 1][1])
-                    dx, dy = x1 - x0, y1 - y0
-                    elen = math.hypot(dx, dy)
-                    if elen <= 1e-6:
+                rc_pts = [(float(p[0]), float(p[1])) for p in rc]
+                p_rings.append((r_idx, rc_pts))
+                for i in range(len(rc_pts) - 1):
+                    k0, k1 = _q2(*rc_pts[i]), _q2(*rc_pts[i + 1])
+                    if k0 == k1:
                         continue
-                    # Outward unit normal points to the RIGHT of directed edge P0->P1
-                    nx_out, ny_out = dy / elen, -dx / elen
-                    seg_ls = LineString([(x0, y0), (x1, y1)])
-                    mnx, mxx = min(x0, x1) - 1e-3, max(x0, x1) + 1e-3
-                    mny, mxy = min(y0, y1) - 1e-3, max(y0, y1) + 1e-3
+                    ek = (k0, k1) if k0 < k1 else (k1, k0)
+                    edge_floors.setdefault(ek, []).append((f_idx, target_z))
+            sub_eff_rings.append(p_rings)
 
-                    # Collect ALL split points along this edge from neighboring blocks AND terrain crossings
-                    raw_splits: List[Tuple[float, float, float]] = [(0.0, x0, y0), (1.0, x1, y1)]
-                    for other_pg, _other_z in eff_items:
-                        if other_pg is pg:
-                            continue
-                        ob = other_pg.bounds
-                        if ob[2] < mnx or ob[0] > mxx or ob[3] < mny or ob[1] > mxy:
-                            continue
-                        for oring in [other_pg.exterior] + list(other_pg.interiors):
-                            for ox, oy in list(oring.coords)[:-1]:
-                                ox_f, oy_f = float(ox), float(oy)
-                                if mnx <= ox_f <= mxx and mny <= oy_f <= mxy:
-                                    if seg_ls.distance(Point(ox_f, oy_f)) <= 1e-3:
-                                        t_par = ((ox_f - x0) * dx + (oy_f - y0) * dy) / (elen * elen)
-                                        if 1e-4 < t_par < 1.0 - 1e-4:
-                                            raw_splits.append((t_par, ox_f, oy_f))
-                    for bx, by in boundary_pts:
-                        if mnx <= bx <= mxx and mny <= by <= mxy:
-                            if seg_ls.distance(Point(bx, by)) <= 1e-3:
-                                t_par = ((bx - x0) * dx + (by - y0) * dy) / (elen * elen)
-                                if 1e-4 < t_par < 1.0 - 1e-4:
-                                    raw_splits.append((t_par, bx, by))
+        depressed_count = 0
+        for f_idx, (pg, target_z) in enumerate(sub_eff_items):
+            for p0, p1, p2 in _triangulate_polygon_cdt(pg):
+                if _emit_tri(
+                    _emit_v(p0[0], p0[1], target_z),
+                    _emit_v(p1[0], p1[1], target_z),
+                    _emit_v(p2[0], p2[1], target_z),
+                ):
+                    depressed_count += 1
 
-                    raw_splits.sort(key=lambda sp: sp[0])
-                    seg_pts: List[Tuple[float, float, float]] = [raw_splits[0]]
-                    for sp in raw_splits[1:]:
-                        if sp[0] - seg_pts[-1][0] > 1e-4:
-                            seg_pts.append(sp)
+            for _r_idx, rc_pts in sub_eff_rings[f_idx]:
+                for i in range(len(rc_pts) - 1):
+                    sx0, sy0 = rc_pts[i]
+                    sx1, sy1 = rc_pts[i + 1]
+                    k0, k1 = _q2(sx0, sy0), _q2(sx1, sy1)
+                    if k0 == k1:
+                        continue
+                    ek = (k0, k1) if k0 < k1 else (k1, k0)
+                    neighbors = [z_n for fi_n, z_n in edge_floors.get(ek, ()) if fi_n != f_idx]
 
-                    # Probe EACH sub-segment independently so staggered block seams never hole or spike
-                    for k in range(len(seg_pts) - 1):
-                        sx0, sy0 = seg_pts[k][1], seg_pts[k][2]
-                        sx1, sy1 = seg_pts[k + 1][1], seg_pts[k + 1][2]
-                        if math.hypot(sx1 - sx0, sy1 - sy0) <= 1e-6:
-                            continue
-                        mx = 0.5 * (sx0 + sx1) + nx_out * 1e-3
-                        my = 0.5 * (sy0 + sy1) + ny_out * 1e-3
-                        probe_pt = Point(mx, my)
+                    opp_z_override: Optional[float] = None
+                    adjacent_to_deeper = False
+                    for other_z in neighbors:
+                        if other_z <= target_z + 1e-4:
+                            adjacent_to_deeper = True
+                            break
+                        opp_z_override = other_z if opp_z_override is None else min(opp_z_override, other_z)
+                    if adjacent_to_deeper:
+                        continue
 
-                        opp_z_override: Optional[float] = None
-                        adjacent_to_deeper = False
-                        for other_pg, other_z in eff_items:
-                            if other_pg is pg:
-                                continue
-                            if other_pg.covers(probe_pt):
-                                if other_z <= target_z + 1e-4:
-                                    adjacent_to_deeper = True
-                                    break
-                                opp_z_override = other_z if opp_z_override is None else min(opp_z_override, other_z)
-                        if adjacent_to_deeper:
-                            continue
+                    if opp_z_override is not None:
+                        top0 = opp_z_override
+                        top1 = opp_z_override
+                    else:
+                        # Explicit None check (H1): never let valid datum-zero 0.0 RL become falsy!
+                        qz0 = _query_src_z(sx0, sy0, target_z)
+                        qz1 = _query_src_z(sx1, sy1, target_z)
+                        top0 = max(target_z, qz0 if qz0 is not None else target_z)
+                        top1 = max(target_z, qz1 if qz1 is not None else target_z)
+                    h0 = top0 - target_z
+                    h1 = top1 - target_z
+                    if h0 <= 1e-4 and h1 <= 1e-4:
+                        continue
 
-                        top0 = opp_z_override if opp_z_override is not None else max(target_z, _query_src_z(sx0, sy0, target_z) or target_z)
-                        top1 = opp_z_override if opp_z_override is not None else max(target_z, _query_src_z(sx1, sy1, target_z) or target_z)
-                        if top0 <= target_z + 1e-4 and top1 <= target_z + 1e-4:
-                            continue
-                        i_t0 = _emit_v(sx0, sy0, top0)
-                        i_t1 = _emit_v(sx1, sy1, top1)
-                        i_b0 = _emit_v(sx0, sy0, target_z)
-                        i_b1 = _emit_v(sx1, sy1, target_z)
-                        # Inward-facing winding: normal points LEFT of P0->P1 (into open pit air!)
-                        if i_t0 != i_b0 or i_t1 != i_b1:
-                            out_tris.append([i_t0, i_b1, i_b0])
-                            out_tris.append([i_t0, i_t1, i_b1])
+                    i_t0 = _emit_v(sx0, sy0, top0)
+                    i_t1 = _emit_v(sx1, sy1, top1)
+                    i_b0 = _emit_v(sx0, sy0, target_z)
+                    i_b1 = _emit_v(sx1, sy1, target_z)
+                    if i_t0 != i_b0 and i_t1 != i_b1:
+                        _emit_tri(i_t0, i_b1, i_b0)
+                        _emit_tri(i_t0, i_t1, i_b1)
+                    elif i_t0 != i_b0:
+                        _emit_tri(i_t0, i_b1, i_b0)
+                    elif i_t1 != i_b1:
+                        _emit_tri(i_t0, i_t1, i_b1)
 
+        manifold_audit = self._audit_mesh_manifold(out_verts, out_tris)
         min_rl = min((v[2] for v in out_verts), default=None)
         max_rl = max((v[2] for v in out_verts), default=None)
         return {
@@ -962,4 +1238,79 @@ class Playback4DService:
             "depressed_vertex_count": depressed_count,
             "min_rl": round(min_rl, 3) if min_rl is not None and math.isfinite(min_rl) else None,
             "max_rl": round(max_rl, 3) if max_rl is not None and math.isfinite(max_rl) else None,
+            "manifold_audit": manifold_audit,
+        }
+
+    @staticmethod
+    def _audit_mesh_manifold(vertices: List[List[float]], triangles: List[List[int]]) -> Dict[str, Any]:
+        """Audit EOP mesh for degenerate triangles, duplicate indices, non-manifold edges & T-junctions."""
+        from shapely.strtree import STRtree
+
+        deg = 0
+        dup = 0
+        edge_counts: Dict[Tuple[int, int], int] = {}
+        edge_segs: List[Tuple[int, int, Tuple[float, float, float], Tuple[float, float, float]]] = []
+        seen_edges: set = set()
+
+        for t in triangles:
+            i0, i1, i2 = t[0], t[1], t[2]
+            if i0 == i1 or i1 == i2 or i2 == i0:
+                dup += 1
+                continue
+            v0, v1, v2 = vertices[i0], vertices[i1], vertices[i2]
+            abx, aby, abz = v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]
+            acx, acy, acz = v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]
+            cx = aby * acz - abz * acy
+            cy = abz * acx - abx * acz
+            cz = abx * acy - aby * acx
+            if 0.5 * math.sqrt(cx * cx + cy * cy + cz * cz) <= 1e-8:
+                deg += 1
+            for u, w in ((i0, i1), (i1, i2), (i2, i0)):
+                ek = (u, w) if u < w else (w, u)
+                edge_counts[ek] = edge_counts.get(ek, 0) + 1
+                if ek not in seen_edges:
+                    seen_edges.add(ek)
+                    vu, vw = vertices[u], vertices[w]
+                    edge_segs.append((u, w, (vu[0], vu[1], vu[2]), (vw[0], vw[1], vw[2])))
+
+        non_manifold = sum(1 for c in edge_counts.values() if c > 2)
+        boundary_edges = sum(1 for c in edge_counts.values() if c == 1)
+
+        # Detect any vertex lying strictly on the 3D interior of an edge it doesn't belong to
+        t_junctions = 0
+        if vertices and edge_segs:
+            from shapely.geometry import box as _sh_box
+            seg_boxes = [
+                _sh_box(min(a[0], b[0]) - 1e-3, min(a[1], b[1]) - 1e-3, max(a[0], b[0]) + 1e-3, max(a[1], b[1]) + 1e-3)
+                for _, _, a, b in edge_segs
+            ]
+            tree = STRtree(seg_boxes)
+            for vi, vp in enumerate(vertices):
+                px, py, pz = vp[0], vp[1], vp[2]
+                for ei in tree.query(Point(px, py)):
+                    u, w, a, b = edge_segs[int(ei)]
+                    if vi == u or vi == w:
+                        continue
+                    dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+                    l2 = dx * dx + dy * dy + dz * dz
+                    if l2 <= 1e-12:
+                        continue
+                    t_min = min(0.25, 1e-3 / math.sqrt(l2))
+                    t_p = ((px - a[0]) * dx + (py - a[1]) * dy + (pz - a[2]) * dz) / l2
+                    if t_min < t_p < 1.0 - t_min:
+                        qx = a[0] + t_p * dx
+                        qy = a[1] + t_p * dy
+                        qz = a[2] + t_p * dz
+                        dist = math.sqrt((px - qx) ** 2 + (py - qy) ** 2 + (pz - qz) ** 2)
+                        if dist <= 1e-3:
+                            t_junctions += 1
+                            break
+
+        return {
+            "degenerate_triangles": deg,
+            "duplicate_index_triangles": dup,
+            "non_manifold_edges": non_manifold,
+            "t_junction_count": t_junctions,
+            "boundary_edges": boundary_edges,
+            "is_conformal": (deg == 0 and dup == 0 and non_manifold == 0 and t_junctions == 0),
         }

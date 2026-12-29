@@ -1006,15 +1006,54 @@ class SeamModelingService:
         poly = ShapelyPolygon([(float(v[0]), float(v[1])) for v in vertices])
         if not poly.is_valid:
             poly = poly.buffer(0)
+        if poly.is_empty or poly.area <= 1e-9:
+            return {
+                "site_id": site_id,
+                "polygon_area_ha": 0.0,
+                "rom_tonnes": 0.0,
+                "insitu_tonnes": 0.0,
+                "mining_loss_tonnes": 0.0,
+                "dilution_tonnes": 0.0,
+                "waste_bcm": 0.0,
+                "strip_ratio_bcm_t": 0.0,
+                "measured_tonnes": 0.0,
+                "indicated_tonnes": 0.0,
+                "inferred_tonnes": 0.0,
+                "seams": [],
+            }
         pp = prep(poly)
 
         ny, nx = gx.shape
-        in_poly = np.zeros((ny, nx), dtype=bool)
-        for iy in range(ny):
-            for ix in range(nx):
-                in_poly[iy, ix] = pp.covers(ShapelyPoint(float(gx[iy, ix]), float(gy[iy, ix])))
+        dx = float(abs(xs[1] - xs[0])) if len(xs) > 1 else 1.0
+        dy = float(abs(ys[1] - ys[0])) if len(ys) > 1 else 1.0
+        cell_area = dx * dy
 
-        cell_area = float((xs[1] - xs[0]) * (ys[1] - ys[0]))
+        # Fractional polygon-cell area clipping so small/angled polygons yield exact reserves
+        from shapely.geometry import box as _sh_box
+
+        frac_poly = np.zeros((ny, nx), dtype=float)
+        p_minx, p_miny, p_maxx, p_maxy = poly.bounds
+        for iy in range(ny):
+            cy = float(ys[iy])
+            y0, y1 = cy - 0.5 * dy, cy + 0.5 * dy
+            if y1 < p_miny or y0 > p_maxy:
+                continue
+            for ix in range(nx):
+                cx = float(xs[ix])
+                x0, x1 = cx - 0.5 * dx, cx + 0.5 * dx
+                if x1 < p_minx or x0 > p_maxx:
+                    continue
+                cbox = _sh_box(x0, y0, x1, y1)
+                if not pp.intersects(cbox):
+                    continue
+                if pp.covers(cbox):
+                    frac_poly[iy, ix] = 1.0
+                else:
+                    inter = poly.intersection(cbox)
+                    if not inter.is_empty and inter.area > 1e-9:
+                        frac_poly[iy, ix] = min(1.0, float(inter.area) / max(cell_area, 1e-12))
+
+        in_poly = frac_poly > 0.0
         seam_breakdown = []
         tot_ins = tot_loss = tot_dil = tot_rom = tot_ob = tot_meas = tot_ind = tot_inf = 0.0
 
@@ -1023,17 +1062,19 @@ class SeamModelingService:
             vmask = data[f"{safe_k}__valid_mask"] & in_poly
             if not np.any(vmask):
                 continue
-            ins_v = float(np.sum(data[f"{safe_k}__insitu_t"][vmask]))
-            los_v = float(np.sum(data[f"{safe_k}__loss_t"][vmask]))
-            dil_v = float(np.sum(data[f"{safe_k}__dil_t"][vmask]))
+            w = frac_poly[vmask]
+            ins_v = float(np.sum(data[f"{safe_k}__insitu_t"][vmask] * w))
+            los_v = float(np.sum(data[f"{safe_k}__loss_t"][vmask] * w))
+            dil_v = float(np.sum(data[f"{safe_k}__dil_t"][vmask] * w))
             rom_arr = data[f"{safe_k}__rom_t"]
-            rom_v = float(np.sum(rom_arr[vmask]))
-            ob_v = float(np.sum(data[f"{safe_k}__ob_bcm"][vmask]))
-            ash_v = float(np.sum(rom_arr[vmask] * data[f"{safe_k}__ash_pct"][vmask]) / max(1.0, rom_v))
-            cv_v = float(np.sum(rom_arr[vmask] * data[f"{safe_k}__cv_mj_kg"][vmask]) / max(1.0, rom_v))
-            meas_v = float(np.sum(rom_arr[vmask & data[f"{safe_k}__meas_mask"]]))
-            ind_v = float(np.sum(rom_arr[vmask & data[f"{safe_k}__ind_mask"]]))
-            inf_v = float(np.sum(rom_arr[vmask & data[f"{safe_k}__inf_mask"]]))
+            rom_w = rom_arr[vmask] * w
+            rom_v = float(np.sum(rom_w))
+            ob_v = float(np.sum(data[f"{safe_k}__ob_bcm"][vmask] * w))
+            ash_v = float(np.sum(rom_w * data[f"{safe_k}__ash_pct"][vmask]) / max(1.0, rom_v))
+            cv_v = float(np.sum(rom_w * data[f"{safe_k}__cv_mj_kg"][vmask]) / max(1.0, rom_v))
+            meas_v = float(np.sum(rom_arr[vmask & data[f"{safe_k}__meas_mask"]] * frac_poly[vmask & data[f"{safe_k}__meas_mask"]]))
+            ind_v = float(np.sum(rom_arr[vmask & data[f"{safe_k}__ind_mask"]] * frac_poly[vmask & data[f"{safe_k}__ind_mask"]]))
+            inf_v = float(np.sum(rom_arr[vmask & data[f"{safe_k}__inf_mask"]] * frac_poly[vmask & data[f"{safe_k}__inf_mask"]]))
 
             tot_ins += ins_v
             tot_loss += los_v
@@ -1044,10 +1085,16 @@ class SeamModelingService:
             tot_ind += ind_v
             tot_inf += inf_v
 
+            thk_vals = data[f"{safe_k}__thickness_m"][vmask]
+            fin_thk = np.isfinite(thk_vals)
+            if np.any(fin_thk):
+                avg_thk = float(np.sum(thk_vals[fin_thk] * w[fin_thk]) / max(float(np.sum(w[fin_thk])), 1e-12))
+            else:
+                avg_thk = 0.0
             seam_breakdown.append({
                 "seam_name": sname,
-                "area_ha": round(float(np.sum(vmask) * cell_area) / 10000.0, 2),
-                "avg_thickness_m": round(float(np.nanmean(data[f"{safe_k}__thickness_m"][vmask])), 2),
+                "area_ha": round(float(np.sum(w) * cell_area) / 10000.0, 2),
+                "avg_thickness_m": round(avg_thk, 2),
                 "insitu_tonnes": round(ins_v, 1),
                 "mining_loss_tonnes": round(los_v, 1),
                 "dilution_tonnes": round(dil_v, 1),

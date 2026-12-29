@@ -473,19 +473,29 @@ class RasterService:
         
         metadata = self.get_metadata(file_path)
         
-        # Calculate sample grid
-        min_x, min_y, max_x, max_y = metadata.bounds
+        # Calculate evenly-spaced sample grid at cell centers strictly inside raster extent (GEO-8-07)
+        b_left, b_bottom, b_right, b_top = metadata.bounds
+        min_x, max_x = min(float(b_left), float(b_right)), max(float(b_left), float(b_right))
+        min_y, max_y = min(float(b_bottom), float(b_top)), max(float(b_bottom), float(b_top))
+        if sample_spacing <= 0:
+            raise ValueError(f"sample_spacing must be positive, got {sample_spacing}")
+        span_x = max_x - min_x
+        span_y = max_y - min_y
+        if span_x <= 0.0 or span_y <= 0.0:
+            raise ValueError("Raster extent is empty or degenerate")
+
+        nx = max(1, int(math.ceil(span_x / sample_spacing)))
+        ny = max(1, int(math.ceil(span_y / sample_spacing)))
+        dx_step = span_x / nx
+        dy_step = span_y / ny
         
-        nx = int((max_x - min_x) / sample_spacing) + 1
-        ny = int((max_y - min_y) / sample_spacing) + 1
-        
-        # Sample DEM at grid points
+        # Sample DEM at evenly spaced cell centers (no edge sliver rows/cols)
         points = []
         with rasterio.open(file_path) as src:
             for i in range(nx):
+                x = min_x + (i + 0.5) * dx_step
                 for j in range(ny):
-                    x = min_x + i * sample_spacing
-                    y = min_y + j * sample_spacing
+                    y = min_y + (j + 0.5) * dy_step
                     
                     # Check boundary if provided
                     if boundary and not self._point_in_polygon(x, y, boundary):
@@ -498,9 +508,9 @@ class RasterService:
                             data = src.read(band, window=window)
                             z = float(data[0, 0])
                             
-                            if src.nodata is None or z != src.nodata:
+                            if (src.nodata is None or z != src.nodata) and math.isfinite(z):
                                 points.append((x, y, z))
-                    except:
+                    except Exception:
                         continue
         
         if len(points) < 3:

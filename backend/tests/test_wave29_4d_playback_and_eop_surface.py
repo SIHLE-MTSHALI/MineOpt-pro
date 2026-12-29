@@ -118,7 +118,7 @@ def test_playback_4d_transitions_kpis_stockpiles_and_eop_surface():
         db.add(sp_node)
         db.flush()
 
-        # Original terrain TIN covering [0..100, 0..100] at z=1105m + outside point at z=1105m
+        # Original non-degenerate terrain TIN covering [0..100, 0..100] + untouched point (250,250) at z=1105m
         topo = Surface(
             site_id=sid,
             name="Original Topo",
@@ -127,8 +127,8 @@ def test_playback_4d_transitions_kpis_stockpiles_and_eop_surface():
         )
         topo.set_geometry(
             vertices=[
-                (50.0, 50.0, 1105.0),
-                (10.0, 10.0, 1105.0),
+                (0.0, 0.0, 1105.0),
+                (100.0, 0.0, 1105.0),
                 (250.0, 250.0, 1105.0),
                 (0.0, 250.0, 1105.0),
             ],

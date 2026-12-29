@@ -398,11 +398,13 @@ def parse_surpac(
             try:
                 for s in result.strings:
                     if hasattr(s, 'points') and s.points:
-                        pts = [(p[0], p[1], p[2] if len(p) > 2 else 0.0) for p in s.points]
+                        pts = [(float(p.easting), float(p.northing), float(p.rl)) for p in s.points]
                         tx_pts, errs = _transform_points_list(pts, source_crs, target_crs)
                         crs_errors.extend(errs)
-                        for i, (tx, ty, tz) in enumerate(tx_pts):
-                            s.points[i] = (tx, ty, tz)
+                        for p, (tx, ty, tz) in zip(s.points, tx_pts):
+                            p.easting = tx
+                            p.northing = ty
+                            p.rl = tz
                 # Recalculate extents
                 all_pts = []
                 for s in result.strings:
@@ -410,14 +412,14 @@ def parse_surpac(
                         all_pts.extend(s.points)
                 if all_pts:
                     result.extent_min = (
-                        min(p[0] for p in all_pts),
-                        min(p[1] for p in all_pts),
-                        min(p[2] if len(p) > 2 else 0.0 for p in all_pts)
+                        min(float(p.easting) for p in all_pts),
+                        min(float(p.northing) for p in all_pts),
+                        min(float(p.rl) for p in all_pts),
                     )
                     result.extent_max = (
-                        max(p[0] for p in all_pts),
-                        max(p[1] for p in all_pts),
-                        max(p[2] if len(p) > 2 else 0.0 for p in all_pts)
+                        max(float(p.easting) for p in all_pts),
+                        max(float(p.northing) for p in all_pts),
+                        max(float(p.rl) for p in all_pts),
                     )
                 transformed = True
                 logger.info(f"Transformed Surpac coordinates EPSG:{source_crs} → EPSG:{target_crs}")

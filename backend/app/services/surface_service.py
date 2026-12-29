@@ -63,6 +63,15 @@ class TINSurface:
     triangles: List[Triangle]
     surface_type: str = "terrain"
     seam_name: Optional[str] = None
+    _spatial_tree: Any = field(default=None, init=False, repr=False, compare=False)
+    _spatial_key: Any = field(default=None, init=False, repr=False, compare=False)
+    _spatial_tri_indices: List[int] = field(default_factory=list, init=False, repr=False, compare=False)
+
+    def invalidate_spatial_index(self) -> None:
+        """Invalidate cached STRtree index after in-place vertex/triangle mutation."""
+        self._spatial_tree = None
+        self._spatial_key = None
+        self._spatial_tri_indices = []
     
     @property
     def vertex_count(self) -> int:
@@ -320,6 +329,69 @@ class SurfaceService:
     # SURFACE QUERIES
     # =========================================================================
     
+    def _ensure_spatial_index(self, surface: TINSurface) -> Tuple[Any, List[int]]:
+        """Lazily build and cache a 2D STRtree over non-degenerate triangles (P2).
+
+        Callers that mutate interior vertex XY coordinates or swap triangles in-place
+        without changing list length/identity must call ``surface.invalidate_spatial_index()``.
+        """
+        n_v = len(surface.vertices)
+        n_t = len(surface.triangles)
+        mid_v = n_v // 2
+        sample_xy = (
+            (
+                surface.vertices[0].x, surface.vertices[0].y,
+                surface.vertices[mid_v].x, surface.vertices[mid_v].y,
+                surface.vertices[-1].x, surface.vertices[-1].y,
+            )
+            if n_v > 0
+            else None
+        )
+        mid_t = n_t // 2
+        sample_t = (
+            (
+                (surface.triangles[0].i, surface.triangles[0].j, surface.triangles[0].k),
+                (surface.triangles[mid_t].i, surface.triangles[mid_t].j, surface.triangles[mid_t].k),
+                (surface.triangles[-1].i, surface.triangles[-1].j, surface.triangles[-1].k),
+            )
+            if n_t > 0
+            else None
+        )
+        key = (id(surface.vertices), id(surface.triangles), n_v, n_t, sample_xy, sample_t)
+        if surface._spatial_tree is not None and surface._spatial_key == key:
+            return surface._spatial_tree, surface._spatial_tri_indices
+
+        from shapely.geometry import box as _sh_box
+        from shapely.strtree import STRtree as _STRtree
+
+        boxes = []
+        tri_indices: List[int] = []
+        verts = surface.vertices
+        for ti, tri in enumerate(surface.triangles):
+            if tri.i < 0 or tri.j < 0 or tri.k < 0:
+                continue
+            if tri.i >= n_v or tri.j >= n_v or tri.k >= n_v:
+                continue
+            v0, v1, v2 = verts[tri.i], verts[tri.j], verts[tri.k]
+            denom = (v1.y - v2.y) * (v0.x - v2.x) + (v2.x - v1.x) * (v0.y - v2.y)
+            if abs(denom) <= 1e-12:
+                continue  # Skip degenerate/collinear 2D triangles so they never hijack R^2
+            boxes.append(
+                _sh_box(
+                    min(v0.x, v1.x, v2.x) - 1e-9,
+                    min(v0.y, v1.y, v2.y) - 1e-9,
+                    max(v0.x, v1.x, v2.x) + 1e-9,
+                    max(v0.y, v1.y, v2.y) + 1e-9,
+                )
+            )
+            tri_indices.append(ti)
+
+        tree = _STRtree(boxes) if boxes else None
+        surface._spatial_tree = tree
+        surface._spatial_tri_indices = tri_indices
+        surface._spatial_key = key
+        return tree, tri_indices
+
     def query_elevation(
         self,
         surface: TINSurface,
@@ -328,51 +400,49 @@ class SurfaceService:
     ) -> Optional[float]:
         """
         Query the elevation at a specific XY location on the surface.
-        
-        Uses barycentric interpolation within the containing triangle.
-        
-        Args:
-            surface: The TIN surface
-            x, y: Query coordinates
-            
-        Returns:
-            Interpolated elevation, or None if point outside surface
+        Uses a cached 2D STRtree spatial index (O(log T)) and barycentric interpolation
+        while rejecting degenerate collinear triangles so they never hijack R^2.
         """
-        # Find containing triangle
-        for tri in surface.triangles:
-            v0 = surface.vertices[tri.i]
-            v1 = surface.vertices[tri.j]
-            v2 = surface.vertices[tri.k]
-            
-            # Check if point is inside triangle (2D)
-            if self._point_in_triangle(x, y, v0.x, v0.y, v1.x, v1.y, v2.x, v2.y):
-                # Barycentric interpolation
-                z = self._barycentric_interpolate(
-                    x, y,
-                    v0.x, v0.y, v0.z,
-                    v1.x, v1.y, v1.z,
-                    v2.x, v2.y, v2.z
-                )
-                return z
-        
+        if not surface.triangles or not surface.vertices:
+            return None
+
+        tree, tri_indices = self._ensure_spatial_index(surface)
+        if tree is None:
+            return None
+
+        from shapely.geometry import Point as _ShPoint
+
+        verts = surface.vertices
+        tris = surface.triangles
+        candidates = tree.query(_ShPoint(x, y))
+        for ci in candidates:
+            tri = tris[tri_indices[int(ci)]]
+            v0 = verts[tri.i]
+            v1 = verts[tri.j]
+            v2 = verts[tri.k]
+            denom = (v1.y - v2.y) * (v0.x - v2.x) + (v2.x - v1.x) * (v0.y - v2.y)
+            if abs(denom) <= 1e-12:
+                continue
+            w0 = ((v1.y - v2.y) * (x - v2.x) + (v2.x - v1.x) * (y - v2.y)) / denom
+            w1 = ((v2.y - v0.y) * (x - v2.x) + (v0.x - v2.x) * (y - v2.y)) / denom
+            w2 = 1.0 - w0 - w1
+            if w0 >= -1e-9 and w1 >= -1e-9 and w2 >= -1e-9:
+                return w0 * v0.z + w1 * v1.z + w2 * v2.z
+
         return None
-    
+
     def _point_in_triangle(
-        self, px, py, 
+        self, px, py,
         ax, ay, bx, by, cx, cy
     ) -> bool:
-        """Check if point (px, py) is inside triangle ABC."""
-        def sign(p1x, p1y, p2x, p2y, p3x, p3y):
-            return (p1x - p3x) * (p2y - p3y) - (p2x - p3x) * (p1y - p3y)
-        
-        d1 = sign(px, py, ax, ay, bx, by)
-        d2 = sign(px, py, bx, by, cx, cy)
-        d3 = sign(px, py, cx, cy, ax, ay)
-        
-        has_neg = (d1 < 0) or (d2 < 0) or (d3 < 0)
-        has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
-        
-        return not (has_neg and has_pos)
+        """Check if point (px, py) is inside non-degenerate triangle ABC."""
+        denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+        if abs(denom) <= 1e-12:
+            return False
+        w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denom
+        w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denom
+        w2 = 1.0 - w0 - w1
+        return w0 >= -1e-9 and w1 >= -1e-9 and w2 >= -1e-9
     
     def _barycentric_interpolate(
         self, px, py,
@@ -438,12 +508,77 @@ class SurfaceService:
     # VOLUME CALCULATIONS
     # =========================================================================
     
+    @staticmethod
+    def _normalize_boundary(boundary: Any) -> Tuple[Optional[Any], Optional[Any]]:
+        """Normalize a list of vertices, GeoJSON dict, or Shapely Polygon/MultiPolygon/GC."""
+        if boundary is None:
+            return None, None
+        from shapely.geometry import (
+            GeometryCollection as _ShGC,
+            MultiPolygon as _ShMulti,
+            Polygon as _ShPoly,
+            shape as _sh_shape,
+        )
+        from shapely.ops import unary_union as _unary_union
+        from shapely.prepared import prep as _sh_prep
+
+        from shapely.errors import GEOSException as _GEOSException
+        try:
+            if hasattr(boundary, "geom_type"):
+                raw_geom = boundary
+            elif isinstance(boundary, dict) and boundary.get("type"):
+                gtype = boundary.get("type")
+                if gtype == "Feature":
+                    geom_obj = boundary.get("geometry")
+                    if not isinstance(geom_obj, dict):
+                        return None, None
+                    raw_geom = _sh_shape(geom_obj)
+                elif gtype == "FeatureCollection":
+                    feats = [
+                        _sh_shape(f["geometry"])
+                        for f in boundary.get("features", [])
+                        if isinstance(f, dict) and isinstance(f.get("geometry"), dict)
+                    ]
+                    if not feats:
+                        return None, None
+                    raw_geom = _unary_union(feats)
+                else:
+                    raw_geom = _sh_shape(boundary)
+            elif isinstance(boundary, (list, tuple)) and len(boundary) >= 3:
+                raw_geom = _ShPoly(boundary)
+            else:
+                return None, None
+
+            if not raw_geom.is_valid:
+                raw_geom = raw_geom.buffer(0)
+
+            def _collect_polys(g: Any) -> List[Any]:
+                if g is None or g.is_empty:
+                    return []
+                if g.geom_type == "Polygon":
+                    return [g] if g.area > 1e-9 else []
+                if isinstance(g, (_ShMulti, _ShGC)):
+                    out_p: List[Any] = []
+                    for sub in g.geoms:
+                        out_p.extend(_collect_polys(sub))
+                    return out_p
+                return []
+
+            if isinstance(raw_geom, (_ShMulti, _ShGC)):
+                parts = _collect_polys(raw_geom)
+                raw_geom = _unary_union(parts) if parts else None
+        except (ValueError, TypeError, KeyError, IndexError, _GEOSException):
+            return None, None
+        if raw_geom is None or raw_geom.is_empty or raw_geom.area <= 1e-9:
+            return None, None
+        return raw_geom, _sh_prep(raw_geom)
+
     def calculate_volume_between_surfaces(
         self,
         upper: TINSurface,
         lower: TINSurface,
         grid_spacing: float = 5.0,
-        boundary: Optional[List[Tuple[float, float]]] = None
+        boundary: Optional[Any] = None
     ) -> VolumeResult:
         """
         Calculate volume between two surfaces using grid sampling.
@@ -472,19 +607,13 @@ class SurfaceService:
         if min_x >= max_x or min_y >= max_y:
             return VolumeResult(volume_m3=0.0)
         
-        # Cell-based integration with exact Shapely polygon clipping & prepared fast paths (GEO-7-03)
-        boundary_poly = None
-        boundary_prep = None
-        if boundary and len(boundary) >= 3:
-            from shapely.geometry import Polygon as _ShPoly, box as _sh_box
-            from shapely.prepared import prep as _sh_prep
+        # Cell-based integration with exact Shapely polygon/MultiPolygon clipping & prepared fast paths (GEO-7-03, GEO-8-05)
+        from shapely.geometry import box as _sh_box
 
-            boundary_poly = _ShPoly(boundary)
-            if not boundary_poly.is_valid:
-                boundary_poly = boundary_poly.buffer(0)
-            if boundary_poly.is_empty or boundary_poly.area <= 1e-9:
+        boundary_poly, boundary_prep = self._normalize_boundary(boundary)
+        if boundary is not None:
+            if boundary_poly is None:
                 return VolumeResult(volume_m3=0.0)
-            boundary_prep = _sh_prep(boundary_poly)
             b_minx, b_miny, b_maxx, b_maxy = boundary_poly.bounds
             min_x = max(min_x, b_minx)
             max_x = min(max_x, b_maxx)
@@ -520,6 +649,28 @@ class SurfaceService:
                         if clipped.is_empty or clipped.area <= 1e-9:
                             continue
                         cell_area = float(clipped.area)
+                        # Handle MultiPolygon clipped cell by evaluating area-weighted representative point
+                        if clipped.geom_type in ("MultiPolygon", "GeometryCollection"):
+                            sub_polys = [g for g in clipped.geoms if g.geom_type == "Polygon" and g.area > 1e-9]
+                            if not sub_polys:
+                                continue
+                            # Integrate each disjoint piece accurately
+                            for sp in sub_polys:
+                                sc = sp.centroid
+                                spt = sc if sp.covers(sc) else sp.representative_point()
+                                zu_s = self.query_elevation(upper, float(spt.x), float(spt.y))
+                                zl_s = self.query_elevation(lower, float(spt.x), float(spt.y))
+                                if zu_s is not None and zl_s is not None:
+                                    sp_a = float(sp.area)
+                                    thk_s = zu_s - zl_s
+                                    cv_s = thk_s * sp_a
+                                    total_volume += abs(cv_s)
+                                    if thk_s > 0:
+                                        cut_volume += cv_s
+                                    else:
+                                        fill_volume += abs(cv_s)
+                                    area_m2 += sp_a
+                            continue
                         cent = clipped.centroid
                         pt_s = cent if clipped.covers(cent) else clipped.representative_point()
                         x, y = float(pt_s.x), float(pt_s.y)
@@ -589,7 +740,9 @@ class SurfaceService:
             roof, floor, grid_spacing, boundary
         )
         
-        # Calculate positive thicknesses (mask negative/inverted intersections!)
+        # Calculate positive thicknesses (mask negative/inverted intersections & honor MultiPolygon/GeoJSON!)
+        from shapely.geometry import Point as _ShPt
+        boundary_poly_t, boundary_prep_t = self._normalize_boundary(boundary)
         thicknesses = []
         roof_min, roof_max = roof.get_extent()
         floor_min, floor_max = floor.get_extent()
@@ -598,13 +751,21 @@ class SurfaceService:
         max_x = min(roof_max.x, floor_max.x)
         min_y = max(roof_min.y, floor_min.y)
         max_y = min(roof_max.y, floor_max.y)
+        if boundary is not None and boundary_poly_t is None:
+            max_x = min_x
+        elif boundary_poly_t is not None:
+            bx0, by0, bx1, by1 = boundary_poly_t.bounds
+            min_x = max(min_x, bx0)
+            max_x = min(max_x, bx1)
+            min_y = max(min_y, by0)
+            max_y = min(max_y, by1)
         
         if min_x < max_x and min_y < max_y:
             for i in range(int((max_x - min_x) / grid_spacing) + 1):
                 for j in range(int((max_y - min_y) / grid_spacing) + 1):
                     x = min_x + i * grid_spacing
                     y = min_y + j * grid_spacing
-                    if boundary and not self._point_in_polygon(x, y, boundary):
+                    if boundary_prep_t is not None and not boundary_prep_t.covers(_ShPt(x, y)):
                         continue
                     z_roof = self.query_elevation(roof, x, y)
                     z_floor = self.query_elevation(floor, x, y)
@@ -881,36 +1042,193 @@ class SurfaceService:
         surface_type: str = "terrain",
     ) -> TINSurface:
         """
-        Create a TIN surface honoring breaklines (ridges, toes, crests).
-
-        Breakline vertices are merged into the point cloud before Delaunay
-        triangulation so that triangle edges align with the breaklines.
-
-        Args:
-            points: List of (x, y, z) scattered points.
-            breaklines: List of polylines, each a list of (x, y, z).
-            name: Surface name.
-            surface_type: Type of surface.
-
-        Returns:
-            TINSurface with breakline-honored triangulation.
+        Create a TIN surface genuinely honoring breakline edges (ridges, toes, crests)
+        via Delaunay triangulation followed by deterministic Sloan edge-flipping.
         """
-        # Merge breakline vertices into the point set
-        all_pts = list(points)
-        for bl in breaklines:
-            for pt in bl:
-                all_pts.append(pt)
-
-        # Remove near-duplicates (within 1e-6 tolerance)
+        # Build canonical XY->(x,y,z) registry (breakline elevations win on exact collisions)
         unique_pts: List[Tuple[float, float, float]] = []
-        seen_xy: set = set()
-        for p in all_pts:
-            key = (round(p[0], 6), round(p[1], 6))
-            if key not in seen_xy:
-                seen_xy.add(key)
-                unique_pts.append(p)
+        key_to_idx: Dict[Tuple[int, int], int] = {}
 
-        return self.create_tin_from_points(unique_pts, name, surface_type)
+        def _reg(p: Tuple[float, float, float]) -> int:
+            px, py, pz = float(p[0]), float(p[1]), float(p[2])
+            if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+                raise ValueError(f"Non-finite vertex in breakline TIN input: {p!r}")
+            k = (int(round(px * 1_000_000)), int(round(py * 1_000_000)))
+            existing = key_to_idx.get(k)
+            if existing is not None:
+                return existing
+            idx = len(unique_pts)
+            unique_pts.append((px, py, pz))
+            key_to_idx[k] = idx
+            return idx
+
+        constraint_edges: List[Tuple[int, int]] = []
+        for bl in breaklines:
+            if not bl or len(bl) < 2:
+                continue
+            prev_idx: Optional[int] = None
+            for pt in bl:
+                idx = _reg(pt)
+                if prev_idx is not None and idx != prev_idx:
+                    constraint_edges.append((prev_idx, idx))
+                prev_idx = idx
+
+        for pt in points:
+            _reg(pt)
+
+        if len(unique_pts) < 3:
+            raise ValueError("At least 3 unique points required for triangulation")
+
+        tin = self.create_tin_from_points(unique_pts, name, surface_type)
+        if not constraint_edges or not tin.triangles:
+            return tin
+
+        # Ensure every triangle is strictly CCW in 2D
+        pts_xy = [(v.x, v.y) for v in tin.vertices]
+        tris: List[List[int]] = []
+        for t in tin.triangles:
+            a, b, c = pts_xy[t.i], pts_xy[t.j], pts_xy[t.k]
+            cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if abs(cross) <= 1e-12:
+                continue
+            tris.append([t.i, t.j, t.k] if cross > 0.0 else [t.i, t.k, t.j])
+
+        def _orient(p, q, r) -> float:
+            return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+        def _proper_intersect(a_i: int, b_i: int, c_i: int, d_i: int) -> bool:
+            if len({a_i, b_i, c_i, d_i}) < 4:
+                return False
+            a, b, c, d = pts_xy[a_i], pts_xy[b_i], pts_xy[c_i], pts_xy[d_i]
+            o1 = _orient(a, b, c)
+            o2 = _orient(a, b, d)
+            o3 = _orient(c, d, a)
+            o4 = _orient(c, d, b)
+            return ((o1 > 1e-10 and o2 < -1e-10) or (o1 < -1e-10 and o2 > 1e-10)) and (
+                (o3 > 1e-10 and o4 < -1e-10) or (o3 < -1e-10 and o4 > 1e-10)
+            )
+
+        def _build_edge_map() -> Dict[Tuple[int, int], List[int]]:
+            em: Dict[Tuple[int, int], List[int]] = {}
+            for ti, tri in enumerate(tris):
+                for u, v in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
+                    ek = (u, v) if u < v else (v, u)
+                    em.setdefault(ek, []).append(ti)
+            return em
+
+        def _split_collinear_constraints(raw_edges: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+            """Split constraint edges at any collinear mesh vertex strictly between endpoints (M2)."""
+            out_e: List[Tuple[int, int]] = []
+            for u, v in raw_edges:
+                ax, ay = pts_xy[u]
+                bx, by = pts_xy[v]
+                dx, dy = bx - ax, by - ay
+                l2 = dx * dx + dy * dy
+                if l2 <= 1e-12:
+                    continue
+                elen = math.sqrt(l2)
+                chain: List[Tuple[float, int]] = [(0.0, u), (1.0, v)]
+                for wi, (wx, wy) in enumerate(pts_xy):
+                    if wi == u or wi == v:
+                        continue
+                    t = ((wx - ax) * dx + (wy - ay) * dy) / l2
+                    if 1e-6 < t < 1.0 - 1e-6:
+                        perp = abs(dx * (wy - ay) - dy * (wx - ax)) / elen
+                        if perp <= 1e-6:
+                            chain.append((t, wi))
+                chain.sort(key=lambda item: item[0])
+                for k in range(len(chain) - 1):
+                    if chain[k][1] != chain[k + 1][1]:
+                        out_e.append((chain[k][1], chain[k + 1][1]))
+            return out_e
+
+        def _update_edge_map_for_flip(
+            em: Dict[Tuple[int, int], List[int]],
+            t0_i: int,
+            old_t0: List[int],
+            new_t0: List[int],
+            t1_i: int,
+            old_t1: List[int],
+            new_t1: List[int],
+        ) -> None:
+            """Incrementally update edge->triangle map for a single flipped quad (O(1) per flip)."""
+            for ti, old_t in ((t0_i, old_t0), (t1_i, old_t1)):
+                for a_e, b_e in ((old_t[0], old_t[1]), (old_t[1], old_t[2]), (old_t[2], old_t[0])):
+                    ek = (a_e, b_e) if a_e < b_e else (b_e, a_e)
+                    lst = em.get(ek)
+                    if lst is not None and ti in lst:
+                        lst.remove(ti)
+                        if not lst:
+                            del em[ek]
+            for ti, new_t in ((t0_i, new_t0), (t1_i, new_t1)):
+                for a_e, b_e in ((new_t[0], new_t[1]), (new_t[1], new_t[2]), (new_t[2], new_t[0])):
+                    ek = (a_e, b_e) if a_e < b_e else (b_e, a_e)
+                    em.setdefault(ek, []).append(ti)
+
+        import logging as _logging
+        _logger = _logging.getLogger(__name__)
+        resolved_constraints = _split_collinear_constraints(constraint_edges)
+        edge_map = _build_edge_map()
+        locked_edges: set = set()
+        for u, v in resolved_constraints:
+            target = (u, v) if u < v else (v, u)
+            if target in edge_map:
+                locked_edges.add(target)
+                continue
+
+            # Pre-check crossing against already-locked breakline edges before flipping (Low #7)
+            if any(_proper_intersect(u, v, lk[0], lk[1]) for lk in locked_edges):
+                _logger.warning("Breakline edge %s crosses an already-locked breakline edge; skipped.", target)
+                continue
+
+            # Collect all interior edges strictly crossed by constraint (u, v)
+            crossing_queue: List[Tuple[int, int]] = [
+                ek for ek, adj in edge_map.items()
+                if len(adj) == 2 and ek not in locked_edges and _proper_intersect(u, v, ek[0], ek[1])
+            ]
+            max_flips = max(50, len(crossing_queue) * len(crossing_queue) + 20)
+            flips = 0
+            while crossing_queue and flips < max_flips:
+                ek = crossing_queue.pop(0)
+                if target in edge_map:
+                    break
+                adj = edge_map.get(ek, [])
+                if len(adj) != 2:
+                    continue
+                t0_i, t1_i = adj[0], adj[1]
+                t0, t1 = tris[t0_i], tris[t1_i]
+                opp0 = next((x for x in t0 if x != ek[0] and x != ek[1]), None)
+                opp1 = next((x for x in t1 if x != ek[0] and x != ek[1]), None)
+                if opp0 is None or opp1 is None or opp0 == opp1:
+                    continue
+                a, b, c, d = pts_xy[ek[0]], pts_xy[opp0], pts_xy[ek[1]], pts_xy[opp1]
+                if not (
+                    (_orient(a, b, c) > 1e-10 and _orient(b, c, d) > 1e-10 and _orient(c, d, a) > 1e-10 and _orient(d, a, b) > 1e-10)
+                    or (_orient(a, b, c) < -1e-10 and _orient(b, c, d) < -1e-10 and _orient(c, d, a) < -1e-10 and _orient(d, a, b) < -1e-10)
+                ):
+                    crossing_queue.append(ek)
+                    flips += 1
+                    continue
+
+                e0, e1 = ek
+                nt0 = [opp0, opp1, e0] if _orient(pts_xy[opp0], pts_xy[opp1], pts_xy[e0]) > 0.0 else [opp1, opp0, e0]
+                nt1 = [opp0, opp1, e1] if _orient(pts_xy[opp0], pts_xy[opp1], pts_xy[e1]) > 0.0 else [opp1, opp0, e1]
+                _update_edge_map_for_flip(edge_map, t0_i, t0, nt0, t1_i, t1, nt1)
+                tris[t0_i] = nt0
+                tris[t1_i] = nt1
+                new_ek = (opp0, opp1) if opp0 < opp1 else (opp1, opp0)
+                if new_ek != target and _proper_intersect(u, v, new_ek[0], new_ek[1]):
+                    crossing_queue.append(new_ek)
+                flips += 1
+
+            if target in edge_map:
+                locked_edges.add(target)
+            else:
+                _logger.warning("Breakline edge %s could not be forced into TIN (crossing or non-convex constraint).", target)
+
+        tin.triangles = [Triangle(i=t[0], j=t[1], k=t[2]) for t in tris]
+        tin.invalidate_spatial_index()
+        return tin
 
     # =========================================================================
     # SURFACE FROM CONTOURS (interpolation)
@@ -1088,7 +1406,7 @@ class SurfaceService:
         # Check degenerate triangles (area < threshold)
         area_threshold = 1e-8
         for idx, tri in enumerate(surface.triangles):
-            if tri.i >= n_verts or tri.j >= n_verts or tri.k >= n_verts:
+            if any(vi < 0 or vi >= n_verts for vi in (tri.i, tri.j, tri.k)):
                 continue
             v0 = surface.vertices[tri.i]
             v1 = surface.vertices[tri.j]

@@ -79,6 +79,9 @@ class EstimationConfig:
     # Cross-validation
     run_cross_validation: bool = True
 
+    # Kriging fallback control (GEO-7-06)
+    allow_idw_fallback: bool = False
+
     # Geological domain & compositing (Re-Audit #34)
     seam_domain: Optional[str] = None
     composite_length_m: Optional[float] = None
@@ -364,6 +367,14 @@ class BlockModelService:
                 result.errors.append(f"Insufficient samples: {len(samples)} < {config.min_samples}")
                 return result
             
+            # Fail fast if model has 0 blocks before fitting variogram or running CV (L4)
+            blocks = self.db.query(Block).filter(
+                Block.model_id == model_id
+            ).all()
+            if not blocks:
+                result.errors.append(f"Block model '{model_id}' contains 0 blocks; cannot run estimation.")
+                return result
+
             # Fit variogram if using kriging
             variogram_params = None
             if config.method == "kriging":
@@ -393,17 +404,13 @@ class BlockModelService:
                     samples,
                     variogram_params,
                     config.method,
+                    allow_idw_fallback=config.allow_idw_fallback,
                     max_samples=config.max_samples,
                     min_samples=config.min_samples,
                     search_radius=config.search_radius,
                     idw_power=config.idw_power,
                 )
                 result.cv_rmse = float(cv_rmse) if (cv_rmse is not None and math.isfinite(float(cv_rmse))) else None
-            
-            # Get blocks
-            blocks = self.db.query(Block).filter(
-                Block.model_id == model_id
-            ).all()
             
             # Prepare target points
             target_points = [
@@ -419,7 +426,8 @@ class BlockModelService:
                     variogram_params,
                     config.max_samples,
                     config.min_samples,
-                    config.search_radius
+                    config.search_radius,
+                    allow_idw_fallback=config.allow_idw_fallback,
                 )
             else:
                 estimates = self.kriging.inverse_distance_weighting(
@@ -472,10 +480,24 @@ class BlockModelService:
                 block.updated_at = datetime.utcnow()
 
             result.blocks_estimated = len(values)
+            fallback_count = sum(
+                1 for e in estimates if getattr(e, "estimation_method", None) == "idw_fallback"
+            )
+            unestimated_count = len(blocks) - len(values)
+            if fallback_count > 0:
+                result.warnings.append(
+                    f"IDW fallback used for {fallback_count} block(s) (allow_idw_fallback=True)."
+                )
+            if unestimated_count > 0:
+                result.warnings.append(
+                    f"{unestimated_count} block(s) left unestimated (insufficient local samples or non-finite kriging output)."
+                )
+
             end_time = datetime.utcnow()
             duration = (end_time - start_time).total_seconds()
             values_array = np.array(values, dtype=float) if values else np.array([], dtype=float)
 
+            run_status = "Completed" if len(values) > 0 else "NoEstimates"
             run = BlockModelRun(
                 model_id=model_id,
                 run_name=f"{config.quality_field}_{config.method}",
@@ -498,15 +520,22 @@ class BlockModelService:
                 cv_rmse=result.cv_rmse,
                 num_samples_used=len(samples),
                 sample_source="boreholes",
-                status="Completed",
+                status=run_status,
                 started_at=start_time,
                 completed_at=end_time,
                 duration_seconds=duration
             )
             self.db.add(run)
-            
-            # Update model status
-            model.status = "Estimated"
+
+            if len(values) > 0:
+                model.status = "Estimated"
+            else:
+                # Never mark model as Estimated or run as Completed when 0 blocks got finite estimates,
+                # while still committing cleared stale values so re-estimation cannot serve stale grades (GEO-03, GEO-7-06).
+                model.status = "Draft"
+                result.warnings.append(
+                    "Estimation produced 0 valid finite block estimates; run recorded as NoEstimates and model reset to Draft."
+                )
             model.updated_at = datetime.utcnow()
             
             self.db.commit()
