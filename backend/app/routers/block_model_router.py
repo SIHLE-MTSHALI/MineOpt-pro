@@ -61,6 +61,7 @@ class EstimateGradesRequest(FiniteBaseModel):
     search_radius: Optional[float] = None
     idw_power: float = 2.0
     run_cross_validation: bool = True
+    allow_idw_fallback: bool = False
     seam_domain: Optional[str] = None
     composite_length_m: Optional[float] = None
     anisotropy: Optional[List[float]] = None
@@ -294,6 +295,7 @@ def estimate_grades(
         search_radius=request.search_radius,
         idw_power=request.idw_power,
         run_cross_validation=request.run_cross_validation,
+        allow_idw_fallback=request.allow_idw_fallback,
         seam_domain=request.seam_domain,
         composite_length_m=request.composite_length_m,
         anisotropy=aniso_tuple,

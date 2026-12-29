@@ -776,7 +776,13 @@ class KrigingService:
         finite_samples = [s for s in samples if math.isfinite(float(s.value))]
         if len(finite_samples) < 5:
             return float('inf')
-        
+
+        # Fit variogram once per cross-validation run when omitted (prevents N× refit inside LOO loop).
+        # Note: global pre-fit trades strict per-fold isolation for O(N) runtime; pass explicit
+        # variogram_params for externally validated workflows.
+        if method == "kriging" and variogram_params is None:
+            variogram_params = self.auto_fit_variogram(finite_samples)
+
         errors_squared = []
         
         for i, target in enumerate(finite_samples):

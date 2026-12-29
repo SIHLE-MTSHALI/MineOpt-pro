@@ -197,9 +197,31 @@ class SurfaceHistoryService:
 
         if base_tin and compare_tin and base_tin.triangles and compare_tin.triangles:
             boundary = None
-            if isinstance(boundary_geojson, dict) and boundary_geojson.get("coordinates"):
-                ring = boundary_geojson["coordinates"][0]
-                boundary = [(float(p[0]), float(p[1])) for p in ring]
+            boundary_prep = None
+            if boundary_geojson is not None:
+                b_geom_n, boundary_prep = surf_svc._normalize_boundary(boundary_geojson)
+                if b_geom_n is None:
+                    # Non-None empty/degenerate/null GeoJSON boundary -> 0.0 volume (never drop filter!)
+                    comparison = SurfaceComparison(
+                        base_version_id=base_version_id,
+                        compare_version_id=compare_version_id,
+                        comparison_name=comparison_name or f"{base.version_name} vs {compare.version_name}",
+                        net_volume_bcm=0.0,
+                        cut_volume_bcm=0.0,
+                        fill_volume_bcm=0.0,
+                        max_cut_m=0.0,
+                        max_fill_m=0.0,
+                        average_difference_m=0.0,
+                        comparison_area_m2=0.0,
+                        boundary_geojson=boundary_geojson,
+                        grid_spacing_m=grid_spacing_m,
+                        created_by=created_by,
+                    )
+                    self.db.add(comparison)
+                    self.db.commit()
+                    self.db.refresh(comparison)
+                    return comparison
+                boundary = b_geom_n
 
             vol = surf_svc.calculate_volume_between_surfaces(
                 upper=base_tin,
@@ -213,18 +235,27 @@ class SurfaceHistoryService:
             comp_area = float(vol.area_m2)
             avg_diff = net_volume / comp_area if comp_area > 0 else 0.0
 
-            # Sample grid differences for max cut / fill depth
+            # Sample grid differences for max cut / fill depth (honoring boundary!)
             b_min, b_max = base_tin.get_extent()
             c_min, c_max = compare_tin.get_extent()
             min_x, max_x = max(b_min.x, c_min.x), min(b_max.x, c_max.x)
             min_y, max_y = max(b_min.y, c_min.y), min(b_max.y, c_max.y)
+            if boundary is not None:
+                from shapely.geometry import Point as _ShPt
+                bx0, by0, bx1, by1 = boundary.bounds
+                min_x = max(min_x, bx0)
+                max_x = min(max_x, bx1)
+                min_y = max(min_y, by0)
+                max_y = min(max_y, by1)
             if max_x > min_x and max_y > min_y and grid_spacing_m > 0:
-                nx = max(1, int((max_x - min_x) / grid_spacing_m))
-                ny = max(1, int((max_y - min_y) / grid_spacing_m))
+                nx = max(1, math.ceil((max_x - min_x) / grid_spacing_m))
+                ny = max(1, math.ceil((max_y - min_y) / grid_spacing_m))
                 for i in range(nx):
                     for j in range(ny):
                         gx = min_x + (i + 0.5) * grid_spacing_m
                         gy = min_y + (j + 0.5) * grid_spacing_m
+                        if boundary_prep is not None and not boundary_prep.covers(_ShPt(gx, gy)):
+                            continue
                         zb = surf_svc.query_elevation(base_tin, gx, gy)
                         zc = surf_svc.query_elevation(compare_tin, gx, gy)
                         if zb is not None and zc is not None:

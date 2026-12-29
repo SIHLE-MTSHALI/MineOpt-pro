@@ -814,8 +814,8 @@ def import_surface_file(
         parsed_grid = parsed_res.grid
         tin = svc.create_tin_from_grid(
             grid_data=np.array(parsed_grid.data, dtype=float),
-            x_origin=parsed_grid.xllcorner,
-            y_origin=parsed_grid.yllcorner,
+            x_origin=parsed_grid.xllcorner + 0.5 * parsed_grid.cellsize,
+            y_origin=parsed_grid.yllcorner + 0.5 * parsed_grid.cellsize,
             cell_size=parsed_grid.cellsize,
             nodata=parsed_grid.nodata_value,
             name=surf_name,
@@ -878,13 +878,17 @@ def import_surface_file(
                     )
                 if float(src.transform.e) > 0:
                     arr = np.flipud(arr)
+                if float(src.transform.a) < 0:
+                    arr = np.fliplr(arr)
                 b = src.bounds
-                dx = abs(float(b.right - b.left)) / max(out_w, 1)
-                dy = abs(float(b.top - b.bottom)) / max(out_h, 1)
+                min_bx, max_bx = min(float(b.left), float(b.right)), max(float(b.left), float(b.right))
+                min_by, max_by = min(float(b.bottom), float(b.top)), max(float(b.bottom), float(b.top))
+                dx = (max_bx - min_bx) / max(out_w, 1)
+                dy = (max_by - min_by) / max(out_h, 1)
                 tin = svc.create_tin_from_grid(
                     grid_data=arr,
-                    x_origin=float(b.left) + 0.5 * dx,
-                    y_origin=float(b.bottom) + 0.5 * dy,
+                    x_origin=min_bx + 0.5 * dx,
+                    y_origin=min_by + 0.5 * dy,
                     cell_size=dx,
                     cell_size_y=dy,
                     nodata=float(-9999.0),

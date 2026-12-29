@@ -4,6 +4,17 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.51.0 — 2026-12-29 — Wave 40: Conformal PSLG Watertight EOP, Indexed TIN, Pit Carving & Geometry Hygiene
+
+- **GitHub Issue:** `#230`
+- **Key Changes:**
+  - `backend/app/services/surface_service.py`, `backend/app/services/surface_history_service.py`: lazy `STRtree` spatial index (`invalidate_spatial_index()`), degenerate triangle guard, negative index check, Sloan breakline CDT (collinear split, incremental `edge_map`, crossing locked-edge pre-check), shared `_normalize_boundary` (`MultiPolygon`/`Feature`/`FeatureCollection`/malformed handling) & boundary-filtered `max_cut_m`/`max_fill_m`.
+  - `backend/app/services/playback_4d_service.py`: `GEO-8-01/02` exact linear half-plane cut clipping, canonical 1 mm vertex registry, symmetric metric-margin edge subdivision, hoisted `src_v_z` ridge/valley Z preservation, quantized shared-edge floor lookup, datum-zero `is not None` wall guard, zero-area/sliver guards, `_audit_mesh_manifold`.
+  - `backend/app/services/pit_design_service.py`: `GEO-8-04` `_largest_polygon` helper eliminating `.geoms`/`.exterior` crashes, conformal CDT `carve_pit_into_surface` with canonical snapping & post-snap winding check.
+  - `backend/app/routers/surface_router.py`, `backend/app/services/raster_service.py`, `backend/app/routers/file_format_router.py`, `backend/app/services/seam_modeling_service.py`: `GEO-8-07` `.asc`/`.grd` half-pixel origin & west-up GeoTIFF flip, evenly spaced DEM centers, `SurpacPoint` attributes, fractional seam reserves with empty-polygon & NaN-thickness guards.
+  - `backend/app/services/block_model_service.py`, `backend/app/routers/block_model_router.py`, `backend/app/services/kriging_service.py`: `GEO-7-06` `allow_idw_fallback` wiring, 0-block fail-fast, `NoEstimates` status, single variogram fit in `cross_validate`.
+  - Tests: `backend/tests/test_eighth_audit_wave40_geometry_eop_tin.py` (10 tests; 30/30 suite PASS).
+
 ## v2.50.0 — 2026-12-29 — Wave 39: Container Integrity, Pool Safety, Nginx/CLI Hardening & Container Smoke CI
 
 - **GitHub Issue:** `#229`
