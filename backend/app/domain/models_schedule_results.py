@@ -10,7 +10,7 @@ These entities capture the outputs of scheduling runs:
 These provide traceability and enable reporting.
 """
 
-from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Integer, Boolean, Text, Index, text
+from sqlalchemy import BigInteger, Column, String, Float, DateTime, ForeignKey, JSON, Integer, Boolean, Text, Index, text
 from sqlalchemy.orm import relationship
 from ..database import Base
 import uuid
@@ -307,6 +307,11 @@ class OptimizationJob(Base):
             postgresql_where=text("idempotency_key IS NOT NULL"),
             sqlite_where=text("idempotency_key IS NOT NULL"),
         ),
+        Index(
+            "ix_optimization_jobs_status_lease",
+            "status",
+            "lease_expires_at",
+        ),
     )
 
     job_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -320,6 +325,12 @@ class OptimizationJob(Base):
     message = Column(Text, nullable=False, default="Queued")
     cancel_requested = Column(Boolean, nullable=False, default=False)
     idempotency_key = Column(String, nullable=True, index=True)
+    worker_id = Column(String(128), nullable=True)
+    fencing_token = Column(BigInteger, nullable=False, default=0, server_default="0")
+    started_at = Column(DateTime, nullable=True)
+    heartbeat_at = Column(DateTime, nullable=True)
+    lease_expires_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, nullable=True)
     effective_params = Column(JSON, nullable=True)
     result = Column(JSON, nullable=True)
     error = Column(Text, nullable=True)
@@ -338,6 +349,12 @@ class OptimizationJob(Base):
             "progress_pct": self.progress_pct,
             "message": self.message,
             "idempotency_key": self.idempotency_key,
+            "worker_id": self.worker_id,
+            "fencing_token": int(self.fencing_token or 0),
+            "started_at": self.started_at.isoformat() if self.started_at else None,
+            "heartbeat_at": self.heartbeat_at.isoformat() if self.heartbeat_at else None,
+            "lease_expires_at": self.lease_expires_at.isoformat() if self.lease_expires_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             "effective_params": self.effective_params,
             "result": self.result,
             "error": self.error,

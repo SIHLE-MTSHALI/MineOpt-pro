@@ -228,8 +228,8 @@ def get_supported_formats():
 @router.get("/sample", response_model=ElevationSampleResponse)
 def sample_elevation(
     file_path: str = Query(...),
-    x: float = Query(...),
-    y: float = Query(...),
+    x: float = Query(..., allow_inf_nan=False),
+    y: float = Query(..., allow_inf_nan=False),
     band: int = Query(1, ge=1),
     db: Session = Depends(get_db),
     current_user: UserContext = Depends(get_current_user),
@@ -434,9 +434,9 @@ def generate_hillshade(
 @router.get("/hillshade/preview")
 def get_hillshade_preview(
     file_path: str = Query(...),
-    azimuth: float = Query(315.0),
-    altitude: float = Query(45.0),
-    z_factor: float = Query(1.0),
+    azimuth: float = Query(315.0, allow_inf_nan=False),
+    altitude: float = Query(45.0, allow_inf_nan=False),
+    z_factor: float = Query(1.0, gt=0.0, allow_inf_nan=False),
     max_size: int = Query(512, ge=64, le=2048),
     db: Session = Depends(get_db),
     current_user: UserContext = Depends(get_current_user),

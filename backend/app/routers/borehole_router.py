@@ -141,19 +141,25 @@ def import_boreholes(
     lith_content = read_upload_bounded(lithology_file) if lithology_file else None
     assay_content = read_upload_bounded(assay_file) if assay_file else None
 
-    result = service.import_boreholes_bulk(
-        site_id=site_id,
-        collar_content=collar_content,
-        collar_filename=collar_file.filename or "collar.csv",
-        survey_content=survey_content,
-        survey_filename=survey_file.filename if survey_file else None,
-        lithology_content=lith_content,
-        lithology_filename=lithology_file.filename if lithology_file else None,
-        assay_content=assay_content,
-        assay_filename=assay_file.filename if assay_file else None,
-        source_format=source_format,
-        dtm_surface_id=dtm_surface_id,
-    )
+    try:
+        result = service.import_boreholes_bulk(
+            site_id=site_id,
+            collar_content=collar_content,
+            collar_filename=collar_file.filename or "collar.csv",
+            survey_content=survey_content,
+            survey_filename=survey_file.filename if survey_file else None,
+            lithology_content=lith_content,
+            lithology_filename=lithology_file.filename if lithology_file else None,
+            assay_content=assay_content,
+            assay_filename=assay_file.filename if assay_file else None,
+            source_format=source_format,
+            dtm_surface_id=dtm_surface_id,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        low = msg.lower()
+        code = 403 if "does not belong" in low else (404 if "not found" in low else 422)
+        raise HTTPException(status_code=code, detail=msg) from exc
     
     # Convert to response
     return BoreholeImportResponse(
@@ -706,9 +712,15 @@ def get_borehole_qaqc(
         .filter(BoreholeInterval.collar_id.in_(list(cid_to_hid.keys())))
         .all()
     ]
-    issues = get_borehole_import_service(db).check_qaqc(
-        collars, surveys, intervals, dtm_surface_id=dtm_surface_id
-    )
+    try:
+        issues = get_borehole_import_service(db).check_qaqc(
+            collars, surveys, intervals, dtm_surface_id=dtm_surface_id, site_id=site_id
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        low = msg.lower()
+        status_c = 403 if "does not belong" in low else (404 if "not found" in low else 422)
+        raise HTTPException(status_code=status_c, detail=msg) from exc
     return {
         "total_holes": len(collars),
         "total_intervals": len(intervals),

@@ -236,9 +236,9 @@ def transform_coordinates(request: TransformRequest):
 
 @router.post("/transform-point")
 def transform_single_point(
-    x: float = Query(..., description="X coordinate"),
-    y: float = Query(..., description="Y coordinate"),
-    z: float = Query(0.0, description="Z coordinate"),
+    x: float = Query(..., allow_inf_nan=False, description="X coordinate"),
+    y: float = Query(..., allow_inf_nan=False, description="Y coordinate"),
+    z: float = Query(0.0, allow_inf_nan=False, description="Z coordinate"),
     from_epsg: int = Query(..., description="Source EPSG code"),
     to_epsg: int = Query(..., description="Target EPSG code")
 ):
@@ -261,8 +261,8 @@ def transform_single_point(
 
 @router.get("/detect", response_model=DetectCRSResponse)
 def detect_crs(
-    longitude: float = Query(..., ge=-180, le=180, description="Longitude in degrees"),
-    latitude: float = Query(..., ge=-90, le=90, description="Latitude in degrees"),
+    longitude: float = Query(..., ge=-180, le=180, allow_inf_nan=False, description="Longitude in degrees"),
+    latitude: float = Query(..., ge=-90, le=90, allow_inf_nan=False, description="Latitude in degrees"),
     region: Optional[str] = Query(None, description="Region hint (e.g., 'South Africa')")
 ):
     """

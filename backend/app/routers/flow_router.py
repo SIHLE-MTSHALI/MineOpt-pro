@@ -9,7 +9,7 @@ optimization (`POST /flow/optimize`, `GET /flow/results/{schedule_version_id}`).
 from typing import Any, Dict, List, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from ..schemas.base import FiniteBaseModel
 from sqlalchemy.orm import Session
@@ -328,6 +328,12 @@ def add_node(network_id: str, node: FlowNodeCreate, db: Session = Depends(get_db
     if not network:
         raise HTTPException(status_code=404, detail="Network not found")
 
+    if node.wash_table_id:
+        wt_chk = db.query(WashTable).filter(WashTable.wash_table_id == node.wash_table_id).first()
+        if not wt_chk:
+            raise HTTPException(status_code=404, detail=f"Wash table '{node.wash_table_id}' not found")
+        if str(wt_chk.site_id) != str(network.site_id):
+            raise HTTPException(status_code=403, detail="Wash table belongs to a different site")
     cap = node.capacity_tonnes if node.capacity_tonnes is not None else node.capacity
     new_node = FlowNode(
         node_id=str(uuid.uuid4()),
@@ -402,7 +408,12 @@ def update_node(node_id: str, updates: FlowNodeUpdate, db: Session = Depends(get
 
 
 @router.put("/nodes/{node_id}/position")
-def update_node_position(node_id: str, x: float, y: float, db: Session = Depends(get_db)):
+def update_node_position(
+    node_id: str,
+    x: float = Query(..., allow_inf_nan=False),
+    y: float = Query(..., allow_inf_nan=False),
+    db: Session = Depends(get_db),
+):
     node = db.query(FlowNode).filter(FlowNode.node_id == node_id).first()
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
@@ -462,6 +473,11 @@ def _validate_allowed_material_types(
                 status_code=403,
                 detail=f"Material type '{mt}' does not belong to site '{site_id}'",
             )
+        if not row:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Material type '{mt}' not found for site '{site_id}'",
+            )
 
 
 @router.post("/networks/{network_id}/arcs")
@@ -478,6 +494,11 @@ def add_arc(network_id: str, arc: FlowArcCreate, db: Session = Depends(get_db)):
     to_node = db.query(FlowNode).filter(FlowNode.node_id == arc.to_node_id).first()
     if not from_node or not to_node:
         raise HTTPException(status_code=400, detail="Invalid node references")
+    if str(from_node.network_id) != str(network_id) or str(to_node.network_id) != str(network_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Arc endpoints must belong to the specified flow network",
+        )
 
     existing = (
         db.query(FlowArc)
@@ -927,8 +948,9 @@ def simulate_generic_chpp_circuit(
     """Simulate a multi-stage CHPP circuit (Coarse DMC + Spirals + Flotation + Bypass)."""
     if req.wash_table_id:
         wt = db.query(WashTable).filter(WashTable.wash_table_id == req.wash_table_id).first()
-        if wt:
-            assert_site_access(db, current_user, wt.site_id, resource_type="wash_table", resource_id=wt.wash_table_id)
+        if not wt:
+            raise HTTPException(status_code=404, detail=f"Wash table '{req.wash_table_id}' not found")
+        assert_site_access(db, current_user, wt.site_id, resource_type="wash_table", resource_id=wt.wash_table_id)
     wash_rows = _load_wash_table_rows(db, req.wash_table_id)
     stages = (
         [s.model_dump() for s in req.stages]
@@ -970,13 +992,14 @@ def simulate_node_chpp_circuit(
     )
     if table_id:
         wt = db.query(WashTable).filter(WashTable.wash_table_id == table_id).first()
-        if wt:
-            assert_site_access(db, current_user, wt.site_id, resource_type="wash_table", resource_id=wt.wash_table_id)
-            if node_site_id and wt.site_id != node_site_id:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Wash table belongs to a different site than the wash plant node",
-                )
+        if not wt:
+            raise HTTPException(status_code=404, detail=f"Wash table '{table_id}' not found")
+        assert_site_access(db, current_user, wt.site_id, resource_type="wash_table", resource_id=wt.wash_table_id)
+        if node_site_id and wt.site_id != node_site_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Wash table belongs to a different site than the wash plant node",
+            )
     wash_rows = _load_wash_table_rows(db, table_id)
     stages = (
         [s.model_dump() for s in req.stages]

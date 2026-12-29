@@ -17,9 +17,9 @@ from ..domain.models_wash_table import WashTable, WashTableRow, WashPlantOperati
 from ..domain.models_flow import WashPlantConfig, FlowNode, FlowNetwork
 from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 from ..services.wash_plant_service import WashPlantService
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from ..schemas.base import FiniteBaseModel
-from typing import List, Optional, Dict
+from typing import Any, List, Optional, Dict
 import uuid
 
 router = APIRouter(prefix="/wash-plants", tags=["Wash Plants"])
@@ -44,6 +44,22 @@ class WashTableRowCreate(FiniteBaseModel):
     product_quality_vector: Dict[str, float]
     reject_quality_vector: Optional[Dict[str, float]] = None
     sequence: Optional[int] = None
+
+    @field_validator("rd_cutpoint", "cumulative_yield", mode="before")
+    @classmethod
+    def _reject_bool_scalar(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("Boolean values are not allowed for numeric fields")
+        return v
+
+    @field_validator("product_quality_vector", "reject_quality_vector", mode="before")
+    @classmethod
+    def _reject_bool_in_vector(cls, v: Any) -> Any:
+        if isinstance(v, dict):
+            for k, val in v.items():
+                if isinstance(val, bool):
+                    raise ValueError(f"Boolean value is not allowed for quality field '{k}'")
+        return v
 
 
 class WashTableRowsUpdate(FiniteBaseModel):
@@ -173,6 +189,27 @@ def add_table_row(table_id: str, row: WashTableRowCreate, db: Session = Depends(
     
     if not table:
         raise HTTPException(status_code=404, detail="Wash table not found")
+
+    if row.rd_cutpoint <= 0:
+        raise HTTPException(status_code=422, detail="rd_cutpoint must be > 0")
+    if not (0.0 <= row.cumulative_yield <= 1.0):
+        raise HTTPException(status_code=422, detail="cumulative_yield must be in [0, 1]")
+    _pct_keys = {"ash", "moisture", "sulphur", "sulfur", "volatile", "fc", "fixed_carbon", "feed_ash_min", "feed_ash_max"}
+    for vec_name, vec in (
+        ("product_quality_vector", row.product_quality_vector or {}),
+        ("reject_quality_vector", row.reject_quality_vector or {}),
+    ):
+        for k, v in vec.items():
+            if isinstance(v, bool) or v < 0:
+                raise HTTPException(status_code=422, detail=f"{vec_name}['{k}'] must be a non-negative number")
+            kl = str(k).strip().lower()
+            if kl in _pct_keys and v > 100.0:
+                raise HTTPException(status_code=422, detail=f"{vec_name}['{k}'] must be in [0, 100]")
+            if kl in {"cv", "calorific_value"} and v > 40.0:
+                raise HTTPException(status_code=422, detail=f"{vec_name}['{k}'] must be in [0, 40]")
+    rej_vec = {str(k).strip().lower(): v for k, v in (row.reject_quality_vector or {}).items()}
+    if "feed_ash_min" in rej_vec and "feed_ash_max" in rej_vec and rej_vec["feed_ash_min"] > rej_vec["feed_ash_max"]:
+        raise HTTPException(status_code=422, detail="reject_quality_vector['feed_ash_min'] cannot exceed 'feed_ash_max'")
     
     db_row = WashTableRow(
         row_id=str(uuid.uuid4()),
@@ -199,33 +236,77 @@ def replace_table_rows(table_id: str, payload: WashTableRowsUpdate, db: Session 
     if not table:
         raise HTTPException(status_code=404, detail="Wash table not found")
 
+    import math as _math
+
+    def _req_finite(raw_val: Any, label: str, row_idx: int, allow_none: bool = False, default: float = 0.0) -> Optional[float]:
+        if raw_val is None or (isinstance(raw_val, str) and raw_val.strip() == ""):
+            return None if allow_none else default
+        if isinstance(raw_val, bool):
+            raise HTTPException(status_code=422, detail=f"Row {row_idx + 1} field '{label}' must be a finite number")
+        try:
+            fv = float(raw_val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail=f"Row {row_idx + 1} field '{label}' has invalid numeric value '{raw_val}'") from exc
+        if not _math.isfinite(fv):
+            raise HTTPException(status_code=422, detail=f"Row {row_idx + 1} field '{label}' must be finite (got '{raw_val}')")
+        return fv
+
+    # Validate ALL rows BEFORE deleting existing table rows so invalid/NaN input never wipes data (SEC-8-01).
+    prepared_rows = []
+    for index, row in enumerate(payload.rows):
+        rd_cut = _req_finite(row.get("rd_cutpoint", index + 1), "rd_cutpoint", index, default=float(index + 1))
+        if rd_cut is None or rd_cut <= 0.0:
+            raise HTTPException(status_code=422, detail=f"Row {index + 1} rd_cutpoint must be positive")
+        py_raw = row.get("product_yield")
+        has_py = py_raw is not None and not (isinstance(py_raw, str) and py_raw.strip() == "")
+        if has_py:
+            raw_y = _req_finite(py_raw, "product_yield", index, default=0.0)
+            if raw_y is None or not (0.0 <= raw_y <= 100.0):
+                raise HTTPException(status_code=422, detail=f"Row {index + 1} product_yield must be in [0, 100]")
+            cum_y = raw_y / 100.0
+        else:
+            raw_y = _req_finite(row.get("cumulative_yield"), "cumulative_yield", index, default=0.0)
+            if raw_y is None or not (0.0 <= raw_y <= 1.0):
+                raise HTTPException(status_code=422, detail=f"Row {index + 1} cumulative_yield must be in [0, 1]")
+            cum_y = raw_y
+        p_ash = _req_finite(row.get("product_ash", 0), "product_ash", index, default=0.0)
+        p_cv = _req_finite(row.get("product_cv", 0), "product_cv", index, default=0.0)
+        r_ash = _req_finite(row.get("reject_ash", 0), "reject_ash", index, default=0.0)
+        f_min = _req_finite(row.get("feed_ash_min"), "feed_ash_min", index, allow_none=True)
+        f_max = _req_finite(row.get("feed_ash_max"), "feed_ash_max", index, allow_none=True)
+        if p_ash is not None and not (0.0 <= p_ash <= 100.0):
+            raise HTTPException(status_code=422, detail=f"Row {index + 1} product_ash must be in [0, 100]")
+        if p_cv is not None and not (0.0 <= p_cv <= 40.0):
+            raise HTTPException(status_code=422, detail=f"Row {index + 1} product_cv must be in [0, 40]")
+        if r_ash is not None and not (0.0 <= r_ash <= 100.0):
+            raise HTTPException(status_code=422, detail=f"Row {index + 1} reject_ash must be in [0, 100]")
+        if f_min is not None and not (0.0 <= f_min <= 100.0):
+            raise HTTPException(status_code=422, detail=f"Row {index + 1} feed_ash_min must be in [0, 100]")
+        if f_max is not None and not (0.0 <= f_max <= 100.0):
+            raise HTTPException(status_code=422, detail=f"Row {index + 1} feed_ash_max must be in [0, 100]")
+        if f_min is not None and f_max is not None and f_min > f_max:
+            raise HTTPException(status_code=422, detail=f"Row {index + 1} feed_ash_min cannot exceed feed_ash_max")
+        prepared_rows.append(
+            WashTableRow(
+                row_id=str(uuid.uuid4()),
+                wash_table_id=table_id,
+                rd_cutpoint=rd_cut,
+                cumulative_yield_fraction=cum_y,
+                product_quality_vector={"Ash": p_ash, "CV": p_cv},
+                reject_quality_vector={"Ash": r_ash, "feed_ash_min": f_min, "feed_ash_max": f_max},
+                sequence=index,
+            )
+        )
+
     db.query(WashTableRow)\
         .filter(WashTableRow.wash_table_id == table_id)\
         .delete()
 
-    created_rows = []
-    for index, row in enumerate(payload.rows):
-        db_row = WashTableRow(
-            row_id=str(uuid.uuid4()),
-            wash_table_id=table_id,
-            rd_cutpoint=float(row.get("rd_cutpoint", index + 1)),
-            cumulative_yield_fraction=float(row.get("cumulative_yield", row.get("product_yield", 0)) / (100.0 if row.get("product_yield") is not None else 1.0)),
-            product_quality_vector={
-                "Ash": row.get("product_ash", 0),
-                "CV": row.get("product_cv", 0)
-            },
-            reject_quality_vector={
-                "Ash": row.get("reject_ash", 0),
-                "feed_ash_min": row.get("feed_ash_min"),
-                "feed_ash_max": row.get("feed_ash_max")
-            },
-            sequence=index
-        )
+    for db_row in prepared_rows:
         db.add(db_row)
-        created_rows.append(db_row)
 
     db.commit()
-    return {"message": "Rows replaced", "row_count": len(created_rows)}
+    return {"message": "Rows replaced", "row_count": len(prepared_rows)}
 
 
 @router.post("/tables/{table_id}/import-csv")
@@ -266,7 +347,11 @@ async def import_wash_table_csv(
     import math as _math
     parsed_rows = []
     for idx, raw_row in enumerate(reader):
-        norm = {str(k or "").strip().lower(): (v or "").strip() for k, v in raw_row.items()}
+        norm = {
+            str(k).strip().lower(): v.strip()
+            for k, v in raw_row.items()
+            if k is not None and isinstance(v, str)
+        }
 
         def _pick(*keys, default=None):
             for k in keys:

@@ -1,7 +1,7 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.51.0`.**
-> Total mounted operations: **448** across **37** router tags.
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.52.0`.**
+> Total mounted operations: **449** across **37** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 
 ## Authentication
@@ -333,6 +333,7 @@
 | `POST` | `/optimization/jobs` | JWT + Site Scope | Submit Optimization Job |
 | `GET` | `/optimization/jobs/{job_id}` | JWT + Site Scope | Get Optimization Job |
 | `POST` | `/optimization/jobs/{job_id}/cancel` | JWT + Site Scope | Cancel Optimization Job |
+| `POST` | `/optimization/jobs/{job_id}/force-fail` | JWT + Site Scope | Force Fail Optimization Job |
 | `POST` | `/optimization/run` | JWT + Site Scope | Run Optimization Legacy |
 | `POST` | `/optimization/run-fast` | JWT + Site Scope | Run Fast Pass |
 | `POST` | `/optimization/run-full` | JWT + Site Scope | Run Full Pass |

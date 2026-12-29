@@ -177,6 +177,7 @@ class ProductionOptimizer:
         config: ProductionScheduleConfig,
         commit: bool = True,
         cancel_check: Optional[Callable[[], bool]] = None,
+        solver_register_hook: Optional[Callable[[Any], None]] = None,
     ) -> ProductionScheduleResult:
         """Build and solve the multi-period OR-Tools MILP production schedule."""
         version = (
@@ -1260,7 +1261,13 @@ class ProductionOptimizer:
             obj.SetCoefficient(ex, -excess_penalty_rate)
         obj.SetMaximization()
 
-        status_code = solver.Solve()
+        if solver_register_hook is not None:
+            solver_register_hook(solver)
+        try:
+            status_code = solver.Solve()
+        finally:
+            if solver_register_hook is not None:
+                solver_register_hook(None)
         status_map = {
             pywraplp.Solver.OPTIMAL: "OPTIMAL",
             pywraplp.Solver.FEASIBLE: "FEASIBLE",

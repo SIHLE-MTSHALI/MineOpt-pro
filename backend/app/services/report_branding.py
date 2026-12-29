@@ -182,7 +182,7 @@ def render_brand_header(
     doc_ref: str = "",
 ) -> str:
     """Render the flat geometric MineOpt Pro horizontal Swiss report letterhead."""
-    meta_html = "".join(f'<div class="mo-report-sub">{line}</div>' for line in (meta_lines or []))
+    meta_html = "".join(f'<div class="mo-report-sub">{html.escape(str(line))}</div>' for line in (meta_lines or []))
     ref_html = f'<div class="mo-doc-ref">{html.escape(doc_ref)}</div>' if doc_ref else ""
     return (
         '<header class="mo-letterhead">'

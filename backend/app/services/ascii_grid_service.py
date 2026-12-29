@@ -232,12 +232,19 @@ class ASCIIGridService:
                 x = float(parts[0])
                 y = float(parts[1])
                 z = float(parts[2])
+                import math as _math
+                if not (_math.isfinite(x) and _math.isfinite(y) and _math.isfinite(z)):
+                    result.errors.append(f"Line {i}: Non-finite coordinate value (NaN/Inf)")
+                    continue
                 
                 value = None
                 if len(parts) >= 4:
                     try:
                         value = float(parts[3])
-                        result.has_value_column = True
+                        if not _math.isfinite(value):
+                            value = None
+                        else:
+                            result.has_value_column = True
                     except ValueError:
                         pass
                 
@@ -361,6 +368,10 @@ class ASCIIGridService:
         
         import math
 
+        for hk, hv in header.items():
+            if not math.isfinite(float(hv)):
+                result.errors.append(f"Header '{hk}' must be finite (got {hv})")
+                return
         ncols = int(header['ncols'])
         nrows = int(header['nrows'])
         cellsize = float(header['cellsize'])

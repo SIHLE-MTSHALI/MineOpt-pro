@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from .database import Base, engine
+from .database import Base, SessionLocal, engine
 from . import domain  # noqa: F401  # Registers all active RC SQLAlchemy models
 from .routers import (
     admin_router,
@@ -117,6 +117,16 @@ async def lifespan(_app: FastAPI):
         raise RuntimeError(
             f"ORM tables missing tenant ownership mapping: {unmapped}"
         )
+    # JOB-8-01: Reap stale running optimization jobs left by crashed previous workers.
+    try:
+        from .services.job_manager import job_manager
+        reap_db = SessionLocal()
+        try:
+            job_manager.reap_stale_jobs(reap_db)
+        finally:
+            reap_db.close()
+    except Exception as exc:
+        _logger.warning("Startup stale-job reaper skipped: %s", exc)
     yield
 
 
