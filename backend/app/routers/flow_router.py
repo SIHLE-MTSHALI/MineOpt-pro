@@ -1044,3 +1044,175 @@ def simulate_node_chpp_circuit(
     res["wash_table_id"] = table_id
     res["washability_curve"] = wash_rows or []
     return res
+
+
+# =============================================================================
+# Wave 51: Generalized Multi-Commodity Processing Circuits
+# =============================================================================
+
+
+class ProcessingCircuitCreateRequest(FiniteBaseModel):
+    site_id: str
+    node_id: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=200)
+    circuit_type: str
+    description: Optional[str] = None
+    parameters: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ProcessingCircuitSimulateRequest(FiniteBaseModel):
+    circuit_id: Optional[str] = None
+    site_id: Optional[str] = None
+    circuit_type: Optional[str] = None
+    feed_tonnes: float = Field(..., ge=0.0)
+    feed_quality: Dict[str, float] = Field(default_factory=dict)
+    parameters: Optional[Dict[str, Any]] = None
+
+
+@router.get("/processing-circuits/site/{site_id}")
+def list_processing_circuits(
+    site_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """List saved multi-commodity processing circuits for a site."""
+    from ..domain.models_processing import ProcessingCircuit
+
+    assert_site_access(db, current_user, site_id, resource_type="site", resource_id=site_id)
+    rows = (
+        db.query(ProcessingCircuit)
+        .filter(ProcessingCircuit.site_id == site_id)
+        .order_by(ProcessingCircuit.created_at.desc())
+        .all()
+    )
+    return {
+        "site_id": site_id,
+        "circuits": [
+            {
+                "circuit_id": r.circuit_id,
+                "site_id": r.site_id,
+                "node_id": r.node_id,
+                "name": r.name,
+                "circuit_type": r.circuit_type,
+                "description": r.description,
+                "parameters": r.parameters or {},
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.post("/processing-circuits", status_code=201)
+def create_processing_circuit(
+    req: ProcessingCircuitCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Create a generalized processing circuit (DMS/Tromp, Grade-Recovery, Size Split, DSO)."""
+    from ..domain.models_processing import ProcessingCircuit, VALID_CIRCUIT_TYPES
+    from ..domain.models_core import Site
+
+    assert_site_access(db, current_user, req.site_id, resource_type="site", resource_id=req.site_id)
+    if not db.query(Site).filter(Site.site_id == req.site_id).first():
+        raise HTTPException(status_code=404, detail="Site not found")
+    ctype = (req.circuit_type or "").strip().lower()
+    if ctype not in VALID_CIRCUIT_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported circuit_type '{req.circuit_type}'. Expected one of: {', '.join(VALID_CIRCUIT_TYPES)}",
+        )
+    if req.node_id:
+        node = db.query(FlowNode).filter(FlowNode.node_id == req.node_id).first()
+        if not node or not node.network or node.network.site_id != req.site_id:
+            raise HTTPException(status_code=403, detail="Flow node does not belong to site")
+    row = ProcessingCircuit(
+        site_id=req.site_id,
+        node_id=req.node_id,
+        name=req.name.strip(),
+        circuit_type=ctype,
+        description=req.description,
+        parameters=req.parameters or {},
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {
+        "circuit_id": row.circuit_id,
+        "site_id": row.site_id,
+        "node_id": row.node_id,
+        "name": row.name,
+        "circuit_type": row.circuit_type,
+        "description": row.description,
+        "parameters": row.parameters or {},
+    }
+
+
+@router.delete("/processing-circuits/{circuit_id}")
+def delete_processing_circuit(
+    circuit_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Delete a processing circuit."""
+    from ..domain.models_processing import ProcessingCircuit
+
+    row = db.query(ProcessingCircuit).filter(ProcessingCircuit.circuit_id == circuit_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Processing circuit not found")
+    assert_site_access(db, current_user, row.site_id, resource_type="processing_circuit", resource_id=circuit_id)
+    db.delete(row)
+    db.commit()
+    return {"deleted": True, "circuit_id": circuit_id}
+
+
+@router.post("/processing-circuits/simulate")
+def simulate_generalized_processing_circuit(
+    req: ProcessingCircuitSimulateRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Simulate a saved or inline generalized processing circuit with post-separation derived formulas."""
+    from ..domain.models_processing import ProcessingCircuit
+    from ..domain.models_resource import QualityField
+    from ..services.processing_circuit_service import simulate_circuit
+
+    ctype = req.circuit_type
+    params = dict(req.parameters or {})
+    site_id = req.site_id
+
+    if req.circuit_id:
+        row = db.query(ProcessingCircuit).filter(ProcessingCircuit.circuit_id == req.circuit_id).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Processing circuit not found")
+        assert_site_access(db, current_user, row.site_id, resource_type="processing_circuit", resource_id=row.circuit_id)
+        site_id = row.site_id
+        ctype = ctype or row.circuit_type
+        merged_params = dict(row.parameters or {})
+        merged_params.update(params)
+        params = merged_params
+    elif site_id:
+        assert_site_access(db, current_user, site_id, resource_type="site", resource_id=site_id)
+
+    site_qfields = (
+        db.query(QualityField).filter(QualityField.site_id == site_id).all()
+        if site_id
+        else None
+    )
+    if not ctype:
+        raise HTTPException(status_code=422, detail="Provide either circuit_id or circuit_type")
+    try:
+        res = simulate_circuit(
+            circuit_type=ctype,
+            feed_tonnes=req.feed_tonnes,
+            feed_quality=req.feed_quality,
+            parameters=params,
+            site_quality_fields=site_qfields,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if req.circuit_id:
+        res["circuit_id"] = req.circuit_id
+    if site_id:
+        res["site_id"] = site_id
+    return res

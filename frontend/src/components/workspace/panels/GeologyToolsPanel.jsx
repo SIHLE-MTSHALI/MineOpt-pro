@@ -26,6 +26,7 @@ import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
 import { useAsyncContextGuard, isAbortError } from '../../../hooks/useAsyncContextGuard';
+import { useCommodityTerminology } from '../../../hooks/useCommodityTerminology';
 
 const SUB_TABS = [
   { id: 'modeling', label: 'Block Model & Kriging' },
@@ -64,7 +65,10 @@ function lithFill(lith, seam) {
 
 export default function GeologyToolsPanel() {
   const { currentSiteId } = useSite();
+  const terminology = useCommodityTerminology();
   const { showToast } = useToast();
+  const [qaXField, setQaXField] = useState('');
+  const [qaYField, setQaYField] = useState('');
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
   const sceneRevision = useWorkspaceStore((s) => s.sceneRevision);
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
@@ -150,16 +154,23 @@ export default function GeologyToolsPanel() {
     setBusy(false);
   }, [currentSiteId]);
 
-  const handleLoadQualityAnalytics = async (seam = qaSeamFilter) => {
+  const handleLoadQualityAnalytics = async (seam = qaSeamFilter, xOverride = qaXField, yOverride = qaYField) => {
     if (!currentSiteId || !geologyStudioAPI?.getQualityAnalytics) return;
     const token = guard.begin('qaAnalytics');
     setBusy(true);
     try {
-      const res = await geologyStudioAPI.getQualityAnalytics(currentSiteId, seam || undefined);
-      if (guard.isCurrent(token)) setQaAnalytics(res);
+      const opts = {};
+      if (xOverride) opts.x_field = xOverride;
+      if (yOverride) opts.y_field = yOverride;
+      const res = await geologyStudioAPI.getQualityAnalytics(currentSiteId, seam || undefined, opts);
+      if (guard.isCurrent(token)) {
+        setQaAnalytics(res);
+        if (!xOverride && res?.x_field) setQaXField(res.x_field);
+        if (!yOverride && res?.y_field) setQaYField(res.y_field);
+      }
     } catch (err) {
       if (!isAbortError(err) && guard.isCurrent(token)) {
-        showToast(err?.response?.data?.detail || 'Failed to load coal quality analytics', 'error');
+        showToast(err?.response?.data?.detail || `Failed to load ${terminology.ore_label.toLowerCase()} quality analytics`, 'error');
       }
     } finally {
       if (guard.isCurrent(token)) setBusy(false);
@@ -1473,10 +1484,42 @@ export default function GeologyToolsPanel() {
             <div className="flex items-center gap-2">
               <BarChart3 className="h-3.5 w-3.5 text-amber-400" />
               <span className="font-semibold text-[11px]">
-                Coal Quality Analytics — Ash % vs CV (MJ/kg) Regression &amp; Swath Validation
+                {terminology.ore_label} Quality Analytics — Dynamic Regression, Correlation &amp; Swath Validation
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(qaAnalytics?.available_fields || []).length > 0 && (
+                <>
+                  <select
+                    aria-label="X-Axis Quality Field"
+                    value={qaXField || qaAnalytics?.x_field || ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setQaXField(val);
+                      handleLoadQualityAnalytics(qaSeamFilter, val, qaYField);
+                    }}
+                    className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[11px]"
+                  >
+                    {qaAnalytics.available_fields.map((f) => (
+                      <option key={`x-${f}`} value={f}>X: {f}</option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Y-Axis Quality Field"
+                    value={qaYField || qaAnalytics?.y_field || ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setQaYField(val);
+                      handleLoadQualityAnalytics(qaSeamFilter, qaXField, val);
+                    }}
+                    className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[11px]"
+                  >
+                    {qaAnalytics.available_fields.map((f) => (
+                      <option key={`y-${f}`} value={f}>Y: {f}</option>
+                    ))}
+                  </select>
+                </>
+              )}
               <select
                 aria-label="Quality analytics seam filter"
                 value={qaSeamFilter}
@@ -1487,7 +1530,7 @@ export default function GeologyToolsPanel() {
                 }}
                 className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[11px]"
               >
-                <option value="">All Seams</option>
+                <option value="">All {terminology.unit_plural}</option>
                 {seams.map((s) => (
                   <option key={s.seam_name} value={s.seam_name}>
                     {s.seam_name}
@@ -1513,24 +1556,31 @@ export default function GeologyToolsPanel() {
                   <div className="text-sm font-semibold">{qaAnalytics.regression?.sample_count ?? 0}</div>
                 </div>
                 <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
-                  <div className="text-[9px] text-[var(--text-muted)] uppercase">OLS Slope (MJ/kg / %Ash)</div>
+                  <div className="text-[9px] text-[var(--text-muted)] uppercase">
+                    OLS Slope ({qaAnalytics.y_field || 'Y'} / {qaAnalytics.x_field || 'X'})
+                  </div>
                   <div className="text-sm font-semibold text-amber-400">{qaAnalytics.regression?.slope ?? 0}</div>
                 </div>
                 <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
-                  <div className="text-[9px] text-[var(--text-muted)] uppercase">Zero-Ash Intercept</div>
-                  <div className="text-sm font-semibold text-sky-400">{qaAnalytics.regression?.intercept ?? 0} MJ/kg</div>
+                  <div className="text-[9px] text-[var(--text-muted)] uppercase">Intercept ({qaAnalytics.y_field || 'Y'})</div>
+                  <div className="text-sm font-semibold text-sky-400">{qaAnalytics.regression?.intercept ?? 0}</div>
                 </div>
                 <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/60 p-2">
-                  <div className="text-[9px] text-[var(--text-muted)] uppercase">Linearity R²</div>
-                  <div className="text-sm font-semibold text-emerald-400">{qaAnalytics.regression?.r_squared ?? 0}</div>
+                  <div className="text-[9px] text-[var(--text-muted)] uppercase">Linearity R² / r</div>
+                  <div className="text-sm font-semibold text-emerald-400">
+                    {qaAnalytics.regression?.r_squared ?? 0}
+                    {qaAnalytics.regression?.pearson_r != null ? ` (${qaAnalytics.regression.pearson_r})` : ''}
+                  </div>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5">
-                {/* Ash vs CV Scatter + OLS Line */}
+                {/* Dynamic X vs Y Scatter + OLS Line */}
                 <div className="lg:col-span-6 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/55 p-2.5">
                   <div className="flex items-center justify-between mb-1">
-                    <span className="font-semibold text-[11px]">Ash % vs CV (MJ/kg) Scatter &amp; OLS Fit</span>
+                    <span className="font-semibold text-[11px]">
+                      {qaAnalytics.x_field || 'Ash %'} vs {qaAnalytics.y_field || 'CV (MJ/kg)'} Scatter &amp; OLS Fit
+                    </span>
                     <span className="text-[10px] text-[var(--text-muted)]">
                       R² = {qaAnalytics.regression?.r_squared ?? 0}
                     </span>
@@ -1538,30 +1588,49 @@ export default function GeologyToolsPanel() {
                   {(() => {
                     const pts = qaAnalytics.scatter || [];
                     if (pts.length === 0) {
-                      return <div className="text-[11px] text-[var(--text-muted)] p-6 text-center">No Ash/CV pairs logged.</div>;
+                      return <div className="text-[11px] text-[var(--text-muted)] p-6 text-center">No paired assay samples logged.</div>;
                     }
-                    const minAsh = Math.max(0, Math.min(...pts.map((p) => p.ash_pct)) - 2);
-                    const maxAsh = Math.max(minAsh + 5, Math.max(...pts.map((p) => p.ash_pct)) + 2);
-                    const minCv = Math.max(0, Math.min(...pts.map((p) => p.cv_mj_kg)) - 1.5);
-                    const maxCv = Math.max(minCv + 2, Math.max(...pts.map((p) => p.cv_mj_kg)) + 1.5);
-                    const xOf = (a) => 42 + ((a - minAsh) / (maxAsh - minAsh)) * 300;
-                    const yOf = (c) => 152 - ((c - minCv) / (maxCv - minCv)) * 126;
+                    const getX = (p) => (p.x != null ? p.x : p.ash_pct ?? 0);
+                    const getY = (p) => (p.y != null ? p.y : p.cv_mj_kg ?? 0);
+                    const xs = pts.map(getX);
+                    const ys = pts.map(getY);
+                    const minX = Math.min(...xs);
+                    const maxX = Math.max(minX + 1e-3, Math.max(...xs));
+                    const minY = Math.min(...ys);
+                    const maxY = Math.max(minY + 1e-3, Math.max(...ys));
+                    const padX = (maxX - minX) * 0.08 || 1;
+                    const padY = (maxY - minY) * 0.08 || 1;
+                    const loX = minX - padX;
+                    const hiX = maxX + padX;
+                    const loY = minY - padY;
+                    const hiY = maxY + padY;
+                    const xOf = (a) => 42 + ((a - loX) / (hiX - loX)) * 300;
+                    const yOf = (c) => 152 - ((c - loY) / (hiY - loY)) * 126;
                     const reg = qaAnalytics.regression || { slope: 0, intercept: 0 };
-                    const cv1 = reg.slope * minAsh + reg.intercept;
-                    const cv2 = reg.slope * maxAsh + reg.intercept;
+                    const y1 = reg.slope * loX + reg.intercept;
+                    const y2 = reg.slope * hiX + reg.intercept;
                     return (
-                      <svg viewBox="0 0 360 180" className="w-full h-44" role="img" aria-label="Ash vs CV Regression Chart">
+                      <svg
+                        viewBox="0 0 360 180"
+                        className="w-full h-44"
+                        role="img"
+                        aria-label={
+                          terminology.isCoal && (!qaAnalytics.x_field || qaAnalytics.x_field.toLowerCase().startsWith('ash'))
+                            ? 'Ash vs CV Regression Chart'
+                            : `${qaAnalytics.x_field || 'X'} vs ${qaAnalytics.y_field || 'Y'} Regression Chart`
+                        }
+                      >
                         <line x1="42" y1="152" x2="342" y2="152" stroke="currentColor" strokeOpacity="0.25" />
                         <line x1="42" y1="26" x2="42" y2="152" stroke="currentColor" strokeOpacity="0.25" />
-                        <text x="38" y="30" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.65">{maxCv.toFixed(1)}</text>
-                        <text x="38" y="152" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.65">{minCv.toFixed(1)}</text>
-                        <text x="42" y="166" fontSize="8" fill="currentColor" opacity="0.65">{minAsh.toFixed(0)}% Ash</text>
-                        <text x="342" y="166" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.65">{maxAsh.toFixed(0)}% Ash</text>
+                        <text x="38" y="30" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.65">{hiY.toFixed(1)}</text>
+                        <text x="38" y="152" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.65">{loY.toFixed(1)}</text>
+                        <text x="42" y="166" fontSize="8" fill="currentColor" opacity="0.65">{loX.toFixed(1)} {qaAnalytics.x_field || 'X'}</text>
+                        <text x="342" y="166" fontSize="8" textAnchor="end" fill="currentColor" opacity="0.65">{hiX.toFixed(1)}</text>
                         <line
-                          x1={xOf(minAsh)}
-                          y1={Math.max(20, Math.min(155, yOf(cv1)))}
-                          x2={xOf(maxAsh)}
-                          y2={Math.max(20, Math.min(155, yOf(cv2)))}
+                          x1={xOf(loX)}
+                          y1={Math.max(20, Math.min(155, yOf(y1)))}
+                          x2={xOf(hiX)}
+                          y2={Math.max(20, Math.min(155, yOf(y2)))}
                           stroke="#f59e0b"
                           strokeWidth="1.8"
                           strokeDasharray="4 2"
@@ -1569,8 +1638,8 @@ export default function GeologyToolsPanel() {
                         {pts.slice(0, 120).map((p, idx) => (
                           <circle
                             key={`${p.hole_id}-${idx}`}
-                            cx={xOf(p.ash_pct)}
-                            cy={yOf(p.cv_mj_kg)}
+                            cx={xOf(getX(p))}
+                            cy={yOf(getY(p))}
                             r="3"
                             fill={lithFill('coal', p.seam_name)}
                             opacity="0.82"
@@ -1646,40 +1715,92 @@ export default function GeologyToolsPanel() {
                 </div>
               </div>
 
-              {/* Seam Quality Table */}
-              {qaAnalytics.seam_stats?.length > 0 && (
-                <div className="rounded border border-[var(--border-hairline)] overflow-auto max-h-44">
+              {/* Grade-Tonnage Cutoff Table & Correlation Summary */}
+              {qaAnalytics.grade_tonnage?.length > 0 && (
+                <div className="rounded border border-[var(--border-hairline)] overflow-auto max-h-36">
+                  <div className="bg-[var(--surface-0)] border-b border-[var(--border-hairline)] px-2 py-1 text-[10px] font-semibold">
+                    Grade-Tonnage Cutoff Profile ({qaAnalytics.cutoff_field || qaAnalytics.y_field || 'Grade'})
+                  </div>
                   <table className="w-full text-left text-[10px] tabular-nums">
-                    <thead className="bg-[var(--surface-0)] border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                    <thead className="bg-[var(--surface-0)] text-[var(--text-muted)]">
                       <tr>
-                        <th className="py-1 px-2">Seam</th>
+                        <th className="py-1 px-2">Cutoff &ge;</th>
                         <th className="py-1 px-2 text-right">Samples</th>
+                        <th className="py-1 px-2 text-right">% Above</th>
+                        <th className="py-1 px-2 text-right">Mean Grade</th>
                         <th className="py-1 px-2 text-right">Avg Thk (m)</th>
-                        <th className="py-1 px-2 text-right">Mean Ash (%)</th>
-                        <th className="py-1 px-2 text-right">Mean CV (MJ/kg)</th>
-                        <th className="py-1 px-2 text-right">Mean Sulphur (%)</th>
-                        <th className="py-1 px-2 text-right">Mean RD</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--border-hairline)]/50">
-                      {qaAnalytics.seam_stats.map((row) => (
-                        <tr key={row.seam_name} className="hover:bg-[var(--surface-2)]/60">
-                          <td className="py-1 px-2 font-semibold">{row.seam_name}</td>
-                          <td className="py-1 px-2 text-right">{row.sample_count}</td>
-                          <td className="py-1 px-2 text-right">{row.mean_thickness_m ?? '—'}</td>
-                          <td className="py-1 px-2 text-right">{row.mean_ash_pct ?? '—'}</td>
-                          <td className="py-1 px-2 text-right text-sky-400">{row.mean_cv_mj_kg ?? '—'}</td>
-                          <td className="py-1 px-2 text-right">{row.mean_sulphur_pct ?? '—'}</td>
-                          <td className="py-1 px-2 text-right">{row.mean_rd ?? '—'}</td>
+                      {qaAnalytics.grade_tonnage.map((gt) => (
+                        <tr key={gt.cutoff}>
+                          <td className="py-1 px-2 font-medium">{gt.cutoff}</td>
+                          <td className="py-1 px-2 text-right">{gt.sample_count}</td>
+                          <td className="py-1 px-2 text-right">{gt.pct_above}%</td>
+                          <td className="py-1 px-2 text-right text-sky-400">{gt.mean_grade}</td>
+                          <td className="py-1 px-2 text-right">{gt.mean_thickness_m}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
               )}
+
+              {/* Unit Quality Table (dynamic multi-quality columns) */}
+              {qaAnalytics.seam_stats?.length > 0 && (() => {
+                const dynCols = (qaAnalytics.available_fields || []).slice(0, 6);
+                return (
+                  <div className="rounded border border-[var(--border-hairline)] overflow-auto max-h-44">
+                    <table className="w-full text-left text-[10px] tabular-nums">
+                      <thead className="bg-[var(--surface-0)] border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                        <tr>
+                          <th className="py-1 px-2">{terminology.unit_label}</th>
+                          <th className="py-1 px-2 text-right">Samples</th>
+                          <th className="py-1 px-2 text-right">Avg Thk (m)</th>
+                          {dynCols.length > 0 ? (
+                            dynCols.map((col) => (
+                              <th key={col} className="py-1 px-2 text-right">{col}</th>
+                            ))
+                          ) : (
+                            <>
+                              <th className="py-1 px-2 text-right">Mean Ash (%)</th>
+                              <th className="py-1 px-2 text-right">Mean CV (MJ/kg)</th>
+                              <th className="py-1 px-2 text-right">Mean Sulphur (%)</th>
+                              <th className="py-1 px-2 text-right">Mean RD</th>
+                            </>
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-hairline)]/50">
+                        {qaAnalytics.seam_stats.map((row) => (
+                          <tr key={row.seam_name} className="hover:bg-[var(--surface-2)]/60">
+                            <td className="py-1 px-2 font-semibold">{row.seam_name}</td>
+                            <td className="py-1 px-2 text-right">{row.sample_count ?? row.samples}</td>
+                            <td className="py-1 px-2 text-right">{row.mean_thickness_m ?? '—'}</td>
+                            {dynCols.length > 0 ? (
+                              dynCols.map((col) => (
+                                <td key={col} className="py-1 px-2 text-right">
+                                  {row.field_means?.[col] ?? '—'}
+                                </td>
+                              ))
+                            ) : (
+                              <>
+                                <td className="py-1 px-2 text-right">{row.mean_ash_pct ?? '—'}</td>
+                                <td className="py-1 px-2 text-right text-sky-400">{row.mean_cv_mj_kg ?? '—'}</td>
+                                <td className="py-1 px-2 text-right">{row.mean_sulphur_pct ?? '—'}</td>
+                                <td className="py-1 px-2 text-right">{row.mean_rd ?? '—'}</td>
+                              </>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              })()}
             </>
           ) : (
-            <div className="text-[11px] text-[var(--text-muted)] text-center p-6">Loading coal quality analytics…</div>
+            <div className="text-[11px] text-[var(--text-muted)] text-center p-6">Loading {terminology.ore_label.toLowerCase()} quality analytics…</div>
           )}
         </div>
       )}

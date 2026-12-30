@@ -37,6 +37,34 @@ STANDARD_TITLES = {
     "DUAL_JORC_SAMREC": "SAMREC (2016) & JORC (2012) Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)",
 }
 
+NON_COAL_STANDARD_TITLES = {
+    "SAMREC_2016": "SAMREC (2016) Mineral Resource & Reserve Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)",
+    "JORC_2012": "JORC (2012) Table 1 Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)",
+    "DUAL_JORC_SAMREC": "SAMREC (2016) & JORC (2012) Technical Drafting Memo (DRAFT — Not for Statutory Sign-Off)",
+}
+
+
+def _localize_text(text: str, terminology: Dict[str, Any]) -> str:
+    """Adapt coal-centric narrative phrasing to site-specific commodity terminology."""
+    if not text or terminology.get("commodity_profile", "coal") == "coal":
+        return text
+    import re as _re
+    ore = str(terminology.get("ore_label") or "Ore")
+    unit = str(terminology.get("unit_label") or "Layer")
+    units = str(terminology.get("unit_plural") or "Layers")
+    plant = str(terminology.get("plant_label") or "Processing Plant")
+    out = text
+    out = _re.sub(r"\s*/\s*SANS\s*10320(?::\d{4})?(?:\s+Cl\.\s*[0-9.]+)?", "", out, flags=_re.IGNORECASE)
+    out = _re.sub(r"\bSANS\s*10320(?::\d{4})?(?:\s+Cl\.\s*[0-9.]+)?\b", "SAMREC (2016)", out, flags=_re.IGNORECASE)
+    out = _re.sub(r"\bCHPP\b", plant, out)
+    out = _re.sub(r"\bCoal\b", ore, out)
+    out = _re.sub(r"\bcoal\b", ore.lower(), out)
+    out = _re.sub(r"\bSeams\b", units, out)
+    out = _re.sub(r"\bseams\b", units.lower(), out)
+    out = _re.sub(r"\bSeam\b", unit, out)
+    out = _re.sub(r"\bseam\b", unit.lower(), out)
+    return out
+
 
 class ComplianceReportService:
     """Generates draft Resource/Reserve technical memos & Table 1 checklists without fabricated defaults."""
@@ -57,6 +85,10 @@ class ComplianceReportService:
         site = self.db.query(Site).filter(Site.site_id == site_id).first()
         if not site:
             raise ValueError(f"Site '{site_id}' not found")
+
+        from .commodity_profiles import resolve_site_terminology
+        terminology = resolve_site_terminology(site)
+        is_coal_site = terminology["commodity_profile"] == "coal"
 
         if standard not in STANDARD_TITLES:
             raise ValueError(
@@ -314,6 +346,7 @@ class ComplianceReportService:
             m_cls = classify_material_tristate(
                 t.kpi_tags if isinstance(t.kpi_tags, dict) else None,
                 mat_map_comp.get(t.material_type_id) if t.material_type_id else None,
+                commodity_profile=terminology["commodity_profile"],
             )
             if m_cls == "coal":
                 sched_coal_t += qty_t
@@ -657,9 +690,24 @@ class ComplianceReportService:
                 metric_name="incomplete_compliance_draft_total",
             )
 
+        report_title = STANDARD_TITLES[std_key] if is_coal_site else NON_COAL_STANDARD_TITLES[std_key]
+        if not is_coal_site:
+            missing_inputs = [_localize_text(m, terminology) for m in missing_inputs]
+            for sec in table1_sections:
+                sec["title"] = _localize_text(str(sec.get("title") or ""), terminology)
+                criteria_list = sec.get("criteria")
+                if isinstance(criteria_list, list):
+                    for c in criteria_list:
+                        if isinstance(c, dict):
+                            c["code_ref"] = _localize_text(str(c.get("code_ref") or ""), terminology)
+                            c["criterion"] = _localize_text(str(c.get("criterion") or ""), terminology)
+                            c["commentary"] = _localize_text(str(c.get("commentary") or ""), terminology)
+
         report_payload: Dict[str, Any] = {
-            "report_title": STANDARD_TITLES[std_key],
+            "report_title": report_title,
             "standard": std_key,
+            "commodity_profile": terminology["commodity_profile"],
+            "terminology": terminology,
             "disclaimer_banner": ILLUSTRATIVE_DISCLAIMER_BANNER,
             "readiness_status": readiness_status,
             "is_statutory_compliant": False,
@@ -742,20 +790,29 @@ class ComplianceReportService:
 
         t = report["totals"]
         cp = report["competent_person"]
+        terms = report.get("terminology") or {"commodity_profile": "coal", "ore_label": "Coal", "unit_label": "Seam", "plant_label": "CHPP", "key_grade_label": "CV (MJ/kg)"}
+        is_coal = terms.get("commodity_profile", "coal") == "coal"
+        unit_lbl = terms.get("unit_label", "Seam")
         banner = report.get("disclaimer_banner") or ILLUSTRATIVE_DISCLAIMER_BANNER
         buf = _io.StringIO()
         w = _csv.writer(buf)
         w.writerow([sanitize_csv_cell(banner)])
         w.writerow([
-            "Section", "Category/Seam", "GTIS (t)", "TTIS (t)", "MTIS (t)",
+            "Section",
+            f"Category/{unit_lbl}",
+            "GTIS (t)" if is_coal else "In-Situ (t)",
+            "TTIS (t)" if is_coal else "Net Geo (t)",
+            "MTIS (t)" if is_coal else "Mineable (t)",
             "Measured (t)", "Indicated (t)", "Inferred (t)", "Proved ROM (t)",
             "Probable ROM (t)", "Total ROM Reserves (t)", "Saleable Product (t)",
-            "Ash % ADB", "CV MJ/kg", "SR BCM/t",
+            "Ash % ADB" if is_coal else "Deleterious / Gangue",
+            "CV MJ/kg" if is_coal else terms.get("key_grade_label", "Key Grade"),
+            "SR BCM/t",
         ])
         for s in report.get("seams", []):
             w.writerow([
                 sanitize_csv_cell(v) for v in (
-                    "Seam Statement", s["seam_name"], s["gtis_tonnes"], s["ttis_tonnes"], s["mtis_tonnes"],
+                    f"{unit_lbl} Statement", s["seam_name"], s["gtis_tonnes"], s["ttis_tonnes"], s["mtis_tonnes"],
                     s["measured_tonnes"], s["indicated_tonnes"], s["inferred_tonnes"],
                     s["proved_rom_tonnes"], s["probable_rom_tonnes"], s["total_rom_tonnes"],
                     s["saleable_tonnes"] if s["saleable_tonnes"] is not None else "MISSING",
@@ -805,6 +862,19 @@ class ComplianceReportService:
         mod = report["modifying_factors"]
         prov = report.get("data_provenance") or {}
         banner = report.get("disclaimer_banner") or ILLUSTRATIVE_DISCLAIMER_BANNER
+        terms = report.get("terminology") or {"commodity_profile": "coal", "ore_label": "Coal", "unit_label": "Seam", "unit_plural": "Seams", "plant_label": "CHPP", "key_grade_label": "CV (MJ/kg)"}
+        is_coal = terms.get("commodity_profile", "coal") == "coal"
+        ore_lbl = str(terms.get("ore_label") or "Coal")
+        unit_lbl = str(terms.get("unit_label") or "Seam")
+        unit_pl = str(terms.get("unit_plural") or "Seams")
+        plant_lbl = str(terms.get("plant_label") or "CHPP")
+        sec1_heading = (
+            "1. SANS 10320 / JORC Coal Resource &amp; Reserve Statement by Seam (Mt)"
+            if is_coal
+            else f"1. SAMREC (2016) / JORC (2012) {esc(ore_lbl)} Resource &amp; Reserve Statement by {esc(unit_lbl)} (Mt)"
+        )
+        col_g1 = "Ash %" if is_coal else "Gangue"
+        col_g2 = "CV MJ/kg" if is_coal else esc(str(terms.get("key_grade_label") or "Key Grade"))
 
         seam_trs = "".join(
             f"<tr><td><strong>{esc(s['seam_name'])}</strong></td>"
@@ -875,30 +945,30 @@ class ComplianceReportService:
   <div class="illustrative-banner">{esc(banner)}</div>
 
   <div class="warn">
-    <strong>DRAFT — NOT FOR STATUTORY USE:</strong> {esc(cp['consent_statement'])} Mineral Resources are reported inclusive of Mineral Reserves. Inferred Mineral Resources are strictly excluded from Coal Reserve totals.
+    <strong>DRAFT — NOT FOR STATUTORY USE:</strong> {esc(cp['consent_statement'])} Mineral Resources are reported inclusive of Mineral Reserves. Inferred Mineral Resources are strictly excluded from {esc(ore_lbl)} Reserve totals.
     {(' <br><strong>Missing Inputs:</strong> ' + esc('; '.join(report.get('missing_inputs', [])))) if report.get('missing_inputs') else ''}
   </div>
 
   <div class="kpis">
-    <div class="kpi"><small>GTIS (Gross In-Situ)</small><strong>{t['gtis_tonnes']/1e6:,.2f} Mt</strong></div>
-    <div class="kpi"><small>MTIS (After Geo Loss)</small><strong>{t['mtis_tonnes']/1e6:,.2f} Mt</strong></div>
+    <div class="kpi"><small>{'GTIS (Gross In-Situ)' if is_coal else 'Gross In-Situ'}</small><strong>{t['gtis_tonnes']/1e6:,.2f} Mt</strong></div>
+    <div class="kpi"><small>{'MTIS (After Geo Loss)' if is_coal else 'Mineable (Net Geo)'}</small><strong>{t['mtis_tonnes']/1e6:,.2f} Mt</strong></div>
     <div class="kpi"><small>Candidate ROM (M+I)</small><strong>{t['total_rom_reserves_tonnes']/1e6:,.2f} Mt</strong></div>
     <div class="kpi"><small>Saleable Product</small><strong>{f"{t['saleable_product_tonnes']/1e6:,.2f} Mt" if t['saleable_product_tonnes'] is not None else 'Missing Yield'}</strong></div>
-    <div class="kpi"><small>Strip Ratio / CHPP Yield</small><strong>{f"{t['overall_strip_ratio_bcm_t']:.2f}" if t['overall_strip_ratio_bcm_t'] is not None else 'N/A'} / {f"{t['chpp_yield_pct']:.1f}%" if t['chpp_yield_pct'] is not None else 'N/A'}</strong></div>
+    <div class="kpi"><small>Strip Ratio / {esc(plant_lbl)} Yield</small><strong>{f"{t['overall_strip_ratio_bcm_t']:.2f}" if t['overall_strip_ratio_bcm_t'] is not None else 'N/A'} / {f"{t['chpp_yield_pct']:.1f}%" if t['chpp_yield_pct'] is not None else 'N/A'}</strong></div>
   </div>
 
-  <h2>1. SANS 10320 / JORC Coal Resource &amp; Reserve Statement by Seam (Mt)</h2>
+  <h2>{sec1_heading}</h2>
   <table>
     <thead>
       <tr>
-        <th>Seam</th><th class="num">Thk (m)</th><th class="num">GTIS</th><th class="num">TTIS</th>
+        <th>{esc(unit_lbl)}</th><th class="num">Thk (m)</th><th class="num">{'GTIS' if is_coal else 'In-Situ'}</th><th class="num">{'TTIS' if is_coal else 'Net Geo'}</th>
         <th class="num">Measured</th><th class="num">Indicated</th><th class="num">Inferred</th>
         <th class="num">Proved ROM</th><th class="num">Probable ROM</th><th class="num">Saleable</th>
-        <th class="num">Ash %</th><th class="num">CV MJ/kg</th>
+        <th class="num">{col_g1}</th><th class="num">{col_g2}</th>
       </tr>
     </thead>
     <tbody>
-      {seam_trs or "<tr><td colspan='12'>No seams modeled yet. Run Stratigraphic Modeling to populate.</td></tr>"}
+      {seam_trs or f"<tr><td colspan='12'>No {esc(unit_pl.lower())} modeled yet. Run Stratigraphic Modeling to populate.</td></tr>"}
       <tr class="tot">
         <td>TOTAL / WEIGHTED AVG</td><td class="num">—</td>
         <td class="num">{t['gtis_tonnes']/1e6:.2f}</td><td class="num">{t['ttis_tonnes']/1e6:.2f}</td>
@@ -913,9 +983,9 @@ class ComplianceReportService:
   <table>
     <tbody>
       <tr><th>Geological Loss Discount</th><td>{mod['geological_loss_pct']:.1f}% <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('geological_loss_pct', {}).get('source', prov.get('geological_loss_pct', 'default'))))}</span></td><th>Mining Loss (Roof + Floor)</th><td>{mod['roof_loss_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('roof_loss_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> + {mod['floor_loss_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('floor_loss_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td></tr>
-      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('roof_dilution_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> + {mod['floor_dilution_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('floor_dilution_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Density {mod['dilution_density_t_m3']:.2f} t/m3 <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('dilution_density', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Ash {mod.get('dilution_ash', 75.0):.1f}% <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('dilution_ash', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Effective CHPP Yield</th><td>{f"{mod['chpp_yield_pct']:.2f}%" if mod['chpp_yield_pct'] is not None else 'Not Available'} ({esc(str(mod['moisture_basis']))}) <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('chpp_yield_pct', {}).get('source', prov.get('chpp_yield_pct', 'not_assessed'))))}</span></td></tr>
-      <tr><th>Densities (Coal / Waste)</th><td>Coal {mod['coal_density_t_m3']:.2f} t/m3 <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('coal_density', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Waste {mod['waste_density_t_m3']:.2f} t/m3 <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('waste_density', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Cutoffs (Min Thk / BOW)</th><td>Min Thk {mod['min_mining_thickness_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('min_mining_thickness_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · BOW {mod['bow_depth_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('bow_depth_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td></tr>
-      <tr><th>Classification Radii</th><td>Measured &le; {mod['measured_radius_m']:.0f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('measured_radius_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Indicated &le; {mod['indicated_radius_m']:.0f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('indicated_radius_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Drillhole QA/QC Population</th><td>{q['total_holes']} holes / {q['total_intervals']} intervals ({q['coal_intercepts']} coal)</td></tr>
+      <tr><th>Dilution (Roof + Floor)</th><td>{mod['roof_dilution_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('roof_dilution_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> + {mod['floor_dilution_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('floor_dilution_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Density {mod['dilution_density_t_m3']:.2f} t/m3 <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('dilution_density', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · {'Ash' if is_coal else 'Dilution Grade'} {mod.get('dilution_ash', 75.0):.1f}% <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('dilution_ash', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Effective {esc(plant_lbl)} Yield</th><td>{f"{mod['chpp_yield_pct']:.2f}%" if mod['chpp_yield_pct'] is not None else 'Not Available'} ({esc(str(mod['moisture_basis']))}) <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('chpp_yield_pct', {}).get('source', prov.get('chpp_yield_pct', 'not_assessed'))))}</span></td></tr>
+      <tr><th>Densities ({esc(ore_lbl)} / Waste)</th><td>{esc(ore_lbl)} {mod['coal_density_t_m3']:.2f} t/m3 <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('coal_density', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Waste {mod['waste_density_t_m3']:.2f} t/m3 <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('waste_density', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Cutoffs (Min Thk / BOW)</th><td>Min Thk {mod['min_mining_thickness_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('min_mining_thickness_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · BOW {mod['bow_depth_m']:.2f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('bow_depth_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td></tr>
+      <tr><th>Classification Radii</th><td>Measured &le; {mod['measured_radius_m']:.0f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('measured_radius_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span> · Indicated &le; {mod['indicated_radius_m']:.0f}m <span class="badge">{esc(str((report.get('modifying_factors_provenance') or {}).get('indicated_radius_m', {}).get('source', prov.get('modifying_factors', 'default'))))}</span></td><th>Drillhole QA/QC Population</th><td>{q['total_holes']} holes / {q['total_intervals']} intervals ({q['coal_intercepts']} {esc(ore_lbl.lower())})</td></tr>
       <tr><th>QA/QC Flagged Issues</th><td>Dups: {q['duplicate_collars']} · Overlaps: {q['interval_overlaps']} · Gaps: {q['interval_gaps']}</td><th>Reconciliation Factors</th><td>F1={rec.get('f1_model_to_mine') if rec.get('f1_model_to_mine') is not None else '—'} · F2={rec.get('f2_mine_to_plant') if rec.get('f2_mine_to_plant') is not None else '—'} · F3={rec.get('f3_model_to_plant') if rec.get('f3_model_to_plant') is not None else '—'} · Spatial {rec.get('spatial_compliance_pct') if rec.get('spatial_compliance_pct') is not None else '—'}%</td></tr>
     </tbody>
   </table>

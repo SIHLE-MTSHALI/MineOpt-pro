@@ -1454,8 +1454,36 @@ class SeamModelingService:
         self,
         site_id: str,
         seam_name: Optional[str] = None,
+        x_field: Optional[str] = None,
+        y_field: Optional[str] = None,
+        cutoff_field: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Compute Ash vs CV linear regression (R^2), seam summary stats & E-W / N-S swath validation profiles."""
+        """Compute dynamic multi-quality regression (R^2), correlation matrix,
+        grade-tonnage curve, per-unit summary stats, and E-W / N-S swath profiles.
+        Defaults to Ash vs CV for coal sites while supporting any commodity fields.
+        """
+        import math as _math
+        from ..domain.models_core import Site
+        from ..domain.models_resource import QualityField
+        from .formula_evaluator import evaluate_formula, topological_sort_derived_fields
+
+        site = self.db.query(Site).filter(Site.site_id == site_id).first()
+        commodity_profile = str(getattr(site, "commodity_profile", None) or "coal").strip().lower()
+        qfields = self.db.query(QualityField).filter(QualityField.site_id == site_id).all()
+        derived_defs = [
+            (f.name, str(f.formula_expression))
+            for f in qfields
+            if str(getattr(f, "field_type", "base") or "base").strip().lower() == "derived"
+            and getattr(f, "formula_expression", None)
+        ]
+        ordered_derived = []
+        if derived_defs:
+            try:
+                ordered_derived = topological_sort_derived_fields(derived_defs)
+            except ValueError:
+                ordered_derived = []
+        key_grade_names = [f.name for f in qfields if bool(getattr(f, "is_key_grade", False))]
+
         collars = self.db.query(BoreholeCollar).filter(BoreholeCollar.site_id == site_id).all()
         if not collars:
             raise ValueError("No boreholes found for site")
@@ -1474,22 +1502,35 @@ class SeamModelingService:
         assay_map: Dict[str, Dict[str, float]] = {}
         for a in assays:
             if a.quality_field_name and a.value is not None:
-                assay_map.setdefault(a.interval_id, {})[a.quality_field_name] = float(a.value)
+                fv = float(a.value)
+                if _math.isfinite(fv):
+                    assay_map.setdefault(a.interval_id, {})[a.quality_field_name] = fv
 
         def _q(vec: Dict[str, Any], *keys: str) -> Optional[float]:
             low = {str(k).lower(): v for k, v in vec.items()}
             for k in keys:
-                if k.lower() in low and low[k.lower()] is not None:
-                    return float(low[k.lower()])
+                raw = low.get(k.lower())
+                if raw is not None and not isinstance(raw, bool):
+                    try:
+                        fv = float(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if _math.isfinite(fv):
+                        return fv
+            return None
+
+        def _canonical_key(name: str, avail: List[str]) -> Optional[str]:
+            if not name:
+                return None
+            nl = name.strip().lower()
+            for a in avail:
+                if a.lower() == nl:
+                    return a
             return None
 
         target_seam = (seam_name or "").strip().upper()
-        scatter: List[Dict[str, Any]] = []
-        by_seam: Dict[str, Dict[str, List[float]]] = {}
-        eastings: List[float] = []
-        northings: List[float] = []
-        ash_vals: List[float] = []
-        cv_vals: List[float] = []
+        records: List[Dict[str, Any]] = []
+        discovered_counts: Dict[str, int] = {}
 
         for iv in intervals:
             if not iv.seam_name:
@@ -1500,50 +1541,186 @@ class SeamModelingService:
             c = c_map.get(iv.collar_id)
             if not c:
                 continue
-            qv = dict(assay_map.get(iv.interval_id, {}))
+            raw_qv: Dict[str, Any] = dict(assay_map.get(iv.interval_id, {}))
             if isinstance(iv.quality_vector, dict):
-                qv.update(iv.quality_vector)
+                raw_qv.update(iv.quality_vector)
+            qv: Dict[str, float] = {}
+            for k, v in raw_qv.items():
+                if v is None or isinstance(v, bool):
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if _math.isfinite(fv):
+                    qv[str(k)] = fv
+            # Evaluate derived QualityField formulas per interval when base operands exist
+            for dname, dexpr, _dvars in ordered_derived:
+                try:
+                    dv = evaluate_formula(dexpr, qv)
+                except ValueError:
+                    dv = None
+                if dv is not None and _math.isfinite(dv):
+                    qv[dname] = round(dv, 4)
+
+            for k in qv:
+                discovered_counts[k] = discovered_counts.get(k, 0) + 1
+
+            records.append({
+                "hole_id": c.hole_id,
+                "seam_name": sn,
+                "easting": float(c.easting),
+                "northing": float(c.northing),
+                "thickness_m": max(0.0, float(iv.to_depth) - float(iv.from_depth)),
+                "qv": qv,
+            })
+
+        # Order available fields deterministically (most populated first, then alphabetical)
+        available_fields = sorted(discovered_counts.keys(), key=lambda k: (-discovered_counts[k], k.lower()))
+
+        # Choose sensible default X and Y fields
+        resolved_x = _canonical_key(x_field or "", available_fields)
+        resolved_y = _canonical_key(y_field or "", available_fields)
+        if not resolved_x or not resolved_y:
+            if commodity_profile == "coal":
+                coal_x = _canonical_key("Ash_ADB", available_fields) or _canonical_key("Ash", available_fields)
+                coal_y = _canonical_key("CV_ARB", available_fields) or _canonical_key("CV", available_fields)
+                resolved_x = resolved_x or coal_x
+                resolved_y = resolved_y or coal_y
+            if not resolved_y:
+                for kg in key_grade_names:
+                    hit = _canonical_key(kg, available_fields)
+                    if hit:
+                        resolved_y = hit
+                        break
+            if not resolved_x and available_fields:
+                resolved_x = next((f for f in available_fields if f != resolved_y), available_fields[0])
+            if not resolved_y and available_fields:
+                resolved_y = next((f for f in available_fields if f != resolved_x), available_fields[0])
+
+        resolved_cutoff = _canonical_key(cutoff_field or "", available_fields) or resolved_y
+
+        scatter: List[Dict[str, Any]] = []
+        by_seam: Dict[str, Dict[str, Any]] = {}
+        eastings: List[float] = []
+        northings: List[float] = []
+        x_vals: List[float] = []
+        y_vals: List[float] = []
+
+        for rec in records:
+            sn = rec["seam_name"]
+            qv = rec["qv"]
             ash = _q(qv, "Ash_ADB", "Ash")
             cv = _q(qv, "CV_ARB", "CV")
-            thk = max(0.0, float(iv.to_depth) - float(iv.from_depth))
+            sulph = _q(qv, "TS_ADB", "TS", "Sulphur", "S")
+            rd_val = _q(qv, "RD", "SG", "Density")
 
-            bucket = by_seam.setdefault(sn, {"thk": [], "ash": [], "cv": []})
-            bucket["thk"].append(thk)
+            bucket = by_seam.setdefault(sn, {"thk": [], "ash": [], "cv": [], "sulph": [], "rd": [], "fields": {}})
+            bucket["thk"].append(rec["thickness_m"])
             if ash is not None:
                 bucket["ash"].append(ash)
             if cv is not None:
                 bucket["cv"].append(cv)
+            if sulph is not None:
+                bucket["sulph"].append(sulph)
+            if rd_val is not None:
+                bucket["rd"].append(rd_val)
+            for fk, fv in qv.items():
+                bucket["fields"].setdefault(fk, []).append(fv)
 
-            if ash is not None and cv is not None:
-                ash_vals.append(ash)
-                cv_vals.append(cv)
-                eastings.append(float(c.easting))
-                northings.append(float(c.northing))
-                scatter.append({
-                    "hole_id": c.hole_id,
+            xv = qv.get(resolved_x) if resolved_x else None
+            yv = qv.get(resolved_y) if resolved_y else None
+            if xv is not None and yv is not None:
+                x_vals.append(xv)
+                y_vals.append(yv)
+                eastings.append(rec["easting"])
+                northings.append(rec["northing"])
+                pt = {
+                    "hole_id": rec["hole_id"],
                     "seam_name": sn,
-                    "easting": round(float(c.easting), 1),
-                    "northing": round(float(c.northing), 1),
-                    "ash_pct": round(ash, 2),
-                    "cv_mj_kg": round(cv, 2),
-                })
+                    "easting": round(rec["easting"], 1),
+                    "northing": round(rec["northing"], 1),
+                    "x": round(xv, 4),
+                    "y": round(yv, 4),
+                }
+                if ash is not None:
+                    pt["ash_pct"] = round(ash, 2)
+                if cv is not None:
+                    pt["cv_mj_kg"] = round(cv, 2)
+                scatter.append(pt)
 
-        regression = {"slope": 0.0, "intercept": 0.0, "r_squared": 0.0, "sample_count": len(ash_vals)}
-        if len(ash_vals) >= 3:
-            ax = np.array(ash_vals, dtype=float)
-            cy = np.array(cv_vals, dtype=float)
+        regression = {
+            "slope": 0.0,
+            "intercept": 0.0,
+            "r_squared": 0.0,
+            "pearson_r": 0.0,
+            "sample_count": len(x_vals),
+            "x_field": resolved_x,
+            "y_field": resolved_y,
+        }
+        if len(x_vals) >= 3:
+            ax = np.array(x_vals, dtype=float)
+            cy = np.array(y_vals, dtype=float)
             if np.std(ax) > 1e-6:
                 slope, intercept = np.polyfit(ax, cy, 1)
                 preds = slope * ax + intercept
                 ss_res = float(np.sum((cy - preds) ** 2))
                 ss_tot = float(np.sum((cy - np.mean(cy)) ** 2))
                 r2 = max(0.0, 1.0 - ss_res / ss_tot) if ss_tot > 1e-9 else 0.0
+                corr_r = float(np.corrcoef(ax, cy)[0, 1]) if np.std(cy) > 1e-6 else 0.0
+                if not _math.isfinite(corr_r):
+                    corr_r = 0.0
                 regression = {
                     "slope": round(float(slope), 4),
                     "intercept": round(float(intercept), 2),
                     "r_squared": round(float(r2), 3),
-                    "sample_count": len(ash_vals),
+                    "pearson_r": round(corr_r, 3),
+                    "sample_count": len(x_vals),
+                    "x_field": resolved_x,
+                    "y_field": resolved_y,
                 }
+
+        # Pairwise Pearson correlation matrix (up to top 8 fields)
+        corr_fields = available_fields[:8]
+        corr_matrix: Dict[str, Dict[str, Optional[float]]] = {}
+        for fa in corr_fields:
+            corr_matrix[fa] = {}
+            for fb in corr_fields:
+                if fa == fb:
+                    corr_matrix[fa][fb] = 1.0
+                    continue
+                pairs = [(r["qv"][fa], r["qv"][fb]) for r in records if fa in r["qv"] and fb in r["qv"]]
+                if len(pairs) < 3:
+                    corr_matrix[fa][fb] = None
+                    continue
+                va = np.array([p[0] for p in pairs], dtype=float)
+                vb = np.array([p[1] for p in pairs], dtype=float)
+                if np.std(va) <= 1e-9 or np.std(vb) <= 1e-9:
+                    corr_matrix[fa][fb] = None
+                else:
+                    rv = float(np.corrcoef(va, vb)[0, 1])
+                    corr_matrix[fa][fb] = round(rv, 3) if _math.isfinite(rv) else None
+
+        # Grade-tonnage style cutoff curve over cutoff_field (6 steps across observed range)
+        grade_tonnage: List[Dict[str, Any]] = []
+        if resolved_cutoff:
+            c_rows = [(r["qv"][resolved_cutoff], r["thickness_m"]) for r in records if resolved_cutoff in r["qv"]]
+            if c_rows:
+                vals = [v for v, _t in c_rows]
+                lo_v, hi_v = min(vals), max(vals)
+                cutoffs = [lo_v] if hi_v - lo_v <= 1e-9 else list(np.linspace(lo_v, lo_v + 0.85 * (hi_v - lo_v), 6))
+                total_n = len(c_rows)
+                for cut in cutoffs:
+                    above = [(v, t) for v, t in c_rows if v >= cut - 1e-12]
+                    if not above:
+                        continue
+                    grade_tonnage.append({
+                        "cutoff": round(float(cut), 3),
+                        "sample_count": len(above),
+                        "pct_above": round(len(above) / total_n * 100.0, 1),
+                        "mean_grade": round(sum(v for v, _t in above) / len(above), 3),
+                        "mean_thickness_m": round(sum(t for _v, t in above) / len(above), 2),
+                    })
 
         def _swath(coords: List[float], n_bins: int = 8) -> List[Dict[str, Any]]:
             if not coords:
@@ -1551,7 +1728,9 @@ class SeamModelingService:
             arr = np.array(coords, dtype=float)
             mn, mx = float(np.min(arr)), float(np.max(arr))
             if mx - mn < 1e-3:
-                return [{"bin_center": round(mn, 1), "mean_ash": round(float(np.mean(ash_vals)), 2), "mean_cv": round(float(np.mean(cv_vals)), 2), "count": len(coords)}]
+                mx_mean = round(float(np.mean(x_vals)), 2) if x_vals else 0.0
+                my_mean = round(float(np.mean(y_vals)), 2) if y_vals else 0.0
+                return [{"bin_center": round(mn, 1), "mean_x": mx_mean, "mean_y": my_mean, "mean_ash": mx_mean, "mean_cv": my_mean, "count": len(coords)}]
             edges = np.linspace(mn, mx, n_bins + 1)
             out = []
             for i in range(n_bins):
@@ -1559,30 +1738,50 @@ class SeamModelingService:
                 idxs = [k for k, v in enumerate(coords) if (lo <= v <= hi if i == n_bins - 1 else lo <= v < hi)]
                 if not idxs:
                     continue
+                mx_v = round(sum(x_vals[k] for k in idxs) / len(idxs), 2)
+                my_v = round(sum(y_vals[k] for k in idxs) / len(idxs), 2)
                 out.append({
                     "bin_center": round(0.5 * (lo + hi), 1),
-                    "mean_ash": round(sum(ash_vals[k] for k in idxs) / len(idxs), 2),
-                    "mean_cv": round(sum(cv_vals[k] for k in idxs) / len(idxs), 2),
+                    "mean_x": mx_v,
+                    "mean_y": my_v,
+                    "mean_ash": mx_v,
+                    "mean_cv": my_v,
                     "count": len(idxs),
                 })
             return out
 
         seam_stats = []
         for sn, d in sorted(by_seam.items()):
+            fmeans = {
+                fk: round(sum(fv_list) / len(fv_list), 3)
+                for fk, fv_list in sorted(d["fields"].items())
+                if fv_list
+            }
             seam_stats.append({
                 "seam_name": sn,
                 "samples": len(d["thk"]),
+                "sample_count": len(d["thk"]),
                 "mean_thickness_m": round(sum(d["thk"]) / max(1, len(d["thk"])), 2),
                 "mean_ash_pct": round(sum(d["ash"]) / len(d["ash"]), 2) if d["ash"] else None,
                 "min_ash_pct": round(min(d["ash"]), 2) if d["ash"] else None,
                 "max_ash_pct": round(max(d["ash"]), 2) if d["ash"] else None,
                 "mean_cv_mj_kg": round(sum(d["cv"]) / len(d["cv"]), 2) if d["cv"] else None,
+                "mean_sulphur_pct": round(sum(d["sulph"]) / len(d["sulph"]), 3) if d["sulph"] else None,
+                "mean_rd": round(sum(d["rd"]) / len(d["rd"]), 2) if d["rd"] else None,
+                "field_means": fmeans,
             })
 
         return {
             "site_id": site_id,
+            "commodity_profile": commodity_profile,
             "seam_filter": target_seam or "ALL",
+            "available_fields": available_fields,
+            "x_field": resolved_x,
+            "y_field": resolved_y,
+            "cutoff_field": resolved_cutoff,
             "regression": regression,
+            "correlation_matrix": corr_matrix,
+            "grade_tonnage": grade_tonnage,
             "seam_stats": seam_stats,
             "scatter": scatter[:280],
             "ew_swath": _swath(eastings, 8),

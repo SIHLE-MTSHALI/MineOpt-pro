@@ -26,6 +26,7 @@ from .models_flow import (
 )
 from .models_parcel import Parcel, ParcelMovement
 from .models_wash_table import WashPlantOperatingPoint, WashTable, WashTableRow
+from .models_processing import ProcessingCircuit
 from .models_staged_stockpile import (
     BuildSpec,
     StagedPileState,
@@ -98,6 +99,7 @@ __all__ = [
     # Parcel
     "Parcel",
     "ParcelMovement",
+    "ProcessingCircuit",
     # Wash Table
     "WashTable",
     "WashTableRow",
