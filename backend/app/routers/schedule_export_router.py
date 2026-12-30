@@ -44,9 +44,16 @@ def export_schedule_pack(
     db: Session = Depends(get_db),
 ):
     """Export a schedule version in stakeholder, spreadsheet, CAD, GIS, MS Project, or CSV/ZIP format."""
-    pids: Optional[List[str]] = (
-        [p.strip() for p in period_ids.split(",") if p.strip()] if period_ids else None
-    )
+    pids: Optional[List[str]]
+    if period_ids is None:
+        pids = None
+    else:
+        pids = [p.strip() for p in period_ids.split(",") if p.strip()]
+        if not pids:
+            raise HTTPException(
+                status_code=422,
+                detail="period_ids cannot be blank; omit the parameter to export all schedule periods.",
+            )
     svc = ScheduleExportService(db)
     try:
         payload, media_type, filename = svc.export(

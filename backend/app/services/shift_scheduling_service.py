@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..domain.models_calendar import Period
 from ..domain.models_resource import Resource, ResourcePeriodParameters
+from ..domain.models_scheduling import ScheduleVersion
 from ..domain.models_shift_scheduling import (
     Crew,
     EquipmentUnit,
@@ -234,6 +235,7 @@ class ShiftSchedulingService:
         resource_id: str,
         period: Period,
         note_prefix: str = "Shift roll-up",
+        schedule_version_id: Optional[str] = None,
     ) -> Optional[Dict]:
         """Shared RPP availability roll-up excluding Retired units and upserting missing rows (SIX-11)."""
         p_dur = max(0.0, float(period.calculated_duration_hours or 0.0))
@@ -255,16 +257,17 @@ class ShiftSchedulingService:
         unit_ids = [u.unit_id for u in res_units]
         manned_by_unit: Dict[str, float] = {}
         if unit_ids:
-            for sa_row in (
-                db.query(ShiftAssignment)
-                .filter(
-                    ShiftAssignment.site_id == site_id,
-                    ShiftAssignment.period_id == period.period_id,
-                    ShiftAssignment.equipment_unit_id.in_(unit_ids),
-                    ShiftAssignment.status == "Assigned",
-                )
-                .all()
-            ):
+            sa_q = db.query(ShiftAssignment).filter(
+                ShiftAssignment.site_id == site_id,
+                ShiftAssignment.period_id == period.period_id,
+                ShiftAssignment.equipment_unit_id.in_(unit_ids),
+                ShiftAssignment.status == "Assigned",
+            )
+            if schedule_version_id is not None:
+                sa_q = sa_q.filter(ShiftAssignment.schedule_version_id == schedule_version_id)
+            else:
+                sa_q = sa_q.filter(ShiftAssignment.schedule_version_id.is_(None))
+            for sa_row in sa_q.all():
                 # Multi-operator units (min_operators_required >= 2) count unit productive hours ONCE.
                 manned_by_unit[sa_row.equipment_unit_id] = max(
                     manned_by_unit.get(sa_row.equipment_unit_id, 0.0),
@@ -314,6 +317,7 @@ class ShiftSchedulingService:
         person: Personnel,
         exclude_assignment_id: Optional[str] = None,
         fatigue_rule_set_id: Optional[str] = None,
+        schedule_version_id: Optional[str] = None,
     ) -> List[str]:
         """Shared full-window eligibility, roster, leave & fatigue validator (SHIFT-03)."""
         from .time_contract import elapsed_hours_between, resolve_site_timezone
@@ -331,6 +335,10 @@ class ShiftSchedulingService:
             ShiftAssignment.personnel_id == person.personnel_id,
             ShiftAssignment.status == "Assigned",
         )
+        if schedule_version_id is not None:
+            dup_q = dup_q.filter(ShiftAssignment.schedule_version_id == schedule_version_id)
+        else:
+            dup_q = dup_q.filter(ShiftAssignment.schedule_version_id.is_(None))
         if exclude_assignment_id:
             dup_q = dup_q.filter(ShiftAssignment.assignment_id != exclude_assignment_id)
         if dup_q.first():
@@ -455,6 +463,10 @@ class ShiftSchedulingService:
                     ShiftAssignment.status == "Assigned",
                 )
             )
+            if schedule_version_id is not None:
+                existing_q = existing_q.filter(ShiftAssignment.schedule_version_id == schedule_version_id)
+            else:
+                existing_q = existing_q.filter(ShiftAssignment.schedule_version_id.is_(None))
             if exclude_assignment_id:
                 existing_q = existing_q.filter(ShiftAssignment.assignment_id != exclude_assignment_id)
             from .time_contract import to_site_local_naive
@@ -605,12 +617,27 @@ class ShiftSchedulingService:
         persist: bool = True,
         roll_up_capacity: bool = True,
         time_limit_seconds: float = 10.0,
+        schedule_version_id: Optional[str] = None,
     ) -> Dict:
         """
         Solve personnel-to-equipment shift assignments with OR-Tools CP-SAT
         and optionally persist ShiftAssignment rows & roll up fleet availability
         into ResourcePeriodParameters.
         """
+        if schedule_version_id is not None:
+            sv = (
+                db.query(ScheduleVersion)
+                .filter(
+                    ScheduleVersion.version_id == schedule_version_id,
+                    ScheduleVersion.site_id == site_id,
+                )
+                .first()
+            )
+            if sv is None:
+                raise ValueError(
+                    f"INVALID_SCHEDULE_VERSION: Schedule version '{schedule_version_id}' not found for site '{site_id}'."
+                )
+
         periods: List[Period] = (
             db.query(Period)
             .filter(Period.calendar_id == calendar_id)
@@ -624,6 +651,7 @@ class ShiftSchedulingService:
                 "status": "NO_PERIODS",
                 "site_id": site_id,
                 "calendar_id": calendar_id,
+                "schedule_version_id": schedule_version_id,
                 "assignments_created": 0,
                 "manned_unit_shifts": 0,
                 "unmanned_unit_shifts": 0,
@@ -742,6 +770,7 @@ class ShiftSchedulingService:
                 "status": "INVALID_CALENDAR_GRANULARITY",
                 "site_id": site_id,
                 "calendar_id": calendar_id,
+                "schedule_version_id": schedule_version_id,
                 "fatigue_rule_set_id": resolved_rule_set_id,
                 "error": (
                     "Selected calendar contains no shift-scale working periods (<= 24.0h). "
@@ -846,8 +875,8 @@ class ShiftSchedulingService:
         is_shift_period = is_shift_scale
 
         # Cross-calendar overlap guard: prevent CP-SAT from assigning an operator to any period
-        # that overlaps an existing Assigned shift on another calendar for this site (M2).
-        other_cal_assigned = (
+        # that overlaps an existing Assigned shift on another calendar for this site/version (M2 / W43-H1).
+        other_cal_q = (
             db.query(ShiftAssignment, Period)
             .join(Period, Period.period_id == ShiftAssignment.period_id)
             .filter(
@@ -855,8 +884,12 @@ class ShiftSchedulingService:
                 Period.calendar_id != calendar_id,
                 ShiftAssignment.status == "Assigned",
             )
-            .all()
         )
+        if schedule_version_id is not None:
+            other_cal_q = other_cal_q.filter(ShiftAssignment.schedule_version_id == schedule_version_id)
+        else:
+            other_cal_q = other_cal_q.filter(ShiftAssignment.schedule_version_id.is_(None))
+        other_cal_assigned = other_cal_q.all()
         if other_cal_assigned:
             from .time_contract import period_utc_bounds as _p_ub
             target_utc_bounds = [_p_ub(p, solve_tz) for p in periods]
@@ -1053,6 +1086,7 @@ class ShiftSchedulingService:
                 "status": status_name,
                 "site_id": site_id,
                 "calendar_id": calendar_id,
+                "schedule_version_id": schedule_version_id,
                 "fatigue_rule_set_id": resolved_rule_set_id,
                 "error": (
                     f"Shift roster solver did not find a feasible solution (status={status_name}); "
@@ -1071,14 +1105,15 @@ class ShiftSchedulingService:
         # Build output records
         shift_scale_period_ids = [periods[i].period_id for i in range(len(periods)) if is_shift_scale[i]]
         if persist and shift_scale_period_ids:
-            (
-                db.query(ShiftAssignment)
-                .filter(
-                    ShiftAssignment.site_id == site_id,
-                    ShiftAssignment.period_id.in_(shift_scale_period_ids),
-                )
-                .delete(synchronize_session=False)
+            del_q = db.query(ShiftAssignment).filter(
+                ShiftAssignment.site_id == site_id,
+                ShiftAssignment.period_id.in_(shift_scale_period_ids),
             )
+            if schedule_version_id is not None:
+                del_q = del_q.filter(ShiftAssignment.schedule_version_id == schedule_version_id)
+            else:
+                del_q = del_q.filter(ShiftAssignment.schedule_version_id.is_(None))
+            del_q.delete(synchronize_session=False)
 
         assignments_out: List[Dict] = []
         manned_unit_shifts = 0
@@ -1099,6 +1134,7 @@ class ShiftSchedulingService:
                         "assignment_id": str(uuid.uuid4()),
                         "site_id": site_id,
                         "period_id": period.period_id,
+                        "schedule_version_id": schedule_version_id,
                         "crew_id": None,
                         "equipment_unit_id": unit.unit_id,
                         "personnel_id": None,
@@ -1147,6 +1183,7 @@ class ShiftSchedulingService:
                             "assignment_id": str(uuid.uuid4()),
                             "site_id": site_id,
                             "period_id": period.period_id,
+                            "schedule_version_id": schedule_version_id,
                             "crew_id": person.crew_id,
                             "equipment_unit_id": unit.unit_id,
                             "personnel_id": person.personnel_id,
@@ -1166,6 +1203,7 @@ class ShiftSchedulingService:
                         "assignment_id": str(uuid.uuid4()),
                         "site_id": site_id,
                         "period_id": period.period_id,
+                        "schedule_version_id": schedule_version_id,
                         "crew_id": None,
                         "equipment_unit_id": unit.unit_id,
                         "personnel_id": None,
@@ -1199,13 +1237,15 @@ class ShiftSchedulingService:
                     # SOL-F05: Never overwrite ResourcePeriodParameters on non-shift-scale (>24h) periods!
                     if not is_shift_scale[t_idx]:
                         continue
-                    if persist:
+                    # W43-R3-H1: Never overwrite shared non-versioned ResourcePeriodParameters on version-scoped solves.
+                    if persist and schedule_version_id is None:
                         info = self.recompute_resource_period_availability(
                             db=db,
                             site_id=site_id,
                             resource_id=res_id,
                             period=period,
                             note_prefix="Shift CP-SAT roll-up",
+                            schedule_version_id=None,
                         )
                         if info is not None:
                             info["resource_name"] = res_obj.name if res_obj else res_id
@@ -1227,8 +1267,13 @@ class ShiftSchedulingService:
                                 "manned_hours": round(manned_hrs, 2),
                                 "fleet_capacity_hours": round(fleet_cap, 2),
                                 "availability_fraction": avail,
+                                "schedule_version_id": schedule_version_id,
                             }
                         )
+            if persist and schedule_version_id is not None:
+                roster_warnings.append(
+                    "Version-scoped roster solved; shared ResourcePeriodParameters preserved unchanged across schedule versions."
+                )
 
         if persist:
             db.commit()
@@ -1244,6 +1289,7 @@ class ShiftSchedulingService:
             "status": status_name,
             "site_id": site_id,
             "calendar_id": calendar_id,
+            "schedule_version_id": schedule_version_id,
             "fatigue_rule_set_id": resolved_rule_set_id,
             "assignments_created": len(assignments_out),
             "manned_unit_shifts": manned_unit_shifts,

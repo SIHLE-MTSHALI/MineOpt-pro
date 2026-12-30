@@ -26,7 +26,7 @@ const STAKEHOLDER_FORMATS = [
 
 const ENGINEERING_FORMATS = [
   { id: 'dxf', label: '3D CAD (.dxf)', desc: 'Per-period & material layers at bench elevations', icon: Layers },
-  { id: 'geojson', label: 'GIS Polygons (.geojson)', desc: 'RFC 7946 polygons with quality & schedule metadata', icon: Globe },
+  { id: 'geojson', label: 'GIS Polygons (.geojson)', desc: 'GeoJSON polygons (WGS84 RFC 7946 when CRS configured)', icon: Globe },
   { id: 'msp_xml', label: 'MS Project (.xml)', desc: 'MSPDI hierarchy with tasks, resources & assignments', icon: FileText },
   { id: 'csv_zip', label: 'CSV Bundle (.zip)', desc: 'Tasks, periods, benches, flows, inventory & manifest', icon: FileArchive },
 ];
@@ -43,7 +43,7 @@ function triggerBlobDownload(blob, filename) {
 }
 
 function getViewportCanvas() {
-  return document.querySelector('canvas[data-mineopt-viewport="true"]') || document.querySelector('canvas');
+  return document.querySelector('canvas[data-mineopt-viewport="true"]');
 }
 
 function getFocusableElements(container) {
@@ -83,6 +83,36 @@ export default function ScheduleExportModal({
   const [previewHtml, setPreviewHtml] = useState('');
   const [previewUrl, setPreviewUrl] = useState('');
   const [captureNote, setCaptureNote] = useState('');
+  const [viewportMounted, setViewportMounted] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setViewportMounted(false);
+      return undefined;
+    }
+    const check = () => setViewportMounted(Boolean(getViewportCanvas()));
+    check();
+    if (typeof MutationObserver === 'undefined' || !document.body) return undefined;
+    let rafId = null;
+    const scheduleCheck = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        check();
+      });
+    };
+    const obs = new MutationObserver(scheduleCheck);
+    obs.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-mineopt-viewport'],
+    });
+    return () => {
+      obs.disconnect();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [open]);
   const previewReqIdRef = useRef(0);
   const openRef = useRef(open);
   const onCloseRef = useRef(onClose);
@@ -611,12 +641,16 @@ export default function ScheduleExportModal({
                   <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     3D Viewport Visuals &amp; Video Capture
                   </h3>
-                  {captureNote && <span className="text-[10px] text-amber-400 font-medium">{captureNote}</span>}
+                  {!viewportMounted ? (
+                    <span className="text-[10px] text-amber-400 font-medium">3D viewport not mounted — open the 3D Viewport to capture</span>
+                  ) : (
+                    captureNote && <span className="text-[10px] text-amber-400 font-medium">{captureNote}</span>
+                  )}
                 </div>
                 <div className="grid gap-3 md:grid-cols-3">
                   <button
                     type="button"
-                    disabled={busyFmt !== null}
+                    disabled={busyFmt !== null || !viewportMounted}
                     onClick={handleSnapshot1080p}
                     className="flex flex-col items-start gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] p-3 text-left hover:border-[var(--accent-primary)] disabled:opacity-40"
                   >
@@ -627,7 +661,7 @@ export default function ScheduleExportModal({
                   </button>
                   <button
                     type="button"
-                    disabled={busyFmt !== null}
+                    disabled={busyFmt !== null || !viewportMounted}
                     onClick={handleStoryboardPng}
                     className="flex flex-col items-start gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] p-3 text-left hover:border-[var(--accent-primary)] disabled:opacity-40"
                   >
@@ -638,7 +672,7 @@ export default function ScheduleExportModal({
                   </button>
                   <button
                     type="button"
-                    disabled={busyFmt !== null}
+                    disabled={busyFmt !== null || !viewportMounted}
                     onClick={handleTimelapseWebm}
                     className="flex flex-col items-start gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)] p-3 text-left hover:border-[var(--accent-primary)] disabled:opacity-40"
                   >

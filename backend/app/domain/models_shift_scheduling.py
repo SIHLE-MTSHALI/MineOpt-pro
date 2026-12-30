@@ -206,13 +206,23 @@ class ShiftAssignment(Base):
     __tablename__ = "shift_assignments"
     __table_args__ = (
         Index("ix_shift_assign_site_period_unit", "site_id", "period_id", "equipment_unit_id"),
+        Index("ix_shift_assignments_schedule_version_id", "schedule_version_id"),
         Index(
-            "ix_shift_assignments_unique_person_period",
+            "uq_shift_assign_ver_person_period",
+            "schedule_version_id",
             "period_id",
             "personnel_id",
             unique=True,
-            sqlite_where=(Column("personnel_id").isnot(None)),
-            postgresql_where=(Column("personnel_id").isnot(None)),
+            sqlite_where=(Column("personnel_id").isnot(None) & Column("schedule_version_id").isnot(None)),
+            postgresql_where=(Column("personnel_id").isnot(None) & Column("schedule_version_id").isnot(None)),
+        ),
+        Index(
+            "uq_shift_assign_legacy_person_period",
+            "period_id",
+            "personnel_id",
+            unique=True,
+            sqlite_where=(Column("personnel_id").isnot(None) & Column("schedule_version_id").is_(None)),
+            postgresql_where=(Column("personnel_id").isnot(None) & Column("schedule_version_id").is_(None)),
         ),
         CheckConstraint("planned_productive_hours >= 0", name="ck_shift_assign_hours_nonneg"),
     )
@@ -220,6 +230,15 @@ class ShiftAssignment(Base):
     assignment_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     site_id = Column(String, ForeignKey("sites.site_id"), nullable=False)
     period_id = Column(String, ForeignKey("periods.period_id"), nullable=False)
+    schedule_version_id = Column(
+        String,
+        ForeignKey(
+            "schedule_versions.version_id",
+            name="fk_shift_assignments_schedule_version_id",
+            ondelete="CASCADE",
+        ),
+        nullable=True,
+    )
     crew_id = Column(String, ForeignKey("crews.crew_id"), nullable=True)
     equipment_unit_id = Column(
         String, ForeignKey("equipment_units.unit_id"), nullable=False

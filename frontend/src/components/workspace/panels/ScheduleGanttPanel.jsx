@@ -432,10 +432,16 @@ export default function ScheduleGanttPanel() {
 
   const effectivePeriods = useMemo(() => {
     if (playbackVersionId === effectiveVersionId && playbackPeriods.length > 0) {
+      if (selectedCalendarId) {
+        const filteredByCal = playbackPeriods.filter((p) => p.calendar_id === selectedCalendarId);
+        // Only fall back to `periods` when `periods` actually belongs to `selectedCalendarId`
+        if (filteredByCal.length > 0) return filteredByCal;
+        return periods.filter((p) => p.calendar_id === selectedCalendarId);
+      }
       return playbackPeriods;
     }
     return periods;
-  }, [playbackVersionId, effectiveVersionId, playbackPeriods, periods]);
+  }, [playbackVersionId, effectiveVersionId, playbackPeriods, selectedCalendarId, periods]);
 
   const visibleTasks = useMemo(
     () => (effectiveVersionId ? tasks : []),

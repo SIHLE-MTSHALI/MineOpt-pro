@@ -144,6 +144,7 @@ class WindowCreate(FiniteBaseModel):
 class SolveRosterRequest(FiniteBaseModel):
     site_id: str
     calendar_id: str
+    schedule_version_id: Optional[str] = None
     fatigue_rule_set_id: Optional[str] = None
     respect_crew_rosters: bool = True
     persist: bool = True
@@ -652,6 +653,7 @@ def solve_shift_roster(req: SolveRosterRequest, db: Session = Depends(get_db)):
             db=db,
             site_id=req.site_id,
             calendar_id=req.calendar_id,
+            schedule_version_id=req.schedule_version_id,
             fatigue_rule_set_id=req.fatigue_rule_set_id,
             respect_crew_rosters=req.respect_crew_rosters,
             persist=req.persist,
@@ -669,6 +671,7 @@ def solve_shift_roster(req: SolveRosterRequest, db: Session = Depends(get_db)):
 def get_site_roster_overview(
     site_id: str,
     calendar_id: Optional[str] = Query(default=None),
+    schedule_version_id: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
     current_user: UserContext = Depends(get_current_user),
 ):
@@ -716,34 +719,101 @@ def get_site_roster_overview(
 
     period_ids = [p.period_id for p in periods]
     assignments_q = db.query(ShiftAssignment).filter(ShiftAssignment.site_id == site_id)
+    if schedule_version_id is not None:
+        from ..domain.models_scheduling import ScheduleVersion
+
+        sv_chk = (
+            db.query(ScheduleVersion)
+            .filter(
+                ScheduleVersion.version_id == schedule_version_id,
+                ScheduleVersion.site_id == site_id,
+            )
+            .first()
+        )
+        if sv_chk is None:
+            raise HTTPException(status_code=404, detail="Schedule version not found for site")
+        assignments_q = assignments_q.filter(ShiftAssignment.schedule_version_id == schedule_version_id)
+    else:
+        # W43-R3-M3: Default to legacy untagged site-level rows (never mix versions + NULL together).
+        assignments_q = assignments_q.filter(ShiftAssignment.schedule_version_id.is_(None))
     if period_ids:
         assignments_q = assignments_q.filter(ShiftAssignment.period_id.in_(period_ids))
-    assignments = assignments_q.all()
+        assignments = assignments_q.all()
+    else:
+        assignments = []
 
     res_ids = [r.resource_id for r in resources]
     capacity_rollup = []
     if res_ids and period_ids:
-        params = (
-            db.query(ResourcePeriodParameters)
-            .filter(
-                ResourcePeriodParameters.resource_id.in_(res_ids),
-                ResourcePeriodParameters.period_id.in_(period_ids),
-            )
-            .all()
-        )
         res_name_map = {r.resource_id: r.name for r in resources}
-        per_name_map = {p.period_id: p.name for p in periods}
-        for rp in params:
-            capacity_rollup.append(
-                {
-                    "resource_id": rp.resource_id,
-                    "resource_name": res_name_map.get(rp.resource_id, rp.resource_id),
-                    "period_id": rp.period_id,
-                    "period_name": per_name_map.get(rp.period_id, rp.period_id),
-                    "availability_fraction": rp.availability_fraction,
-                    "notes": rp.notes,
-                }
+        per_map = {p.period_id: p for p in periods}
+        if schedule_version_id is not None:
+            # W43-R3-H1: Compute version-scoped capacity read-only from this version's assignments
+            # rather than reading shared ResourcePeriodParameters potentially written by another version.
+            units_all = (
+                db.query(EquipmentUnit)
+                .filter(EquipmentUnit.site_id == site_id, EquipmentUnit.status != "Retired")
+                .all()
             )
+            unit_to_res = {u.unit_id: u.resource_id for u in units_all}
+            units_by_res_ov: dict = {}
+            for u in units_all:
+                units_by_res_ov.setdefault(u.resource_id, []).append(u)
+            manned_by_rpu: dict = {}
+            for a in assignments:
+                if a.status != "Assigned":
+                    continue
+                rid = unit_to_res.get(a.equipment_unit_id)
+                if not rid:
+                    continue
+                key = (rid, a.period_id, a.equipment_unit_id)
+                manned_by_rpu[key] = max(manned_by_rpu.get(key, 0.0), float(a.planned_productive_hours or 0.0))
+            manned_by_rp: dict = {}
+            for (rid, pid, _uid), hrs in manned_by_rpu.items():
+                manned_by_rp[(rid, pid)] = manned_by_rp.get((rid, pid), 0.0) + hrs
+            # Emit 0.0 availability for unmanned shift-scale resource-periods (matching solve_roster).
+            for rid in sorted(units_by_res_ov.keys()):
+                for p_obj in periods:
+                    p_dur = max(0.0, float(p_obj.calculated_duration_hours or 0.0))
+                    if p_dur > 24.0 + 1e-6:
+                        continue
+                    fleet_cap = sum(
+                        max(0.0, min(float(u.rated_hours_per_shift or p_dur), p_dur))
+                        for u in units_by_res_ov[rid]
+                    )
+                    manned_hrs = manned_by_rp.get((rid, p_obj.period_id), 0.0)
+                    avail = round(min(1.0, max(0.0, manned_hrs / fleet_cap)), 4) if fleet_cap > 0 else 0.0
+                    capacity_rollup.append(
+                        {
+                            "resource_id": rid,
+                            "resource_name": res_name_map.get(rid, rid),
+                            "period_id": p_obj.period_id,
+                            "period_name": p_obj.name,
+                            "availability_fraction": avail,
+                            "notes": f"Version-scoped ({schedule_version_id[:8]}): {manned_hrs:.2f}h / {fleet_cap:.2f}h manned",
+                        }
+                    )
+        else:
+            params = (
+                db.query(ResourcePeriodParameters)
+                .filter(
+                    ResourcePeriodParameters.resource_id.in_(res_ids),
+                    ResourcePeriodParameters.period_id.in_(period_ids),
+                )
+                .all()
+            )
+            for rp in params:
+                p_obj = per_map.get(rp.period_id)
+                capacity_rollup.append(
+                    {
+                        "resource_id": rp.resource_id,
+                        "resource_name": res_name_map.get(rp.resource_id, rp.resource_id),
+                        "period_id": rp.period_id,
+                        "period_name": p_obj.name if p_obj else rp.period_id,
+                        "availability_fraction": rp.availability_fraction,
+                        "notes": rp.notes,
+                    }
+                )
 
     return {
         "site_id": site_id,
@@ -783,6 +853,7 @@ def get_site_roster_overview(
             {
                 "assignment_id": a.assignment_id,
                 "period_id": a.period_id,
+                "schedule_version_id": a.schedule_version_id,
                 "crew_id": a.crew_id,
                 "equipment_unit_id": a.equipment_unit_id,
                 "personnel_id": a.personnel_id,
@@ -846,6 +917,7 @@ def reassign_shift_assignment(
             person=target,
             exclude_assignment_id=assignment_id,
             fatigue_rule_set_id=eff_rule_set_id,
+            schedule_version_id=assignment.schedule_version_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -875,14 +947,15 @@ def reassign_shift_assignment(
             4,
         )
     db.flush()
-    # SIX-11: Use shared roll-up helper (excludes Retired units, upserts missing RPP, uses calculated_duration_hours).
-    if unit and period:
+    # SIX-11 / W43-R3-H1: Only update shared ResourcePeriodParameters for legacy site-level assignments.
+    if unit and period and assignment.schedule_version_id is None:
         svc.recompute_resource_period_availability(
             db=db,
             site_id=assignment.site_id,
             resource_id=unit.resource_id,
             period=period,
             note_prefix="Shift reassign roll-up",
+            schedule_version_id=None,
         )
     db.commit()
     db.refresh(assignment)

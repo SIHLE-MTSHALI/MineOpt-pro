@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -30,39 +30,65 @@ export default function ReconciliationPanel() {
   const [adjTonnes, setAdjTonnes] = useState('');
   const [adjReason, setAdjReason] = useState('Monthly drone volume survey');
   const [loading, setLoading] = useState(false);
+  const reqSeqRef = useRef(0);
+  const prevSiteRef = useRef(currentSiteId);
 
   const refresh = useCallback(async () => {
-    if (!currentSiteId) return;
+    if (!currentSiteId) {
+      reqSeqRef.current += 1;
+      setLoading(false);
+      return;
+    }
+    const mySeq = ++reqSeqRef.current;
+    const reqSite = currentSiteId;
     setLoading(true);
     try {
       const [kpiRes, surfRes, netRes] = await Promise.allSettled([
-        reconciliationAPI.getKpis(currentSiteId, activeScheduleVersionId),
-        surfaceAPI?.listBySite ? surfaceAPI.listBySite(currentSiteId) : Promise.resolve([]),
-        flowAPI?.listNetworks ? flowAPI.listNetworks(currentSiteId) : Promise.resolve([]),
+        reconciliationAPI.getKpis(reqSite, activeScheduleVersionId),
+        surfaceAPI?.listBySite ? surfaceAPI.listBySite(reqSite) : Promise.resolve([]),
+        flowAPI?.listNetworks ? flowAPI.listNetworks(reqSite) : Promise.resolve([]),
       ]);
+      if (mySeq !== reqSeqRef.current) return;
       if (kpiRes.status === 'fulfilled') setKpis(kpiRes.value);
+      else setKpis(null);
       if (surfRes.status === 'fulfilled' && Array.isArray(surfRes.value)) {
-        setSurfaces(surfRes.value);
-        if (surfRes.value.length > 0 && !selectedSurfaceId) {
-          setSelectedSurfaceId(surfRes.value[0].surface_id);
-        }
+        const list = surfRes.value;
+        setSurfaces(list);
+        setSelectedSurfaceId((prev) => (list.some((s) => s.surface_id === prev) ? prev : (list[0]?.surface_id || '')));
+      } else {
+        setSurfaces([]);
+        setSelectedSurfaceId('');
       }
       if (netRes.status === 'fulfilled' && Array.isArray(netRes.value) && netRes.value.length > 0) {
         const netFull = await flowAPI.getNetworkFull(netRes.value[0].network_id).catch(() => null);
+        if (mySeq !== reqSeqRef.current) return;
         const sps = (netFull?.nodes || []).filter((n) =>
           (n.node_type || '').toLowerCase().includes('stockpile')
         );
         setStockpiles(sps);
-        if (sps.length > 0 && !adjNodeId) setAdjNodeId(sps[0].node_id);
+        setAdjNodeId((prev) => (sps.some((s) => s.node_id === prev) ? prev : (sps[0]?.node_id || '')));
+      } else {
+        setStockpiles([]);
+        setAdjNodeId('');
       }
     } finally {
-      setLoading(false);
+      if (mySeq === reqSeqRef.current) setLoading(false);
     }
-  }, [currentSiteId, activeScheduleVersionId, selectedSurfaceId, adjNodeId]);
+  }, [currentSiteId, activeScheduleVersionId]);
 
   useEffect(() => {
+    if (prevSiteRef.current !== currentSiteId) {
+      prevSiteRef.current = currentSiteId;
+      reqSeqRef.current += 1;
+      setLoading(false);
+      setKpis(null);
+      setSurfaces([]);
+      setStockpiles([]);
+      setSelectedSurfaceId('');
+      setAdjNodeId('');
+    }
     refresh();
-  }, [refresh]);
+  }, [currentSiteId, refresh]);
 
   const handleSurveyDeplete = async () => {
     if (!currentSiteId || !selectedSurfaceId) {

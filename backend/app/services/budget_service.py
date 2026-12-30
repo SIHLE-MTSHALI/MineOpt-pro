@@ -746,16 +746,35 @@ class BudgetService:
 
         mat_map = {m.material_type_id: m for m in self.db.query(MaterialType).filter(MaterialType.site_id == site_id).all()}
 
-        # Group shift assignments by period (only positive hours inside selected calendar — FIN-02 / CAL-F10)
+        # Group shift assignments by period scoped to active schedule version & selected calendar (W43-R3-M2)
         shift_hours_by_period: Dict[str, float] = {}
         shift_excluded_other_cal_count = 0
+        excluded_untagged_shift_count = 0
+        shifts_scope = "none"
         assigns: List[ShiftAssignment] = []
         if period_map:
-            assigns = (
-                self.db.query(ShiftAssignment)
-                .filter(ShiftAssignment.site_id == site_id)
-                .all()
-            )
+            sel_pids = set(period_map.keys())
+            sa_q = self.db.query(ShiftAssignment).filter(ShiftAssignment.site_id == site_id)
+            if ver is not None:
+                ver_all = sa_q.filter(ShiftAssignment.schedule_version_id == ver.version_id).all()
+                ver_in_cal = [a for a in ver_all if a.period_id in sel_pids]
+                legacy_all = sa_q.filter(ShiftAssignment.schedule_version_id.is_(None)).all()
+                legacy_in_cal = [a for a in legacy_all if a.period_id in sel_pids]
+                if ver_in_cal:
+                    assigns = ver_all
+                    shifts_scope = "version_scoped"
+                    excluded_untagged_shift_count = len(legacy_in_cal)
+                elif legacy_in_cal:
+                    assigns = legacy_all
+                    shifts_scope = "legacy_site_level_untagged"
+                elif ver_all:
+                    assigns = ver_all
+                    shifts_scope = "version_scoped"
+                    excluded_untagged_shift_count = len(legacy_in_cal)
+            else:
+                legacy_all = sa_q.filter(ShiftAssignment.schedule_version_id.is_(None)).all()
+                assigns = legacy_all
+                shifts_scope = "legacy_site_level_untagged" if legacy_all else "none"
             for a in assigns:
                 hrs = getattr(a, "planned_productive_hours", None)
                 if hrs is not None and float(hrs) > 0.0:
@@ -903,6 +922,8 @@ class BudgetService:
                     "schedule_version_id": ver.version_id,
                     "schedule_version_name": ver.name,
                     "shift_hours_source": shift_hours_source,
+                    "shifts_scope": shifts_scope,
+                    "excluded_untagged_shift_count": excluded_untagged_shift_count,
                     "labor_modeled": labor_modeled,
                     "active_periods_count": len(active_buckets),
                     "active_periods_with_labor": active_with_labor,
@@ -978,6 +999,8 @@ class BudgetService:
             "schedule_version_id": ver.version_id if ver else None,
             "schedule_version_name": ver.name if ver else None,
             "shift_hours_source": shift_hours_source,
+            "shifts_scope": shifts_scope,
+            "excluded_untagged_shift_count": excluded_untagged_shift_count,
             "labor_modeled": labor_modeled,
             "actuals_source_type": norm_source,
             "actuals_records_included": actuals_included_count,

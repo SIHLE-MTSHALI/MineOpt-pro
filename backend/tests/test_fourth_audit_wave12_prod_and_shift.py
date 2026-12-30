@@ -251,8 +251,21 @@ def test_prod_r2_r4_horizon_ambiguity_before_pinned_only_and_site_check():
     db.close()
 
 
-def test_prod_r3_run_full_and_async_job_expose_valuation_and_mass_fields():
-    sf = _make_db()
+def test_prod_r3_run_full_and_async_job_expose_valuation_and_mass_fields(tmp_path):
+    db_file = tmp_path / "w12_r3.db"
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _rec):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    Base.metadata.create_all(bind=engine)
+    sf = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     db = sf()
     _seed_prod_site(db)
     db.add_all([
@@ -277,50 +290,52 @@ def test_prod_r3_run_full_and_async_job_expose_valuation_and_mass_fields():
 
     app.dependency_overrides[get_db] = _get_db
     client = TestClient(app)
-
-    r = client.post(
-        "/optimization/run-full",
-        json={"site_id": "w12-site", "schedule_version_id": "w12-sv-rf", "calendar_id": "w12-cal"},
-    )
-    assert r.status_code == 200, r.text
-    body = r.json()
-    for field in (
-        "valuation_source",
-        "mass_conservation_verified",
-        "opening_tonnes",
-        "unmined_closing_tonnes",
-        "total_penalty",
-    ):
-        assert field in body, f"Missing {field} in /run-full top-level response"
-        assert field in body["result"], f"Missing {field} in /run-full nested result"
-
-    # Async job manager exposes the same fields (DB-backed since Wave 33)
-    jm = OptimizationJobManager(max_workers=1)
-    with sf() as jm_db:
-        state = jm.submit_production_job(
-            db=jm_db,
-            site_id="w12-site",
-            schedule_version_id="w12-sv-rf",
-            mode="fast",
-            session_factory=sf,
-            calendar_id="w12-cal",
+    try:
+        r = client.post(
+            "/optimization/run-full",
+            json={"site_id": "w12-site", "schedule_version_id": "w12-sv-rf", "calendar_id": "w12-cal"},
         )
-    import time
-    for _ in range(50):
-        with sf() as poll_db:
-            j = jm.get_job(poll_db, state["job_id"])
-        if j and j["status"] in ("completed", "failed"):
-            break
-        time.sleep(0.1)
-    assert j["status"] == "completed", j
-    for field in (
-        "valuation_source",
-        "mass_conservation_verified",
-        "opening_tonnes",
-        "unmined_closing_tonnes",
-        "total_penalty",
-    ):
-        assert field in j["result"]
+        assert r.status_code == 200, r.text
+        body = r.json()
+        for field in (
+            "valuation_source",
+            "mass_conservation_verified",
+            "opening_tonnes",
+            "unmined_closing_tonnes",
+            "total_penalty",
+        ):
+            assert field in body, f"Missing {field} in /run-full top-level response"
+            assert field in body["result"], f"Missing {field} in /run-full nested result"
+
+        # Async job manager exposes the same fields (DB-backed since Wave 33)
+        jm = OptimizationJobManager(max_workers=1)
+        with sf() as jm_db:
+            state = jm.submit_production_job(
+                db=jm_db,
+                site_id="w12-site",
+                schedule_version_id="w12-sv-rf",
+                mode="fast",
+                session_factory=sf,
+                calendar_id="w12-cal",
+            )
+        import time
+        for _ in range(50):
+            with sf() as poll_db:
+                j = jm.get_job(poll_db, state["job_id"])
+            if j and j["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.1)
+        assert j["status"] == "completed", j
+        for field in (
+            "valuation_source",
+            "mass_conservation_verified",
+            "opening_tonnes",
+            "unmined_closing_tonnes",
+            "total_penalty",
+        ):
+            assert field in j["result"]
+    finally:
+        engine.dispose()
 
 
 def test_shift_r1_validator_dated_cert_fatigue_general_pool_and_maint():
