@@ -4,6 +4,17 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.058.000 — 2026-12-30 — Wave 47: Cross-Calendar Fatigue, Persisted-UTC DST Parity & Unified Precedence
+
+- **GitHub Issue:** `#243`
+- **Key Changes:**
+  - `backend/app/services/shift_scheduling_service.py`, `backend/app/routers/shift_scheduling_router.py`: `SOL-9-01/02` unified `period_utc_interval` & `classify_shift_scale_period` across solver, validator, roll-up, and roster overview (preserving 25h DST fall-back days); injected cross-calendar fixed shifts into all 4 fatigue families with exact DP (`touches_var`), zero-length overlap guard, and integer-second rolling 7-day hour caps (`ceil`/`floor`).
+  - `backend/app/routers/precedence_router.py`, `backend/app/domain/models_precedence.py`: `SOL-9-03/04/05/06` `finish_start` allowlist & `start_start` default `0.0%` (`RuleCreate` + ORM callable default); mixed indexed+period-less UTC sweep; DST/gap-safe `_resolve_lag_seconds`; `bench_sequence` parity via `_extract_slice_tonnes`; unified `min_pct=0.0` & `0t` dummy handling across `same_single_cal` and UTC branches.
+  - `backend/app/services/production_optimizer.py`: `SOL-9-05/06` removed forced `lag=max(1, lag)` & `0.01` `min_frac` clamp; added monotonic `area_started_var` & continuous sub-period `tau_start`/`tau_end` for `lag=0` FS/SS rules with `unpin_act` lower bound, full pinned `qty` capture, monotonic `_var_seq` names, `done_key` 6dp keying, microsecond rounding + guarded `<=10ms` topological snap, and `kpi_tags["start_utc"]`/`["end_utc"]` DST fold preservation.
+  - Tests: `backend/tests/test_ninth_audit_wave47_solvers_fatigue_precedence.py` (18 oracle/equivalence tests); `58/58` Wave 47 + regression tests passing, `ruff check` clean, 4 adversarial self-audit rounds converged to `Verdict: CLEAN` (`0C/0H/0M`).
+
+---
+
 ## v2.057.000 — 2026-12-30 — Wave 46: Durable Jobs, Fenced Sync Runner & Version Immutability
 
 - **GitHub Issue:** `#242`

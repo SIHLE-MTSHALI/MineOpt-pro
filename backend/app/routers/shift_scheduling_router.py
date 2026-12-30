@@ -759,6 +759,18 @@ def get_site_roster_overview(
             else []
         )
 
+    from ..services.time_contract import resolve_site_timezone
+
+    cal_tz = resolve_site_timezone(db, site_id, calendar_id=calendar_id) if calendar_id else "UTC"
+    if periods:
+        _utc_max = datetime.max.replace(tzinfo=timezone.utc)
+        periods.sort(
+            key=lambda p: (
+                shift_scheduling_service.period_utc_interval(p, cal_tz)[0] or _utc_max,
+                p.period_id,
+            )
+        )
+
     period_ids = [p.period_id for p in periods]
     assignments_q = db.query(ShiftAssignment).filter(ShiftAssignment.site_id == site_id)
     if schedule_version_id is not None:
@@ -813,11 +825,11 @@ def get_site_roster_overview(
             manned_by_rp: dict = {}
             for (rid, pid, _uid), hrs in manned_by_rpu.items():
                 manned_by_rp[(rid, pid)] = manned_by_rp.get((rid, pid), 0.0) + hrs
-            # Emit 0.0 availability for unmanned shift-scale resource-periods (matching solve_roster).
+            # Emit 0.0 availability for unmanned shift-scale resource-periods (matching solve_roster, incl. 25h DST fall-back).
             for rid in sorted(units_by_res_ov.keys()):
                 for p_obj in periods:
-                    p_dur = max(0.0, float(p_obj.calculated_duration_hours or 0.0))
-                    if p_dur > 24.0 + 1e-6:
+                    is_shift, p_dur = shift_scheduling_service.classify_shift_scale_period(p_obj, cal_tz)
+                    if not is_shift:
                         continue
                     fleet_cap = sum(
                         max(0.0, min(float(u.rated_hours_per_shift or p_dur), p_dur))
