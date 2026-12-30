@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.49.0"><strong>Latest Release: v2.49.0</strong></a> &middot;
+  <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases/tag/v2.55.0"><strong>Latest Release: v2.55.0</strong></a> &middot;
   <a href="https://github.com/SIHLE-MTSHALI/MineOpt-pro/releases">All Releases</a> &middot;
   <a href="CHANGELOG.md">Changelog</a> &middot;
   <a href="docs/RELEASE_POLICY.md">Release Policy</a>
@@ -364,7 +364,9 @@ Workspace navigation follows a progressive 7-stage engineering ribbon backed by 
 
 ---
 
-## Key Engineering & Security Hardening (`v2.13.0` → `v2.49.0`)
+## Key Engineering & Security Hardening (`v2.13.0` → `v2.55.0`)
+
+- **Eighth Deep Audit Closure — Waves 39–44 (`v2.50.0`–`v2.55.0`):** Single-source fail-loud `VERSION` & container smoke CI (`DEP-8-01..05`); conformal PSLG watertight EOP clipping, lazy `STRtree`-indexed `TINSurface`, Sloan breakline CDT & pit carving (`GEO-8-01..07`); durable PostgreSQL `optimization_jobs` `FOR UPDATE SKIP LOCKED` leases, fencing tokens, heartbeat cancellation, strict `allow_inf_nan=False` boundaries & atomic spatial imports (`JOB-8-01`, `SEC-8-01/02`); UTC-instant DST contract (`j6e0f1a2b3c4`), exact Rolle-Cascade dated XIRR, precedence & shift fatigue parity (`FIN-8-01..06`, `SOL-8-01/02`); DST-aware MSP XML, always-filtered export bundles with `Playback4DService` parity, monotonic phased 3D DXF slices, version-scoped `shift_assignments` (`k7f1a2b3c4d5`, `ON DELETE CASCADE`), shared `ResourcePeriodParameters` protection & UI race guards (`EXP-8-01..08`); and deployable ops artifacts ([`docs/monitoring/alerts.yml`](docs/monitoring/alerts.yml), [`scripts/backup_and_verify.sh`](scripts/backup_and_verify.sh), [`docker-compose.ops.yml`](docker-compose.ops.yml)) with RPO/RTO runbook overhaul (`DEP-8-06`).
 
 - **Seventh Deep Audit Closure — Waves 31–38 (`v2.42.0`–`v2.49.0`):** Hardened HTML stakeholder decks with strict CSP + DOM-safe SVG and neutralized XLSX/CSV/DXF/ASCII .str/XML injection; enforced per-site RBAC (`user_can_write_site`) and zero-mutation viewer paths; closed ORM/Core/bulk/ON-CONFLICT/raw-SQL tenant guard bypasses; rolled out `FiniteBaseModel` across 33 routers/schemas; migrated async solves to DB-backed `optimization_jobs` with strict `0.0` unknown quality coverage; unified canonical site-local timezone contract (`time_contract.py`), AND-semantic precedence validation, and zero-capacity haulage off-periods; shipped Option A multi-calendar chronological 4D timelines, clipped CDT EOP TIN surfaces, watertight concave pit caps, and clipped cut/fill volumes; replaced grid-only IRR with exact polynomial/extremum bracketing, decoupled reconciliation coverage warnings, and fixed multi-format schedule exports; synced 4D/Gantt/EOP/CAD pagination/export modal a11y with per-version async job isolation; and hardened production Compose (`!reset []`, `COOKIE_SECURE=true`, `REDIS_PASSWORD` injection, non-root pinned Nginx on `:8080`, edge `X-Forwarded-For $remote_addr`, static-asset CSP), fail-closed migrations (`SIX-08`), workflow-run-bound provenance + opt-in `REQUIRE_SIGNED_TAGS`, Hypothesis property tests, 500-block 4D/EOP benchmark, and [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md).
 
@@ -383,7 +385,7 @@ Workspace navigation follows a progressive 7-stage engineering ribbon backed by 
 
 ## Architecture & Tech Stack
 
-- **Backend (`backend/`)**: FastAPI, SQLAlchemy 2, Alembic (`74`-table ORM schema / `75` physical tables incl. `alembic_version`, PostgreSQL `EXCLUDE USING gist` overlap constraint & integrity indexes), PostgreSQL (primary production DB; enforced when `ENVIRONMENT=production`) / SQLite (portable dev/demo/unit tests), pinned `requirements.lock`, Google OR-Tools (`ortools`), NumPy, SciPy, PyKrige, Shapely, Rasterio, PyProj, ezdxf, openpyxl, WeasyPrint, `bcrypt` + `PyJWT` HS256 auth, HttpOnly `SameSite=Lax` cookie refresh rotation with login/refresh/logout CSRF origin checks, ORM tenant isolation (`SELECT`, `count()`, subqueries/CTEs, bulk `UPDATE`/`DELETE`, `sites` ownership), atomic DB rate limiting, idempotent Redis Lua multi-worker metrics + Prometheus scrape-token config ([`docs/monitoring/prometheus.yml`](docs/monitoring/prometheus.yml)), and DB-backed session revocation & audit logs (**36 mounted API routers** incl. `Schedule Export Suite`).
+- **Backend (`backend/`)**: FastAPI, SQLAlchemy 2, Alembic (`75`-table ORM schema / `76` physical tables incl. `alembic_version`, PostgreSQL `EXCLUDE USING gist` overlap constraint & integrity indexes), PostgreSQL (primary production DB; enforced when `ENVIRONMENT=production`) / SQLite (portable dev/demo/unit tests), pinned `requirements.lock`, Google OR-Tools (`ortools`), NumPy, SciPy, PyKrige, Shapely, Rasterio, PyProj, ezdxf, openpyxl, WeasyPrint, `bcrypt` + `PyJWT` HS256 auth, HttpOnly `SameSite=Lax` cookie refresh rotation with login/refresh/logout CSRF origin checks, ORM tenant isolation (`SELECT`, `count()`, subqueries/CTEs, bulk `UPDATE`/`DELETE`, `sites` ownership), atomic DB rate limiting, idempotent Redis Lua multi-worker metrics + Prometheus scrape/alerting config ([`docs/monitoring/prometheus.yml`](docs/monitoring/prometheus.yml), [`docs/monitoring/alerts.yml`](docs/monitoring/alerts.yml)), and DB-backed session revocation & audit logs (**36 mounted API routers** incl. `Schedule Export Suite`).
 - **Frontend (`frontend/`)**: React 19, Vite 7, Tailwind CSS v4, Dockview (`dockview`), Three.js + React Three Fiber (`@react-three/drei`, `@react-three/fiber`, `three-mesh-bvh`), XYFlow (`@xyflow/react`), Zustand (`workspaceStore.js`), and Lucide icons, with `0` full-tree `npm audit` vulnerabilities, live 3D pointer XYZ tracking (`pointerTracker.js`), 4D excavation playback, multi-format stakeholder exports, and real lazy-chunk `ErrorBoundary` recovery (`createReloadableLazy`).
 - **Docs, CI & Reporting**: OpenAPI-generated [`docs/API_DOCUMENTATION.md`](docs/API_DOCUMENTATION.md) with CI drift/PostGIS-migration/full-tree-audit checks (`.github/workflows/ci.yml`), SHA-pinned GitHub Releases workflow (`.github/workflows/release.yml`) with **OIDC Build Provenance Attestations** (`provenance.json` + `SHA256SUMS.txt`), SAMREC (2016) / SANS 10320 & JORC (2012) Table 1 Technical Drafting Memos (requiring independent Competent Person review and sign-off), Executive Mine Planning Packs, LOM Financial Budget Printouts, and Multi-Format Stakeholder Schedule Exports.
 
@@ -409,6 +411,13 @@ For production deployments behind a TLS terminator, always use the hardened prod
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
+
+Optional monitoring (`prometheus` + `alerts.yml`) and backup verification (`scripts/backup_and_verify.sh`):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ops.yml --profile ops up -d prometheus
+BACKUP_DIR=/var/backups/mineopt ./scripts/backup_and_verify.sh
 ```
 
 ### Option B — Local Development
@@ -450,7 +459,7 @@ For importing real public-domain **USGS Data Series 713** borehole tables placed
 All core engineering engines and UI panels are covered by automated tests:
 
 ```bash
-# Backend unit, security, solver oracle, property, migration & OpenAPI drift suites (663 tests)
+# Backend unit, security, solver oracle, property, migration & OpenAPI drift suites (706 tests)
 cd backend && pytest -q
 
 # Root ASGI module resolution check (2 tests)

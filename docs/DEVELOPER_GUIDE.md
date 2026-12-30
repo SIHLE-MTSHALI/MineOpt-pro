@@ -14,8 +14,8 @@ This guide is for contributors working on the FastAPI + React codebase. It descr
 
 Install:
 
-- Python 3.10 or newer
-- Node.js 18 or newer
+- Python 3.12 or newer
+- Node.js 20 or newer
 - npm
 - Git
 
@@ -126,10 +126,9 @@ Docker URLs:
 |   |   |-- services/api.js      # Axios API client
 |   |   `-- styles/
 |   `-- package.json
-|-- docs/
-|-- tests/                       # Root-level compatibility tests
-|-- src/                         # Legacy Dash/SimPy simulator
-`-- tests/test_e2e_workflows.py
+|-- docs/                        # Runbook, monitoring rules, guides, generated OpenAPI reference
+|-- scripts/                     # Operational scripts (e.g., backup_and_verify.sh)
+`-- tests/                       # Root-level compatibility tests (ASGI module resolution)
 ```
 
 ## Backend Architecture
@@ -166,7 +165,9 @@ The backend follows a router/service/domain model structure.
 | `/health` | Liveness, readiness, detailed health. |
 | `/config` | Sites, resources, material types, settings, seed data. |
 | `/calendar` | Calendars and periods. |
-| `/schedule` | Schedule versions, tasks, runs, publishing, diagnostics. |
+| `/shift-scheduling` | Roster templates, fatigue rules, qualifications, crews, personnel, equipment units, version-scoped CP-SAT solving |
+| `/schedule` | Schedule versions, tasks, runs, publishing, diagnostics, 4D playback & EOP surfaces |
+| `/schedule/versions/{id}/export` | Multi-format stakeholder export suite (`html_deck`, `pdf`, `xlsx`, `dxf`, `geojson`, `msp_xml`, `csv_zip`) |
 | `/optimization` | Optimization runs, status, explanations, diagnostics. |
 | `/cp-solver` | CP solver experiments and model validation. |
 | `/quality` | Quality fields, blending, constraints, simulations. |
@@ -232,12 +233,16 @@ Specific backend test file:
 ```bash
 cd backend
 pytest -q tests/test_api_endpoints.py
+# Ruff fatal checks & OpenAPI drift check
+ruff check app tests --select E9,F821,F822,F823,F601,F632,F701,F702,F704,F706
+python scripts/generate_api_docs.py --check
+alembic upgrade head
 ```
 
 Root import compatibility:
 
 ```bash
-pytest -q tests/test_root_app_module_resolution.py
+PYTHONPATH=. pytest -q tests/test_root_app_module_resolution.py
 ```
 
 Frontend:
@@ -245,7 +250,7 @@ Frontend:
 ```bash
 cd frontend
 npm run lint
-npm test -- --runInBand
+npm test -- --watchAll=false
 npm run build
 ```
 
@@ -290,7 +295,7 @@ REDIS_URL=redis://redis:6379/0
 ## Dependency Notes
 
 - Use npm (`npm ci` / `npm install`) for frontend dependencies because `frontend/package-lock.json` is committed.
-- Use `backend/requirements.txt` for the FastAPI backend.
+- Use `backend/requirements.txt` (and pinned `backend/requirements.lock`) for the FastAPI backend (`Python 3.12+`).
 - Spatial and PDF dependencies (`rasterio`, `pyproj`, `shapely`, `weasyprint`) may require system Pango/GDAL packages on Linux (handled automatically in `backend/Dockerfile` and `.github/workflows/ci.yml`).
 
 ## Pull Request Checklist
@@ -309,4 +314,5 @@ Before opening a PR:
 - Frontend components may show fallback data when API calls fail. Check browser network output before assuming backend data exists.
 - Some route groups are broad and generated API docs are the source of truth for exact request/response models.
 - Seed data adds records to the current database. Reset local SQLite if you need a clean run.
-- Do not assume every endpoint has production-grade authorization coverage. Review security-sensitive paths before exposing the app beyond local development.
+- Verify RBAC and site-scope guards (`get_current_user`, `enforce_site_scope`, `user_can_write_site`) on any new or modified endpoint.
+- Production deployments must use `docker-compose.yml` + `docker-compose.prod.yml` (see `docs/OPERATIONS_RUNBOOK.md`).

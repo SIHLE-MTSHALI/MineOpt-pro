@@ -1,0 +1,74 @@
+# Optional monitoring & backup overlay for MineOpt Pro.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ops.yml --profile ops up -d
+# Pre-create the metrics token secret file BEFORE starting Prometheus (otherwise Docker creates a directory)
+# and ensure UID 65534 (nobody inside prom/prometheus) can read it:
+#   : "${METRICS_SCRAPE_TOKEN:?Set METRICS_SCRAPE_TOKEN first}"
+#   mkdir -p secrets && printf '%s' "$METRICS_SCRAPE_TOKEN" > secrets/mineopt_metrics_token
+#   chown 65534:65534 secrets/mineopt_metrics_token && chmod 400 secrets/mineopt_metrics_token
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: mineopt-prometheus
+    profiles: ["ops"]
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      # Localhost-only lifecycle endpoints (/-/reload, /-/quit) bound to 127.0.0.1:9090.
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./docs/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./docs/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./secrets/mineopt_metrics_token:/etc/prometheus/secrets/mineopt_metrics_token:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      backend:
+        condition: service_healthy
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - mineopt-network
+    restart: unless-stopped
+
+  # DB-only ad-hoc backup container (for full DB + raster_storage + pg_restore verification + pruning,
+  # use scripts/backup_and_verify.sh on the host).
+  backup-runner:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: mineopt-backup-runner
+    profiles: ["backup"]
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -eu
+        TS=$$(date -u +%Y%m%dT%H%M%SZ)_$$$$
+        TMP="/backups/.mineopt_$${TS}.dump.tmp"
+        OUT="/backups/mineopt_$${TS}.dump"
+        DONE=0
+        trap 'rm -f "$${TMP}" "$${TMP}.sha256"; if [ "$${DONE}" -ne 1 ]; then rm -f "$${OUT}" "$${OUT}.sha256"; fi' EXIT
+        pg_dump -h postgres -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -Fc --no-owner --no-acl > "$${TMP}"
+        HASH=$$(sha256sum "$${TMP}" | awk '{print $$1}')
+        printf '%s  %s\n' "$${HASH}" "$$(basename "$${OUT}")" > "$${TMP}.sha256"
+        mv "$${TMP}" "$${OUT}"
+        mv "$${TMP}.sha256" "$${OUT}.sha256"
+        DONE=1
+        echo "Backup created: $${OUT}"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mineopt}
+      POSTGRES_DB: ${POSTGRES_DB:-mineopt_pro}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set for backups}  # ggignore
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - mineopt-network
+    restart: "no"
+
+volumes:
+  prometheus_data:

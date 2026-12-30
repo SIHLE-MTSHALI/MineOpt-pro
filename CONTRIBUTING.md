@@ -6,7 +6,7 @@ Thank you for contributing to **MineOpt Pro**.
 
 1. Open a labeled GitHub Issue describing the scope, acceptance criteria, and target SemVer bump (`PATCH` / `MINOR` / `MAJOR`).
 2. Fork the repository (or branch directly if you have write access) and create a scoped branch off `main` (`fix/<id>-<slug>`, `feat/<id>-<slug>`, `chore/<id>-<slug>`, or `docs/<id>-<slug>`). Do not commit directly to `main`.
-3. Set up the backend (`Python 3.11+`) and frontend (`Node 20+`):
+3. Set up the backend (`Python 3.12+`) and frontend (`Node 20+`):
    ```bash
    cd backend
    pip install -r requirements.txt
