@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -73,7 +73,7 @@ export default function ReconciliationPanel() {
     } finally {
       if (asyncGuard.isCurrent(tok)) setLoading(false);
     }
-  }, [currentSiteId, activeScheduleVersionId, asyncGuard.begin, asyncGuard.isCurrent, asyncGuard.abort]);
+  }, [currentSiteId, activeScheduleVersionId, asyncGuard]);
 
   useEffect(() => {
     setLoading(false);

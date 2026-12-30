@@ -31,7 +31,6 @@ export default function BudgetingPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
   const activeSubTabIntent = useWorkspaceStore((s) => s.activeSubTabIntent);
-  const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
 
   const [subTab, setSubTab] = useState('cashflow');
   const [scenarios, setScenarios] = useState([]);
