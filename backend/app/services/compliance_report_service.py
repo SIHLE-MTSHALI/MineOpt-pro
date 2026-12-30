@@ -695,10 +695,13 @@ class ComplianceReportService:
             missing_inputs = [_localize_text(m, terminology) for m in missing_inputs]
             for sec in table1_sections:
                 sec["title"] = _localize_text(str(sec.get("title") or ""), terminology)
-                for c in sec.get("criteria", []):
-                    c["code_ref"] = _localize_text(str(c.get("code_ref") or ""), terminology)
-                    c["criterion"] = _localize_text(str(c.get("criterion") or ""), terminology)
-                    c["commentary"] = _localize_text(str(c.get("commentary") or ""), terminology)
+                criteria_list = sec.get("criteria")
+                if isinstance(criteria_list, list):
+                    for c in criteria_list:
+                        if isinstance(c, dict):
+                            c["code_ref"] = _localize_text(str(c.get("code_ref") or ""), terminology)
+                            c["criterion"] = _localize_text(str(c.get("criterion") or ""), terminology)
+                            c["commentary"] = _localize_text(str(c.get("commentary") or ""), terminology)
 
         report_payload: Dict[str, Any] = {
             "report_title": report_title,
