@@ -25,8 +25,8 @@ COPY --from=builder /app/dist /usr/share/nginx/html
 
 # Copy nginx configuration and dynamic outer-proxy realip entrypoint hook
 COPY nginx.conf /etc/nginx/conf.d/default.conf
-COPY docker-entrypoint.d/15-mineopt-realip.sh /docker-entrypoint.d/15-mineopt-realip.sh
-RUN chmod +x /docker-entrypoint.d/15-mineopt-realip.sh && touch /tmp/mineopt-realip.conf
+COPY --chown=101:101 --chmod=755 docker-entrypoint.d/15-mineopt-realip.sh /docker-entrypoint.d/15-mineopt-realip.sh
+RUN touch /tmp/mineopt-realip.conf
 
 # Expose unprivileged port
 EXPOSE 8080
