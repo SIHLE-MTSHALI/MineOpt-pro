@@ -829,7 +829,10 @@ def validate_network(network_id: str, db: Session = Depends(get_db)):
 def optimize_material_flow(
     req: FlowOptimizeRequest, db: Session = Depends(get_db)
 ):
-    """Run coupled OR-Tools multi-period flow, stockpile, blend, and CHPP optimization."""
+    """Run coupled OR-Tools multi-period flow, stockpile, blend, and CHPP optimization under a durable fenced lock."""
+    from ..domain.models_scheduling import ScheduleVersion
+    from ..services.job_manager import JobConflictError, job_manager
+
     cfg = MaterialFlowConfig(
         site_id=req.site_id,
         schedule_version_id=req.schedule_version_id,
@@ -839,9 +842,28 @@ def optimize_material_flow(
         tromp_ep=req.tromp_ep,
         rd_candidates=req.rd_candidates or [1.35, 1.45, 1.55, 1.65, 1.75],
     )
+    # Validate version exists & is mutable BEFORE acquiring a durable lock row
+    ver = db.query(ScheduleVersion).filter(ScheduleVersion.version_id == req.schedule_version_id).first()
+    if ver is None:
+        raise HTTPException(status_code=404, detail=f"ScheduleVersion '{req.schedule_version_id}' not found")
+    if ver.site_id != req.site_id:
+        raise HTTPException(status_code=422, detail="Schedule version does not belong to site_id")
+    if (ver.status or "").strip().lower() in {"published", "archived"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Schedule version '{ver.name}' is {ver.status} and immutable; fork a new draft before re-optimizing material flow.",
+        )
     try:
-        return material_flow_optimizer.optimize(db, cfg)
-    except PermissionError as exc:
+        return job_manager.run_fenced_sync(
+            db,
+            req.site_id,
+            req.schedule_version_id,
+            job_type="material_flow",
+            runner_fn=lambda cc, hook: material_flow_optimizer.optimize(
+                db, cfg, commit=False, cancel_check=cc, solver_register_hook=hook
+            ),
+        )
+    except (PermissionError, JobConflictError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

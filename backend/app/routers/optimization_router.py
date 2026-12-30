@@ -103,10 +103,10 @@ def _validate_version_for_site(db: Session, version_id: str, site_id: str) -> Sc
         raise HTTPException(status_code=404, detail="Schedule version not found")
     if version.site_id != site_id:
         raise HTTPException(status_code=422, detail="Schedule version does not belong to site_id")
-    if (version.status or "").strip().lower() == "published":
+    if (version.status or "").strip().lower() in {"published", "archived"}:
         raise HTTPException(
             status_code=409,
-            detail="Published schedule versions are immutable. Fork a Draft version instead.",
+            detail=f"{version.status} schedule versions are immutable. Fork a Draft version instead.",
         )
     return version
 
@@ -115,42 +115,30 @@ def _validate_version_for_site(db: Session, version_id: str, site_id: str) -> Sc
 @router.post("/run")
 def run_optimization_legacy(request: OptimizationRequest, db: Session = Depends(get_db)):
     """
-    [LEGACY] Run basic greedy optimization.
+    [LEGACY] Run basic greedy optimization under a durable fenced lock.
     Use /run-fast or /run-full for new implementations.
     """
     _validate_version_for_site(db, request.schedule_version_id, request.site_id)
     try:
-        lock_id, lock_tok = job_manager.acquire_sync_lock(
-            db, request.site_id, request.schedule_version_id, job_type="sync_greedy"
+        return job_manager.run_fenced_sync(
+            db,
+            request.site_id,
+            request.schedule_version_id,
+            job_type="sync_greedy",
+            runner_fn=lambda cc, hook: optimizer.run_greedy(
+                db,
+                request.site_id,
+                request.schedule_version_id,
+                commit=False,
+                cancel_check=cc,
+                solver_register_hook=hook,
+            ),
         )
-    except JobConflictError as exc:
+    except (PermissionError, JobConflictError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    lock_released = False
-    try:
-        with job_manager.sync_lock_heartbeat(lock_id, lock_tok):
-            res = optimizer.run_greedy(db, request.site_id, request.schedule_version_id)
-        greedy_ok = not (isinstance(res, dict) and str(res.get("status", "")).lower() in {"error", "failed"})
-        job_manager.release_sync_lock(
-            db, lock_id, lock_tok,
-            success=greedy_ok,
-            message="Completed greedy run" if greedy_ok else "Greedy run failed",
-            error=None if greedy_ok else str(res.get("message") or res.get("error") or "Greedy run failed"),
-        )
-        lock_released = True
-        return res
     except ValueError as exc:
         db.rollback()
-        job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc))
-        lock_released = True
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        db.rollback()
-        job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc))
-        lock_released = True
-        raise
-    finally:
-        if not lock_released:
-            job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error="Aborted")
 
 
 @router.post("/run-fast", response_model=OptimizationResponse)
@@ -175,24 +163,26 @@ def run_fast_pass(request: OptimizationRequest, db: Session = Depends(get_db)):
     )
     engine = ScheduleEngine(db)
     try:
-        lock_id, lock_tok = job_manager.acquire_sync_lock(
-            db, request.site_id, request.schedule_version_id, job_type="sync_fast_pass"
-        )
+        job_manager.ensure_no_active_job(db, request.schedule_version_id)
     except JobConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     run_id = None
-    lock_released = False
     try:
-        try:
-            run_request = engine.create_run_request(config, "FastPass")
-            run_id = run_request.request_id
-        except ValueError as exc:
-            db.rollback()
-            job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc))
-            lock_released = True
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        with job_manager.sync_lock_heartbeat(lock_id, lock_tok):
-            result = engine.run_fast_pass(config)
+        run_request = engine.create_run_request(config, "FastPass")
+        run_id = run_request.request_id
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        result = job_manager.run_fenced_sync(
+            db,
+            request.site_id,
+            request.schedule_version_id,
+            job_type="sync_fast_pass",
+            runner_fn=lambda cc, hook: engine.run_fast_pass(
+                config, commit=False, cancel_check=cc, solver_register_hook=hook
+            ),
+        )
         engine.update_run_status(
             run_id,
             "Complete" if result.success else "Failed",
@@ -205,30 +195,19 @@ def run_fast_pass(request: OptimizationRequest, db: Session = Depends(get_db)):
                 "diagnostics": result.diagnostics,
             },
         )
-        job_manager.release_sync_lock(
-            db, lock_id, lock_tok, success=bool(result.success),
-            message=f"Completed FastPass ({result.total_tonnes:,.1f} t)" if result.success else "FastPass failed",
-            error=None if result.success else "; ".join(result.diagnostics or []),
-        )
-        lock_released = True
-    except HTTPException as exc:
-        if not lock_released:
-            job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc.detail))
-            lock_released = True
-        raise
+    except JobConflictError as exc:
+        try:
+            engine.update_run_status(run_id, "Failed", 100.0, stage="Conflict", error_message=str(exc))
+        except Exception:
+            db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         db.rollback()
-        if run_id is not None:
-            try:
-                engine.update_run_status(run_id, "Failed", 100.0, stage="Failed", error_message=str(exc))
-            except Exception:
-                db.rollback()
-        job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc))
-        lock_released = True
+        try:
+            engine.update_run_status(run_id, "Failed", 100.0, stage="Failed", error_message=str(exc))
+        except Exception:
+            db.rollback()
         raise
-    finally:
-        if not lock_released:
-            job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error="Aborted")
     
     return OptimizationResponse(
         success=result.success,
@@ -276,24 +255,26 @@ def run_full_pass(
     )
     engine = ScheduleEngine(db)
     try:
-        lock_id, lock_tok = job_manager.acquire_sync_lock(
-            db, request.site_id, request.schedule_version_id, job_type="sync_full_pass"
-        )
+        job_manager.ensure_no_active_job(db, request.schedule_version_id)
     except JobConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     run_id = None
-    lock_released = False
     try:
-        try:
-            run_request = engine.create_run_request(config, "FullPass")
-            run_id = run_request.request_id
-        except ValueError as exc:
-            db.rollback()
-            job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc))
-            lock_released = True
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        with job_manager.sync_lock_heartbeat(lock_id, lock_tok):
-            result = engine.run_full_pass(config)
+        run_request = engine.create_run_request(config, "FullPass")
+        run_id = run_request.request_id
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        result = job_manager.run_fenced_sync(
+            db,
+            request.site_id,
+            request.schedule_version_id,
+            job_type="sync_full_pass",
+            runner_fn=lambda cc, hook: engine.run_full_pass(
+                config, commit=False, cancel_check=cc, solver_register_hook=hook
+            ),
+        )
         engine.update_run_status(
             run_id,
             "Complete" if result.success else "Failed",
@@ -312,30 +293,19 @@ def run_full_pass(
                 "diagnostics": result.diagnostics,
             },
         )
-        job_manager.release_sync_lock(
-            db, lock_id, lock_tok, success=bool(result.success),
-            message=f"Completed FullPass ({result.total_tonnes:,.1f} t)" if result.success else "FullPass failed",
-            error=None if result.success else "; ".join(result.diagnostics or []),
-        )
-        lock_released = True
-    except HTTPException as exc:
-        if not lock_released:
-            job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc.detail))
-            lock_released = True
-        raise
+    except JobConflictError as exc:
+        try:
+            engine.update_run_status(run_id, "Failed", 100.0, stage="Conflict", error_message=str(exc))
+        except Exception:
+            db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         db.rollback()
-        if run_id is not None:
-            try:
-                engine.update_run_status(run_id, "Failed", 100.0, stage="Failed", error_message=str(exc))
-            except Exception:
-                db.rollback()
-        job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc))
-        lock_released = True
+        try:
+            engine.update_run_status(run_id, "Failed", 100.0, stage="Failed", error_message=str(exc))
+        except Exception:
+            db.rollback()
         raise
-    finally:
-        if not lock_released:
-            job_manager.release_sync_lock(db, lock_id, lock_tok, success=False, error="Aborted")
 
     return {
         "run_id": run_request.request_id,
@@ -506,10 +476,17 @@ def get_optimization_job(
     current_user: UserContext = Depends(get_current_user),
 ):
     """Get progress, status, and result of a DB-backed async optimization job (tenant-scoped)."""
+    # Authorize access FIRST so 404/403 polls never trigger cross-tenant reaping side effects
     row = job_manager.get_job_row(db, job_id)
     if not row:
         raise HTTPException(status_code=404, detail="Optimization job not found")
     assert_site_access(db, current_user, row.site_id, resource_type="optimization_job", resource_id=job_id)
+    if row.status in ("queued", "running"):
+        if job_manager.reap_stale_jobs(db) > 0:
+            db.expire_all()
+            row = job_manager.get_job_row(db, job_id)
+            if not row:
+                raise HTTPException(status_code=404, detail="Optimization job not found")
     return row.to_dict()
 
 

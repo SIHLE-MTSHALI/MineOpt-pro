@@ -111,7 +111,14 @@ def _normalize_quality(q: Optional[Dict[str, Any]]) -> Dict[str, float]:
 class MaterialFlowOptimizer:
     """Multi-period OR-Tools MILP for Material Flow, Blending, Stockpiles & CHPP."""
 
-    def optimize(self, db: Session, cfg: MaterialFlowConfig) -> Dict[str, Any]:
+    def optimize(
+        self,
+        db: Session,
+        cfg: MaterialFlowConfig,
+        commit: bool = True,
+        cancel_check: Optional[Any] = None,
+        solver_register_hook: Optional[Any] = None,
+    ) -> Dict[str, Any]:
         version = (
             db.query(ScheduleVersion)
             .filter(ScheduleVersion.version_id == cfg.schedule_version_id)
@@ -1181,7 +1188,21 @@ class MaterialFlowOptimizer:
             obj.SetCoefficient(short_var, -pen_per_t)
 
         obj.SetMaximization()
-        status_code = solver.Solve()
+        if solver_register_hook is not None:
+            solver_register_hook(solver)
+        try:
+            if cancel_check is not None and cancel_check():
+                return {
+                    "success": False,
+                    "solver_status": "CANCELLED",
+                    "schedule_version_id": cfg.schedule_version_id,
+                    "network_id": network.network_id,
+                    "diagnostics": ["Material flow optimization cancelled before solve."],
+                }
+            status_code = solver.Solve()
+        finally:
+            if solver_register_hook is not None:
+                solver_register_hook(None)
         solver_objective_value = (
             round(float(obj.Value()), 2)
             if status_code in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE)
@@ -1221,11 +1242,11 @@ class MaterialFlowOptimizer:
             WashPlantOperatingPoint.schedule_version_id == cfg.schedule_version_id
         ).delete(synchronize_session=False)
         from ..domain.models_schedule_results import DecisionExplanation
-        if hasattr(DecisionExplanation, "rule_name"):
-            db.query(DecisionExplanation).filter(
-                DecisionExplanation.schedule_version_id == cfg.schedule_version_id,
-                DecisionExplanation.rule_name.in_(["CHPP_CUTPOINT", "MATERIAL_FLOW", "FLOW_BLENDING"]),
-            ).delete(synchronize_session=False)
+        # FLOW-9-01: Delete prior flow explanations using actual column `decision_type` (was broken `rule_name`).
+        db.query(DecisionExplanation).filter(
+            DecisionExplanation.schedule_version_id == cfg.schedule_version_id,
+            DecisionExplanation.decision_type.in_(["Blend", "Routing", "Cutpoint", "CHPP_CUTPOINT", "MATERIAL_FLOW", "FLOW_BLENDING"]),
+        ).delete(synchronize_session=False)
 
         flows_out: List[Dict[str, Any]] = []
         total_product_tonnes = 0.0
@@ -1815,7 +1836,29 @@ class MaterialFlowOptimizer:
             flag_modified(sc, "current_grade_vector")
             flag_modified(sc, "current_quality_coverage")
 
-        db.commit()
+        if cancel_check is not None and cancel_check():
+            db.rollback()
+            return {
+                "success": False,
+                "solver_status": "CANCELLED",
+                "schedule_version_id": cfg.schedule_version_id,
+                "network_id": network.network_id,
+                "diagnostics": ["Material flow optimization cancelled before commit."],
+            }
+        fresh_status = (
+            db.query(ScheduleVersion.status)
+            .filter(ScheduleVersion.version_id == cfg.schedule_version_id)
+            .scalar()
+        )
+        if fresh_status is None or str(fresh_status).strip().lower() in {"published", "archived"}:
+            db.rollback()
+            raise PermissionError(
+                f"Schedule version became '{fresh_status}' and immutable before material flow commit."
+            )
+        if commit:
+            db.commit()
+        else:
+            db.flush()
 
         return {
             "success": True,

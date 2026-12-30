@@ -25,7 +25,7 @@ import threading
 from typing import Any, Callable, Dict, Optional
 import uuid
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -36,6 +36,7 @@ _logger = logging.getLogger("mineopt.jobs")
 
 ACTIVE_JOB_STATUSES = ("queued", "running")
 DEFAULT_LEASE_SECONDS = max(30, int(os.environ.get("JOB_LEASE_SECONDS", "120")))
+QUEUED_JOB_TTL_SECONDS = max(60, int(os.environ.get("JOB_QUEUED_TTL_SECONDS", "600")))
 HEARTBEAT_INTERVAL_SECONDS = max(1.0, float(os.environ.get("JOB_HEARTBEAT_INTERVAL_SECONDS", "15")))
 
 
@@ -47,65 +48,180 @@ class OptimizationJobManager:
     """Thread-pool background job runner backed by the `optimization_jobs` DB table."""
 
     def __init__(self, max_workers: int = 2):
+        self._max_workers = max_workers
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="mineopt-solver")
+        self._executor_shutdown = False
         self._lock = threading.Lock()
+        self._active_interrupters: Dict[str, Callable[[], None]] = {}
         self._worker_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+    @staticmethod
+    def _is_static_pool(bind: Any) -> bool:
+        """Return True for SQLite StaticPool (single shared DBAPI connection)."""
+        if bind is None:
+            return False
+        from sqlalchemy.pool import StaticPool
+        pool = getattr(bind, "pool", None)
+        return isinstance(pool, StaticPool)
+
+    def _ensure_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._executor_shutdown:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self._max_workers, thread_name_prefix="mineopt-solver"
+                )
+                self._executor_shutdown = False
+            return self._executor
+
+    def start(self) -> None:
+        """Ensure the background worker executor is live (idempotent on lifespan restart)."""
+        self._ensure_executor()
 
     @property
     def worker_id(self) -> str:
         return self._worker_id
 
+    def _register_interrupter(self, job_id: str, fn: Callable[[], None]) -> None:
+        with self._lock:
+            self._active_interrupters[job_id] = fn
+
+    def _unregister_interrupter(self, job_id: str) -> None:
+        with self._lock:
+            self._active_interrupters.pop(job_id, None)
+
+    def shutdown(self, wait: bool = False) -> None:
+        """Interrupt active in-process solvers and shut down the worker executor cleanly (JOB-9-01)."""
+        with self._lock:
+            interrupters = list(self._active_interrupters.values())
+            self._active_interrupters.clear()
+            executor = self._executor
+            self._executor_shutdown = True
+        for fn in interrupters:
+            try:
+                fn()
+            except Exception:
+                pass
+        try:
+            executor.shutdown(wait=wait, cancel_futures=True)
+        except Exception:
+            pass
+
     def reap_stale_jobs(
         self,
         db: Session,
         now: Optional[datetime] = None,
+        queued_ttl_seconds: int = QUEUED_JOB_TTL_SECONDS,
     ) -> int:
-        """Reap running jobs whose lease expired so dead workers never stall cancel or submit."""
+        """Reap expired/legacy NULL-lease running jobs and cancelled/expired queued jobs.
+
+        Uses an isolated session bound to ``db.get_bind()`` so this never calls
+        ``db.rollback()`` on the caller's session (JOB-9-01 / JOB-9-02).
+        """
         ts = now or datetime.utcnow()
+        queued_cutoff = ts - timedelta(seconds=max(1, int(queued_ttl_seconds)))
         from .tenant_guard import tenant_bypass
 
-        with tenant_bypass(db):
-            # Jobs where cancel was already requested resolve directly to cancelled.
-            c_res = db.execute(
-                update(OptimizationJob)
-                .where(
-                    OptimizationJob.status == "running",
-                    OptimizationJob.lease_expires_at.isnot(None),
-                    OptimizationJob.lease_expires_at < ts,
-                    OptimizationJob.cancel_requested.is_(True),
+        bind = db.get_bind()
+        reap_db = Session(bind=bind) if bind is not None else SessionLocal()
+        try:
+            with tenant_bypass(reap_db):
+                # Running jobs with expired lease OR legacy NULL lease where cancel was requested.
+                c_res = reap_db.execute(
+                    update(OptimizationJob)
+                    .where(
+                        OptimizationJob.status == "running",
+                        or_(
+                            OptimizationJob.lease_expires_at.is_(None),
+                            OptimizationJob.lease_expires_at < ts,
+                        ),
+                        OptimizationJob.cancel_requested.is_(True),
+                    )
+                    .values(
+                        status="cancelled",
+                        fencing_token=OptimizationJob.fencing_token + 1,
+                        worker_id=None,
+                        lease_expires_at=None,
+                        message="Cancelled (worker lease expired)",
+                        completed_at=ts,
+                        updated_at=ts,
+                    )
                 )
-                .values(
-                    status="cancelled",
-                    fencing_token=OptimizationJob.fencing_token + 1,
-                    message="Cancelled (worker lease expired)",
-                    completed_at=ts,
-                    updated_at=ts,
+                f_res = reap_db.execute(
+                    update(OptimizationJob)
+                    .where(
+                        OptimizationJob.status == "running",
+                        or_(
+                            OptimizationJob.lease_expires_at.is_(None),
+                            OptimizationJob.lease_expires_at < ts,
+                        ),
+                        OptimizationJob.cancel_requested.is_(False),
+                    )
+                    .values(
+                        status="failed",
+                        fencing_token=OptimizationJob.fencing_token + 1,
+                        worker_id=None,
+                        lease_expires_at=None,
+                        error="Worker lease expired or missing (process died or timed out)",
+                        message="Worker lease expired or missing (process died or timed out)",
+                        completed_at=ts,
+                        updated_at=ts,
+                    )
                 )
-            )
-            f_res = db.execute(
-                update(OptimizationJob)
-                .where(
-                    OptimizationJob.status == "running",
-                    OptimizationJob.lease_expires_at.isnot(None),
-                    OptimizationJob.lease_expires_at < ts,
-                    OptimizationJob.cancel_requested.is_(False),
+                # Queued jobs where cancel was already requested or TTL elapsed.
+                qc_res = reap_db.execute(
+                    update(OptimizationJob)
+                    .where(
+                        OptimizationJob.status == "queued",
+                        OptimizationJob.cancel_requested.is_(True),
+                    )
+                    .values(
+                        status="cancelled",
+                        fencing_token=OptimizationJob.fencing_token + 1,
+                        worker_id=None,
+                        lease_expires_at=None,
+                        message="Cancelled before worker claim",
+                        completed_at=ts,
+                        updated_at=ts,
+                    )
                 )
-                .values(
-                    status="failed",
-                    fencing_token=OptimizationJob.fencing_token + 1,
-                    error="Worker lease expired (process died or timed out)",
-                    message="Worker lease expired (process died or timed out)",
-                    completed_at=ts,
-                    updated_at=ts,
+                qt_res = reap_db.execute(
+                    update(OptimizationJob)
+                    .where(
+                        OptimizationJob.status == "queued",
+                        OptimizationJob.cancel_requested.is_(False),
+                        OptimizationJob.created_at < queued_cutoff,
+                    )
+                    .values(
+                        status="failed",
+                        fencing_token=OptimizationJob.fencing_token + 1,
+                        worker_id=None,
+                        lease_expires_at=None,
+                        error="Queued job TTL expired before a worker claimed it",
+                        message="Queued job TTL expired before a worker claimed it",
+                        completed_at=ts,
+                        updated_at=ts,
+                    )
                 )
-            )
-            reaped = int(c_res.rowcount or 0) + int(f_res.rowcount or 0)
-            if reaped > 0:
-                db.commit()
-                _logger.warning("Reaped %d stale optimization job(s) with expired leases.", reaped)
-            else:
-                db.rollback()
-            return reaped
+                reaped = (
+                    int(c_res.rowcount or 0)
+                    + int(f_res.rowcount or 0)
+                    + int(qc_res.rowcount or 0)
+                    + int(qt_res.rowcount or 0)
+                )
+                if reaped > 0:
+                    reap_db.commit()
+                    _logger.warning("Reaped %d stale/expired optimization job(s).", reaped)
+                else:
+                    reap_db.rollback()
+                return reaped
+        except Exception:
+            try:
+                reap_db.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            reap_db.close()
 
     def claim_job(
         self,
@@ -122,62 +238,69 @@ class OptimizationJobManager:
         dialect = db.get_bind().dialect.name if db.get_bind() is not None else "sqlite"
         from .tenant_guard import tenant_bypass
 
-        with tenant_bypass(db):
-            if dialect == "postgresql":
-                row = db.execute(
-                    select(OptimizationJob)
+        try:
+            with tenant_bypass(db):
+                if dialect == "postgresql":
+                    row = db.execute(
+                        select(OptimizationJob)
+                        .where(
+                            OptimizationJob.job_id == job_id,
+                            OptimizationJob.status == "queued",
+                            OptimizationJob.cancel_requested.is_(False),
+                        )
+                        .with_for_update(skip_locked=True)
+                    ).scalar_one_or_none()
+                    if row is None:
+                        return None
+                    new_token = int(row.fencing_token or 0) + 1
+                    row.status = "running"
+                    row.worker_id = wid
+                    row.fencing_token = new_token
+                    row.started_at = ts
+                    row.heartbeat_at = ts
+                    row.lease_expires_at = lease_exp
+                    row.updated_at = ts
+                    row.progress_pct = 15.0
+                    row.message = "Running..."
+                    db.commit()
+                    return new_token
+
+                # SQLite / generic portable atomic conditional UPDATE
+                res = db.execute(
+                    update(OptimizationJob)
                     .where(
                         OptimizationJob.job_id == job_id,
                         OptimizationJob.status == "queued",
                         OptimizationJob.cancel_requested.is_(False),
                     )
-                    .with_for_update(skip_locked=True)
-                ).scalar_one_or_none()
-                if row is None:
+                    .values(
+                        status="running",
+                        worker_id=wid,
+                        fencing_token=OptimizationJob.fencing_token + 1,
+                        started_at=ts,
+                        heartbeat_at=ts,
+                        lease_expires_at=lease_exp,
+                        updated_at=ts,
+                        progress_pct=15.0,
+                        message="Running...",
+                    )
+                )
+                if not (res.rowcount and res.rowcount > 0):
+                    db.rollback()
                     return None
-                new_token = int(row.fencing_token or 0) + 1
-                row.status = "running"
-                row.worker_id = wid
-                row.fencing_token = new_token
-                row.started_at = ts
-                row.heartbeat_at = ts
-                row.lease_expires_at = lease_exp
-                row.updated_at = ts
-                row.progress_pct = 15.0
-                row.message = "Running..."
                 db.commit()
-                return new_token
-
-            # SQLite / generic portable atomic conditional UPDATE
-            res = db.execute(
-                update(OptimizationJob)
-                .where(
-                    OptimizationJob.job_id == job_id,
-                    OptimizationJob.status == "queued",
-                    OptimizationJob.cancel_requested.is_(False),
+                token = (
+                    db.query(OptimizationJob.fencing_token)
+                    .filter(OptimizationJob.job_id == job_id)
+                    .scalar()
                 )
-                .values(
-                    status="running",
-                    worker_id=wid,
-                    fencing_token=OptimizationJob.fencing_token + 1,
-                    started_at=ts,
-                    heartbeat_at=ts,
-                    lease_expires_at=lease_exp,
-                    updated_at=ts,
-                    progress_pct=15.0,
-                    message="Running...",
-                )
-            )
-            if not (res.rowcount and res.rowcount > 0):
+                return int(token) if token is not None else None
+        except Exception:
+            try:
                 db.rollback()
-                return None
-            db.commit()
-            token = (
-                db.query(OptimizationJob.fencing_token)
-                .filter(OptimizationJob.job_id == job_id)
-                .scalar()
-            )
-            return int(token) if token is not None else None
+            except Exception:
+                pass
+            raise
 
     def renew_lease(
         self,
@@ -305,9 +428,11 @@ class OptimizationJobManager:
         success: bool,
         message: str = "",
         error: Optional[str] = None,
+        cancelled: bool = False,
     ) -> None:
         """Release a durable sync lock row iff our fencing_token still owns it."""
         now = datetime.utcnow()
+        final_status = "cancelled" if cancelled else ("completed" if success else "failed")
         from .tenant_guard import tenant_bypass
 
         try:
@@ -320,10 +445,10 @@ class OptimizationJobManager:
                         OptimizationJob.fencing_token == fencing_token,
                     )
                     .values(
-                        status="completed" if success else "failed",
+                        status=final_status,
                         progress_pct=100.0,
-                        message=message or ("Completed" if success else (error or "Failed")),
-                        error=error,
+                        message=message or ("Cancelled" if cancelled else ("Completed" if success else (error or "Failed"))),
+                        error=None if cancelled else error,
                         lease_expires_at=None,
                         completed_at=now,
                         updated_at=now,
@@ -384,6 +509,217 @@ class OptimizationJobManager:
                 t.join(timeout=2.0)
 
         return _cm()
+
+    def run_fenced_sync(
+        self,
+        db: Session,
+        site_id: str,
+        schedule_version_id: str,
+        job_type: str,
+        runner_fn: Callable[[Callable[[], bool], Callable[[Any], None]], Any],
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+        heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
+    ) -> Any:
+        """Execute a synchronous optimization under a durable fenced lock (JOB-9-03, FLOW-9-01).
+
+        ``runner_fn(cancel_check, solver_register_hook)`` MUST execute with ``commit=False``.
+        Before committing ``db``, this atomically checks that the target ``ScheduleVersion``
+        is still mutable (not Published/Archived) AND claims completion via a conditional
+        ``fencing_token`` update on ``optimization_jobs``. If fenced out, ``db`` is rolled
+        back and ``JobConflictError`` (HTTP 409) is raised.
+        """
+        from sqlalchemy.orm import sessionmaker as _sm
+        from sqlalchemy.exc import OperationalError as _OpErr
+        from ..domain.models_scheduling import ScheduleVersion
+        from .tenant_guard import tenant_bypass
+
+        bind = db.get_bind()
+        hb_factory = _sm(autocommit=False, autoflush=False, bind=bind) if bind is not None else SessionLocal
+        lock_id, lock_tok = self.acquire_sync_lock(
+            db, site_id, schedule_version_id, job_type=job_type, lease_seconds=lease_seconds
+        )
+        solver_lock = threading.Lock()
+        solver_holder: Dict[str, Any] = {"solver": None}
+        hb_stop = threading.Event()
+        lock_closed = False
+
+        def _register_solver(solver_obj: Any) -> None:
+            with solver_lock:
+                solver_holder["solver"] = solver_obj
+
+        def _interrupt_solver() -> None:
+            with solver_lock:
+                s_obj = solver_holder.get("solver")
+                if s_obj is not None and hasattr(s_obj, "InterruptSolve"):
+                    try:
+                        s_obj.InterruptSolve()
+                    except Exception:
+                        pass
+
+        def _cancel_check() -> bool:
+            chk_db = hb_factory()
+            try:
+                with tenant_bypass(chk_db):
+                    row_s = (
+                        chk_db.query(
+                            OptimizationJob.cancel_requested,
+                            OptimizationJob.fencing_token,
+                            OptimizationJob.status,
+                        )
+                        .filter(OptimizationJob.job_id == lock_id)
+                        .first()
+                    )
+                if row_s is None:
+                    return True
+                c_flag, cur_tok, cur_status = row_s
+                return bool(c_flag) or cur_status != "running" or int(cur_tok or 0) != int(lock_tok)
+            finally:
+                chk_db.close()
+
+        def _hb_loop() -> None:
+            while not hb_stop.wait(heartbeat_interval_seconds):
+                hb_db = hb_factory()
+                try:
+                    still_owned, should_cancel = self.renew_lease(
+                        hb_db, lock_id, lock_tok, lease_seconds=lease_seconds
+                    )
+                    if not still_owned or should_cancel:
+                        _interrupt_solver()
+                        if not still_owned:
+                            return
+                except _OpErr:
+                    try:
+                        hb_db.rollback()
+                    except Exception:
+                        pass
+                except Exception:
+                    try:
+                        hb_db.rollback()
+                    except Exception:
+                        pass
+                    _logger.exception("Fenced sync heartbeat failed for job %s", lock_id)
+                finally:
+                    hb_db.close()
+
+        use_hb = not self._is_static_pool(bind)
+        hb_thread = None
+        try:
+            self._register_interrupter(lock_id, _interrupt_solver)
+            if use_hb:
+                _t = threading.Thread(target=_hb_loop, daemon=True, name=f"fenced-sync-hb-{lock_id[:8]}")
+                _t.start()
+                hb_thread = _t
+            res = runner_fn(_cancel_check, _register_solver)
+
+            # Determine logical success from dict or dataclass result
+            _fail_states = {"ERROR", "FAILED", "CANCELLED", "INFEASIBLE", "MODEL_INVALID", "UNKNOWN"}
+            if isinstance(res, dict):
+                raw_st = str(res.get("status") or "").upper()
+                solver_st = str(res.get("solver_status") or "").upper()
+                solver_suffix = solver_st.rsplit(":", 1)[-1] if solver_st else ""
+                if "success" in res:
+                    is_ok = bool(res["success"])
+                elif "solved" in res:
+                    is_ok = bool(res["solved"])
+                else:
+                    is_ok = (raw_st not in _fail_states) and (solver_suffix not in _fail_states)
+                is_cancelled = raw_st == "CANCELLED" or solver_suffix == "CANCELLED"
+                err_msg = None if is_ok else str(
+                    res.get("error") or res.get("message") or "; ".join(res.get("diagnostics") or []) or f"{job_type} failed ({solver_st or raw_st or 'unsolved'})"
+                )
+            else:
+                solver_st = str(getattr(res, "solver_status", "") or "").upper()
+                is_ok = bool(getattr(res, "success", True))
+                is_cancelled = solver_st == "CANCELLED"
+                diags = getattr(res, "diagnostics", None) or []
+                err_msg = None if is_ok else ("; ".join(str(d) for d in diags) or f"{job_type} failed")
+
+            if not is_ok:
+                # Roll back any dirty uncommitted solver writes BEFORE marking lock failed/cancelled (JOB-9-03)
+                db.rollback()
+                self.release_sync_lock(
+                    db, lock_id, lock_tok, success=False, error=err_msg, cancelled=is_cancelled
+                )
+                lock_closed = True
+                return res
+
+            # Verify version mutability (row-locked on PG) AND fence completion + lease expiry in the SAME txn!
+            now_done = datetime.utcnow()
+            dialect = bind.dialect.name if bind is not None else "sqlite"
+            with tenant_bypass(db):
+                sv_q = db.query(ScheduleVersion.status).filter(
+                    ScheduleVersion.version_id == schedule_version_id
+                )
+                if dialect == "postgresql":
+                    sv_q = sv_q.with_for_update()
+                cur_status = sv_q.scalar()
+                if cur_status is None or str(cur_status).strip().lower() in {"published", "archived"}:
+                    db.rollback()
+                    self.release_sync_lock(
+                        db,
+                        lock_id,
+                        lock_tok,
+                        success=False,
+                        error=f"Schedule version became '{cur_status}' during execution; changes rolled back.",
+                    )
+                    lock_closed = True
+                    raise JobConflictError(
+                        f"Schedule version '{schedule_version_id}' is '{cur_status}' and immutable; changes rolled back."
+                    )
+
+                upd_res = db.execute(
+                    update(OptimizationJob)
+                    .where(
+                        OptimizationJob.job_id == lock_id,
+                        OptimizationJob.status == "running",
+                        OptimizationJob.fencing_token == lock_tok,
+                        OptimizationJob.cancel_requested.is_(False),
+                        OptimizationJob.lease_expires_at >= now_done,
+                    )
+                    .values(
+                        status="completed",
+                        progress_pct=100.0,
+                        message=f"Completed {job_type}",
+                        error=None,
+                        lease_expires_at=None,
+                        completed_at=now_done,
+                        updated_at=now_done,
+                    )
+                )
+                if not (upd_res.rowcount and upd_res.rowcount > 0):
+                    db.rollback()
+                    lock_closed = True
+                    raise JobConflictError(
+                        f"Optimization lock for job '{lock_id}' was revoked, expired, cancelled, or fenced out before commit; changes rolled back."
+                    )
+            db.commit()
+            lock_closed = True
+            return res
+        except PermissionError as exc:
+            db.rollback()
+            if not lock_closed:
+                self.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc))
+                lock_closed = True
+            raise JobConflictError(str(exc)) from exc
+        except JobConflictError:
+            if not lock_closed:
+                db.rollback()
+                self.release_sync_lock(db, lock_id, lock_tok, success=False, error="Fenced out")
+                lock_closed = True
+            raise
+        except Exception as exc:
+            db.rollback()
+            if not lock_closed:
+                self.release_sync_lock(db, lock_id, lock_tok, success=False, error=str(exc))
+                lock_closed = True
+            raise
+        finally:
+            hb_stop.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=2.0)
+            self._unregister_interrupter(lock_id)
+            if not lock_closed:
+                self.release_sync_lock(db, lock_id, lock_tok, success=False, error="Aborted")
 
     def ensure_no_active_job(self, db: Session, schedule_version_id: str) -> None:
         """Reap stale jobs and raise JobConflictError if an active job owns this version."""
@@ -587,6 +923,18 @@ class OptimizationJobManager:
                     worker_id=self._worker_id,
                     lease_seconds=lease_seconds,
                 )
+            except Exception as claim_exc:
+                _logger.exception("claim_job failed for %s", job_id)
+                _update_job_fenced(
+                    expected_token=None,
+                    require_active=True,
+                    status="failed",
+                    lease_expires_at=None,
+                    error=f"Worker failed to claim job: {claim_exc}",
+                    message=f"Worker failed to claim job: {claim_exc}",
+                    completed_at=datetime.utcnow(),
+                )
+                return
             finally:
                 claim_db.close()
 
@@ -658,11 +1006,16 @@ class OptimizationJobManager:
                     finally:
                         hb_db.close()
 
-            hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True, name=f"hb-{job_id[:8]}")
-            hb_thread.start()
-
-            work_db = session_factory()
+            work_db = None
+            hb_thread = None
             try:
+                work_db = session_factory()
+                self._register_interrupter(job_id, _interrupt_active_solver)
+                hb_bind = work_db.get_bind()
+                if not self._is_static_pool(hb_bind):
+                    _ht = threading.Thread(target=_heartbeat_loop, daemon=True, name=f"hb-{job_id[:8]}")
+                    _ht.start()
+                    hb_thread = _ht
                 from .tenant_guard import bind_tenant_session
 
                 if user_ctx is not None:
@@ -705,61 +1058,91 @@ class OptimizationJobManager:
                         expected_token=my_token,
                         require_active=True,
                         status="cancelled",
+                        lease_expires_at=None,
                         message="Cancelled by user (changes rolled back)",
                         effective_params=resolved_params,
                         completed_at=datetime.utcnow(),
                     )
                 elif res.success:
                     # Fenced atomic commit in work_db so tasks/flows & job status commit together
-                    # and a reaped/split-brain worker CANNOT overwrite newer state.
+                    # and a reaped/expired/split-brain worker CANNOT overwrite newer state or Published/Archived versions.
+                    from ..domain.models_scheduling import ScheduleVersion as _SV
                     from .tenant_guard import tenant_bypass
 
                     now_done = datetime.utcnow()
+                    w_dialect = work_db.get_bind().dialect.name if work_db.get_bind() is not None else "sqlite"
                     with tenant_bypass(work_db):
-                        claim_stmt = (
-                            update(OptimizationJob)
-                            .where(
-                                OptimizationJob.job_id == job_id,
-                                OptimizationJob.status == "running",
-                                OptimizationJob.fencing_token == my_token,
-                                OptimizationJob.cancel_requested.is_(False),
-                            )
-                            .values(
-                                status="completed",
-                                progress_pct=100.0,
-                                message=f"Completed: {res.total_tonnes:,.1f} t",
+                        sv_q = work_db.query(_SV.status).filter(_SV.version_id == schedule_version_id)
+                        if w_dialect == "postgresql":
+                            sv_q = sv_q.with_for_update()
+                        fresh_sv_status = sv_q.scalar()
+                        if fresh_sv_status is None or str(fresh_sv_status).strip().lower() in {"published", "archived"}:
+                            work_db.rollback()
+                            _update_job_fenced(
+                                expected_token=my_token,
+                                require_active=True,
+                                status="failed",
+                                lease_expires_at=None,
+                                error=f"Schedule version became '{fresh_sv_status}' before commit; changes rolled back.",
+                                message=f"Schedule version became '{fresh_sv_status}' before commit; changes rolled back.",
                                 effective_params=resolved_params,
-                                result={
-                                    "success": True,
-                                    "solver_status": res.solver_status,
-                                    "tasks_created": res.tasks_created,
-                                    "total_tonnes": res.total_tonnes,
-                                    "coal_tonnes": res.coal_tonnes,
-                                    "waste_tonnes": res.waste_tonnes,
-                                    "total_penalty": res.total_penalty,
-                                    "opening_tonnes": res.opening_tonnes,
-                                    "unmined_closing_tonnes": res.unmined_closing_tonnes,
-                                    "mass_conservation_verified": res.mass_conservation_verified,
-                                    "valuation_source": res.valuation_source,
-                                    "effective_params": resolved_params,
-                                },
                                 completed_at=now_done,
-                                updated_at=now_done,
                             )
-                        )
-                        claimed_res = work_db.execute(claim_stmt)
-                        claimed = bool(claimed_res.rowcount and claimed_res.rowcount > 0)
-                    if not claimed:
+                            claimed = None
+                        else:
+                            claim_stmt = (
+                                update(OptimizationJob)
+                                .where(
+                                    OptimizationJob.job_id == job_id,
+                                    OptimizationJob.status == "running",
+                                    OptimizationJob.fencing_token == my_token,
+                                    OptimizationJob.cancel_requested.is_(False),
+                                    OptimizationJob.lease_expires_at >= now_done,
+                                )
+                                .values(
+                                    status="completed",
+                                    progress_pct=100.0,
+                                    message=f"Completed: {res.total_tonnes:,.1f} t",
+                                    lease_expires_at=None,
+                                    effective_params=resolved_params,
+                                    result={
+                                        "success": True,
+                                        "solver_status": res.solver_status,
+                                        "tasks_created": res.tasks_created,
+                                        "total_tonnes": res.total_tonnes,
+                                        "coal_tonnes": res.coal_tonnes,
+                                        "waste_tonnes": res.waste_tonnes,
+                                        "total_penalty": res.total_penalty,
+                                        "opening_tonnes": res.opening_tonnes,
+                                        "unmined_closing_tonnes": res.unmined_closing_tonnes,
+                                        "mass_conservation_verified": res.mass_conservation_verified,
+                                        "valuation_source": res.valuation_source,
+                                        "effective_params": resolved_params,
+                                    },
+                                    completed_at=now_done,
+                                    updated_at=now_done,
+                                )
+                            )
+                            claimed_res = work_db.execute(claim_stmt)
+                            claimed = bool(claimed_res.rowcount and claimed_res.rowcount > 0)
+                    if claimed is False:
                         work_db.rollback()
+                        cancel_now = _is_cancel_requested(my_token)
                         _update_job_fenced(
                             expected_token=my_token,
                             require_active=True,
-                            status="cancelled",
-                            message="Cancelled by user (changes rolled back)",
+                            status="cancelled" if cancel_now else "failed",
+                            lease_expires_at=None,
+                            error=None if cancel_now else "Worker lease expired before commit (changes rolled back)",
+                            message=(
+                                "Cancelled by user (changes rolled back)"
+                                if cancel_now
+                                else "Worker lease expired before commit (changes rolled back)"
+                            ),
                             effective_params=resolved_params,
                             completed_at=now_done,
                         )
-                    else:
+                    elif claimed is True:
                         work_db.commit()
                 else:
                     work_db.rollback()
@@ -768,6 +1151,7 @@ class OptimizationJobManager:
                         expected_token=my_token,
                         require_not_cancelled=True,
                         status="failed",
+                        lease_expires_at=None,
                         error=err_msg,
                         message=err_msg or "Solver failed",
                         effective_params=resolved_params,
@@ -778,6 +1162,7 @@ class OptimizationJobManager:
                             expected_token=my_token,
                             require_active=True,
                             status="cancelled",
+                            lease_expires_at=None,
                             message="Cancelled by user (changes rolled back)",
                             effective_params=resolved_params,
                             completed_at=datetime.utcnow(),
@@ -792,6 +1177,7 @@ class OptimizationJobManager:
                         expected_token=my_token,
                         require_active=True,
                         status="cancelled",
+                        lease_expires_at=None,
                         message="Cancelled by user (changes rolled back)",
                         completed_at=datetime.utcnow(),
                     )
@@ -800,23 +1186,27 @@ class OptimizationJobManager:
                         expected_token=my_token,
                         require_active=True,
                         status="failed",
+                        lease_expires_at=None,
                         error=str(exc),
                         message=str(exc),
                         completed_at=datetime.utcnow(),
                     )
             finally:
                 hb_stop.set()
-                hb_thread.join(timeout=2.0)
+                if hb_thread is not None:
+                    hb_thread.join(timeout=2.0)
+                self._unregister_interrupter(job_id)
                 try:
                     from .tenant_guard import unbind_tenant_session
-
-                    unbind_tenant_session(work_db)
+                    if work_db is not None:
+                        unbind_tenant_session(work_db)
                 except Exception:
                     pass
-                work_db.close()
+                if work_db is not None:
+                    work_db.close()
 
         try:
-            self._executor.submit(_worker)
+            self._ensure_executor().submit(_worker)
         except Exception as exc:
             _update_job_fenced(
                 expected_token=None,
@@ -842,6 +1232,7 @@ class OptimizationJobManager:
     def cancel_job(self, db: Session, job_id: str) -> Optional[Dict[str, Any]]:
         # Inline stale-lease reaping so cancelling a dead-worker job resolves immediately.
         self.reap_stale_jobs(db)
+        db.expire_all()
         row = self.get_job_row(db, job_id)
         if not row:
             return None

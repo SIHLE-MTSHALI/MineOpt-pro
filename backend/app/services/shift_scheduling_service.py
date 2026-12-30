@@ -618,6 +618,8 @@ class ShiftSchedulingService:
         roll_up_capacity: bool = True,
         time_limit_seconds: float = 10.0,
         schedule_version_id: Optional[str] = None,
+        commit: bool = True,
+        skip_active_job_check: bool = False,
     ) -> Dict:
         """
         Solve personnel-to-equipment shift assignments with OR-Tools CP-SAT
@@ -637,6 +639,13 @@ class ShiftSchedulingService:
                 raise ValueError(
                     f"INVALID_SCHEDULE_VERSION: Schedule version '{schedule_version_id}' not found for site '{site_id}'."
                 )
+            if (sv.status or "").strip().lower() in {"published", "archived"}:
+                raise PermissionError(
+                    f"Schedule version '{sv.name}' is {sv.status} and immutable; fork a Draft before modifying shifts."
+                )
+            if not skip_active_job_check:
+                from .job_manager import job_manager
+                job_manager.ensure_no_active_job(db, schedule_version_id)
 
         periods: List[Period] = (
             db.query(Period)
@@ -1276,7 +1285,10 @@ class ShiftSchedulingService:
                 )
 
         if persist:
-            db.commit()
+            if commit:
+                db.commit()
+            else:
+                db.flush()
 
         available_shifts = manned_unit_shifts + unmanned_unit_shifts
         coverage_pct = (

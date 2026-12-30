@@ -648,18 +648,60 @@ def solve_shift_roster(req: SolveRosterRequest, db: Session = Depends(get_db)):
     if not cal:
         raise HTTPException(status_code=404, detail="Calendar not found for site")
 
+    from ..services.job_manager import JobConflictError, job_manager
     try:
-        result = shift_scheduling_service.solve_roster(
-            db=db,
-            site_id=req.site_id,
-            calendar_id=req.calendar_id,
-            schedule_version_id=req.schedule_version_id,
-            fatigue_rule_set_id=req.fatigue_rule_set_id,
-            respect_crew_rosters=req.respect_crew_rosters,
-            persist=req.persist,
-            roll_up_capacity=req.roll_up_capacity,
-            time_limit_seconds=req.time_limit_seconds,
-        )
+        if req.schedule_version_id and req.persist:
+            from ..domain.models_scheduling import ScheduleVersion
+
+            sv = (
+                db.query(ScheduleVersion)
+                .filter(
+                    ScheduleVersion.version_id == req.schedule_version_id,
+                    ScheduleVersion.site_id == req.site_id,
+                )
+                .first()
+            )
+            if sv is None:
+                raise ValueError(
+                    f"INVALID_SCHEDULE_VERSION: Schedule version '{req.schedule_version_id}' not found for site '{req.site_id}'."
+                )
+            if (sv.status or "").strip().lower() in {"published", "archived"}:
+                raise PermissionError(
+                    f"Schedule version '{sv.name}' is {sv.status} and immutable; fork a Draft before modifying shifts."
+                )
+            result = job_manager.run_fenced_sync(
+                db,
+                req.site_id,
+                req.schedule_version_id,
+                job_type="shift_roster",
+                runner_fn=lambda _cc, _hook: shift_scheduling_service.solve_roster(
+                    db=db,
+                    site_id=req.site_id,
+                    calendar_id=req.calendar_id,
+                    schedule_version_id=req.schedule_version_id,
+                    fatigue_rule_set_id=req.fatigue_rule_set_id,
+                    respect_crew_rosters=req.respect_crew_rosters,
+                    persist=req.persist,
+                    roll_up_capacity=req.roll_up_capacity,
+                    time_limit_seconds=req.time_limit_seconds,
+                    commit=False,
+                    skip_active_job_check=True,
+                ),
+            )
+        else:
+            result = shift_scheduling_service.solve_roster(
+                db=db,
+                site_id=req.site_id,
+                calendar_id=req.calendar_id,
+                schedule_version_id=req.schedule_version_id,
+                fatigue_rule_set_id=req.fatigue_rule_set_id,
+                respect_crew_rosters=req.respect_crew_rosters,
+                persist=req.persist,
+                roll_up_capacity=req.roll_up_capacity,
+                time_limit_seconds=req.time_limit_seconds,
+            )
+    except (PermissionError, JobConflictError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not result.get("solved", True):
@@ -884,6 +926,24 @@ def reassign_shift_assignment(
     )
     if not assignment:
         raise HTTPException(status_code=404, detail="Shift assignment not found")
+    if assignment.schedule_version_id:
+        from ..domain.models_scheduling import ScheduleVersion
+        from ..services.job_manager import JobConflictError, job_manager
+
+        sv = (
+            db.query(ScheduleVersion)
+            .filter(ScheduleVersion.version_id == assignment.schedule_version_id)
+            .first()
+        )
+        if sv and (sv.status or "").strip().lower() in {"published", "archived"}:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Schedule version '{sv.name}' is {sv.status} and immutable; fork a Draft before reassigning shifts.",
+            )
+        try:
+            job_manager.ensure_no_active_job(db, assignment.schedule_version_id)
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     target = (
         db.query(Personnel)

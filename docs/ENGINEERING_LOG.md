@@ -4,6 +4,17 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.057.000 — 2026-12-30 — Wave 46: Durable Jobs, Fenced Sync Runner & Version Immutability
+
+- **GitHub Issue:** `#242`
+- **Key Changes:**
+  - `backend/migrations/versions/l8a2b3c4d5e6_wave46_job_lease_backfill.py`: `JOB-9-02` NULL-lease backfill with terminal epoch fallback (portable SQLite/PG online & `--sql` offline).
+  - `backend/app/services/job_manager.py`, `backend/app/main.py`: `JOB-9-01/03` `QUEUED_JOB_TTL_SECONDS`, isolated-session `reap_stale_jobs`, `claim_job` rollback guard, `_active_interrupters` + lifespan `start()`/`shutdown()` with executor auto-recreate, `StaticPool` heartbeat guard, `lease_expires_at >= now` & PG `FOR UPDATE` completion fence, `run_fenced_sync` with `solved`/`status`/`solver_status` suffix failure detection, `cancelled` status, terminal `lease_expires_at=None` cleanup.
+  - `backend/app/services/{production_optimizer,optimization_service,schedule_engine,material_flow_optimizer,shift_scheduling_service}.py`, `backend/app/routers/{optimization,schedule,flow,shift_scheduling}_router.py`: `FLOW-9-01` unified fencing across `/optimization/*`, `/schedule/run/*`, `/flow/optimize`, and version-scoped `/shift-scheduling/solve`; `ensure_no_active_job` & `Published`/`Archived` `409` immutability across all writers; fixed `DecisionExplanation(decision_type="Blend")` dedup.
+  - Tests: `backend/tests/test_ninth_audit_wave46_jobs_locks_immutability.py` (16 tests); `ruff check` clean, PG `--sql` up/down exit `0`, 4 adversarial self-audit rounds converged to `Verdict: CLEAN` (`0C/0H/0M`).
+
+---
+
 ## v2.056.000 — 2026-12-30 — Wave 45: Conformal Terrain Clipping, Prismoidal Volumes, EOP Manifolds & Spatial Bounds
 
 - **GitHub Issue:** `#241`

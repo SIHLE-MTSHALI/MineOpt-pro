@@ -117,9 +117,10 @@ async def lifespan(_app: FastAPI):
         raise RuntimeError(
             f"ORM tables missing tenant ownership mapping: {unmapped}"
         )
-    # JOB-8-01: Reap stale running optimization jobs left by crashed previous workers.
+    # JOB-8-01 / JOB-9-01: Ensure executor live & reap stale running optimization jobs.
     try:
         from .services.job_manager import job_manager
+        job_manager.start()
         reap_db = SessionLocal()
         try:
             job_manager.reap_stale_jobs(reap_db)
@@ -127,7 +128,15 @@ async def lifespan(_app: FastAPI):
             reap_db.close()
     except Exception as exc:
         _logger.warning("Startup stale-job reaper skipped: %s", exc)
-    yield
+    try:
+        yield
+    finally:
+        # JOB-9-01: Interrupt active solvers and shut down worker executor cleanly on shutdown.
+        try:
+            from .services.job_manager import job_manager
+            job_manager.shutdown(wait=False)
+        except Exception as exc:
+            _logger.warning("Shutdown job manager cleanup skipped: %s", exc)
 
 
 from .version import APP_VERSION
