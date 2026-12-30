@@ -4,6 +4,16 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.53.0 — 2026-12-30 — Wave 42: UTC-Instant DST Contract, Exact Rolle-Cascade XIRR, Precedence & Shift Parity
+
+- **GitHub Issue:** `#232`
+- **Key Changes:**
+  - `backend/migrations/versions/j6e0f1a2b3c4_wave42_utc_instant_columns.py`, `backend/app/domain/models_reconciliation.py`, `backend/app/domain/models_calendar.py`, `backend/app/services/time_contract.py`, `backend/app/services/calendar_service.py`, `backend/app/routers/calendar_router.py`: `FIN-8-01..03` UTC instant columns + backfill, fold-safe `assert_no_overlap`/`recompute_calendar_periods`, `_snap_valid_local_boundary` across midnight DST transitions, `working_hours <= duration_hours` clamp, `ck_periods_valid_bounds` 422 guard.
+  - `backend/app/services/reconciliation_service.py`, `backend/app/routers/reconciliation_router.py`, `backend/app/services/report_generator_service.py`, `backend/app/routers/reporting_router.py`, `backend/app/routers/schedule_router.py`: strict spring-forward CSV rejection (`422`), UTC-instant bucketing & coverage spans, `FIN-8-05` zero-survey weighbridge fallback, `FIN-8-06` other-calendar exclusion + chronological UTC sort, `_parse_strict_bool` for `is_coal`.
+  - `backend/app/services/budget_service.py`: `FIN-8-04` / `FIN-7-07` exact Rolle-Cascade exponential-polynomial dated XIRR (log-sum-exp, positive doubling bracket expansion, `unresolved` guard on `>36` terms) + UTC-instant actual bucketing.
+  - `backend/app/routers/precedence_router.py`, `backend/app/services/shift_scheduling_service.py`: `SOL-8-01` rule normalization, unknown rule violation, all-pred `start_start`, global cumulative `cum_before_qty + done_qty` partial completion, period-less lag; `SOL-8-02` `period_utc_bounds` / `elapsed_hours_between` parity, tight 24h-wall/25h-elapsed DST fall-back check, `status == "Assigned"` across `dup_q`/`existing_q`, 0-rest UTC overlap, cross-calendar overlap blocking in `solve_roster`.
+  - Tests: `backend/tests/test_eighth_audit_wave42_utc_dst_xirr_precedence_shifts.py` (7 tests; 94/94 full suite PASS, ruff clean, PG `--sql` exit 0, live SQLite backfill round-trip PASS). 3 adversarial self-audit rounds resolved 1C/2H/6M to `Verdict: CLEAN` (0C/0H/0M/2L).
+
 ## v2.52.0 — 2026-12-29 — Wave 41: Durable Job Queue Leases, Fencing Tokens & Strict Finite Input Boundary
 
 - **GitHub Issue:** `#231`

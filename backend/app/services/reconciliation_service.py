@@ -29,10 +29,14 @@ from ..domain.models_resource import ActivityArea
 from ..domain.models_scheduling import ScheduleVersion, Task
 from .surface_service import get_surface_service
 from .time_contract import (
+    actual_utc_instant,
     elapsed_hours_between,
+    parse_to_local_and_utc,
+    period_utc_bounds,
     resolve_site_timezone,
     site_now_local_naive,
     to_site_local_naive,
+    to_utc_aware,
 )
 
 
@@ -142,16 +146,19 @@ class ReconciliationService:
         )
         site_tz = resolve_site_timezone(self.db, site_id, period_id=period_id)
         if record_date is not None:
-            rdate = to_site_local_naive(record_date, site_tz)
+            rdate, rdate_utc = parse_to_local_and_utc(record_date, site_tz, strict_dst=False)
         elif period_id:
             per = self.db.query(Period).filter(Period.period_id == period_id).first()
-            rdate = (
-                to_site_local_naive(per.start_datetime, site_tz)
-                if per is not None and per.start_datetime is not None
-                else site_now_local_naive(site_tz)
-            )
+            if per is not None and per.start_datetime is not None:
+                rdate = to_site_local_naive(per.start_datetime, site_tz)
+                p_su, _p_eu = period_utc_bounds(per, site_tz)
+                rdate_utc = p_su
+            else:
+                rdate = site_now_local_naive(site_tz)
+                rdate_utc = datetime.now(timezone.utc).replace(tzinfo=None)
         else:
             rdate = site_now_local_naive(site_tz)
+            rdate_utc = datetime.now(timezone.utc).replace(tzinfo=None)
         total_depleted = 0.0
         blocks_updated: List[Dict[str, Any]] = []
 
@@ -209,6 +216,7 @@ class ReconciliationService:
                     period_id=period_id,
                     source_type="survey",
                     record_date=rdate,
+                    record_timestamp_utc=rdate_utc,
                     area_id=area.area_id,
                     actual_tonnes=round(logged_tonnes, 2),
                     actual_quality_vector={},
@@ -314,13 +322,14 @@ class ReconciliationService:
                 date_str = norm.get("record_date") or norm.get("date")
                 if date_str:
                     try:
-                        rdate = to_site_local_naive(date_str.replace("Z", "+00:00"), row_tz)
+                        rdate, rdate_utc = parse_to_local_and_utc(date_str.replace("Z", "+00:00"), row_tz, strict_dst=True)
                     except ValueError as exc:
                         raise ValueError(
-                            f"INVALID_RECORD_DATE: malformed record_date '{date_str}' in CSV row"
+                            f"INVALID_RECORD_DATE: invalid record_date '{date_str}' in CSV row ({exc})"
                         ) from exc
                 elif p_chk is not None and p_chk.start_datetime is not None:
                     rdate = to_site_local_naive(p_chk.start_datetime, row_tz)
+                    rdate_utc, _ = period_utc_bounds(p_chk, row_tz)
                 else:
                     raise ValueError(
                         "INVALID_RECORD_DATE: record_date is required when period_id is omitted."
@@ -369,6 +378,7 @@ class ReconciliationService:
                         period_id=norm.get("period_id") or None,
                         source_type=src,
                         record_date=rdate,
+                        record_timestamp_utc=rdate_utc,
                         area_id=area_id,
                         node_id=node_id,
                         actual_tonnes=round(tonnes, 3),
@@ -528,18 +538,22 @@ class ReconciliationService:
             .all()
         )
 
-        hs = _local_naive(horizon_start)
-        he = _local_naive(horizon_end)
+        def _to_utc_naive(d: Optional[datetime]) -> Optional[datetime]:
+            if d is None:
+                return None
+            return to_utc_aware(d, site_tz, strict_dst=False).replace(tzinfo=None)
+
+        hs = _to_utc_naive(horizon_start)
+        he = _to_utc_naive(horizon_end)
         records: List[ActualProductionRecord] = []
         excluded_out_of_horizon_records = 0
         excluded_out_of_horizon_tonnes = 0.0
         for r in all_records:
-            rd = _local_naive(r.record_date)
+            rd_utc = actual_utc_instant(r, site_tz)
             in_window = True
-            if hs is not None and rd is not None and rd < hs:
+            if hs is not None and rd_utc is not None and rd_utc < hs:
                 in_window = False
-            if he is not None and rd is not None and rd >= he:
-                # Allow records stamped exactly at horizon_end only if date-only equality matches start
+            if he is not None and rd_utc is not None and rd_utc >= he:
                 in_window = False
             if in_window:
                 records.append(r)
@@ -564,7 +578,7 @@ class ReconciliationService:
 
         # SIX-14: Compute per-source date coverage & flag stale/partial survey vintages!
         def _cov_span(recs: List[ActualProductionRecord]) -> Optional[List[str]]:
-            ds = sorted(_local_naive(r.record_date) for r in recs if r.record_date is not None)
+            ds = sorted(d for r in recs if (d := actual_utc_instant(r, site_tz)) is not None)
             if not ds:
                 return None
             return [ds[0].isoformat(), ds[-1].isoformat()]
@@ -583,8 +597,8 @@ class ReconciliationService:
             ref_label: str,
             ref_recs: List[ActualProductionRecord],
         ) -> None:
-            s_ds = sorted(_local_naive(r.record_date) for r in src_recs if r.record_date is not None)
-            r_ds = sorted(_local_naive(r.record_date) for r in ref_recs if r.record_date is not None)
+            s_ds = sorted(d for r in src_recs if (d := actual_utc_instant(r, site_tz)) is not None)
+            r_ds = sorted(d for r in ref_recs if (d := actual_utc_instant(r, site_tz)) is not None)
             if not s_ds or not r_ds:
                 return
             lag_days = (r_ds[-1] - s_ds[-1]).total_seconds() / 86400.0

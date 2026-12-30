@@ -7,7 +7,7 @@ lab quality assays, and persisted planned-vs-actual reconciliation snapshots (F1
 
 import datetime
 import uuid
-from sqlalchemy import Column, DateTime, Float, ForeignKey, JSON, String, Text
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Index, JSON, String, Text
 
 from ..database import Base
 
@@ -16,12 +16,16 @@ class ActualProductionRecord(Base):
     """Operational actual production, survey depletion, weighbridge, or lab record."""
 
     __tablename__ = "actual_production_records"
+    __table_args__ = (
+        Index("ix_actual_prod_record_ts_utc", "record_timestamp_utc"),
+    )
 
     record_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     site_id = Column(String, ForeignKey("sites.site_id"), nullable=False, index=True)
     period_id = Column(String, ForeignKey("periods.period_id"), nullable=True, index=True)
     source_type = Column(String, nullable=False, default="weighbridge")  # survey | weighbridge | plant_feed | lab_assay
     record_date = Column(DateTime, nullable=False, default=datetime.datetime.utcnow)
+    record_timestamp_utc = Column(DateTime, nullable=True)
     area_id = Column(String, ForeignKey("activity_areas.area_id"), nullable=True)
     node_id = Column(String, ForeignKey("flow_nodes.node_id"), nullable=True)
     actual_tonnes = Column(Float, nullable=False, default=0.0)

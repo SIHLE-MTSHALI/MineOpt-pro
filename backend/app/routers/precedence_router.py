@@ -5,7 +5,7 @@ CRUD for precedence rules, template management, and validation.
 """
 
 from fastapi import APIRouter, HTTPException, Depends, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any
 from datetime import datetime, timezone
@@ -30,6 +30,13 @@ class RuleCreate(FiniteBaseModel):
     successor_area_id: Optional[str] = None
     lag_periods: int = Field(0, ge=0)
     min_completion_pct: float = Field(100.0, ge=0.0, le=100.0)
+
+    @field_validator("rule_type", mode="before")
+    @classmethod
+    def _normalize_rule_type(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower()
+        return v
 
 
 class RuleResponse(FiniteBaseModel):
@@ -458,68 +465,92 @@ def validate_precedence(
 
         _sc, succ_pidx = _task_cal_and_idx(first_succ)
 
-        if rule.rule_type == "start_start":
-            first_pred = pred_sorted[0]
-            _pc, pred_pidx = _task_cal_and_idx(first_pred)
-            first_pred_utc = _task_utc(first_pred, "start_datetime")
-            if same_single_cal and pred_pidx is not None and succ_pidx is not None:
-                if succ_pidx < pred_pidx + lag:
-                    violations.append({
-                        "violation_type": "precedence_violation",
-                        "rule_id": rule.rule_id,
-                        "rule_name": rule.name,
-                        "rule_type": rule.rule_type,
-                        "predecessor_task_id": first_pred.task_id,
-                        "successor_task_id": first_succ.task_id,
-                        "required_period_index": pred_pidx + lag,
-                        "actual_period_index": succ_pidx,
-                        "lag_periods": lag,
-                        "message": (
-                            f"Start-to-start violation: successor starts at period index {succ_pidx}, "
-                            f"expected >= {pred_pidx + lag} (lag={lag}, rule: {rule.name or rule.rule_type})"
-                        ),
-                    })
-                elif lag == 0 and first_pred_utc is not None:
-                    for st in succ_sorted:
-                        _stc, st_idx = _task_cal_and_idx(st)
-                        if st_idx != pred_pidx:
-                            continue
-                        st_utc = _task_utc(st, "start_datetime")
-                        if st_utc is not None and st_utc < first_pred_utc:
-                            violations.append({
-                                "violation_type": "precedence_violation",
-                                "rule_id": rule.rule_id,
-                                "rule_name": rule.name,
-                                "rule_type": rule.rule_type,
-                                "predecessor_task_id": first_pred.task_id,
-                                "successor_task_id": st.task_id,
-                                "message": (
-                                    f"Start-to-start violation: successor starts before predecessor starts "
-                                    f"(rule: {rule.name or rule.rule_type})"
-                                ),
-                            })
-            elif first_pred_utc is not None:
-                for st in succ_sorted:
-                    st_utc = _task_utc(st, "start_datetime")
-                    if st_utc is not None and st_utc < first_pred_utc:
+        norm_rule_type = str(rule.rule_type or "activity_sequence").strip().lower()
+        if norm_rule_type not in {"activity_sequence", "bench_sequence", "start_start", "custom"}:
+            violations.append({
+                "violation_type": "unsupported_rule_type",
+                "rule_id": rule.rule_id,
+                "rule_name": rule.name,
+                "rule_type": norm_rule_type,
+                "message": f"Unsupported precedence rule_type '{rule.rule_type}'.",
+            })
+            continue
+        if norm_rule_type == "start_start":
+            # SOL-8-01: Check ALL predecessors (max required index / start UTC), not just pred_sorted[0].
+            if same_single_cal and succ_pidx is not None:
+                pred_indexed = [(pt, _task_cal_and_idx(pt)[1]) for pt in pred_sorted]
+                valid_pred_idx = [(pt, idx) for pt, idx in pred_indexed if idx is not None]
+                if valid_pred_idx:
+                    req_pred, req_pidx = max(valid_pred_idx, key=lambda item: item[1])
+                    if succ_pidx < req_pidx + lag:
                         violations.append({
                             "violation_type": "precedence_violation",
                             "rule_id": rule.rule_id,
                             "rule_name": rule.name,
-                            "rule_type": rule.rule_type,
-                            "predecessor_task_id": first_pred.task_id,
-                            "successor_task_id": st.task_id,
+                            "rule_type": norm_rule_type,
+                            "predecessor_task_id": req_pred.task_id,
+                            "successor_task_id": first_succ.task_id,
+                            "required_period_index": req_pidx + lag,
+                            "actual_period_index": succ_pidx,
+                            "lag_periods": lag,
                             "message": (
-                                f"Start-to-start violation: successor starts before predecessor starts "
-                                f"(rule: {rule.name or rule.rule_type})"
+                                f"Start-to-start violation: successor starts at period index {succ_pidx}, "
+                                f"expected >= {req_pidx + lag} (lag={lag}, rule: {rule.name or norm_rule_type})"
                             ),
                         })
+                    elif lag == 0:
+                        for pt in pred_sorted:
+                            _pc, p_idx = _task_cal_and_idx(pt)
+                            p_utc = _task_utc(pt, "start_datetime")
+                            if p_utc is None:
+                                continue
+                            for st in succ_sorted:
+                                _stc, st_idx = _task_cal_and_idx(st)
+                                if st_idx != p_idx:
+                                    continue
+                                st_utc = _task_utc(st, "start_datetime")
+                                if st_utc is not None and st_utc < p_utc:
+                                    violations.append({
+                                        "violation_type": "precedence_violation",
+                                        "rule_id": rule.rule_id,
+                                        "rule_name": rule.name,
+                                        "rule_type": norm_rule_type,
+                                        "predecessor_task_id": pt.task_id,
+                                        "successor_task_id": st.task_id,
+                                        "message": (
+                                            f"Start-to-start violation: successor starts before predecessor starts "
+                                            f"(rule: {rule.name or norm_rule_type})"
+                                        ),
+                                    })
+            else:
+                # Period-less / cross-period timestamp branch: enforce ALL predecessors + lag equivalent
+                lag_secs = lag * 24.0 * 3600.0
+                for pt in pred_sorted:
+                    p_utc = _task_utc(pt, "start_datetime")
+                    if p_utc is None:
+                        continue
+                    for st in succ_sorted:
+                        st_utc = _task_utc(st, "start_datetime")
+                        if st_utc is not None and (st_utc - p_utc).total_seconds() < lag_secs - 1e-3:
+                            violations.append({
+                                "violation_type": "precedence_violation",
+                                "rule_id": rule.rule_id,
+                                "rule_name": rule.name,
+                                "rule_type": norm_rule_type,
+                                "predecessor_task_id": pt.task_id,
+                                "successor_task_id": st.task_id,
+                                "lag_periods": lag,
+                                "message": (
+                                    f"Start-to-start violation: successor starts before predecessor start"
+                                    f"{f' + {lag} period(s)' if lag > 0 else ''} (rule: {rule.name or norm_rule_type})"
+                                ),
+                            })
             continue
 
         # Finish/completion-based rules: activity_sequence, bench_sequence, custom
         scheduled_pred_qty = sum(max(0.0, float(t.planned_quantity or 0.0)) for t in pred_sorted)
         pred_total_qty = scheduled_pred_qty
-        if rule.rule_type == "bench_sequence" and rule.predecessor_area_id in area_tonnes_map:
+        if norm_rule_type == "bench_sequence" and rule.predecessor_area_id in area_tonnes_map:
             pred_total_qty = max(scheduled_pred_qty, area_tonnes_map[rule.predecessor_area_id])
         target_qty = (min_pct / 100.0) * pred_total_qty
         cum_qty = 0.0
@@ -577,44 +608,145 @@ def validate_precedence(
                         f"rule: {rule.name or rule.rule_type})"
                     ),
                 })
-            elif lag == 0 and min_pct >= 100.0 - 1e-6:
+            elif lag == 0:
+                # SOL-8-01: Check same-period timestamps for BOTH full (100%) and partial (<100%) completion,
+                # failing closed when timestamps are missing and using cumulative qty for multi-pred partial %.
                 for st in succ_tasks:
                     _sc2, s_idx = _task_cal_and_idx(st)
                     st_utc = _task_utc(st, "start_datetime")
-                    for pt in pred_tasks:
-                        _pc2, p_idx = _task_cal_and_idx(pt)
-                        if s_idx != p_idx:
+                    same_preds = [pt for pt in pred_tasks if _task_cal_and_idx(pt)[1] == s_idx]
+                    if not same_preds:
+                        continue
+                    if min_pct >= 100.0 - 1e-6:
+                        for pt in same_preds:
+                            pt_end_utc = _task_utc(pt, "end_datetime")
+                            if st_utc is None or pt_end_utc is None or st_utc < pt_end_utc:
+                                violations.append({
+                                    "violation_type": "precedence_violation",
+                                    "rule_id": rule.rule_id,
+                                    "rule_name": rule.name,
+                                    "rule_type": norm_rule_type,
+                                    "predecessor_task_id": pt.task_id,
+                                    "successor_task_id": st.task_id,
+                                    "message": (
+                                        f"Successor task starts before predecessor completes "
+                                        f"(or same-period timestamps missing; rule: {rule.name or norm_rule_type})"
+                                    ),
+                                })
+                    else:
+                        # Global cumulative quantity completed in strictly earlier periods (M-R2-1)
+                        cum_before_qty = sum(
+                            max(0.0, float(p.planned_quantity or 0.0))
+                            for p in pred_tasks
+                            if _task_cal_and_idx(p)[1] is not None and s_idx is not None and _task_cal_and_idx(p)[1] < s_idx
+                        )
+                        if cum_before_qty >= target_qty - 1e-6:
                             continue
-                        pt_end_utc = _task_utc(pt, "end_datetime")
-                        if st_utc is None or pt_end_utc is None or st_utc < pt_end_utc:
+                        if st_utc is None:
                             violations.append({
                                 "violation_type": "precedence_violation",
                                 "rule_id": rule.rule_id,
                                 "rule_name": rule.name,
-                                "rule_type": rule.rule_type,
-                                "predecessor_task_id": pt.task_id,
+                                "rule_type": norm_rule_type,
+                                "predecessor_task_id": same_preds[0].task_id,
                                 "successor_task_id": st.task_id,
+                                "min_completion_pct": min_pct,
                                 "message": (
-                                    f"Successor task starts before predecessor completes "
-                                    f"(or same-period timestamps missing; rule: {rule.name or rule.rule_type})"
+                                    f"Successor missing start timestamp for same-period {min_pct:.0f}% partial "
+                                    f"completion check (rule: {rule.name or norm_rule_type})"
+                                ),
+                            })
+                            continue
+                        missing_ts = any(
+                            _task_utc(p, "start_datetime") is None
+                            or _task_utc(p, "end_datetime") is None
+                            or _task_utc(p, "end_datetime") <= _task_utc(p, "start_datetime")
+                            for p in same_preds
+                        )
+                        if missing_ts:
+                            violations.append({
+                                "violation_type": "precedence_violation",
+                                "rule_id": rule.rule_id,
+                                "rule_name": rule.name,
+                                "rule_type": norm_rule_type,
+                                "predecessor_task_id": same_preds[0].task_id,
+                                "successor_task_id": st.task_id,
+                                "min_completion_pct": min_pct,
+                                "message": (
+                                    f"Predecessor missing valid timestamps for same-period {min_pct:.0f}% partial "
+                                    f"completion check (rule: {rule.name or norm_rule_type})"
+                                ),
+                            })
+                            continue
+                        # Cumulative predecessor quantity completed by st_utc (linear within each task window)
+                        done_qty = 0.0
+                        for pt in same_preds:
+                            pq = max(0.0, float(pt.planned_quantity or 0.0))
+                            ps_u = _task_utc(pt, "start_datetime")
+                            pe_u = _task_utc(pt, "end_datetime")
+                            if st_utc >= pe_u:
+                                done_qty += pq
+                            elif st_utc > ps_u:
+                                frac = (st_utc - ps_u).total_seconds() / (pe_u - ps_u).total_seconds()
+                                done_qty += pq * frac
+                        total_done_qty = cum_before_qty + done_qty
+                        if pred_total_qty > 0.0 and total_done_qty < target_qty - 1e-6:
+                            violations.append({
+                                "violation_type": "precedence_violation",
+                                "rule_id": rule.rule_id,
+                                "rule_name": rule.name,
+                                "rule_type": norm_rule_type,
+                                "predecessor_task_id": same_preds[0].task_id,
+                                "successor_task_id": st.task_id,
+                                "min_completion_pct": min_pct,
+                                "message": (
+                                    f"Successor starts when predecessor is only {100.0 * total_done_qty / pred_total_qty:.1f}% "
+                                    f"complete (< {min_pct:.0f}% required; rule: {rule.name or norm_rule_type})"
                                 ),
                             })
         else:
+            # Period-less tasks: enforce proportional completion AND lag_periods equivalent elapsed duration (SOL-8-01)
+            lag_secs = lag * 24.0 * 3600.0
             for st in succ_tasks:
                 st_utc = _task_utc(st, "start_datetime")
                 for pt in pred_tasks:
+                    pt_start_utc = _task_utc(pt, "start_datetime")
                     pt_end_utc = _task_utc(pt, "end_datetime")
-                    if st_utc is not None and pt_end_utc is not None and st_utc < pt_end_utc:
+                    if st_utc is None or pt_end_utc is None or (
+                        min_pct < 100.0 - 1e-6 and (pt_start_utc is None or pt_end_utc <= pt_start_utc)
+                    ):
                         violations.append({
                             "violation_type": "precedence_violation",
                             "rule_id": rule.rule_id,
                             "rule_name": rule.name,
-                            "rule_type": rule.rule_type,
+                            "rule_type": norm_rule_type,
                             "predecessor_task_id": pt.task_id,
                             "successor_task_id": st.task_id,
+                            "lag_periods": lag,
+                            "min_completion_pct": min_pct,
                             "message": (
-                                f"Successor task starts before predecessor completes "
-                                f"(rule: {rule.name or rule.rule_type})"
+                                f"Missing valid timestamps to verify period-less precedence "
+                                f"(rule: {rule.name or norm_rule_type})"
+                            ),
+                        })
+                        continue
+                    if min_pct < 100.0 - 1e-6:
+                        req_utc = pt_start_utc + (pt_end_utc - pt_start_utc) * (min_pct / 100.0)
+                    else:
+                        req_utc = pt_end_utc
+                    if (st_utc - req_utc).total_seconds() < lag_secs - 1e-3:
+                        violations.append({
+                            "violation_type": "precedence_violation",
+                            "rule_id": rule.rule_id,
+                            "rule_name": rule.name,
+                            "rule_type": norm_rule_type,
+                            "predecessor_task_id": pt.task_id,
+                            "successor_task_id": st.task_id,
+                            "lag_periods": lag,
+                            "min_completion_pct": min_pct,
+                            "message": (
+                                f"Successor task starts before predecessor reaches {min_pct:.0f}% completion"
+                                f"{f' + lag {lag} period(s)' if lag > 0 else ''} (rule: {rule.name or norm_rule_type})"
                             ),
                         })
 
