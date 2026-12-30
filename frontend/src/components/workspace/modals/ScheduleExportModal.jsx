@@ -115,19 +115,57 @@ export default function ScheduleExportModal({
   }, [open]);
   const previewReqIdRef = useRef(0);
   const openRef = useRef(open);
+  const mountedRef = useRef(true);
   const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const captureSessionRef = useRef(0);
   const dialogRef = useRef(null);
   const previousFocusRef = useRef(null);
   const activeRecorderRef = useRef(null);
   const activeStreamRef = useRef(null);
+  const pendingRestorePeriodRef = useRef(null);
+  const downloadAbortRef = useRef(null);
+  const previewAbortRef = useRef(null);
+  const setActivePeriodIndexRef = useRef(setActivePeriodIndex);
+  const setActivePeriodIdRef = useRef(setActivePeriodId);
+
+  useEffect(() => {
+    setActivePeriodIndexRef.current = setActivePeriodIndex;
+    setActivePeriodIdRef.current = setActivePeriodId;
+  }, [setActivePeriodIndex, setActivePeriodId]);
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
 
+  const restoreCapturedPeriod = () => {
+    const restore = pendingRestorePeriodRef.current;
+    if (!restore) return;
+    pendingRestorePeriodRef.current = null;
+    setActivePeriodIndexRef.current?.(restore.idx);
+    setActivePeriodIdRef.current?.(restore.pid);
+  };
+
   const stopActiveMedia = () => {
     captureSessionRef.current += 1;
+    try {
+      if (downloadAbortRef.current) {
+        downloadAbortRef.current.abort();
+        downloadAbortRef.current = null;
+      }
+      if (previewAbortRef.current) {
+        previewAbortRef.current.abort();
+        previewAbortRef.current = null;
+      }
+    } catch {
+      // Ignore abort errors
+    }
     try {
       if (activeRecorderRef.current && activeRecorderRef.current.state !== 'inactive') {
         activeRecorderRef.current.stop();
@@ -144,6 +182,7 @@ export default function ScheduleExportModal({
       }
       activeStreamRef.current = null;
     }
+    restoreCapturedPeriod();
   };
 
   useEffect(() => {
@@ -151,8 +190,10 @@ export default function ScheduleExportModal({
     return () => {
       openRef.current = false;
       stopActiveMedia();
-      setCaptureNote('');
-      setBusyFmt((b) => (b === 'png_1080' || b === 'storyboard' || b === 'webm' ? null : b));
+      if (mountedRef.current) {
+        setCaptureNote('');
+        setBusyFmt(null);
+      }
     };
   }, [open]);
 
@@ -246,34 +287,60 @@ export default function ScheduleExportModal({
       showToast('Select a schedule version before exporting.', 'warning');
       return;
     }
+    if (downloadAbortRef.current) {
+      try { downloadAbortRef.current.abort(); } catch { /* ignore */ }
+    }
+    const ctrl = new AbortController();
+    downloadAbortRef.current = ctrl;
     setBusyFmt(fmt);
     try {
-      const fn = await scheduleExportAPI.downloadExport(versionId, fmt, params);
-      showToast(`Exported ${fn}`, 'success');
+      const fn = await scheduleExportAPI.downloadExport(versionId, fmt, params, { signal: ctrl.signal });
+      if (downloadAbortRef.current === ctrl && openRef.current) {
+        showToast(`Exported ${fn}`, 'success');
+      }
     } catch (err) {
-      showToast(err?.response?.data?.detail || `Failed to export ${fmt}`, 'error');
+      if (err?.name === 'AbortError' || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
+        return;
+      }
+      if (downloadAbortRef.current === ctrl && openRef.current) {
+        showToast(err?.response?.data?.detail || `Failed to export ${fmt}`, 'error');
+      }
     } finally {
-      setBusyFmt(null);
+      if (downloadAbortRef.current === ctrl) {
+        downloadAbortRef.current = null;
+        if (openRef.current) setBusyFmt(null);
+      }
     }
   };
 
   const handlePreviewDeck = async () => {
     if (!versionId) return;
+    if (previewAbortRef.current) {
+      try { previewAbortRef.current.abort(); } catch { /* ignore */ }
+    }
+    const ctrl = new AbortController();
+    previewAbortRef.current = ctrl;
     const reqId = previewReqIdRef.current + 1;
     previewReqIdRef.current = reqId;
     setBusyFmt('preview_deck');
     try {
-      const resp = await scheduleExportAPI.fetchExportBlob(versionId, 'html_deck', params);
+      const resp = await scheduleExportAPI.fetchExportBlob(versionId, 'html_deck', params, { signal: ctrl.signal });
       const text = await resp.data.text();
       if (previewReqIdRef.current === reqId && openRef.current) {
         setPreviewHtml(text);
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
+        return;
+      }
       if (previewReqIdRef.current === reqId && openRef.current) {
         showToast(err?.response?.data?.detail || 'Failed to preview HTML deck', 'error');
       }
     } finally {
-      if (previewReqIdRef.current === reqId) {
+      if (previewAbortRef.current === ctrl) {
+        previewAbortRef.current = null;
+      }
+      if (previewReqIdRef.current === reqId && openRef.current) {
         setBusyFmt(null);
       }
     }
@@ -334,6 +401,7 @@ export default function ScheduleExportModal({
     setBusyFmt('storyboard');
     const prevIdx = resolvedActiveIdx;
     const prevPid = periods[prevIdx]?.period_id ?? activePeriodId ?? null;
+    pendingRestorePeriodRef.current = { idx: prevIdx, pid: prevPid };
     try {
       const cols = 2;
       const rows = Math.ceil(idxs.length / cols);
@@ -381,13 +449,10 @@ export default function ScheduleExportModal({
         showToast('Failed to generate storyboard.', 'error');
       }
     } finally {
-      if (captureSessionRef.current === mySession) {
-        setActivePeriodIndex(prevIdx);
-        setActivePeriodId?.(prevPid);
-        if (openRef.current) {
-          setCaptureNote('');
-          setBusyFmt(null);
-        }
+      restoreCapturedPeriod();
+      if (captureSessionRef.current === mySession && openRef.current) {
+        setCaptureNote('');
+        setBusyFmt(null);
       }
     }
   };
@@ -403,6 +468,7 @@ export default function ScheduleExportModal({
     setBusyFmt('webm');
     const prevIdx = resolvedActiveIdx;
     const prevPid = periods[prevIdx]?.period_id ?? activePeriodId ?? null;
+    pendingRestorePeriodRef.current = { idx: prevIdx, pid: prevPid };
     const totalP = Math.max(1, periods.length);
     let stream = null;
     let rec = null;
@@ -463,13 +529,10 @@ export default function ScheduleExportModal({
       if (activeStreamRef.current === stream) {
         activeStreamRef.current = null;
       }
-      if (captureSessionRef.current === mySession) {
-        setActivePeriodIndex(prevIdx);
-        setActivePeriodId?.(prevPid);
-        if (openRef.current) {
-          setCaptureNote('');
-          setBusyFmt(null);
-        }
+      restoreCapturedPeriod();
+      if (captureSessionRef.current === mySession && openRef.current) {
+        setCaptureNote('');
+        setBusyFmt(null);
       }
     }
   };

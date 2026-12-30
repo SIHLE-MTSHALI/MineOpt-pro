@@ -10,10 +10,11 @@ import {
   Users,
   Wrench,
 } from 'lucide-react';
-import { calendarAPI, shiftSchedulingAPI } from '../../../services/api';
+import { calendarAPI, scheduleAPI, shiftSchedulingAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { useAsyncContextGuard, isAbortError } from '../../../hooks/useAsyncContextGuard';
 import { renderBrandedPrintDocument } from '../../../utils/brandPrint';
 
 const SUB_TABS = [
@@ -27,13 +28,24 @@ export default function ShiftRosterPanel() {
   const { currentSiteId } = useSite();
   const { showSuccess, showError } = useToast();
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
+  const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
 
   const [calendars, setCalendars] = useState([]);
   const [selectedCalendarId, setSelectedCalendarId] = useState('');
+  const [versions, setVersions] = useState([]);
+  const [selectedVersionId, setSelectedVersionId] = useState('');
+  const [hydratedSiteId, setHydratedSiteId] = useState(null);
   const [overview, setOverview] = useState(null);
   const [activeSubTab, setActiveSubTab] = useState('matrix');
   const [respectCrewRosters, setRespectCrewRosters] = useState(true);
   const [isSolving, setIsSolving] = useState(false);
+
+  const guard = useAsyncContextGuard(currentSiteId || '');
+  const versionGuard = useAsyncContextGuard(`${currentSiteId || ''}::${selectedCalendarId || ''}::${selectedVersionId || ''}`);
+
+  useEffect(() => {
+    setIsSolving(false);
+  }, [currentSiteId, selectedCalendarId, selectedVersionId]);
 
   // Quick-create state for Templates & Crews
   const [tplName, setTplName] = useState('');
@@ -62,12 +74,20 @@ export default function ShiftRosterPanel() {
   const [winReason, setWinReason] = useState('');
 
   const loadRoster = useCallback(
-    async (siteId, calId = null) => {
+    async (siteId, calId = null, verId = null) => {
       if (!siteId) return;
+      const effectiveVer = verId !== null ? verId : selectedVersionId;
+      const token = versionGuard.begin('overview');
       const [calsRes, ovRes] = await Promise.allSettled([
         calendarAPI.getCalendars(siteId),
-        shiftSchedulingAPI.getRosterOverview(siteId, calId || undefined),
+        shiftSchedulingAPI.getRosterOverview(
+          siteId,
+          calId || undefined,
+          effectiveVer || null,
+          { signal: token.signal }
+        ),
       ]);
+      if (!versionGuard.isCurrent(token)) return;
       if (calsRes.status === 'fulfilled' && Array.isArray(calsRes.value)) {
         setCalendars(calsRes.value);
       }
@@ -76,33 +96,72 @@ export default function ShiftRosterPanel() {
         if (!calId && ovRes.value.calendar_id) {
           setSelectedCalendarId(ovRes.value.calendar_id);
         }
+      } else if (ovRes.status === 'rejected' && !isAbortError(ovRes.reason)) {
+        setOverview(null);
       }
     },
-    []
+    [selectedVersionId, versionGuard]
   );
 
   useEffect(() => {
+    setCalendars([]);
+    setSelectedCalendarId('');
+    setOverview(null);
+    setVersions([]);
+    setSelectedVersionId('');
+    setHydratedSiteId(null);
     if (!currentSiteId) return undefined;
-    let cancelled = false;
+    const token = guard.begin('initSite');
     Promise.allSettled([
       calendarAPI.getCalendars(currentSiteId),
-      shiftSchedulingAPI.getRosterOverview(currentSiteId),
-    ]).then(([calsRes, ovRes]) => {
-      if (cancelled) return;
+      scheduleAPI?.listVersions ? scheduleAPI.listVersions(currentSiteId) : Promise.resolve([]),
+    ]).then(([calsRes, verRes]) => {
+      if (!guard.isCurrent(token)) return;
       if (calsRes.status === 'fulfilled' && Array.isArray(calsRes.value)) {
         setCalendars(calsRes.value);
       }
-      if (ovRes.status === 'fulfilled' && ovRes.value) {
-        setOverview(ovRes.value);
-        if (ovRes.value.calendar_id) {
-          setSelectedCalendarId(ovRes.value.calendar_id);
+      if (verRes.status === 'fulfilled' && Array.isArray(verRes.value)) {
+        setVersions(verRes.value);
+        if (
+          activeScheduleVersionId &&
+          verRes.value.some((v) => v.version_id === activeScheduleVersionId)
+        ) {
+          setSelectedVersionId(activeScheduleVersionId);
         }
       }
+      setHydratedSiteId(currentSiteId);
     });
-    return () => {
-      cancelled = true;
-    };
+    return () => guard.abort('initSite');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentSiteId]);
+
+  useEffect(() => {
+    // M1: Wait until site-reset effect commits before fetching so previous site's calendar/version
+    // IDs are never sent against the new site_id.
+    if (!currentSiteId || hydratedSiteId !== currentSiteId) return undefined;
+    const token = versionGuard.begin('overview');
+    shiftSchedulingAPI
+      .getRosterOverview(
+        currentSiteId,
+        selectedCalendarId || undefined,
+        selectedVersionId || null,
+        { signal: token.signal }
+      )
+      .then((ov) => {
+        if (!versionGuard.isCurrent(token)) return;
+        setOverview(ov || null);
+        if (!selectedCalendarId && ov?.calendar_id) {
+          setSelectedCalendarId(ov.calendar_id);
+        }
+      })
+      .catch((err) => {
+        if (!isAbortError(err) && versionGuard.isCurrent(token)) {
+          setOverview(null);
+        }
+      });
+    return () => versionGuard.abort('overview');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentSiteId, hydratedSiteId, selectedCalendarId, selectedVersionId]);
 
   const effectiveCalendars = useMemo(
     () => (currentSiteId ? calendars : []),
@@ -187,40 +246,52 @@ export default function ShiftRosterPanel() {
       showError('Select a site and calendar with shift periods before solving.');
       return;
     }
+    const token = versionGuard.begin('solveRoster');
     setIsSolving(true);
     try {
-      const res = await shiftSchedulingAPI.solve({
+      const payload = {
         site_id: currentSiteId,
         calendar_id: activeCalId,
+        schedule_version_id: selectedVersionId || null,
         respect_crew_rosters: respectCrewRosters,
         persist: true,
         roll_up_capacity: true,
-      });
-      await loadRoster(currentSiteId, activeCalId);
+      };
+      const res = await shiftSchedulingAPI.solve(payload);
+      if (!versionGuard.isCurrent(token)) return;
+      await loadRoster(currentSiteId, activeCalId, selectedVersionId);
+      if (!versionGuard.isCurrent(token)) return;
       showSuccess(
         `Shift roster solved (${res.status}): ${res.coverage_pct}% manned coverage, ${res.capacity_updates} resource capacity updates.`
       );
     } catch (err) {
-      showError(err?.response?.data?.detail || err?.message || 'Shift solver failed');
+      if (!isAbortError(err) && versionGuard.isCurrent(token)) {
+        showError(err?.response?.data?.detail || err?.message || 'Shift solver failed');
+      }
     } finally {
-      setIsSolving(false);
+      if (versionGuard.isCurrent(token)) setIsSolving(false);
     }
   };
 
   const handleReassignOperator = async (assignmentId, newPersonnelId) => {
     if (!newPersonnelId || !shiftSchedulingAPI?.reassignAssignment) return;
+    const token = versionGuard.begin('reassign');
     try {
       const res = await shiftSchedulingAPI.reassignAssignment(assignmentId, {
         personnel_id: newPersonnelId,
       });
-      await loadRoster(currentSiteId, activeCalId);
+      if (!versionGuard.isCurrent(token)) return;
+      await loadRoster(currentSiteId, activeCalId, selectedVersionId);
+      if (!versionGuard.isCurrent(token)) return;
       if (res?.warnings?.length) {
         showError(`Reassigned ${res.personnel_name}: ${res.warnings.join('; ')}`);
       } else {
         showSuccess(`Reassigned shift operator to ${res.personnel_name}`);
       }
     } catch (err) {
-      showError(err?.response?.data?.detail || 'Operator reassignment failed');
+      if (!isAbortError(err) && versionGuard.isCurrent(token)) {
+        showError(err?.response?.data?.detail || 'Operator reassignment failed');
+      }
     }
   };
 
@@ -269,6 +340,7 @@ export default function ShiftRosterPanel() {
       .map((s) => s.trim())
       .filter(Boolean);
     if (tokens.length === 0) return;
+    const token = versionGuard.begin('createTemplate');
     try {
       await shiftSchedulingAPI.createTemplate({
         site_id: currentSiteId,
@@ -277,17 +349,21 @@ export default function ShiftRosterPanel() {
         changeover_loss_hours: parseFloat(tplLossHrs) || 0.5,
         pattern: tokens,
       });
+      if (!versionGuard.isCurrent(token)) return;
       setTplName('');
-      await loadRoster(currentSiteId, activeCalId);
-      showSuccess('Custom roster template created');
+      await loadRoster(currentSiteId, activeCalId, selectedVersionId);
+      if (versionGuard.isCurrent(token)) showSuccess('Custom roster template created');
     } catch (err) {
-      showError(err?.response?.data?.detail || 'Failed to create roster template');
+      if (!isAbortError(err) && versionGuard.isCurrent(token)) {
+        showError(err?.response?.data?.detail || 'Failed to create roster template');
+      }
     }
   };
 
   const handleCreateCrew = async (e) => {
     e.preventDefault();
     if (!currentSiteId || !crewName.trim()) return;
+    const token = versionGuard.begin('createCrew');
     try {
       await shiftSchedulingAPI.createCrew({
         site_id: currentSiteId,
@@ -295,17 +371,21 @@ export default function ShiftRosterPanel() {
         roster_template_id: crewTplId || templates[0]?.template_id || null,
         cycle_offset_days: parseInt(crewOffset, 10) || 0,
       });
+      if (!versionGuard.isCurrent(token)) return;
       setCrewName('');
-      await loadRoster(currentSiteId, activeCalId);
-      showSuccess('Crew added');
+      await loadRoster(currentSiteId, activeCalId, selectedVersionId);
+      if (versionGuard.isCurrent(token)) showSuccess('Crew added');
     } catch (err) {
-      showError(err?.response?.data?.detail || 'Failed to add crew');
+      if (!isAbortError(err) && versionGuard.isCurrent(token)) {
+        showError(err?.response?.data?.detail || 'Failed to add crew');
+      }
     }
   };
 
   const handleCreatePersonnel = async (e) => {
     e.preventDefault();
     if (!currentSiteId || !empCode.trim() || !empName.trim()) return;
+    const token = versionGuard.begin('createPersonnel');
     try {
       await shiftSchedulingAPI.createPersonnel({
         site_id: currentSiteId,
@@ -313,12 +393,15 @@ export default function ShiftRosterPanel() {
         full_name: empName.trim(),
         crew_id: empCrewId || null,
       });
+      if (!versionGuard.isCurrent(token)) return;
       setEmpCode('');
       setEmpName('');
-      await loadRoster(currentSiteId, activeCalId);
-      showSuccess('Operator registered');
+      await loadRoster(currentSiteId, activeCalId, selectedVersionId);
+      if (versionGuard.isCurrent(token)) showSuccess('Operator registered');
     } catch (err) {
-      showError(err?.response?.data?.detail || 'Failed to add operator');
+      if (!isAbortError(err) && versionGuard.isCurrent(token)) {
+        showError(err?.response?.data?.detail || 'Failed to add operator');
+      }
     }
   };
 
@@ -326,6 +409,7 @@ export default function ShiftRosterPanel() {
     e.preventDefault();
     const resId = unitResourceId || resources[0]?.resource_id;
     if (!currentSiteId || !unitCode.trim() || !unitName.trim() || !resId) return;
+    const token = versionGuard.begin('createUnit');
     try {
       await shiftSchedulingAPI.createEquipmentUnit({
         site_id: currentSiteId,
@@ -333,18 +417,22 @@ export default function ShiftRosterPanel() {
         unit_code: unitCode.trim(),
         name: unitName.trim(),
       });
+      if (!versionGuard.isCurrent(token)) return;
       setUnitCode('');
       setUnitName('');
-      await loadRoster(currentSiteId, activeCalId);
-      showSuccess('Equipment unit registered');
+      await loadRoster(currentSiteId, activeCalId, selectedVersionId);
+      if (versionGuard.isCurrent(token)) showSuccess('Equipment unit registered');
     } catch (err) {
-      showError(err?.response?.data?.detail || 'Failed to add equipment unit');
+      if (!isAbortError(err) && versionGuard.isCurrent(token)) {
+        showError(err?.response?.data?.detail || 'Failed to add equipment unit');
+      }
     }
   };
 
   const handleCreateWindow = async (e) => {
     e.preventDefault();
     if (!currentSiteId || !winTargetId || !winStart || !winEnd) return;
+    const token = versionGuard.begin('createWindow');
     try {
       await shiftSchedulingAPI.createWindow({
         site_id: currentSiteId,
@@ -354,20 +442,27 @@ export default function ShiftRosterPanel() {
         end_datetime: new Date(winEnd).toISOString(),
         reason: winReason || null,
       });
+      if (!versionGuard.isCurrent(token)) return;
       setWinReason('');
-      await loadRoster(currentSiteId, activeCalId);
-      showSuccess('Leave / PM window added');
+      await loadRoster(currentSiteId, activeCalId, selectedVersionId);
+      if (versionGuard.isCurrent(token)) showSuccess('Leave / PM window added');
     } catch (err) {
-      showError(err?.response?.data?.detail || 'Failed to create window');
+      if (!isAbortError(err) && versionGuard.isCurrent(token)) {
+        showError(err?.response?.data?.detail || 'Failed to create window');
+      }
     }
   };
 
   const handleDeleteWindow = async (windowId) => {
+    const token = versionGuard.begin('deleteWindow');
     try {
       await shiftSchedulingAPI.removeWindow(windowId);
-      await loadRoster(currentSiteId, activeCalId);
+      if (!versionGuard.isCurrent(token)) return;
+      await loadRoster(currentSiteId, activeCalId, selectedVersionId);
     } catch (err) {
-      showError(err?.response?.data?.detail || 'Failed to remove window');
+      if (!isAbortError(err) && versionGuard.isCurrent(token)) {
+        showError(err?.response?.data?.detail || 'Failed to remove window');
+      }
     }
   };
 
@@ -398,12 +493,28 @@ export default function ShiftRosterPanel() {
 
         <div className="flex items-center gap-2">
           <select
+            aria-label="Shift Schedule Version"
+            value={selectedVersionId}
+            onChange={(e) => {
+              const nextVer = e.target.value;
+              setSelectedVersionId(nextVer);
+            }}
+            className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
+          >
+            <option value="">Site Default (Legacy)</option>
+            {versions.map((v) => (
+              <option key={v.version_id} value={v.version_id}>
+                {v.name || v.version_id.slice(0, 8)} {v.status ? `(${v.status})` : ''}
+              </option>
+            ))}
+          </select>
+
+          <select
             aria-label="Shift Calendar"
             value={activeCalId}
             onChange={(e) => {
               const nextCal = e.target.value;
               setSelectedCalendarId(nextCal);
-              loadRoster(currentSiteId, nextCal);
             }}
             className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
           >

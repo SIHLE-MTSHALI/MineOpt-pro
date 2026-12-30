@@ -4,6 +4,17 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.059.000 — 2026-12-30 — Wave 48: Scale-Invariant XIRR, Canonical Exports & Async UI Race Guards
+
+- **GitHub Issue:** `#244`
+- **Key Changes:**
+  - `backend/app/services/budget_service.py`: `FIN-9-01` removed absolute floors, added O(1) Rolle coefficient scaling & overflow-safe log-difference base case, relative residuals + `_unscaled_abs_npv` across periodic/dated branches, odd-multiplicity triple root convergence, `"unresolved"` precedence even with `>=2` roots, `_to_annual_pct` overflow guard.
+  - `backend/app/services/playback_4d_service.py`, `backend/app/services/schedule_export_service.py`: `EXP-9-01/05` canonical cumulative progress & `[current_top_rl, prev_top_rl]` DXF Z-slices, `period_utc_bounds` DST duration parity across Playback4D/XLSX/CSV ZIP/MSP XML, `manifest.json` scope disclosure, waste-only XLSX `None` strip ratio, hoisted `_ensure_ccw` rejecting collinear degenerate polygons, GeoJSON progress properties, HTML deck `top_rl` painter's order + progress payload.
+  - `frontend/src/hooks/useAsyncContextGuard.js`, `frontend/src/services/api.js`, `ScheduleGanttPanel.jsx`, `BudgetingPanel.jsx`, `ReconciliationPanel.jsx`, `ScheduleExportModal.jsx`, `ShiftRosterPanel.jsx`, `MaterialFlowPanel.jsx`, `GeologyToolsPanel.jsx`, `MineDesignPanel.jsx`, `HaulagePanel.jsx`: `EXP-9-02..04`, `EXP-9-06` pure/memoized context guard, `__ALL__` calendar filtering with global `activePeriodIndex` sync, MC abort/clear/draft-signature invalidation + `"Plan: Latest"` null save, `hydratedSiteId` cross-site guard + version selector in `ShiftRosterPanel`, close-mid-download `busyFmt` reset & captured period restore in `ScheduleExportModal`, busy/loading reset on context switch across 5 panels.
+  - Tests: `backend/tests/test_ninth_audit_wave48_xirr_and_canonical_exports.py` (12 tests) + `frontend/src/__tests__/Wave48FrontendStateAndRaces.test.jsx` (7 tests); updated `test_exp8_02_04` (canonical 1000t/1.0) & `Wave30ExportSuite.test.jsx` (`signal` arg). `34/34` backend, `27/27` Jest (`80/80`), Vite build clean, 3 adversarial self-audit rounds converged to `0C/0H/0M/2L`.
+
+---
+
 ## v2.058.000 — 2026-12-30 — Wave 47: Cross-Calendar Fatigue, Persisted-UTC DST Parity & Unified Precedence
 
 - **GitHub Issue:** `#243`

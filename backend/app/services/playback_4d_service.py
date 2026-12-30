@@ -30,7 +30,7 @@ from ..domain.models_schedule_results import InventoryBalance
 from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_surface import Surface
 from .material_classification import parse_strict_bool
-from .time_contract import resolve_site_timezone, to_utc_aware
+from .time_contract import period_utc_bounds, resolve_site_timezone, to_utc_aware
 
 _COAL_NAME_RE = re.compile(
     r"seam|coal|anderson|dietz|canyon|smith|roland|rom|bituminous|thermal|coking",
@@ -303,6 +303,23 @@ def _resolve_schedule_calendars_and_periods(
     return ordered_cals, all_periods
 
 
+def classify_area_excavation_state(
+    period_tonnes: float,
+    mined_frac: float,
+    is_coal: bool,
+) -> str:
+    """Canonical excavation state classification shared across playback & exports."""
+    if period_tonnes > 1e-6:
+        if mined_frac < 0.985:
+            return "partial"
+        return "active_coal" if is_coal else "active_waste"
+    if mined_frac >= 0.985:
+        return "mined"
+    if mined_frac > 1e-4:
+        return "partial"
+    return "future"
+
+
 def _weighted_quality(entries: List[Tuple[float, Optional[float]]]) -> Optional[float]:
     num = 0.0
     den = 0.0
@@ -403,6 +420,7 @@ class Playback4DService:
         }
         cals, periods = _resolve_schedule_calendars_and_periods(self.db, sv, tasks)
         cal_by_id = {c.calendar_id: c for c in cals}
+        site_tz_fallback = resolve_site_timezone(self.db, sv.site_id)
 
         # Group tasks by (period_id, area_id) and compute per-area totals
         planned_by_area: Dict[str, float] = {}
@@ -520,6 +538,12 @@ class Playback4DService:
 
         for idx, p in enumerate(periods):
             p_cal = cal_by_id.get(p.calendar_id)
+            p_tz = resolve_site_timezone(self.db, sv.site_id, calendar=p_cal) if p_cal is not None else site_tz_fallback
+            s_utc, e_utc = period_utc_bounds(p, p_tz)
+            if s_utc is not None and e_utc is not None and e_utc > s_utc:
+                dst_dur_h = (e_utc - s_utc).total_seconds() / 3600.0
+            else:
+                dst_dur_h = float(p.calculated_duration_hours or 0.0)
             wk_hrs = getattr(p, "working_hours", None)
             period_meta.append({
                 "period_id": p.period_id,
@@ -529,7 +553,7 @@ class Playback4DService:
                 "calendar_name": p_cal.name if p_cal else None,
                 "start_datetime": p.start_datetime.isoformat() if p.start_datetime else None,
                 "end_datetime": p.end_datetime.isoformat() if p.end_datetime else None,
-                "duration_hours": round(float(p.duration_hours or 0.0), 2),
+                "duration_hours": round(dst_dur_h, 2),
                 "working_hours": round(float(wk_hrs), 2) if _is_finite_num(wk_hrs) else None,
             })
 
@@ -558,31 +582,27 @@ class Playback4DService:
                 # unless reserve metadata is absent); never overwrite partial fraction with 1.0 after last_i.
                 base_reserve = ca["total_effective_tonnes"]
                 denom = base_reserve if base_reserve > 0.0 else new_cum
+                prev_frac = max(0.0, min(1.0, prev_cum / denom)) if denom > 0.0 else 0.0
                 mined_frac = max(0.0, min(1.0, new_cum / denom)) if denom > 0.0 else 0.0
 
                 is_coal = ca["is_coal"]
                 first_i = first_idx_by_area.get(aid)
                 last_i = last_idx_by_area.get(aid)
 
+                state = classify_area_excavation_state(p_tonnes, mined_frac, is_coal)
                 if p_tonnes > 1e-6:
                     active_benches_set.add(ca["bench_level"])
-                    if mined_frac < 0.985:
-                        state = "partial"
-                        partial_cnt += 1
-                    else:
-                        state = "active_coal" if is_coal else "active_waste"
                     active_cnt += 1
-                elif mined_frac >= 0.985:
-                    state = "mined"
+                    if state == "partial":
+                        partial_cnt += 1
+                elif state == "mined":
                     mined_cnt += 1
-                elif mined_frac > 1e-4:
-                    state = "partial"
+                elif state == "partial":
                     partial_cnt += 1
-                else:
-                    state = "future"
 
                 orig_top = ca["top_rl"]
                 bot = ca["bottom_rl"]
+                prev_top = orig_top - (orig_top - bot) * prev_frac
                 cur_top = orig_top - (orig_top - bot) * mined_frac
 
                 ash_entries: List[Tuple[float, Optional[float]]] = []
@@ -604,6 +624,7 @@ class Playback4DService:
                     "cum_mined_tonnes": round(new_cum, 2),
                     "total_tonnes": round(denom, 2),
                     "mined_fraction": round(mined_frac, 4),
+                    "prev_top_rl": round(prev_top, 3),
                     "current_top_rl": round(cur_top, 3),
                     "original_top_rl": round(orig_top, 3),
                     "bottom_rl": round(bot, 3),

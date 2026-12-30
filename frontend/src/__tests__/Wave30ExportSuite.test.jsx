@@ -52,7 +52,12 @@ describe('Wave 30 — Multi-Format Stakeholder Schedule Export Suite', () => {
     const dlButtons = screen.getAllByRole('button', { name: /Download/i });
     fireEvent.click(dlButtons[2]); // xlsx
     await waitFor(() =>
-      expect(dlSpy).toHaveBeenCalledWith('ver-12345', 'xlsx', expect.objectContaining({ theme: 'light', audience: 'executive' }))
+      expect(dlSpy).toHaveBeenCalledWith(
+        'ver-12345',
+        'xlsx',
+        expect.objectContaining({ theme: 'light', audience: 'executive' }),
+        expect.objectContaining({ signal: expect.anything() })
+      )
     );
   });
 });

@@ -25,6 +25,7 @@ import {
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { useAsyncContextGuard, isAbortError } from '../../../hooks/useAsyncContextGuard';
 
 const SUB_TABS = [
   { id: 'modeling', label: 'Block Model & Kriging' },
@@ -143,22 +144,31 @@ export default function GeologyToolsPanel() {
   const [qaAnalytics, setQaAnalytics] = useState(null);
   const [qaSeamFilter, setQaSeamFilter] = useState('');
   const [qaSwathAxis, setQaSwathAxis] = useState('ew');
+  const guard = useAsyncContextGuard(currentSiteId || '');
+
+  useEffect(() => {
+    setBusy(false);
+  }, [currentSiteId]);
 
   const handleLoadQualityAnalytics = async (seam = qaSeamFilter) => {
     if (!currentSiteId || !geologyStudioAPI?.getQualityAnalytics) return;
+    const token = guard.begin('qaAnalytics');
     setBusy(true);
     try {
       const res = await geologyStudioAPI.getQualityAnalytics(currentSiteId, seam || undefined);
-      setQaAnalytics(res);
+      if (guard.isCurrent(token)) setQaAnalytics(res);
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to load coal quality analytics', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Failed to load coal quality analytics', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
   const handleEvaluateGridMath = async () => {
     if (!currentSiteId || !geologyStudioAPI?.evaluateGridMath) return;
+    const token = guard.begin('gridMath');
     setBusy(true);
     try {
       const res = await geologyStudioAPI.evaluateGridMath({
@@ -169,25 +179,31 @@ export default function GeologyToolsPanel() {
         max_strip_ratio: Number(gmMaxSr) || 8.0,
         min_thickness_m: Number(gmMinThk) || 0.6,
       });
+      if (!guard.isCurrent(token)) return;
       setGmResult(res);
       showToast(`${res.label}: Mean ${res.mean_val} ${res.unit} · Econ ${res.economic_pct}%`, 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Grid math evaluation failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Grid math evaluation failed', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
   const handleLoadCorrelation = async () => {
     if (!currentSiteId || !geologyStudioAPI?.getSeamCorrelation) return;
+    const token = guard.begin('correlation');
     setBusy(true);
     try {
       const res = await geologyStudioAPI.getSeamCorrelation(currentSiteId, 60);
-      setCorrMatrix(res);
+      if (guard.isCurrent(token)) setCorrMatrix(res);
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to load seam correlation matrix', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Failed to load seam correlation matrix', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
@@ -203,6 +219,7 @@ export default function GeologyToolsPanel() {
 
   const refreshData = () => {
     if (!currentSiteId) return;
+    const token = guard.begin('refreshData');
     Promise.allSettled([
       boreholeAPI.list(currentSiteId),
       blockModelAPI.listBySite(currentSiteId),
@@ -212,6 +229,7 @@ export default function GeologyToolsPanel() {
         ? geologyStudioAPI.getStratigraphySummary(currentSiteId)
         : Promise.resolve(null),
     ]).then(([bhRes, bmRes, surfRes, seamRes, stratRes]) => {
+      if (!guard.isCurrent(token)) return;
       const bhList = bhRes.status === 'fulfilled' && Array.isArray(bhRes.value) ? bhRes.value : [];
       setBoreholes(bhList);
       if (bhList.length > 0 && !inspectedBoreholeId) {
