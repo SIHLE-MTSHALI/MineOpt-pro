@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import html
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 TERRACED_M_SVG = (
     '<svg width="34" height="34" viewBox="0 0 64 64" fill="none" '
@@ -180,9 +180,26 @@ def render_brand_header(
     category: str,
     meta_lines: Optional[Iterable[str]] = None,
     doc_ref: str = "",
+    meta_pairs: Optional[Iterable[Iterable[tuple[str, Any]]]] = None,
 ) -> str:
-    """Render the flat geometric MineOpt Pro horizontal Swiss report letterhead."""
-    meta_html = "".join(f'<div class="mo-report-sub">{line}</div>' for line in (meta_lines or []))
+    """Render the flat geometric MineOpt Pro horizontal Swiss report letterhead.
+
+    - ``meta_lines`` are always HTML-escaped (plain text lines).
+    - ``meta_pairs`` accepts rows of ``(label, value)`` tuples rendered as
+      ``<strong>label:</strong> value`` separated by ``&middot;`` with every
+      label and value HTML-escaped (no raw HTML injection, no double-escaping).
+    """
+    sub_divs = []
+    for row in (meta_pairs or []):
+        parts = [
+            f"<strong>{html.escape(str(label))}:</strong> {html.escape(str(val))}"
+            for label, val in row
+        ]
+        if parts:
+            sub_divs.append(f'<div class="mo-report-sub">{" &middot; ".join(parts)}</div>')
+    for line in (meta_lines or []):
+        sub_divs.append(f'<div class="mo-report-sub">{html.escape(str(line))}</div>')
+    meta_html = "".join(sub_divs)
     ref_html = f'<div class="mo-doc-ref">{html.escape(doc_ref)}</div>' if doc_ref else ""
     return (
         '<header class="mo-letterhead">'

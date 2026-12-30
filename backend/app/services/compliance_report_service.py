@@ -854,10 +854,20 @@ class ComplianceReportService:
   {render_brand_header(
       title=report['report_title'],
       category="Technical Disclosure & Reserves",
-      meta_lines=[
-          f"<strong>Operation / Property:</strong> {esc(report['site']['name'])} &middot; <strong>CRS:</strong> EPSG:{esc(str(report['site']['crs_epsg'] or ''))} ({esc(str(report['site']['crs_name'] or ''))})",
-          f"<strong>Effective Date:</strong> {esc(str(cp['effective_date'] or 'Not Set'))} &middot; <strong>Attributable Share:</strong> {cp['attribution_pct']:.1f}% &middot; <strong>Schedule Baseline:</strong> {esc(str(sch['version_name'] or 'N/A'))}",
-          f"<span style='font-size:10px;color:#475569;'>Payload SHA-256: <code>{esc(report['sha256_digest'])}</code> &middot; Status: <strong>{esc(report.get('readiness_status', 'INCOMPLETE_DRAFT'))}</strong></span>",
+      meta_pairs=[
+          [
+              ("Operation / Property", report['site']['name']),
+              ("CRS", f"EPSG:{report['site']['crs_epsg'] or ''} ({report['site']['crs_name'] or ''})"),
+          ],
+          [
+              ("Effective Date", cp['effective_date'] or 'Not Set'),
+              ("Attributable Share", f"{cp['attribution_pct']:.1f}%"),
+              ("Schedule Baseline", sch['version_name'] or 'N/A'),
+          ],
+          [
+              ("Payload SHA-256", report['sha256_digest']),
+              ("Status", report.get('readiness_status', 'INCOMPLETE_DRAFT')),
+          ],
       ],
       doc_ref=f"DRAFT · {str(cp['effective_date'] or 'PENDING')}",
   )}

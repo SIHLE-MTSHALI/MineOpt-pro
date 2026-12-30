@@ -677,9 +677,10 @@ def get_executive_pack(
     header_html = render_brand_header(
         title=f"Executive Mine Planning Pack — {pack['site']['name']}",
         category="Executive Operations Pack",
-        meta_lines=[
-            f"<strong>Generated:</strong> {html_lib.escape(str(pack['generated_at']))} &middot; <strong>Schedule Version:</strong> {html_lib.escape(str(pack['schedule']['version_name'] or 'None'))}"
-        ],
+        meta_pairs=[[
+            ("Generated", pack["generated_at"]),
+            ("Schedule Version", pack["schedule"]["version_name"] or "None"),
+        ]],
         doc_ref=f"Site {site_id[:8].upper()}",
     )
     footer_html = render_brand_footer(f"Schedule: {pack['schedule']['version_name'] or 'Baseline'}")

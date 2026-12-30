@@ -485,7 +485,7 @@ def open_string(string_id: str, db: Session = Depends(get_db)):
 @router.post("/{string_id}/offset", response_model=StringResponse)
 def offset_string(
     string_id: str,
-    distance: float = Query(..., description="Offset distance"),
+    distance: float = Query(..., allow_inf_nan=False, description="Offset distance"),
     side: str = Query("left", description="Side: 'left' or 'right'"),
     db: Session = Depends(get_db)
 ):
@@ -506,7 +506,7 @@ def offset_string(
 @router.post("/{string_id}/smooth")
 def smooth_string(
     string_id: str,
-    factor: float = Query(0.5, ge=0.0, le=1.0, description="Smoothing factor"),
+    factor: float = Query(0.5, ge=0.0, le=1.0, allow_inf_nan=False, description="Smoothing factor"),
     db: Session = Depends(get_db)
 ):
     """Smooth string vertices."""
@@ -521,7 +521,7 @@ def smooth_string(
 @router.post("/{string_id}/simplify")
 def simplify_string(
     string_id: str,
-    tolerance: float = Query(1.0, gt=0, description="Simplification tolerance"),
+    tolerance: float = Query(1.0, gt=0, allow_inf_nan=False, description="Simplification tolerance"),
     db: Session = Depends(get_db)
 ):
     """Simplify string using Douglas-Peucker algorithm."""
@@ -539,7 +539,7 @@ def simplify_string(
 @router.post("/{string_id}/densify")
 def densify_string(
     string_id: str,
-    max_segment: float = Query(..., gt=0, description="Maximum segment length"),
+    max_segment: float = Query(..., gt=0, allow_inf_nan=False, description="Maximum segment length"),
     db: Session = Depends(get_db)
 ):
     """Add vertices to ensure no segment exceeds max length."""
@@ -554,7 +554,7 @@ def densify_string(
 @router.post("/{string_id}/project-to-elevation")
 def project_to_elevation(
     string_id: str,
-    elevation: float = Query(..., description="Target elevation"),
+    elevation: float = Query(..., allow_inf_nan=False, description="Target elevation"),
     db: Session = Depends(get_db)
 ):
     """Set all vertices to a constant elevation."""
@@ -569,7 +569,7 @@ def project_to_elevation(
 @router.post("/{string_id}/buffer", response_model=StringResponse)
 def buffer_string(
     string_id: str,
-    distance: float = Query(..., gt=0, description="Buffer distance"),
+    distance: float = Query(..., gt=0, allow_inf_nan=False, description="Buffer distance"),
     db: Session = Depends(get_db)
 ):
     """Create a buffer polygon around a string."""
@@ -589,7 +589,7 @@ def buffer_string(
 @router.post("/{string_id}/snap-to-grid")
 def snap_to_grid(
     string_id: str,
-    grid_size: float = Query(..., gt=0, description="Grid cell size"),
+    grid_size: float = Query(..., gt=0, allow_inf_nan=False, description="Grid cell size"),
     db: Session = Depends(get_db)
 ):
     """Snap all vertices to a regular grid."""
@@ -699,7 +699,7 @@ def get_string_gradient(string_id: str, db: Session = Depends(get_db)):
 @router.post("/{string_id}/fillet", response_model=StringResponse)
 def fillet_string(
     string_id: str,
-    radius_m: float = Query(15.0, gt=0.1, le=500.0, description="Corner fillet radius (m)"),
+    radius_m: float = Query(15.0, gt=0.1, le=500.0, allow_inf_nan=False, description="Corner fillet radius (m)"),
     segments: int = Query(4, ge=2, le=16, description="Arc segments per corner"),
     db: Session = Depends(get_db),
 ):
@@ -715,7 +715,7 @@ def fillet_string(
 def drape_string_to_surface(
     string_id: str,
     surface_id: str = Query(..., description="Target TIN Surface ID"),
-    z_offset: float = Query(0.0, description="Vertical Z offset (m)"),
+    z_offset: float = Query(0.0, allow_inf_nan=False, description="Vertical Z offset (m)"),
     db: Session = Depends(get_db),
 ):
     """Drape all vertices of a CAD string onto a persisted TIN surface."""
@@ -732,7 +732,7 @@ def drape_string_to_surface(
 @router.get("/{string_id}/metrics")
 def get_string_metrics(
     string_id: str,
-    max_allowed_grade_pct: float = Query(10.0, gt=0.5, le=45.0),
+    max_allowed_grade_pct: float = Query(10.0, gt=0.5, le=45.0, allow_inf_nan=False),
     db: Session = Depends(get_db),
 ):
     """Return full 2D/3D length, enclosed area (ha), segment gradients, and ramp grade compliance."""
@@ -787,18 +787,24 @@ def import_strings_file(
 
     crs_svc = get_crs_service() if (source_crs and target_crs and source_crs != target_crs) else None
 
+    import math as _math
+
     def _xform_pts(pts):
         out = []
         for pt in pts:
             x, y = float(pt[0]), float(pt[1])
             z = float(pt[2]) if len(pt) > 2 else 0.0
+            if not (_math.isfinite(x) and _math.isfinite(y) and _math.isfinite(z)):
+                raise HTTPException(status_code=422, detail="CAD string import contains non-finite coordinates (NaN/Inf)")
             if crs_svc:
                 x, y, z = crs_svc.transform_point(x, y, z, source_crs, target_crs)
+                if not (_math.isfinite(x) and _math.isfinite(y) and _math.isfinite(z)):
+                    raise HTTPException(status_code=422, detail="CRS transformation produced non-finite coordinates")
             out.append((x, y, z))
         return out
 
     cad_svc = CADStringService(db)
-    created = []
+    pending_strings = []
 
     if ext == ".str":
         parsed = get_surpac_parser().parse_bytes(raw, filename)
@@ -808,15 +814,13 @@ def import_strings_file(
                 continue
             verts = _xform_pts(verts)
             str_num = getattr(s, "string_number", 1)
-            st = cad_svc.create_string(
-                site_id=site_id,
-                name=f"STR-{str_num}",
-                vertices=verts,
-                string_type=default_string_type,
-                is_closed=bool(getattr(s, "is_closed", False)),
-                layer=f"STR_{str_num}",
-            )
-            created.append(string_to_response(st))
+            pending_strings.append((
+                f"STR-{str_num}",
+                verts,
+                default_string_type,
+                bool(getattr(s, "is_closed", False)),
+                f"STR_{str_num}",
+            ))
     elif ext == ".dxf":
         from ..services.dxf_service import DXFEntityType
 
@@ -846,19 +850,41 @@ def import_strings_file(
                 inferred_type = "fault"
             elif "contour" in low:
                 inferred_type = "contour"
-            st = cad_svc.create_string(
-                site_id=site_id,
-                name=f"{layer_name}_{idx + 1}",
-                vertices=verts,
-                string_type=inferred_type,
-                is_closed=bool(getattr(ent, "is_closed", False)),
-                layer=layer_name,
-            )
-            created.append(string_to_response(st))
+            pending_strings.append((
+                f"{layer_name}_{idx + 1}",
+                verts,
+                inferred_type,
+                bool(getattr(ent, "is_closed", False)),
+                layer_name,
+            ))
     else:
         raise HTTPException(status_code=400, detail="Only .dxf and .str files are supported")
 
-    return {"imported_count": len(created), "strings": created}
+    # Atomic single-transaction insert (SEC-8-02): all strings validated before any DB write!
+    created_rows = []
+    try:
+        for s_name, verts, s_type, is_cl, layer_nm in pending_strings:
+            st = cad_svc.create_string(
+                site_id=site_id,
+                name=s_name,
+                vertices=verts,
+                string_type=s_type,
+                is_closed=is_cl,
+                layer=layer_nm,
+                commit=False,
+            )
+            created_rows.append(st)
+        db.commit()
+        for st in created_rows:
+            db.refresh(st)
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+    return {"imported_count": len(created_rows), "strings": [string_to_response(st) for st in created_rows]}
 
 
 @router.get("/site/{site_id}/export")

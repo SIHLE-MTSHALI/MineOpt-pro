@@ -4,6 +4,14 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.52.0 — 2026-12-29 — Wave 41: Durable Job Queue Leases, Fencing Tokens & Strict Finite Input Boundary
+
+- **GitHub Issue:** `#231`
+- **Key Changes:**
+  - `backend/migrations/versions/i5d9e0f1a2b3_wave41_durable_job_leases_and_fencing.py`, `backend/app/domain/models_schedule_results.py`, `backend/app/services/job_manager.py`, `backend/app/services/production_optimizer.py`, `backend/app/routers/optimization_router.py`, `backend/app/main.py`: `JOB-8-01` Option A durable leases, `fencing_token`, PG `FOR UPDATE SKIP LOCKED` / SQLite atomic UPDATE, heartbeat + `InterruptSolve()`, stale-lease reaper (startup/submit/cancel/sync), admin `force-fail`, durable sync lock with background heartbeat (`sync_lock_heartbeat`) and `finally:` release, bounded `time_limit_seconds`, SQLite `downgrade()` preserving partial unique `WHERE` indexes.
+  - `backend/app/routers/{block_model,borehole,cad_string,crs,flow,quality,raster,surface,surface_tools,wash_table}_router.py`, `backend/app/services/{ascii_grid_service,borehole_import_service,cad_string_service,report_branding,surface_service}.py`: `SEC-8-01/02` `allow_inf_nan=False` Query/Form params, `generate_contours` DoS guard, `wash_table` validate-before-delete + `bool` `mode="before"` validator + upper bounds, `quality/simulate` bounds + `quantiles` validator, atomic CAD import, CSV/XYZ/DXF/LandXML/GeoTIFF/ASC finite checks, borehole `TotalDepth=None`/`dip`/safe `float(qv)`/`site_id` scoping + 403/404 mapping, `flow_router` cross-tenant/network checks, `report_branding.py` `html.escape(meta_lines)`.
+  - Tests: `backend/tests/test_eighth_audit_wave41_jobs_inputs_security.py` (7 tests; 13/13 Wave 41+33 PASS, ruff clean, PG `--sql` upgrade/downgrade clean, live SQLite partial-index round-trip verified). 4 adversarial self-audit rounds converged to `Verdict: CLEAN` (0C/0H/0M/3L).
+
 ## v2.51.0 — 2026-12-29 — Wave 40: Conformal PSLG Watertight EOP, Indexed TIN, Pit Carving & Geometry Hygiene
 
 - **GitHub Issue:** `#230`

@@ -856,46 +856,55 @@ class SurfaceService:
         surface: TINSurface,
         interval: float = 5.0,
         min_elevation: Optional[float] = None,
-        max_elevation: Optional[float] = None
+        max_elevation: Optional[float] = None,
+        max_levels: int = 2000,
     ) -> List[Contour]:
         """
         Generate contour lines from a TIN surface.
-        
-        Uses edge intersection algorithm to find contour paths.
-        
-        Args:
-            surface: TIN surface
-            interval: Contour interval (meters)
-            min_elevation: Minimum contour elevation (auto if None)
-            max_elevation: Maximum contour elevation (auto if None)
-            
-        Returns:
-            List of Contour objects
+        Enforces strictly positive finite interval and a maximum contour-level cap (SEC-8-01).
         """
+        if not math.isfinite(interval) or interval <= 0.0:
+            raise ValueError(f"Contour interval must be finite and > 0 (got {interval!r})")
         extent_min, extent_max = surface.get_extent()
         
-        if min_elevation is None:
-            min_elevation = math.floor(extent_min.z / interval) * interval
-        if max_elevation is None:
-            max_elevation = math.ceil(extent_max.z / interval) * interval
+        if not (math.isfinite(extent_min.z) and math.isfinite(extent_max.z)):
+            raise ValueError("Surface elevation extent must be finite")
+        try:
+            q_min = extent_min.z / interval
+            q_max = extent_max.z / interval
+            if not (math.isfinite(q_min) and math.isfinite(q_max)):
+                raise ValueError("Contour interval is too small for surface elevation extent")
+            if min_elevation is None:
+                min_elevation = math.floor(q_min) * interval
+            if max_elevation is None:
+                max_elevation = math.ceil(q_max) * interval
+            if not (math.isfinite(min_elevation) and math.isfinite(max_elevation)):
+                raise ValueError("Contour elevation bounds must be finite")
+            if max_elevation < min_elevation:
+                return []
+            span = (max_elevation - min_elevation) / interval
+            if not math.isfinite(span):
+                raise ValueError("Contour span overflows numeric range")
+            est_levels = int(math.floor(span)) + 1
+        except OverflowError as exc:
+            raise ValueError("Contour interval overflows numeric range") from exc
+        if est_levels > max_levels:
+            raise ValueError(
+                f"Contour interval {interval} produces {est_levels} levels, exceeding maximum {max_levels}."
+            )
         
         contours = []
-        
-        # Generate contours for each elevation level
-        elevation = min_elevation
-        while elevation <= max_elevation:
+        for idx_l in range(est_levels):
+            elevation = min_elevation + idx_l * interval
+            if elevation > max_elevation + 1e-9:
+                break
             contour_points = self._extract_contour_at_elevation(surface, elevation)
-            
             if contour_points:
-                # Simple approach: collect all intersection points
-                # More sophisticated would chain them into connected lines
                 contours.append(Contour(
                     elevation=elevation,
                     points=contour_points,
                     is_closed=False
                 ))
-            
-            elevation += interval
         
         return contours
     

@@ -438,30 +438,32 @@ class BoreholeImportService:
         easting = float(values.get(mappings.get("Easting", "Easting"), 0))
         northing = float(values.get(mappings.get("Northing", "Northing"), 0))
         elevation = float(values.get(mappings.get("Elevation", "Elevation"), 0))
+        if not (math.isfinite(easting) and math.isfinite(northing) and math.isfinite(elevation)):
+            raise ValueError(f"Row {row_number} ({hole_id}): collar coordinates must be finite")
         
         total_depth = None
         depth_str = values.get(mappings.get("TotalDepth", "TotalDepth"), "")
-        if depth_str:
-            try:
-                total_depth = float(depth_str)
-            except ValueError:
-                pass
+        if depth_str is not None and str(depth_str).strip() != "":
+            td_val = float(depth_str)
+            if not math.isfinite(td_val) or td_val <= 0.0:
+                raise ValueError(f"Row {row_number} ({hole_id}): total_depth must be finite and > 0")
+            total_depth = td_val
         
         azimuth = 0.0
         az_str = values.get(mappings.get("Azimuth", "Azimuth"), "")
-        if az_str:
-            try:
-                azimuth = float(az_str)
-            except ValueError:
-                pass
+        if az_str is not None and str(az_str).strip() != "":
+            az_val = float(az_str)
+            if not math.isfinite(az_val):
+                raise ValueError(f"Row {row_number} ({hole_id}): azimuth must be finite")
+            azimuth = az_val % 360.0
         
         dip = -90.0
         dip_str = values.get(mappings.get("Dip", "Dip"), "")
-        if dip_str:
-            try:
-                dip = float(dip_str)
-            except ValueError:
-                pass
+        if dip_str is not None and str(dip_str).strip() != "":
+            dip_val = float(dip_str)
+            if not math.isfinite(dip_val) or not (-90.0 <= dip_val <= 90.0):
+                raise ValueError(f"Row {row_number} ({hole_id}): dip must be finite and in [-90, 90]")
+            dip = dip_val
         
         return CollarRecord(
             hole_id=hole_id,
@@ -488,6 +490,13 @@ class BoreholeImportService:
         depth = float(values.get(mappings.get("Depth", "Depth"), 0))
         azimuth = float(values.get(mappings.get("Azimuth", "Azimuth"), 0))
         dip = float(values.get(mappings.get("Dip", "Dip"), -90))
+        if not (math.isfinite(depth) and math.isfinite(azimuth) and math.isfinite(dip)):
+            raise ValueError(f"Row {row_number} ({hole_id}): survey values must be finite")
+        if depth < 0.0:
+            raise ValueError(f"Row {row_number} ({hole_id}): survey depth must be >= 0")
+        if not (-90.0 <= dip <= 90.0):
+            raise ValueError(f"Row {row_number} ({hole_id}): survey dip must be in [-90, 90]")
+        azimuth = azimuth % 360.0
         
         return SurveyRecord(
             hole_id=hole_id,
@@ -511,19 +520,26 @@ class BoreholeImportService:
         
         from_depth = float(values.get(mappings.get("From", "From"), 0))
         to_depth = float(values.get(mappings.get("To", "To"), 0))
+        if not (math.isfinite(from_depth) and math.isfinite(to_depth)):
+            raise ValueError(f"Row {row_number} ({hole_id}): assay from/to depths must be finite")
+        if from_depth < 0.0 or to_depth < from_depth:
+            raise ValueError(f"Row {row_number} ({hole_id}): invalid assay interval {from_depth}-{to_depth}")
         
         seam_name = values.get(mappings.get("Seam", "Seam"), "").strip() or None
         lithology = values.get(mappings.get("Lithology", "Lithology"), "").strip() or None
         
-        # Extract quality values
+        # Extract quality values (reject non-finite NaN/Inf strings — M-7)
         quality_values = {}
         for col in quality_columns:
             val_str = values.get(col, "")
-            if val_str:
+            if val_str is not None and str(val_str).strip() != "":
                 try:
-                    quality_values[col] = float(val_str)
+                    fv = float(val_str)
                 except ValueError:
-                    pass
+                    continue
+                if not math.isfinite(fv):
+                    raise ValueError(f"Row {row_number} ({hole_id}): quality column '{col}' must be finite (got '{val_str}')")
+                quality_values[col] = fv
         
         return IntervalRecord(
             hole_id=hole_id,
@@ -1065,11 +1081,12 @@ class BoreholeImportService:
         surveys: List[SurveyRecord],
         intervals: List[IntervalRecord],
         dtm_surface_id: Optional[str] = None,
+        site_id: Optional[str] = None,
     ) -> List[ImportValidationError]:
         """Comprehensive QA/QC validation including duplicates, overlaps, and optional DTM check."""
         issues = self.validate_records(collars, surveys, intervals)
 
-        # Finite / range checks on collars, surveys & intervals (G-15)
+        # Finite / range checks on collars, surveys & intervals (G-15, SEC-8-02)
         for c in collars:
             for fname, val in (
                 ("Easting", c.easting),
@@ -1077,6 +1094,8 @@ class BoreholeImportService:
                 ("Elevation", c.elevation),
                 ("TotalDepth", c.total_depth),
             ):
+                if fname == "TotalDepth" and val is None:
+                    continue
                 if val is None or not math.isfinite(float(val)):
                     issues.append(ImportValidationError(
                         hole_id=c.hole_id, field=fname,
@@ -1131,7 +1150,11 @@ class BoreholeImportService:
                     row_number=iv.row_number, severity="error",
                 ))
             for qk, qv in (iv.quality_values or {}).items():
-                if not math.isfinite(float(qv)):
+                try:
+                    fv = float(qv)
+                except (TypeError, ValueError):
+                    fv = float("nan")
+                if not math.isfinite(fv):
                     issues.append(ImportValidationError(
                         hole_id=iv.hole_id, field=qk,
                         message=f"Non-finite assay value '{qv}' for '{qk}'",
@@ -1177,10 +1200,16 @@ class BoreholeImportService:
                         )
                     )
 
-        # Optional Collar RL vs Topography DTM discrepancy check
+        # Optional Collar RL vs Topography DTM discrepancy check (reject missing/foreign DTM)
         if dtm_surface_id:
             from .surface_service import get_surface_service
+            from ..domain.models_surface import Surface as _Surf
 
+            surf_row = self.db.query(_Surf).filter(_Surf.surface_id == dtm_surface_id).first()
+            if surf_row is None:
+                raise ValueError(f"DTM surface '{dtm_surface_id}' not found")
+            if site_id and str(surf_row.site_id) != str(site_id):
+                raise ValueError(f"DTM surface '{dtm_surface_id}' does not belong to site '{site_id}'")
             surf_svc = get_surface_service(self.db)
             tin = surf_svc.load_surface(dtm_surface_id)
             if tin:
@@ -1270,7 +1299,7 @@ class BoreholeImportService:
 
         intervals = self._merge_lithology_and_assays(lith_intervals, assay_intervals)
 
-        qaqc_issues = self.check_qaqc(collars, surveys, intervals, dtm_surface_id=dtm_surface_id)
+        qaqc_issues = self.check_qaqc(collars, surveys, intervals, dtm_surface_id=dtm_surface_id, site_id=site_id)
         result.errors.extend([e for e in qaqc_issues if e.severity == "error"])
         result.warnings.extend([e for e in qaqc_issues if e.severity == "warning"])
 

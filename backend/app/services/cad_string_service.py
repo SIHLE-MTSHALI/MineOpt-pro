@@ -199,6 +199,7 @@ class CADStringService:
         elevation: float = None,
         surface_id: str = None,
         parent_string_id: str = None,
+        commit: bool = True,
     ) -> CADString:
         """
         Create a new CAD string.
@@ -254,8 +255,11 @@ class CADStringService:
         
         self.db.add(string)
         try:
-            self.db.commit()
-            self.db.refresh(string)
+            if commit:
+                self.db.commit()
+                self.db.refresh(string)
+            else:
+                self.db.flush()
         except Exception:
             self.db.rollback()
             raise

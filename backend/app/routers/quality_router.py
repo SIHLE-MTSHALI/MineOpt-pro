@@ -440,12 +440,22 @@ class SimulationRequest(FiniteBaseModel):
     """Request body for Monte Carlo simulation."""
     sources: List[SimulationSource]
     specs: Optional[List[SimulationSpec]] = None
-    n_simulations: int = 1000
+    n_simulations: int = Field(default=1000, ge=1, le=100_000)
     include_wash_plant: bool = False
-    wash_plant_yield: float = 0.85
-    wash_plant_yield_std: float = 0.02
+    wash_plant_yield: float = Field(default=0.85, ge=0.0, le=1.0)
+    wash_plant_yield_std: float = Field(default=0.02, ge=0.0, le=1.0)
     random_seed: Optional[int] = None
     quantiles: Optional[List[float]] = None
+
+    @field_validator("quantiles")
+    @classmethod
+    def _validate_quantiles(cls, v: Optional[List[float]]) -> Optional[List[float]]:
+        if v is None:
+            return None
+        for q in v:
+            if not math.isfinite(q) or q < 0.0 or q > 100.0:
+                raise ValueError(f"quantile must be finite and within [0, 100], got {q}")
+        return v
 
 
 @router.post("/simulate")

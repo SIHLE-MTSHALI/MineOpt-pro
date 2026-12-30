@@ -430,8 +430,8 @@ def resample_surface(request: ResampleRequest, db: Session = Depends(get_db)):
 @router.get("/slope", response_model=SlopeResponse)
 def get_slope_at_point(
     surface_id: str = Query(...),
-    x: float = Query(...),
-    y: float = Query(...),
+    x: float = Query(..., allow_inf_nan=False),
+    y: float = Query(..., allow_inf_nan=False),
     db: Session = Depends(get_db)
 ):
     """Calculate slope and aspect at a specific point."""
@@ -456,7 +456,7 @@ def get_slope_at_point(
 @router.get("/slope-map")
 def get_slope_map(
     surface_id: str = Query(...),
-    grid_spacing: float = Query(10.0, gt=0),
+    grid_spacing: float = Query(10.0, gt=0, allow_inf_nan=False),
     db: Session = Depends(get_db)
 ):
     """Generate a slope map for the entire surface."""

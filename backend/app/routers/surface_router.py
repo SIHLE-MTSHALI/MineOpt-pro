@@ -320,8 +320,8 @@ def list_surfaces_for_site(
 @router.get("/{surface_id}/query")
 def query_elevation(
     surface_id: str,
-    x: float = Query(...),
-    y: float = Query(...),
+    x: float = Query(..., allow_inf_nan=False),
+    y: float = Query(..., allow_inf_nan=False),
     db: Session = Depends(get_db)
 ):
     """Query elevation at a specific XY location on the surface."""
@@ -430,7 +430,7 @@ def calculate_seam_tonnage(
 @router.get("/{surface_id}/contours", response_model=List[ContourResponse])
 def generate_contours(
     surface_id: str,
-    interval: float = Query(5.0, description="Contour interval in meters"),
+    interval: float = Query(5.0, gt=0.0, allow_inf_nan=False, description="Contour interval in meters"),
     db: Session = Depends(get_db)
 ):
     """Generate contour lines for a surface."""
@@ -440,7 +440,10 @@ def generate_contours(
     if not tin:
         raise HTTPException(status_code=404, detail="Surface not found")
     
-    contours = service.generate_contours(tin, interval=interval)
+    try:
+        contours = service.generate_contours(tin, interval=interval)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     
     return [
         ContourResponse(
@@ -742,7 +745,7 @@ def import_surface_file(
     site_id: str = Form(...),
     name: Optional[str] = Form(None),
     surface_type: str = Form("terrain"),
-    max_edge_length: Optional[float] = Form(None),
+    max_edge_length: Optional[float] = Form(None, gt=0.0, allow_inf_nan=False),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: UserContext = Depends(get_current_user),
@@ -780,9 +783,12 @@ def import_surface_file(
                 verts.append((float(pt[0]), float(pt[1]), float(pt[2])))
             return v_map[key]
 
+        import math as _math_dxf
         fallback_pts: List[Tuple[float, float, float]] = []
         for ent in getattr(parsed, "entities", []) or []:
             e_pts = [(float(p.x), float(p.y), float(p.z)) for p in (getattr(ent, "points", []) or [])]
+            if any(not (_math_dxf.isfinite(px) and _math_dxf.isfinite(py) and _math_dxf.isfinite(pz)) for px, py, pz in e_pts):
+                raise HTTPException(status_code=422, detail="DXF surface contains non-finite coordinates (NaN/Inf)")
             if ent.entity_type == DXFEntityType.FACE3D and len(e_pts) >= 3:
                 idxs = [_add_v(p) for p in e_pts]
                 tris.append((idxs[0], idxs[1], idxs[2]))
@@ -834,11 +840,17 @@ def import_surface_file(
         pts_list: List[Tuple[float, float, float]] = []
         id_to_idx: Dict[str, int] = {}
         tris_list: List[Tuple[int, int, int]] = []
+        import math as _math_xml
         for elem in root.iter():
             tag = elem.tag.split("}")[-1]
             if tag == "P" and elem.text:
-                parts = [float(x) for x in elem.text.strip().split()]
+                try:
+                    parts = [float(x) for x in elem.text.strip().split()]
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail="LandXML <P> vertex contains non-numeric coordinates") from exc
                 if len(parts) >= 3:
+                    if not (_math_xml.isfinite(parts[0]) and _math_xml.isfinite(parts[1]) and _math_xml.isfinite(parts[2])):
+                        raise HTTPException(status_code=422, detail="LandXML surface contains non-finite coordinates (NaN/Inf)")
                     # LandXML order is typically Northing Easting Elevation
                     pid = elem.attrib.get("id", str(len(pts_list)))
                     id_to_idx[pid] = len(pts_list)
@@ -880,11 +892,18 @@ def import_surface_file(
                     arr = np.flipud(arr)
                 if float(src.transform.a) < 0:
                     arr = np.fliplr(arr)
+                import math as _math_tif
                 b = src.bounds
                 min_bx, max_bx = min(float(b.left), float(b.right)), max(float(b.left), float(b.right))
                 min_by, max_by = min(float(b.bottom), float(b.top)), max(float(b.bottom), float(b.top))
+                if not all(_math_tif.isfinite(v) for v in (min_bx, max_bx, min_by, max_by)):
+                    raise HTTPException(status_code=422, detail="GeoTIFF bounds contain non-finite values")
                 dx = (max_bx - min_bx) / max(out_w, 1)
                 dy = (max_by - min_by) / max(out_h, 1)
+                if not (_math_tif.isfinite(dx) and _math_tif.isfinite(dy) and dx > 0.0 and dy > 0.0):
+                    raise HTTPException(status_code=422, detail="GeoTIFF resolution must be finite and positive")
+                if np.any(np.isinf(arr)):
+                    raise HTTPException(status_code=422, detail="GeoTIFF raster contains infinite elevation values")
                 tin = svc.create_tin_from_grid(
                     grid_data=arr,
                     x_origin=min_bx + 0.5 * dx,
@@ -902,6 +921,7 @@ def import_surface_file(
         # CSV / XYZ / TXT survey points
         text = raw.decode("utf-8", errors="ignore")
         pts_csv: List[Tuple[float, float, float]] = []
+        import math as _math
         for line in io.StringIO(text):
             line_s = line.strip()
             if not line_s or line_s.startswith("#"):
@@ -911,9 +931,12 @@ def import_surface_file(
             if len(toks) < 3:
                 continue
             try:
-                pts_csv.append((float(toks[0]), float(toks[1]), float(toks[2])))
+                xv, yv, zv = float(toks[0]), float(toks[1]), float(toks[2])
             except ValueError:
                 continue
+            if not (_math.isfinite(xv) and _math.isfinite(yv) and _math.isfinite(zv)):
+                raise HTTPException(status_code=422, detail="CSV/XYZ surface file contains non-finite coordinates (NaN/Inf)")
+            pts_csv.append((xv, yv, zv))
         if len(pts_csv) < 3:
             raise HTTPException(status_code=400, detail="CSV/XYZ requires at least 3 valid (X, Y, Z) rows")
         tin = svc.create_tin_from_points(pts_csv, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)

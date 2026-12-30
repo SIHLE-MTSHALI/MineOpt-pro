@@ -327,8 +327,8 @@ def get_blocks_for_visualization(
     model_id: str,
     quality_field: Optional[str] = Query(None),
     k_level: Optional[int] = Query(None, description="Filter to specific Z level"),
-    min_value: Optional[float] = Query(None),
-    max_value: Optional[float] = Query(None),
+    min_value: Optional[float] = Query(None, allow_inf_nan=False),
+    max_value: Optional[float] = Query(None, allow_inf_nan=False),
     max_blocks: int = Query(8000, ge=100, le=50000, description="Maximum blocks returned (strided when exceeded)"),
     db: Session = Depends(get_db)
 ):
@@ -352,8 +352,8 @@ def get_blocks_for_visualization(
 @router.post("/{model_id}/activity-areas")
 def create_activity_areas(
     model_id: str,
-    min_value: float = Query(..., description="Minimum quality value"),
-    max_value: Optional[float] = Query(None),
+    min_value: float = Query(..., allow_inf_nan=False, description="Minimum quality value"),
+    max_value: Optional[float] = Query(None, allow_inf_nan=False),
     activity_type: str = Query("Coal Mining"),
     seam_name: Optional[str] = Query(None),
     db: Session = Depends(get_db)
