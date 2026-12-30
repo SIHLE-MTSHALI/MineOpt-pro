@@ -4,6 +4,19 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.062.000 — 2026-12-30 — Wave 51: Pillar 1B — Generalized Processing Circuits, Dynamic Quality Analytics & Commodity-Aware Reporting
+
+- **GitHub Issue:** `#247`
+- **Key Changes:**
+  - `backend/app/domain/models_processing.py`, `backend/app/domain/__init__.py`, `backend/migrations/versions/n0c4d5e6f7a8_wave51_processing_circuits.py`: `ProcessingCircuit` ORM + migration (`down_revision="m9b3c4d5e6f7"`).
+  - `backend/app/services/processing_circuit_service.py`, `backend/app/routers/flow_router.py`: `gravity_dms_tromp` (`invert_partition`), `grade_recovery_curve`, `size_fraction_split`, `direct_shipping_blend` with exact mass/elemental balance + post-separation derived formula re-evaluation + `/flow/processing-circuits/*` CRUD/simulate with `assert_site_access`.
+  - `backend/app/services/seam_modeling_service.py`, `backend/app/routers/geology_router.py`: dynamic X/Y/cutoff multi-quality analytics, derived interval formulas, correlation matrix, grade-tonnage curve, dynamic unit `field_means`, tenant `403`.
+  - `backend/app/services/compliance_report_service.py`: commodity-aware titles, `code_ref`, Table 1, CSV & HTML (`SANS 10320` strictly for `coal`).
+  - `frontend/src/services/api.js`, `GeologyToolsPanel.jsx`, `MaterialFlowPanel.jsx`: dynamic X/Y selectors, Grade-Tonnage table, unit summary columns, generalized Processing Circuit Simulator.
+  - Tests: `test_wave51_processing_analytics_reporting.py` (5 tests; `25/25` backend + PG offline `--sql` passed) + `Wave51AnalyticsAndProcessing.test.jsx`.
+
+---
+
 ## v2.061.000 — 2026-12-30 — Wave 50: Pillar 1A — Multi-Commodity Profiles, Living Glossary & Dynamic QualityField Core
 
 - **GitHub Issue:** `#246`

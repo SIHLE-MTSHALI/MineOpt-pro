@@ -588,10 +588,15 @@ export const geologyStudioAPI = {
     (await api.post('/geology/grid-math', payload)).data,
   getSeamCorrelation: async (siteId, limit = 80) =>
     (await api.get(`/geology/site/${siteId}/seam-correlation`, { params: { limit } })).data,
-  getQualityAnalytics: async (siteId, seamName = null) =>
+  getQualityAnalytics: async (siteId, seamName = null, opts = {}) =>
     (
       await api.get(`/geology/site/${siteId}/quality-analytics`, {
-        params: seamName ? { seam_name: seamName } : {},
+        params: {
+          ...(seamName ? { seam_name: seamName } : {}),
+          ...(opts?.x_field ? { x_field: opts.x_field } : {}),
+          ...(opts?.y_field ? { y_field: opts.y_field } : {}),
+          ...(opts?.cutoff_field ? { cutoff_field: opts.cutoff_field } : {}),
+        },
       })
     ).data,
 };
@@ -750,6 +755,14 @@ export const flowAPI = {
         payload
       )
     ).data,
+  listProcessingCircuits: async (siteId) =>
+    (await api.get(`/flow/processing-circuits/site/${siteId}`)).data,
+  createProcessingCircuit: async (payload) =>
+    (await api.post('/flow/processing-circuits', payload)).data,
+  deleteProcessingCircuit: async (circuitId) =>
+    (await api.delete(`/flow/processing-circuits/${circuitId}`)).data,
+  simulateProcessingCircuit: async (payload) =>
+    (await api.post('/flow/processing-circuits/simulate', payload)).data,
   saveLayout: async (networkId, layout) =>
     (await api.put(`/flow/networks/${networkId}/layout`, layout)).data,
   optimizeFlow: async (payload) => (await api.post('/flow/optimize', payload)).data,

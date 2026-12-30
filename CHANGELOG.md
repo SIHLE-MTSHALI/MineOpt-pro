@@ -4,6 +4,14 @@ All notable releases of **MineOpt Pro** are documented here.
 
 The single source of truth for the application version is [`VERSION`](VERSION) (loaded at runtime by `backend/app/version.py` and mirrored in `frontend/package.json`). Version numbering follows the strategic effort-proportional SemVer policy in [`docs/RELEASE_POLICY.md`](docs/RELEASE_POLICY.md). Detailed per-milestone engineering notes, audit IDs, and verification outputs are tracked in [`docs/ENGINEERING_LOG.md`](docs/ENGINEERING_LOG.md).
 
+## [2.062.000] — 2026-12-30 (Wave 51: Pillar 1B — Generalized Processing Circuits, Dynamic Quality Analytics & Commodity-Aware Reporting)
+
+### Added & Fixed
+- **Generalized `ProcessingCircuit` Model & Physics Engine (`n0c4d5e6f7a8`, `processing_circuit_service.py`)**: Added `processing_circuits` table and Alembic migration `n0c4d5e6f7a8` (SQLite & PostgreSQL round-trip + offline `--sql` verified). Implemented 4 physics modes with exact mass/elemental balance closure and post-separation derived formula re-evaluation (`Cr_Fe_Ratio`, `LSF`, `SiM`, `AM`, `Mn_Fe_Ratio`, `A_S_Ratio`, `MER`): `gravity_dms_tromp` (Whiten/Tromp partition with `invert_partition=True` for heavy-mineral sink recovery), `grade_recovery_curve`, `size_fraction_split`, and `direct_shipping_blend`. Added `/flow/processing-circuits/*` CRUD + simulation routes with `assert_site_access` cross-tenant `403` enforcement.
+- **Dynamic Multi-Quality Geology Analytics (`seam_modeling_service.py`, `geology_router.py`)**: Extended `GET /geology/site/{site_id}/quality-analytics` with `x_field`, `y_field`, `cutoff_field`, tenant `403` check, per-interval derived formula evaluation, pairwise Pearson `correlation_matrix` (top 8 fields), 6-step `grade_tonnage` cutoff curve, dynamic `field_means` per geological unit, and coal `Ash`/`CV` backward compatibility.
+- **Commodity-Aware `SAMREC (2016)` / `JORC (2012)` Reporting (`compliance_report_service.py`)**: Preserves `SANS 10320`, `Coal`, `Seam`, and `CHPP` strictly for `coal` sites; localizes report titles, Table 1 `code_ref`/`criterion`/`commentary`, CSV headers/rows, and HTML templates for non-coal profiles (zero `SANS 10320`, `Coal`, or `CHPP` leakage).
+- **Frontend UI & Tests**: Added `flowAPI.*ProcessingCircuit*` and dynamic `geologyStudioAPI.getQualityAnalytics` options in `api.js`; added dynamic X/Y field selectors, Grade-Tonnage cutoff table, and commodity-aware unit summary columns in `GeologyToolsPanel.jsx`; added generalized **Processing Circuit Simulator** card (`Run Generalized Circuit`) in `MaterialFlowPanel.jsx`. Added `backend/tests/test_wave51_processing_analytics_reporting.py` (5 oracle/authz/migration tests) and `frontend/src/__tests__/Wave51AnalyticsAndProcessing.test.jsx`.
+
 ## [2.061.000] — 2026-12-30 (Wave 50: Pillar 1A — Multi-Commodity Profiles, Living Glossary & Dynamic QualityField Core)
 
 ### Added & Fixed

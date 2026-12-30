@@ -14,6 +14,7 @@ from ..database import get_db
 from ..domain import models_core, models_resource
 from ..services.compositing_service import CompositingService
 from ..services.seam_modeling_service import SeamModelingService
+from ..services.security import UserContext, assert_site_access, get_current_user
 
 router = APIRouter(prefix="/geology", tags=["Geology"])
 
@@ -206,12 +207,27 @@ def get_seam_correlation_matrix(site_id: str, limit: int = 80, db: Session = Dep
 
 
 @router.get("/site/{site_id}/quality-analytics")
-def get_quality_analytics(site_id: str, seam_name: Optional[str] = None, db: Session = Depends(get_db)):
-    """Return Ash vs CV linear regression, seam stats, and E-W / N-S swath validation profiles."""
+def get_quality_analytics(
+    site_id: str,
+    seam_name: Optional[str] = None,
+    x_field: Optional[str] = None,
+    y_field: Optional[str] = None,
+    cutoff_field: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Return dynamic multi-quality regression (R^2), correlation matrix, grade-tonnage, unit stats & E-W / N-S swath profiles."""
+    assert_site_access(db, current_user, site_id, resource_type="site", resource_id=site_id)
     if not db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
     try:
-        return SeamModelingService(db).get_quality_analytics(site_id, seam_name=seam_name)
+        return SeamModelingService(db).get_quality_analytics(
+            site_id,
+            seam_name=seam_name,
+            x_field=x_field,
+            y_field=y_field,
+            cutoff_field=cutoff_field,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

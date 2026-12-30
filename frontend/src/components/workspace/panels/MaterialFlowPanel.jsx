@@ -23,6 +23,7 @@ import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
 import { useAsyncContextGuard } from '../../../hooks/useAsyncContextGuard';
+import { useCommodityTerminology } from '../../../hooks/useCommodityTerminology';
 
 const SUB_TABS = [
   { id: 'canvas', label: 'Network Canvas' },
@@ -92,7 +93,14 @@ function formatTonnesShort(val) {
 
 export default function MaterialFlowPanel() {
   const { currentSiteId } = useSite();
+  const terminology = useCommodityTerminology();
   const { showToast } = useToast();
+  const [procCircuitType, setProcCircuitType] = useState('grade_recovery_curve');
+  const [procFeedTonnes, setProcFeedTonnes] = useState('100000');
+  const [procMassPull, setProcMassPull] = useState('65');
+  const [procRecovery, setProcRecovery] = useState('84');
+  const [procResult, setProcResult] = useState(null);
+  const [procBusy, setProcBusy] = useState(false);
   const activeMode = useWorkspaceStore((s) => s.activeMode);
   const setActiveMode = useWorkspaceStore((s) => s.setActiveMode);
   const setSelectedEntity = useWorkspaceStore((s) => s.setSelectedEntity);
@@ -1170,6 +1178,140 @@ export default function MaterialFlowPanel() {
 
         {activeSubTab === 'washplant' && (
           <div className="flex-1 overflow-auto p-3 space-y-3">
+            {/* Wave 51: Generalized Multi-Commodity Processing Circuit Simulator */}
+            <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/45 p-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-[11px]">
+                  {terminology.plant_label} — Generalized Processing Circuit Simulator
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <select
+                    aria-label="Processing Circuit Type"
+                    value={procCircuitType}
+                    onChange={(e) => setProcCircuitType(e.target.value)}
+                    className="h-6 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] px-1.5 text-[11px]"
+                  >
+                    <option value="gravity_dms_tromp">Gravity / DMS Tromp Partition</option>
+                    <option value="grade_recovery_curve">Grade-Recovery Curve</option>
+                    <option value="size_fraction_split">Size Fraction / Lump-Fines Split</option>
+                    <option value="direct_shipping_blend">Direct Shipping / Crushing Blend</option>
+                  </select>
+                  <input
+                    aria-label="Circuit Feed Tonnes"
+                    type="number"
+                    min="0"
+                    value={procFeedTonnes}
+                    onChange={(e) => setProcFeedTonnes(e.target.value)}
+                    className="h-6 w-24 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] px-1.5 text-[11px] tabular-nums"
+                  />
+                  {procCircuitType === 'grade_recovery_curve' && (
+                    <>
+                      <input
+                        aria-label="Mass Pull Percent"
+                        type="number"
+                        step="0.1"
+                        value={procMassPull}
+                        onChange={(e) => setProcMassPull(e.target.value)}
+                        title="Mass Pull %"
+                        className="h-6 w-16 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] px-1.5 text-[11px] tabular-nums"
+                      />
+                      <input
+                        aria-label="Recovery Percent"
+                        type="number"
+                        step="0.1"
+                        value={procRecovery}
+                        onChange={(e) => setProcRecovery(e.target.value)}
+                        title="Recovery %"
+                        className="h-6 w-16 rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] px-1.5 text-[11px] tabular-nums"
+                      />
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={procBusy || !flowAPI.simulateProcessingCircuit}
+                    onClick={async () => {
+                      setProcBusy(true);
+                      try {
+                        const keyField = terminology.key_grade_field || 'Grade';
+                        const feedT = Number(procFeedTonnes) || 0;
+                        let parameters = {};
+                        let feedQuality = { [keyField]: terminology.isCoal ? 23.0 : 42.0 };
+                        if (procCircuitType === 'grade_recovery_curve') {
+                          parameters = {
+                            key_grade_field: keyField,
+                            mass_pull_pct: Number(procMassPull) || 65,
+                            recovery_pct: Number(procRecovery) || 84,
+                          };
+                        } else if (procCircuitType === 'gravity_dms_tromp') {
+                          parameters = {
+                            cutpoint_rd: terminology.isCoal ? 1.5 : 3.2,
+                            ep_imperfection: 0.04,
+                            invert_partition: !terminology.isCoal,
+                            fractions: terminology.isCoal
+                              ? [
+                                  { rd: 1.35, mass_pct: 55, quality: { [keyField]: 26.5 } },
+                                  { rd: 1.55, mass_pct: 25, quality: { [keyField]: 21.0 } },
+                                  { rd: 1.90, mass_pct: 20, quality: { [keyField]: 11.0 } },
+                                ]
+                              : [
+                                  { rd: 2.75, mass_pct: 35, quality: { [keyField]: 18.0 } },
+                                  { rd: 3.30, mass_pct: 30, quality: { [keyField]: 36.0 } },
+                                  { rd: 3.90, mass_pct: 35, quality: { [keyField]: 48.0 } },
+                                ],
+                          };
+                        } else if (procCircuitType === 'size_fraction_split') {
+                          parameters = {
+                            streams: [
+                              { name: 'Lump', mass_pct: 45, grade_factors: { [keyField]: 1.04 } },
+                              { name: 'Fines', mass_pct: 40, grade_factors: { [keyField]: 0.98 } },
+                              { name: 'Ultrafines', mass_pct: 15, is_reject: true, grade_factors: { [keyField]: 0.72 } },
+                            ],
+                          };
+                        } else {
+                          parameters = { dust_loss_pct: 1.5, moisture_delta_pct: 0.0 };
+                        }
+                        const res = await flowAPI.simulateProcessingCircuit({
+                          site_id: currentSiteId || undefined,
+                          circuit_type: procCircuitType,
+                          feed_tonnes: feedT,
+                          feed_quality: feedQuality,
+                          parameters,
+                        });
+                        setProcResult(res);
+                      } catch (err) {
+                        showToast(err?.response?.data?.detail || 'Processing circuit simulation failed', 'error');
+                      } finally {
+                        setProcBusy(false);
+                      }
+                    }}
+                    className="h-6 rounded bg-[var(--accent-primary)] px-2.5 text-[11px] font-medium text-white disabled:opacity-50"
+                  >
+                    {procBusy ? 'Running…' : 'Run Generalized Circuit'}
+                  </button>
+                </div>
+              </div>
+              {procResult && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums pt-1">
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">Yield / Mass Pull</div>
+                    <div className="font-semibold text-emerald-400">{procResult.yield_pct}%</div>
+                  </div>
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">{terminology.product_label}</div>
+                    <div className="font-semibold">{Number(procResult.product_tonnes).toLocaleString()} t</div>
+                  </div>
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">{terminology.reject_label}</div>
+                    <div className="font-semibold">{Number(procResult.reject_tonnes).toLocaleString()} t</div>
+                  </div>
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
+                    <div className="text-[9px] text-[var(--text-muted)] uppercase">Balance Error</div>
+                    <div className="font-semibold">{procResult.mass_balance_error_t} t</div>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-0)]/40 p-2.5 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">

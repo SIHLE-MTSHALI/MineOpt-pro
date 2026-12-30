@@ -1,7 +1,7 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.061.000`.**
-> Total mounted operations: **454** across **37** router tags.
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.062.000`.**
+> Total mounted operations: **458** across **37** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 
 ## Authentication
@@ -268,6 +268,10 @@
 | `PUT` | `/flow/nodes/{node_id}/position` | JWT + Site Scope | Update Node Position |
 | `DELETE` | `/flow/objectives/{objective_id}` | JWT + Site Scope | Delete Objective |
 | `POST` | `/flow/optimize` | JWT + Site Scope | Optimize Material Flow |
+| `POST` | `/flow/processing-circuits` | JWT + Site Scope | Create Processing Circuit |
+| `POST` | `/flow/processing-circuits/simulate` | JWT + Site Scope | Simulate Generalized Processing Circuit |
+| `GET` | `/flow/processing-circuits/site/{site_id}` | JWT + Site Scope | List Processing Circuits |
+| `DELETE` | `/flow/processing-circuits/{circuit_id}` | JWT + Site Scope | Delete Processing Circuit |
 | `GET` | `/flow/results/{schedule_version_id}` | JWT + Site Scope | Get Flow Optimization Results |
 | `POST` | `/flow/wash-plants/simulate-circuit` | JWT + Site Scope | Simulate Generic Chpp Circuit |
 | `POST` | `/flow/wash-plants/{node_id}/simulate-circuit` | JWT + Site Scope | Simulate Node Chpp Circuit |
