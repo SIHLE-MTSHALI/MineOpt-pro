@@ -189,6 +189,26 @@ def weasyprint_available() -> bool:
         return False
 
 
+def _ensure_ccw(pts: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """Deduplicate consecutive identical points and enforce counter-clockwise 2D winding."""
+    dedup: List[Tuple[float, float]] = []
+    for p in pts:
+        if not dedup or (abs(p[0] - dedup[-1][0]) > 1e-9 or abs(p[1] - dedup[-1][1]) > 1e-9):
+            dedup.append(p)
+    if len(dedup) > 2 and abs(dedup[0][0] - dedup[-1][0]) <= 1e-9 and abs(dedup[0][1] - dedup[-1][1]) <= 1e-9:
+        dedup.pop()
+    if len(dedup) < 3:
+        return []
+    area2 = sum(
+        dedup[i][0] * dedup[(i + 1) % len(dedup)][1]
+        - dedup[(i + 1) % len(dedup)][0] * dedup[i][1]
+        for i in range(len(dedup))
+    )
+    if abs(area2) <= 1e-12:
+        return []
+    return dedup if area2 > 0.0 else list(reversed(dedup))
+
+
 def _svg_pit_map_html(areas: List[Dict[str, Any]], area_states: Dict[str, Dict[str, Any]], width: int = 560, height: int = 240) -> str:
     """Render a static 2D SVG pit progression snapshot for PDF/HTML embedding."""
     all_pts: List[Tuple[float, float]] = []
@@ -216,7 +236,9 @@ def _svg_pit_map_html(areas: List[Dict[str, Any]], area_states: Dict[str, Dict[s
         "future": ("#334155", "#475569", 0.35),
     }
     polys = []
-    for a in areas:
+    # Sort ascending by top_rl so lower benches draw first and upper benches render cleanly on top
+    ordered_areas = sorted(areas, key=lambda a: (float(a.get("top_rl") or 0.0), str(a.get("area_id") or "")))
+    for a in ordered_areas:
         pts = a.get("polygon") or []
         if len(pts) < 3:
             continue
@@ -327,11 +349,10 @@ class ScheduleExportService:
             flows = []
             decs = []
 
-        # EXP-8-02: Recompute cumulative KPIs, strip ratio, and per-area cumulative fields strictly over the selected subset!
+        # EXP-8-02 / EXP-9-01: Recompute period-subset rollup KPIs while PRESERVING canonical
+        # Playback4DService per-area cumulative progress (cum_mined_tonnes, mined_fraction, prev_top_rl, current_top_rl, state).
         subset_total_t = sum(float(f["kpis"]["period_total_t"]) for f in pb["period_frames"])
         cum_coal = cum_waste = cum_total = 0.0
-        area_cum_map: Dict[str, float] = {}
-        area_lookup = {a["area_id"]: a for a in pb["areas"]}
         for f in pb["period_frames"]:
             cum_coal += float(f["kpis"]["period_coal_t"])
             cum_waste += float(f["kpis"]["period_waste_t"])
@@ -342,45 +363,85 @@ class ScheduleExportService:
             f["kpis"]["cum_strip_ratio"] = round(cum_waste / cum_coal, 3) if cum_coal > 0.0 else None
             f["kpis"]["pct_complete"] = round((cum_total / subset_total_t) * 100.0, 2) if subset_total_t > 0.0 else 0.0
             active_cnt = partial_cnt = mined_cnt = 0
-            for aid, st in (f.get("area_states") or {}).items():
-                pt = float(st.get("period_tonnes") or 0.0)
-                if pt > 0.0:
-                    area_cum_map[aid] = area_cum_map.get(aid, 0.0) + pt
-                subset_cum = round(area_cum_map.get(aid, 0.0), 2)
-                st["cum_mined_tonnes"] = subset_cum
-                a_meta = area_lookup.get(aid) or {}
-                tot_a = float(a_meta.get("total_planned_tonnes") or 0.0)
-                if tot_a > 0.0:
-                    mf = min(1.0, max(0.0, subset_cum / tot_a))
-                    st["mined_fraction"] = round(mf, 4)
-                    if "top_rl" in a_meta and "bottom_rl" in a_meta:
-                        z_t = float(a_meta["top_rl"])
-                        z_b = float(a_meta["bottom_rl"])
-                        st["current_top_rl"] = round(z_t - mf * max(0.0, z_t - z_b), 3)
-                if period_ids:
-                    if pt > 0.0:
-                        st["state"] = "active_coal" if a_meta.get("is_coal") else "active_waste"
-                        active_cnt += 1
-                    elif subset_cum > 0.0:
-                        if tot_a > 0.0 and subset_cum >= tot_a - 1e-6:
-                            st["state"] = "mined"
-                            mined_cnt += 1
-                        else:
-                            st["state"] = "partial"
-                            partial_cnt += 1
-                    else:
-                        st["state"] = "future"
-                else:
-                    stv = st.get("state")
-                    if stv in {"active_coal", "active_waste"}:
-                        active_cnt += 1
-                    elif stv == "partial":
+            for _aid, st in (f.get("area_states") or {}).items():
+                pt_st = float(st.get("period_tonnes") or 0.0)
+                stv = st.get("state")
+                if pt_st > 1e-6:
+                    active_cnt += 1
+                    if stv == "partial":
                         partial_cnt += 1
-                    elif stv == "mined":
-                        mined_cnt += 1
+                elif stv == "partial":
+                    partial_cnt += 1
+                elif stv == "mined":
+                    mined_cnt += 1
             f["kpis"]["active_area_count"] = active_cnt
             f["kpis"]["partial_area_count"] = partial_cnt
             f["kpis"]["mined_area_count"] = mined_cnt
+
+        # EXP-9-05: Compute shared DST-aware task durations once across XLSX, CSV ZIP, and MSP XML
+        from ..domain.models_calendar import Calendar as _Cal, Period as _Per
+        from .time_contract import (
+            period_utc_bounds as _p_utc_bounds,
+            resolve_site_timezone as _resolve_site_tz,
+            to_utc_aware as _to_utc_aware,
+        )
+        site_default_tz = _resolve_site_tz(self.db, sv.site_id)
+        period_by_id: Dict[str, _Per] = {}
+        cal_tz_by_id: Dict[str, str] = {}
+        all_task_pids = sorted({t.period_id for t in tasks if t.period_id})
+        if all_task_pids:
+            p_rows = self.db.query(_Per).filter(_Per.period_id.in_(all_task_pids)).all()
+            cal_ids = sorted({p_row.calendar_id for p_row in p_rows if p_row.calendar_id})
+            cal_by_id = (
+                {c.calendar_id: c for c in self.db.query(_Cal).filter(_Cal.calendar_id.in_(cal_ids)).all()}
+                if cal_ids
+                else {}
+            )
+            for p_row in p_rows:
+                period_by_id[p_row.period_id] = p_row
+                if p_row.calendar_id not in cal_tz_by_id:
+                    cal_row = cal_by_id.get(p_row.calendar_id)
+                    cal_tz_by_id[p_row.calendar_id] = (
+                        _resolve_site_tz(self.db, sv.site_id, calendar=cal_row)
+                        if cal_row is not None
+                        else site_default_tz
+                    )
+
+        def _compute_task_dur_hours(t_obj: Task) -> float:
+            tags = t_obj.kpi_tags if isinstance(t_obj.kpi_tags, dict) else None
+            if tags and isinstance(tags.get("start_utc"), str) and isinstance(tags.get("end_utc"), str):
+                try:
+                    su_t = datetime.datetime.fromisoformat(tags["start_utc"].replace("Z", "+00:00"))
+                    eu_t = datetime.datetime.fromisoformat(tags["end_utc"].replace("Z", "+00:00"))
+                    if su_t.tzinfo is None:
+                        su_t = su_t.replace(tzinfo=datetime.timezone.utc)
+                    if eu_t.tzinfo is None:
+                        eu_t = eu_t.replace(tzinfo=datetime.timezone.utc)
+                    return max(0.0, (eu_t - su_t).total_seconds() / 3600.0)
+                except ValueError:
+                    pass
+            p_obj = period_by_id.get(t_obj.period_id) if t_obj.period_id else None
+            t_tz = cal_tz_by_id.get(p_obj.calendar_id, site_default_tz) if p_obj is not None else site_default_tz
+            if t_obj.start_datetime is not None and t_obj.end_datetime is not None:
+                if (
+                    p_obj is not None
+                    and t_obj.start_datetime == p_obj.start_datetime
+                    and t_obj.end_datetime == p_obj.end_datetime
+                ):
+                    p_su, p_eu = _p_utc_bounds(p_obj, t_tz)
+                    if p_su is not None and p_eu is not None:
+                        return max(0.0, (p_eu - p_su).total_seconds() / 3600.0)
+                s_u = _to_utc_aware(t_obj.start_datetime, t_tz, strict_dst=False)
+                e_u = _to_utc_aware(t_obj.end_datetime, t_tz, strict_dst=False)
+                return max(0.0, (e_u - s_u).total_seconds() / 3600.0)
+            if p_obj is not None:
+                p_su, p_eu = _p_utc_bounds(p_obj, t_tz)
+                if p_su is not None and p_eu is not None:
+                    return max(0.0, (p_eu - p_su).total_seconds() / 3600.0)
+                return max(0.0, float(p_obj.calculated_duration_hours or 0.0))
+            return 0.0
+
+        task_duration_map: Dict[str, float] = {t.task_id: round(_compute_task_dur_hours(t), 4) for t in tasks}
 
         resources = {r.resource_id: r for r in self.db.query(Resource).filter(Resource.site_id == sv.site_id).all()}
 
@@ -515,10 +576,13 @@ class ScheduleExportService:
             "playback": pb,
             "active_areas": active_areas,
             "period_filter": active_pids if period_ids else None,
+            "area_progress_scope": "canonical_full_schedule",
+            "period_kpis_scope": "filtered_subset" if period_ids else "full_schedule",
             "has_horizon": has_horizon,
             "shifts_scope": shifts_scope,
             "excluded_untagged_shift_count": excluded_untagged_shift_count,
             "tasks": tasks,
+            "task_duration_map": task_duration_map,
             "resources": resources,
             "flows": flows,
             "decisions": decs,
@@ -607,15 +671,25 @@ class ScheduleExportService:
                             "name": a["name"],
                             "bench_level": a["bench_level"],
                             "is_coal": a["is_coal"],
+                            "top_rl": a["top_rl"],
                             "polygon": a["polygon"],
                         }
-                        for a in areas
+                        for a in sorted(areas, key=lambda x: (float(x.get("top_rl") or 0.0), str(x.get("area_id") or "")))
                     ],
                     "frames": [
                         {
                             "name": f["period_name"],
                             "kpis": f["kpis"],
                             "states": {aid: st["state"] for aid, st in f["area_states"].items()},
+                            "progress": {
+                                aid: {
+                                    "state": st["state"],
+                                    "mined_fraction": st.get("mined_fraction"),
+                                    "cum_mined_tonnes": st.get("cum_mined_tonnes"),
+                                    "current_top_rl": st.get("current_top_rl"),
+                                }
+                                for aid, st in f["area_states"].items()
+                            },
                         }
                         for f in frames
                     ],
@@ -958,7 +1032,7 @@ render(0);
                 f["kpis"]["period_coal_t"],
                 f["kpis"]["period_waste_t"],
                 f["kpis"]["period_total_t"],
-                f["kpis"]["period_strip_ratio"] if f["kpis"]["period_strip_ratio"] is not None else 0.0,
+                f["kpis"]["period_strip_ratio"],
                 f["kpis"]["cum_total_t"],
                 f["kpis"]["pct_complete"],
             ])
@@ -1005,7 +1079,7 @@ render(0);
                 r_obj.name if r_obj else (t.resource_id or ""),
                 t.task_type or "",
                 float(t.planned_quantity or 0.0),
-                float(t.duration_hours or 0.0),
+                b["task_duration_map"].get(t.task_id, float(t.duration_hours or 0.0)),
                 t.status or "",
             ])
         _autofit(ws3)
@@ -1093,23 +1167,6 @@ render(0);
         pb = b["playback"]
         frames = pb["period_frames"]
         areas = b.get("active_areas", pb["areas"])
-
-        def _ensure_ccw(pts: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
-            # Deduplicate consecutive identical points
-            dedup: List[Tuple[float, float]] = []
-            for p in pts:
-                if not dedup or (abs(p[0] - dedup[-1][0]) > 1e-9 or abs(p[1] - dedup[-1][1]) > 1e-9):
-                    dedup.append(p)
-            if len(dedup) > 2 and abs(dedup[0][0] - dedup[-1][0]) <= 1e-9 and abs(dedup[0][1] - dedup[-1][1]) <= 1e-9:
-                dedup.pop()
-            if len(dedup) < 3:
-                return []
-            area2 = sum(
-                dedup[i][0] * dedup[(i + 1) % len(dedup)][1]
-                - dedup[(i + 1) % len(dedup)][0] * dedup[i][1]
-                for i in range(len(dedup))
-            )
-            return dedup if area2 >= 0.0 else list(reversed(dedup))
 
         def _cap_triangles(pts_2d: List[Tuple[float, float]]) -> List[List[Tuple[float, float]]]:
             if len(pts_2d) < 3:
@@ -1212,15 +1269,14 @@ render(0);
 
             if active_entries:
                 if actual_depth > 1e-6:
-                    tot_area_t = sum(pt for _idx, pt in active_entries)
-                    cur_top = z_top
-                    cum_frac = 0.0
-                    for i_ent, (f_idx, pt) in enumerate(active_entries):
+                    # EXP-9-01: Emit canonical Playback4DService cumulative RL slices [current_top_rl, prev_top_rl]
+                    for f_idx, _pt in active_entries:
                         fr = frames[f_idx]
-                        frac = (pt / tot_area_t) if tot_area_t > 0.0 else (1.0 / len(active_entries))
-                        cum_frac = min(1.0, cum_frac + frac)
-                        slice_bot = z_bot if i_ent == len(active_entries) - 1 else max(z_bot, z_top - actual_depth * cum_frac)
-                        rt, rb = round(cur_top, 4), round(slice_bot, 4)
+                        st = (fr.get("area_states") or {}).get(a["area_id"]) or {}
+                        raw_top = float(st.get("prev_top_rl", z_top))
+                        raw_bot = float(st.get("current_top_rl", raw_top))
+                        rt = round(min(z_top, max(z_bot, raw_top)), 4)
+                        rb = round(min(rt, max(z_bot, raw_bot)), 4)
                         if rb < rt:
                             p_num = int(fr.get("period_index", f_idx)) + 1
                             layer_name = f"SCHED_P{p_num:02d}_{mat_tag}"
@@ -1232,7 +1288,6 @@ render(0);
                                 f"{a['name']} ({a['bench_level']}) P{p_num}",
                                 color,
                             )
-                            cur_top = slice_bot
                 # Skip degenerate/reversed RL scheduled areas instead of fabricating a 1m SCHED_UNSCHED solid (W43-L2)
             else:
                 if z_bot < z_top:
@@ -1367,6 +1422,10 @@ render(0);
                             f"GeoJSON coordinate ({x}, {y}) for area '{a['name']}' is non-finite."
                         )
                     ring.append([x, y])
+            ring_ccw = _ensure_ccw([(pt[0], pt[1]) for pt in ring])
+            if len(ring_ccw) < 3:
+                continue
+            ring = [[p_xy[0], p_xy[1]] for p_xy in ring_ccw]
             if ring[0] != ring[-1]:
                 ring.append(list(ring[0]))
             st = (last_frame["area_states"].get(a["area_id"]) if last_frame else {}) or {}
@@ -1400,6 +1459,10 @@ render(0);
                     "planned_tonnes": planned_t_out,
                     "first_period_idx": first_pi,
                     "last_period_idx": last_pi,
+                    "state": st.get("state", "future"),
+                    "mined_fraction": st.get("mined_fraction", 0.0),
+                    "cum_mined_tonnes": st.get("cum_mined_tonnes", 0.0),
+                    "current_top_rl": st.get("current_top_rl", a["top_rl"]),
                     "ash_pct": ash_val,
                     "cv_mj_kg": cv_val,
                 },
@@ -1446,31 +1509,9 @@ render(0);
 
         assignments_el = ET.SubElement(proj, f"{{{ns}}}Assignments")
         a_uid = 1
-        from .time_contract import elapsed_hours_between as _el_h_between, resolve_site_timezone as _res_tz
-        from ..domain.models_calendar import Calendar as _Calendar, Period as _Period
-        site_id_msp = b["version"].site_id
-        default_site_tz = _res_tz(self.db, site_id_msp)
-        all_msp_pids = list({
-            p["period_id"] for p in b["playback"]["periods"] if p.get("period_id")
-        } | {
-            t.period_id for t_list in tasks_by_period.values() for t in t_list if t.period_id
-        })
-        tz_by_period: Dict[str, str] = {}
-        if all_msp_pids:
-            for pid_row, cal_tz_row in (
-                self.db.query(_Period.period_id, _Calendar.timezone)
-                .outerjoin(_Calendar, _Calendar.calendar_id == _Period.calendar_id)
-                .filter(_Period.period_id.in_(all_msp_pids))
-                .all()
-            ):
-                if pid_row:
-                    tz_by_period[pid_row] = cal_tz_row or default_site_tz
-
         for p in b["playback"]["periods"]:
             p_uid = uid
             pid_key = p["period_id"]
-            if pid_key not in tz_by_period:
-                tz_by_period[pid_key] = default_site_tz
             period_uid_map[pid_key] = p_uid
             t_el = ET.SubElement(tasks_el, f"{{{ns}}}Task")
             ET.SubElement(t_el, f"{{{ns}}}UID").text = str(p_uid)
@@ -1491,20 +1532,11 @@ render(0);
                 ET.SubElement(c_el, f"{{{ns}}}Name").text = _xml_safe(f"{a_name} ({float(task.planned_quantity or 0):,.0f}t)")
                 ET.SubElement(c_el, f"{{{ns}}}OutlineLevel").text = "2"
                 ET.SubElement(c_el, f"{{{ns}}}Summary").text = "0"
-                # EXP-8-01: Compute MSP XML Duration using cached period timezone & DST-aware UTC elapsed hours!
-                raw_hrs = None
-                if task.start_datetime and task.end_datetime:
-                    t_pid_key = task.period_id or p.get("period_id")
-                    t_tz = tz_by_period.get(t_pid_key, default_site_tz)
-                    try:
-                        raw_hrs = max(0.0, _el_h_between(task.start_datetime, task.end_datetime, t_tz))
-                    except ValueError:
-                        raw_hrs = max(0.0, (task.end_datetime - task.start_datetime).total_seconds() / 3600.0)
-                if raw_hrs is None or float(raw_hrs) <= 0.0:
-                    raw_hrs = task.duration_hours
-                if raw_hrs is None or float(raw_hrs) <= 0.0:
-                    raw_hrs = float(p["duration_hours"] or 8.0)
-                total_mins = max(1, int(round(float(raw_hrs) * 60.0)))
+                # EXP-9-05: Shared DST-aware task duration matching XLSX & CSV ZIP (incl. 0h parity)
+                raw_hrs = b["task_duration_map"].get(task.task_id)
+                if raw_hrs is None:
+                    raw_hrs = float(p["duration_hours"] or 0.0)
+                total_mins = max(0, int(round(float(raw_hrs) * 60.0)))
                 d_h, d_m = divmod(total_mins, 60)
                 ET.SubElement(c_el, f"{{{ns}}}Duration").text = f"PT{d_h}H{d_m}M0S"
                 t_start = task.start_datetime.isoformat()[:19] if task.start_datetime else (p["start_datetime"][:19] if p["start_datetime"] else None)
@@ -1557,7 +1589,7 @@ render(0);
                         [
                             t.task_id, t.period_id or "", t.activity_area_id or "", t.resource_id or "",
                             t.task_type or "", float(t.planned_quantity or 0.0),
-                            float(t.duration_hours or 0.0), t.status or "",
+                            b["task_duration_map"].get(t.task_id, float(t.duration_hours or 0.0)), t.status or "",
                         ]
                         for t in b["tasks"]
                     ],
@@ -1664,6 +1696,8 @@ render(0);
                         "schedule_version_name": b["version"].name,
                         "generated_at": b["generated_at"],
                         "period_filter": b.get("period_filter"),
+                        "area_progress_scope": b.get("area_progress_scope", "canonical_full_schedule"),
+                        "period_kpis_scope": b.get("period_kpis_scope", "full_schedule"),
                         "shifts_scope": b.get("shifts_scope", "none"),
                         "excluded_untagged_shift_count": b.get("excluded_untagged_shift_count", 0),
                         "kpis": b["kpis"],

@@ -17,6 +17,7 @@ import { budgetAPI, calendarAPI, scheduleAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { useAsyncContextGuard } from '../../../hooks/useAsyncContextGuard';
 import ReportPrintModal from '../../common/ReportPrintModal';
 
 const SUB_TABS = [
@@ -30,7 +31,6 @@ export default function BudgetingPanel() {
   const { currentSiteId } = useSite();
   const { showToast } = useToast();
   const activeSubTabIntent = useWorkspaceStore((s) => s.activeSubTabIntent);
-  const activeScheduleVersionId = useWorkspaceStore((s) => s.activeScheduleVersionId);
 
   const [subTab, setSubTab] = useState('cashflow');
   const [scenarios, setScenarios] = useState([]);
@@ -64,6 +64,13 @@ export default function BudgetingPanel() {
   const [printState, setPrintState] = useState({ open: false, loading: false, error: null, htmlContent: '' });
 
   const activeSiteRef = useRef(currentSiteId);
+  const draftSignature = draft
+    ? `${draft.schedule_version_id || ''}::${draft.updated_at || ''}::${draft.export_price_per_t ?? ''}::${draft.domestic_price_per_t ?? ''}::${draft.export_split_pct ?? ''}::${draft.chpp_yield_pct ?? ''}::${draft.waste_cost_per_bcm ?? ''}::${draft.coal_cost_per_t ?? ''}::${draft.chpp_cost_per_t ?? ''}::${draft.rail_cost_per_t ?? ''}::${draft.fixed_overhead_per_period ?? ''}::${draft.royalty_pct ?? ''}::${draft.corporate_tax_pct ?? ''}::${draft.discount_rate_pct ?? ''}::${JSON.stringify(draft.capex_schedule || [])}`
+    : '';
+  const mcContextKey = `${currentSiteId || ''}::${selectedId || ''}::${selectedCalendarId || ''}::${draftSignature}`;
+  const mcContextKeyRef = useRef(mcContextKey);
+  mcContextKeyRef.current = mcContextKey;
+  const asyncGuard = useAsyncContextGuard(currentSiteId || '');
   // DEL-F04: Unified monotonic generation token across load, select, save, and fork.
   const scenarioOpSeqRef = useRef(0);
   const mcSeqRef = useRef(0);
@@ -74,6 +81,13 @@ export default function BudgetingPanel() {
   const forkAbortRef = useRef(null);
   const exportAbortRef = useRef(null);
 
+  const resetMonteCarlo = () => {
+    mcAbortRef.current?.abort();
+    mcSeqRef.current += 1;
+    setMcBusy(false);
+    setMcRes(null);
+  };
+
   const abortScenarioOps = () => {
     loadAbortRef.current?.abort();
     forkAbortRef.current?.abort();
@@ -81,12 +95,13 @@ export default function BudgetingPanel() {
     compareAbortRef.current?.abort();
     compareSeqRef.current += 1;
     setCompareBusy(false);
+    // EXP-9-03: Invalidate Monte Carlo on every scenario/calendar/save/fork context mutation
+    resetMonteCarlo();
   };
 
   const abortAllRequests = () => {
     abortScenarioOps();
-    mcAbortRef.current?.abort();
-    compareAbortRef.current?.abort();
+    asyncGuard.abortAll();
   };
 
   useEffect(() => {
@@ -106,7 +121,7 @@ export default function BudgetingPanel() {
     };
   };
 
-  const loadScenarios = async () => {
+  const loadScenarios = async (calOverride = undefined, scenarioOverride = undefined) => {
     const reqSite = currentSiteId;
     const reqSeq = ++scenarioOpSeqRef.current;
     abortScenarioOps();
@@ -126,6 +141,8 @@ export default function BudgetingPanel() {
       resetBusyOps();
       return;
     }
+    const prevCalId = calOverride !== undefined ? calOverride : selectedCalendarId;
+    const prevScId = scenarioOverride !== undefined ? scenarioOverride : selectedId;
     const opToken = beginBusy();
     try {
       const [list, calsRes, versRes] = await Promise.all([
@@ -137,19 +154,26 @@ export default function BudgetingPanel() {
       const calsArr = Array.isArray(calsRes) ? calsRes : [];
       setCalendars(calsArr);
       const activeCalId =
-        calsArr.some((c) => c.calendar_id === selectedCalendarId) ? selectedCalendarId : '';
-      if (activeCalId !== selectedCalendarId) setSelectedCalendarId(activeCalId);
+        calsArr.some((c) => c.calendar_id === prevCalId) ? prevCalId : '';
+      if (activeCalId !== prevCalId) setSelectedCalendarId(activeCalId);
       setScheduleVersions(Array.isArray(versRes) ? versRes : []);
       const arr = Array.isArray(list) ? list : [];
       setScenarios(arr);
       if (arr.length > 0) {
-        const target = arr.find((s) => s.scenario_id === selectedId) || arr[0];
+        const target = arr.find((s) => s.scenario_id === prevScId) || arr[0];
         setSelectedId(target.scenario_id);
         setDraft({ ...target });
         setMcRes(null);
-        const ev = await budgetAPI.evaluate(target.scenario_id, evalConfig(controller, activeCalId));
-        if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
-        setEvalRes(ev);
+        // Preserve scenarios & editable draft if evaluate returns 422 (missed budget gap)
+        try {
+          const ev = await budgetAPI.evaluate(target.scenario_id, evalConfig(controller, activeCalId));
+          if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
+          setEvalRes(ev);
+        } catch (evalErr) {
+          if (isAbortErr(evalErr) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
+          setEvalRes(null);
+          showToast(evalErr?.response?.data?.detail || 'Failed to evaluate budget scenario', 'error');
+        }
       } else {
         setSelectedId('');
         setDraft(null);
@@ -190,7 +214,7 @@ export default function BudgetingPanel() {
     setMcBusy(false);
     setCompareBusy(false);
     setPrintState({ open: false, loading: false, error: null, htmlContent: '' });
-    loadScenarios();
+    loadScenarios('', '');
     return () => {
       abortAllRequests();
       scenarioOpSeqRef.current += 1;
@@ -247,6 +271,7 @@ export default function BudgetingPanel() {
       setEvalRes(ev);
     } catch (err) {
       if (isAbortErr(err) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
+      setEvalRes(null);
       showToast(err?.response?.data?.detail || 'Failed to evaluate budget with selected calendar', 'error');
     } finally {
       endBusy(opToken);
@@ -270,7 +295,8 @@ export default function BudgetingPanel() {
         draft.scenario_id,
         {
           ...draft,
-          schedule_version_id: draft.schedule_version_id || activeScheduleVersionId || null,
+          // Preserve explicit "Plan: Latest" (null) instead of falling back to activeScheduleVersionId
+          schedule_version_id: draft.schedule_version_id ? draft.schedule_version_id : null,
         },
         { signal: controller.signal }
       );
@@ -284,6 +310,7 @@ export default function BudgetingPanel() {
       showToast(`Budget "${updated.name}" saved · NPV $${(ev.kpis.npv / 1e6).toFixed(2)}M`, 'success');
     } catch (err) {
       if (isAbortErr(err) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
+      setEvalRes(null);
       showToast(err?.response?.data?.detail || 'Failed to update budget', 'error');
     } finally {
       endBusy(opToken);
@@ -321,6 +348,7 @@ export default function BudgetingPanel() {
       showToast(`Forked scenario "${created.name}"`, 'success');
     } catch (err) {
       if (isAbortErr(err) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
+      setEvalRes(null);
       showToast(err?.response?.data?.detail || 'Scenario fork failed', 'error');
     } finally {
       endBusy(opToken);
@@ -381,6 +409,10 @@ export default function BudgetingPanel() {
   const handleRunMonteCarlo = async () => {
     if (!selectedId || !currentSiteId || !budgetAPI?.runMonteCarlo) return;
     const reqSite = currentSiteId;
+    const reqCtxKey = mcContextKeyRef.current;
+    const reqScenarioName = draft?.name || selectedId.slice(0, 8);
+    const reqCalObj = calendars.find((c) => c.calendar_id === selectedCalendarId);
+    const reqCalLabel = reqCalObj ? reqCalObj.name : 'Default Calendar';
     const reqSeq = ++mcSeqRef.current;
     mcAbortRef.current?.abort();
     const controller = new AbortController();
@@ -398,11 +430,29 @@ export default function BudgetingPanel() {
         },
         evalConfig(controller)
       );
-      if (reqSeq !== mcSeqRef.current || activeSiteRef.current !== reqSite) return;
-      setMcRes(res);
+      if (
+        reqSeq !== mcSeqRef.current ||
+        activeSiteRef.current !== reqSite ||
+        mcContextKeyRef.current !== reqCtxKey
+      ) {
+        return;
+      }
+      setMcRes({
+        ...res,
+        _ctxKey: reqCtxKey,
+        _scenarioName: reqScenarioName,
+        _calendarLabel: reqCalLabel,
+      });
       showToast(`Monte Carlo (1,000 trials) · P50 $${(res.p50_npv / 1e6).toFixed(2)}M`, 'success');
     } catch (err) {
-      if (isAbortErr(err) || reqSeq !== mcSeqRef.current || activeSiteRef.current !== reqSite) return;
+      if (
+        isAbortErr(err) ||
+        reqSeq !== mcSeqRef.current ||
+        activeSiteRef.current !== reqSite ||
+        mcContextKeyRef.current !== reqCtxKey
+      ) {
+        return;
+      }
       showToast(err?.response?.data?.detail || 'Monte Carlo simulation failed', 'error');
     } finally {
       if (reqSeq === mcSeqRef.current) setMcBusy(false);
@@ -515,7 +565,11 @@ export default function BudgetingPanel() {
           <select
             aria-label="Budget schedule version"
             value={draft?.schedule_version_id || ''}
-            onChange={(e) => setDraft((d) => (d ? { ...d, schedule_version_id: e.target.value || null } : d))}
+            onChange={(e) => {
+              const nextVer = e.target.value || null;
+              resetMonteCarlo();
+              setDraft((d) => (d ? { ...d, schedule_version_id: nextVer } : d));
+            }}
             className="h-6 max-w-[150px] rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5"
           >
             <option value="">Plan: Latest</option>
@@ -933,8 +987,11 @@ export default function BudgetingPanel() {
                 {mcBusy ? 'Simulating…' : 'Run Monte Carlo (1,000 Trials)'}
               </button>
             </div>
-            {mcRes ? (
+            {mcRes && mcRes._ctxKey === mcContextKey ? (
               <>
+                <div className="text-[10px] text-[var(--text-muted)]">
+                  Context: <strong>{mcRes._scenarioName}</strong> · {mcRes._calendarLabel}
+                </div>
                 <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
                   <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-1)] p-1.5">
                     <div className="text-[9px] text-[var(--text-muted)] uppercase">P10 Downside</div>

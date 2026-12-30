@@ -194,8 +194,6 @@ def _compute_irr_detailed(
     if not (has_pos and has_neg):
         return None, "no_sign_change"
 
-    cf_scale = max(1.0, sum(abs(c) for c in cashflows))
-    tol = max(1e-6, 1e-9 * cf_scale)
     grid = [
         -0.9999, -0.99, -0.95, -0.90, -0.75, -0.5, -0.3, -0.2, -0.15, -0.1,
         -0.05, 0.0, 0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0,
@@ -217,7 +215,9 @@ def _compute_irr_detailed(
 
     # Aggregate net cashflows by exact timestamp / index and drop net-zero entries so
     # duplicate dates never cancel catastrophically and leading zeros never shift t0.
-    raw_scale = max(1.0, sum(abs(float(c)) for c in cashflows))
+    raw_scale = sum(abs(float(c)) for c in cashflows)
+    if raw_scale <= 0.0 or not math.isfinite(raw_scale):
+        return None, "no_sign_change"
     nz_eps = 1e-12 * raw_scale
     if use_dated and elapsed_years is not None:
         net_by_t: Dict[float, float] = {}
@@ -239,8 +239,8 @@ def _compute_irr_detailed(
     t0 = nz_items[0][0]
     exps = [t - t0 for t, _ in nz_items]
     eff_cfs = [c for _, c in nz_items]
-    cf_scale = max(1.0, sum(abs(c) for c in eff_cfs))
-    tol = max(1e-6, 1e-9 * cf_scale)
+    cf_scale = sum(abs(c) for c in eff_cfs)
+    tol = 1e-9 * cf_scale
     dominant_cf = eff_cfs[-1]
 
     def npv_fn(r_rate: float) -> float:
@@ -291,12 +291,19 @@ def _compute_irr_detailed(
         return total
 
     def _to_annual_pct(r_rate: float) -> Optional[float]:
-        ann = (
-            r_rate * 100.0
-            if use_dated
-            else (((1.0 + r_rate) ** max(1.0, float(periods_per_year)) - 1.0) * 100.0)
-        )
-        return round(ann, 2) if math.isfinite(ann) else None
+        if not math.isfinite(r_rate) or r_rate <= -0.999999:
+            return None
+        try:
+            ann = (
+                r_rate * 100.0
+                if use_dated
+                else (((1.0 + r_rate) ** max(1.0, float(periods_per_year)) - 1.0) * 100.0)
+            )
+        except OverflowError:
+            return None
+        if not math.isfinite(ann) or abs(ann) > 1e12:
+            return None
+        return round(ann, 2)
 
     found_roots: List[float] = []
 
@@ -321,6 +328,28 @@ def _compute_irr_detailed(
                 lo = mid
                 f_lo = f_mid
         return 0.5 * (lo + hi)
+
+    def _unscaled_abs_npv(r_rate: float) -> Optional[float]:
+        base = 1.0 + r_rate
+        if base <= 1e-12:
+            return None
+        total = 0.0
+        for cf, t_yr in zip(eff_cfs, exps):
+            if t_yr == 0.0:
+                total += abs(cf)
+                continue
+            try:
+                denom = base ** t_yr
+            except OverflowError:
+                if base >= 1.0:
+                    continue
+                return None
+            if not math.isfinite(denom) or denom == 0.0:
+                if base >= 1.0:
+                    continue
+                return None
+            total += abs(cf) / denom
+        return total if math.isfinite(total) else None
 
     # 1. Exact polynomial companion-matrix roots for periodic cashflows (y = 1 / (1 + r))
     if not use_dated:
@@ -347,14 +376,16 @@ def _compute_irr_detailed(
                         if not math.isfinite(fv) or abs(fv) <= tol:
                             break
                         dfv = dnpv_fn(r_cur)
-                        if not math.isfinite(dfv) or abs(dfv) < 1e-15:
+                        if not math.isfinite(dfv) or abs(dfv) < 1e-15 * cf_scale:
                             break
                         r_next = r_cur - fv / dfv
                         if r_next <= -0.999999 or abs(r_next - r_cur) > 0.5 * max(1.0, abs(r_cur)):
                             break
                         r_cur = r_next
-                    if math.isfinite(npv_fn(r_cur)) and abs(npv_fn(r_cur)) <= max(tol * 100.0, 1e-4 * cf_scale):
-                        _record_root(r_cur)
+                    if math.isfinite(npv_fn(r_cur)):
+                        u_abs_p = _unscaled_abs_npv(r_cur)
+                        if u_abs_p is not None and u_abs_p > 0.0 and abs(npv_fn(r_cur)) <= 1e-9 * u_abs_p:
+                            _record_root(r_cur)
         except Exception:
             pass
 
@@ -362,28 +393,33 @@ def _compute_irr_detailed(
     # Transform x = ln(1 + r) so g(x) = sum(c_j * exp(-t_j * x)) is entire C^inf.
     # Each differentiation eliminates the smallest-exponent constant term (after shift),
     # strictly reducing term count m -> m-1 down to the closed-form 2-term base case.
-    strict_tol = max(1e-9, 1e-11 * cf_scale)
+    strict_tol = 1e-11 * cf_scale
     unresolved = False
 
-    def _eval_exp_poly_norm(terms: List[tuple[float, float]], x: float) -> tuple[float, float]:
-        """Return (sign_scaled_value, max_log_term) using log-sum-exp shift to prevent overflow."""
+    def _eval_exp_poly_norm(terms: List[tuple[float, float]], x: float) -> tuple[float, float, float]:
+        """Return (scaled_value, scaled_abs_sum, max_log_term) using log-sum-exp shift (FIN-9-01)."""
         max_arg = max(-t_j * x for _c_j, t_j in terms)
         s = 0.0
+        abs_sum = 0.0
         for c_j, t_j in terms:
             arg = (-t_j * x) - max_arg
             if arg > -745.0:
-                s += c_j * math.exp(arg)
-        return s, max_arg
+                mag = math.exp(arg)
+                s += c_j * mag
+                abs_sum += abs(c_j) * mag
+        if not (math.isfinite(s) and math.isfinite(abs_sum)):
+            return float("nan"), float("nan"), max_arg
+        return s, abs_sum, max_arg
 
     def _bisect_exp_poly(terms: List[tuple[float, float]], lo: float, hi: float, f_lo: float) -> Optional[float]:
         for _ in range(100):
             mid = 0.5 * (lo + hi)
             if hi - lo <= 1e-12 * max(1.0, abs(mid)):
                 return mid
-            f_mid, _ = _eval_exp_poly_norm(terms, mid)
-            if not math.isfinite(f_mid):
+            f_mid, abs_mid, _ = _eval_exp_poly_norm(terms, mid)
+            if not math.isfinite(f_mid) or not math.isfinite(abs_mid):
                 return None
-            if abs(f_mid) <= 1e-15:
+            if abs(f_mid) <= 1e-15 * abs_mid:
                 return mid
             if (f_lo < 0.0 and f_mid < 0.0) or (f_lo > 0.0 and f_mid > 0.0):
                 lo = mid
@@ -392,7 +428,7 @@ def _compute_irr_detailed(
                 hi = mid
         return 0.5 * (lo + hi)
 
-    def _solve_rolle_cascade(raw_terms: List[tuple[float, float]]) -> List[float]:
+    def _solve_rolle_cascade(raw_terms: List[tuple[float, float]], is_top_level: bool = False) -> List[float]:
         nonlocal unresolved
         terms = [(c, t) for c, t in raw_terms if abs(c) > 0.0]
         if len(terms) < 2:
@@ -400,25 +436,35 @@ def _compute_irr_detailed(
         terms.sort(key=lambda item: item[1])
         t_min = terms[0][1]
         terms = [(c, t - t_min) for c, t in terms]
+        # Scale coefficients to O(1) to prevent overflow in -c * t and underflow in c0 * c1
+        c_max = max(abs(c) for c, _ in terms)
+        if c_max <= 0.0 or not math.isfinite(c_max):
+            unresolved = True
+            return []
+        terms = [(c / c_max, t) for c, t in terms]
         # Base case: 2 terms c0 + c1 * exp(-a1 * x) = 0
         if len(terms) == 2:
             (c0, _), (c1, a1) = terms[0], terms[1]
-            if a1 <= 0.0 or c0 * c1 >= 0.0:
+            if a1 <= 0.0 or (c0 > 0.0) == (c1 > 0.0):
                 return []
-            return [math.log(-c1 / c0) / a1]
+            return [(math.log(abs(c1)) - math.log(abs(c0))) / a1]
 
         deriv_terms = [(-c * t, t) for c, t in terms[1:] if t > 0.0]
-        crit = sorted(_solve_rolle_cascade(deriv_terms))
+        d_max = max((abs(c) for c, _ in deriv_terms), default=0.0)
+        if d_max <= 0.0 or not math.isfinite(d_max):
+            unresolved = True
+            return []
+        deriv_terms = [(c / d_max, t) for c, t in deriv_terms]
+        crit = sorted(_solve_rolle_cascade(deriv_terms, is_top_level=False))
 
         # Build bracketing endpoints spanning all monotone intervals (-inf, c1, ..., ck, +inf)
-        # Always expand with a strictly growing positive step (fixes C1 stall when crit[-1] < 0 or crit[0] > 0).
         x_lo = min((crit[0] - 1.0) if crit else -1.0, -1.0)
         target_neg_sign = terms[-1][0]  # dominant as x -> -inf
         step_lo = 1.0
         lo_ok = False
         for _ in range(30):
-            fv, _ = _eval_exp_poly_norm(terms, x_lo)
-            if fv * target_neg_sign > 0.0:
+            fv, av, _ma = _eval_exp_poly_norm(terms, x_lo)
+            if math.isfinite(fv) and math.isfinite(av) and ((fv > 0.0) == (target_neg_sign > 0.0)) and abs(fv) > 0.0:
                 lo_ok = True
                 break
             if x_lo <= -500.0:
@@ -431,8 +477,8 @@ def _compute_irr_detailed(
         step_hi = 1.0
         hi_ok = False
         for _ in range(30):
-            fv, _ = _eval_exp_poly_norm(terms, x_hi)
-            if fv * target_pos_sign > 0.0:
+            fv, av, _ma = _eval_exp_poly_norm(terms, x_hi)
+            if math.isfinite(fv) and math.isfinite(av) and ((fv > 0.0) == (target_pos_sign > 0.0)) and abs(fv) > 0.0:
                 hi_ok = True
                 break
             if x_hi >= 500.0:
@@ -445,31 +491,71 @@ def _compute_irr_detailed(
 
         pts = [x_lo] + crit + [x_hi]
         roots_x: List[float] = []
-        vals_x = [_eval_exp_poly_norm(terms, px)[0] for px in pts]
-        for idx, px in enumerate(pts):
-            if abs(vals_x[idx]) <= 1e-12 * max(1.0, sum(abs(c) for c, _ in terms)):
-                if all(abs(px - prev) > 1e-9 for prev in roots_x):
-                    roots_x.append(px)
+        evals_x = [_eval_exp_poly_norm(terms, px) for px in pts]
+        vals_x = [ev[0] for ev in evals_x]
+        abs_x = [ev[1] for ev in evals_x]
+        has_bracketed_root = [False] * len(pts)
         for idx in range(len(pts) - 1):
             a, b = pts[idx], pts[idx + 1]
             fa, fb = vals_x[idx], vals_x[idx + 1]
             if b <= a or not (math.isfinite(fa) and math.isfinite(fb)):
                 continue
-            if fa * fb < 0.0:
+            if (fa < 0.0 and fb > 0.0) or (fa > 0.0 and fb < 0.0):
+                has_bracketed_root[idx] = True
+                has_bracketed_root[idx + 1] = True
                 xr = _bisect_exp_poly(terms, a, b, fa)
                 if xr is not None and all(abs(xr - prev) > 1e-9 for prev in roots_x):
                     roots_x.append(xr)
+        # FIN-9-01: Never accept a scaled residual against unscaled sum(|c|).
+        # At top level, if a critical point is near-zero:
+        #   - if neighboring samples strictly change sign (odd-multiplicity root, e.g. triple root),
+        #     accept the root!
+        #   - if there is NO sign change across neighbors (even/tangent root or numerical noise),
+        #     flag `unresolved` (never falsely claim `converged`).
+        for idx, px in enumerate(pts):
+            if not (math.isfinite(vals_x[idx]) and math.isfinite(abs_x[idx])):
+                continue
+            rel_tol = 1e-13 * abs_x[idx]
+            if abs(vals_x[idx]) <= rel_tol:
+                if is_top_level:
+                    if not has_bracketed_root[idx]:
+                        odd_sign_change = False
+                        if 0 < idx < len(pts) - 1:
+                            fl = vals_x[idx - 1]
+                            fr = vals_x[idx + 1]
+                            if (
+                                math.isfinite(fl)
+                                and math.isfinite(fr)
+                                and ((fl < 0.0 and fr > 0.0) or (fl > 0.0 and fr < 0.0))
+                            ):
+                                odd_sign_change = True
+                        if odd_sign_change:
+                            if all(abs(px - prev) > 1e-9 for prev in roots_x):
+                                roots_x.append(px)
+                        else:
+                            unresolved = True
+                elif all(abs(px - prev) > 1e-9 for prev in roots_x):
+                    roots_x.append(px)
         roots_x.sort()
         return roots_x
 
     if use_dated and len(eff_cfs) <= 36:
         try:
-            rolle_xs = _solve_rolle_cascade(list(zip(eff_cfs, exps)))
+            top_terms = list(zip(eff_cfs, exps))
+            rolle_xs = _solve_rolle_cascade(top_terms, is_top_level=True)
             for rx in rolle_xs:
                 if -20.0 < rx < 50.0:
                     r_cand = math.expm1(rx)
                     if r_cand > -0.999999 and math.isfinite(r_cand):
-                        if abs(npv_fn(r_cand)) <= max(strict_tol * 100.0, 1e-5 * cf_scale):
+                        s_val, s_abs, _ = _eval_exp_poly_norm(top_terms, rx)
+                        rel_ok = math.isfinite(s_val) and abs(s_val) <= 1e-10 * max(1e-300, s_abs)
+                        npv_val = npv_fn(r_cand)
+                        u_abs = _unscaled_abs_npv(r_cand)
+                        if u_abs is not None and u_abs > 0.0:
+                            unscaled_ok = math.isfinite(npv_val) and abs(npv_val) <= 1e-9 * u_abs
+                        else:
+                            unscaled_ok = math.isfinite(s_val) and abs(s_val) <= 1e-11 * max(1e-300, s_abs)
+                        if rel_ok and unscaled_ok:
                             _record_root(r_cand)
         except Exception:
             unresolved = True
@@ -540,7 +626,7 @@ def _compute_irr_detailed(
     annual_roots = [a for a in annual_roots if a is not None]
     if not annual_roots:
         return None, ("unresolved" if unresolved else "no_root_in_bracket")
-    if unresolved and len(annual_roots) == 1:
+    if unresolved:
         return annual_roots[0], "unresolved"
     status = "multiple_roots" if len(annual_roots) > 1 else "converged"
     return annual_roots[0], status

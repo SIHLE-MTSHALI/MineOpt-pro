@@ -26,6 +26,9 @@ import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { parseStrictBool } from '../../../cad/miningGeometry';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { useAsyncContextGuard } from '../../../hooks/useAsyncContextGuard';
+
+const ALL_CALENDARS_VALUE = '__ALL__';
 
 const SUB_TABS = [
   { id: 'gantt', label: 'Gantt Timeline' },
@@ -210,6 +213,12 @@ export default function ScheduleGanttPanel() {
     [setActiveScheduleVersionId]
   );
 
+  const effectiveVersionId = useMemo(
+    () => (currentSiteId ? activeScheduleVersionId : null),
+    [currentSiteId, activeScheduleVersionId]
+  );
+  const asyncGuard = useAsyncContextGuard(`${currentSiteId || ''}::${effectiveVersionId || ''}`);
+
   const handleSelectCalendar = useCallback(async (calId) => {
     const myCalSeq = calSeqRef.current + 1;
     calSeqRef.current = myCalSeq;
@@ -218,7 +227,7 @@ export default function ScheduleGanttPanel() {
     setSelectedCalendarId(calId);
     setHorizonStartPeriodId('');
     setHorizonEndPeriodId('');
-    if (!calId || !calendarAPI.getPeriods) {
+    if (!calId || calId === ALL_CALENDARS_VALUE || !calendarAPI.getPeriods) {
       setPeriods([]);
       return;
     }
@@ -293,7 +302,6 @@ export default function ScheduleGanttPanel() {
     () => (currentSiteId ? versions : []),
     [currentSiteId, versions]
   );
-  const effectiveVersionId = currentSiteId ? activeScheduleVersionId : null;
   const activeVersion = useMemo(
     () => visibleVersions.find((v) => v.version_id === effectiveVersionId) || null,
     [visibleVersions, effectiveVersionId]
@@ -432,6 +440,9 @@ export default function ScheduleGanttPanel() {
 
   const effectivePeriods = useMemo(() => {
     if (playbackVersionId === effectiveVersionId && playbackPeriods.length > 0) {
+      if (selectedCalendarId === ALL_CALENDARS_VALUE) {
+        return playbackPeriods;
+      }
       if (selectedCalendarId) {
         const filteredByCal = playbackPeriods.filter((p) => p.calendar_id === selectedCalendarId);
         // Only fall back to `periods` when `periods` actually belongs to `selectedCalendarId`
@@ -443,10 +454,38 @@ export default function ScheduleGanttPanel() {
     return periods;
   }, [playbackVersionId, effectiveVersionId, playbackPeriods, selectedCalendarId, periods]);
 
-  const visibleTasks = useMemo(
-    () => (effectiveVersionId ? tasks : []),
-    [effectiveVersionId, tasks]
-  );
+  // EXP-9-02: Synchronize global activePeriodIndex against the FULL playbackPeriods list
+  // (never the calendar-filtered subset) so multi-calendar 3D playback is never hijacked
+  // and CadStatusBar always shows the true global period number.
+  useEffect(() => {
+    const globalList =
+      playbackVersionId === effectiveVersionId && playbackPeriods.length > 0
+        ? playbackPeriods
+        : periods;
+    if (!globalList || globalList.length === 0) return;
+    if (activePeriodId) {
+      const globalIdx = globalList.findIndex((p) => p.period_id === activePeriodId);
+      if (globalIdx >= 0 && activePeriodIndex !== globalIdx) {
+        setActivePeriodIndex(globalIdx);
+      }
+    }
+  }, [playbackVersionId, effectiveVersionId, playbackPeriods, periods, activePeriodId, activePeriodIndex, setActivePeriodIndex]);
+
+  // EXP-9-02: Filter tasks/KPIs/blending/table by the active calendar's period IDs
+  // (or show all tasks in unified "__ALL__" mode).
+  const activeCalendarPeriodIdSet = useMemo(() => {
+    if (!selectedCalendarId || selectedCalendarId === ALL_CALENDARS_VALUE) return null;
+    if (effectivePeriods.length > 0) {
+      return new Set(effectivePeriods.map((p) => p.period_id));
+    }
+    return new Set();
+  }, [selectedCalendarId, effectivePeriods]);
+
+  const visibleTasks = useMemo(() => {
+    if (!effectiveVersionId) return [];
+    if (!activeCalendarPeriodIdSet) return tasks;
+    return tasks.filter((t) => t.period_id && activeCalendarPeriodIdSet.has(t.period_id));
+  }, [effectiveVersionId, tasks, activeCalendarPeriodIdSet]);
 
   const areaById = useMemo(() => {
     const map = {};
@@ -659,7 +698,8 @@ export default function ScheduleGanttPanel() {
     if (!currentSiteId || !effectiveVersionId || isPublished) return;
     const optVersionId = effectiveVersionId;
     const optSiteId = currentSiteId;
-    const optCalId = selectedCalendarId || null;
+    const optCalId =
+      selectedCalendarId && selectedCalendarId !== ALL_CALENDARS_VALUE ? selectedCalendarId : null;
     const optStartPid = horizonStartPeriodId || null;
     const optEndPid = horizonEndPeriodId || null;
     setVersionRunning(optVersionId, true);
@@ -744,7 +784,9 @@ export default function ScheduleGanttPanel() {
         site_id: solveSiteId,
         schedule_version_id: solveVersionId,
         mode: solverMode,
-        ...(selectedCalendarId ? { calendar_id: selectedCalendarId } : {}),
+        ...(selectedCalendarId && selectedCalendarId !== ALL_CALENDARS_VALUE
+          ? { calendar_id: selectedCalendarId }
+          : {}),
         ...(horizonStartPeriodId ? { horizon_start_period_id: horizonStartPeriodId } : {}),
         ...(horizonEndPeriodId ? { horizon_end_period_id: horizonEndPeriodId } : {}),
       });
@@ -866,8 +908,10 @@ export default function ScheduleGanttPanel() {
 
   const handleUpdateTask = async (taskId, patch) => {
     if (!scheduleAPI?.updateTask || isPublished) return;
+    const tok = asyncGuard.begin(`task:${taskId}`);
     try {
       const updated = await scheduleAPI.updateTask(taskId, patch);
+      if (!asyncGuard.isCurrent(tok)) return;
       setTasks((prev) =>
         prev.map((item) => (item.task_id === taskId ? { ...item, ...updated } : item))
       );
@@ -880,6 +924,7 @@ export default function ScheduleGanttPanel() {
         );
       }
     } catch (err) {
+      if (!asyncGuard.isCurrent(tok)) return;
       showToast(err?.response?.data?.detail || 'Task update failed', 'error');
     }
   };
@@ -1022,16 +1067,21 @@ export default function ScheduleGanttPanel() {
             aria-label="Optimization calendar"
             value={selectedCalendarId}
             onChange={(e) => handleSelectCalendar(e.target.value)}
-            className="h-6 max-w-[140px] rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[11px]"
+            className="h-6 max-w-[165px] rounded border border-[var(--border-hairline)] bg-[var(--surface-0)] px-1.5 text-[11px]"
           >
             {calendars.length === 0 ? (
               <option value="">Default calendar</option>
             ) : (
-              calendars.map((c) => (
-                <option key={c.calendar_id} value={c.calendar_id}>
-                  {c.name}{c.is_default ? ' ★' : ''}
-                </option>
-              ))
+              <>
+                {(isMultiCalendar || calendars.length > 1) && (
+                  <option value={ALL_CALENDARS_VALUE}>All Calendars (Unified)</option>
+                )}
+                {calendars.map((c) => (
+                  <option key={c.calendar_id} value={c.calendar_id}>
+                    {c.name}{c.is_default ? ' ★' : ''}
+                  </option>
+                ))}
+              </>
             )}
           </select>
 

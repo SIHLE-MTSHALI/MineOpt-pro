@@ -156,12 +156,13 @@ def test_exp8_02_04_filtered_kpis_material_cat_and_version_scoped_shifts(db_sess
     assert bundle_p2["playback"]["period_frames"][0]["kpis"]["pct_complete"] == pytest.approx(100.0)
     assert bundle_p2["bench_rows"][0]["material_categories"] == ["Coal"]
 
-    # EXP-8-02 / H1: verify per-area cum_mined_tonnes & cum_strip_ratio recomputed strictly over P2
+    # EXP-9-01 (supersedes Wave 43 subset recomputation): per-area cumulative progress stays canonical
+    # across filtered period subsets so P2-only exports preserve P1 (400t) + P2 (600t) = 1000t (100% mined).
     p2_frame = bundle_p2["playback"]["period_frames"][0]
     assert p2_frame["kpis"]["cum_strip_ratio"] == pytest.approx(0.0)
     a_state_p2 = next(iter(p2_frame["area_states"].values()))
-    assert a_state_p2["cum_mined_tonnes"] == pytest.approx(600.0)
-    assert a_state_p2["mined_fraction"] == pytest.approx(0.6)
+    assert a_state_p2["cum_mined_tonnes"] == pytest.approx(1000.0)
+    assert a_state_p2["mined_fraction"] == pytest.approx(1.0)
 
     zip_bytes, _mt, _fn = svc.export(sv1.version_id, "csv_zip")
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:

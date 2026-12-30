@@ -22,6 +22,7 @@ import { flowAPI, washTableAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { useAsyncContextGuard } from '../../../hooks/useAsyncContextGuard';
 
 const SUB_TABS = [
   { id: 'canvas', label: 'Network Canvas' },
@@ -141,12 +142,19 @@ export default function MaterialFlowPanel() {
   const [circuitFeedCv, setCircuitFeedCv] = useState(21.5);
   const [circuitTargetRd, setCircuitTargetRd] = useState(1.5);
   const [circuitResult, setCircuitResult] = useState(null);
+  const guard = useAsyncContextGuard(`${currentSiteId || ''}::${activeScheduleVersionId || ''}`);
+
+  useEffect(() => {
+    setIsOptimizing(false);
+    setCreatingNetwork(false);
+  }, [currentSiteId, activeScheduleVersionId]);
 
   const refreshResults = useCallback(async (versionId) => {
     if (!versionId || !flowAPI.getFlowResults) return;
+    const token = guard.begin('refreshResults');
     const res = await flowAPI.getFlowResults(versionId).catch(() => null);
-    if (res) setFlowResults(res);
-  }, []);
+    if (res && guard.isCurrent(token)) setFlowResults(res);
+  }, [guard]);
 
   useEffect(() => {
     if (!currentSiteId) return undefined;
@@ -467,6 +475,7 @@ export default function MaterialFlowPanel() {
       showToast('Select a site and active schedule version first', 'error');
       return;
     }
+    const token = guard.begin('optimizeFlow');
     setIsOptimizing(true);
     try {
       const out = await flowAPI.optimizeFlow({
@@ -475,23 +484,28 @@ export default function MaterialFlowPanel() {
         network_id: effectiveNetworkId || undefined,
         mode: optMode,
       });
+      if (!guard.isCurrent(token)) return;
       setLastOptMeta(out);
       await refreshResults(activeScheduleVersionId);
+      if (!guard.isCurrent(token)) return;
       if (bumpSceneRevision) bumpSceneRevision();
       showToast(
         `Flow & CHPP optimized: ${Math.round(out.total_product_tonnes || 0).toLocaleString()} t product (mass error ${(out.mass_balance_error_tonnes ?? 0).toFixed(4)} t)`,
         out.success ? 'success' : 'warning'
       );
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Flow optimization failed', 'error');
+      if (guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Flow optimization failed', 'error');
+      }
     } finally {
-      setIsOptimizing(false);
+      if (guard.isCurrent(token)) setIsOptimizing(false);
     }
   };
 
   const handleAddNode = async (e) => {
     e.preventDefault();
     if (!effectiveNetworkId || !newNodeName.trim() || !flowAPI.addNode) return;
+    const token = guard.begin('addNode');
     try {
       const k = String(newNodeType).toLowerCase().replace(/[_\s]/g, '');
       const colX = STAGE_COLUMN_X[k] ?? 510;
@@ -501,19 +515,24 @@ export default function MaterialFlowPanel() {
         position_x: colX,
         position_y: 60 + ((rfGraph.nodes.length % 3) * 115),
       });
+      if (!guard.isCurrent(token)) return;
       setNewNodeName('');
       setShowAddForm(false);
       const refreshed = await flowAPI.getNetworkFull(effectiveNetworkId);
+      if (!guard.isCurrent(token)) return;
       setNetworkFull(refreshed);
       showToast('Added flow node', 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to add node', 'error');
+      if (guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Failed to add node', 'error');
+      }
     }
   };
 
   const handleCreateNetwork = async (e, seedStandard = false) => {
     if (e?.preventDefault) e.preventDefault();
     if (!currentSiteId || !flowAPI?.createNetwork || !newNetworkName.trim()) return;
+    const token = guard.begin('createNetwork');
     setCreatingNetwork(true);
     try {
       const created = await flowAPI.createNetwork(
@@ -521,6 +540,7 @@ export default function MaterialFlowPanel() {
         newNetworkName.trim(),
         'Interactive Material Flow & CHPP Circuit'
       );
+      if (!guard.isCurrent(token)) return;
       const netId = created.network_id;
       if (seedStandard && netId && flowAPI.addNode && flowAPI.createArc) {
         const src = await flowAPI.addNode(netId, { name: 'Pit ROM Source', node_type: 'Source', position_x: 60, position_y: 110, capacity_tonnes: 2000000 });
@@ -538,18 +558,23 @@ export default function MaterialFlowPanel() {
         await flowAPI.createArc(netId, { from_node_id: wash.node_id, to_node_id: exp.node_id, capacity_tonnes_per_period: 1200000, cost_per_tonne: 1.5, benefit_per_tonne: 85.0 });
         await flowAPI.createArc(netId, { from_node_id: wash.node_id, to_node_id: dmp.node_id, capacity_tonnes_per_period: 900000, cost_per_tonne: 2.1 });
       }
+      if (!guard.isCurrent(token)) return;
       const list = await flowAPI.listNetworks(currentSiteId);
+      if (!guard.isCurrent(token)) return;
       const arr = Array.isArray(list) ? list : [];
       setNetworks(arr);
       setActiveNetworkId(netId);
       const full = await flowAPI.getNetworkFull(netId);
+      if (!guard.isCurrent(token)) return;
       setNetworkFull(full);
       setShowNewNetworkForm(false);
       showToast(seedStandard ? 'Created network with standard Pit → CHPP → Siding circuit' : `Created network "${created.name}"`, 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to create flow network', 'error');
+      if (guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Failed to create flow network', 'error');
+      }
     } finally {
-      setCreatingNetwork(false);
+      if (guard.isCurrent(token)) setCreatingNetwork(false);
     }
   };
 
@@ -559,6 +584,7 @@ export default function MaterialFlowPanel() {
       showToast('Select two distinct From / To nodes', 'warning');
       return;
     }
+    const token = guard.begin('createArc');
     try {
       await flowAPI.createArc(effectiveNetworkId, {
         from_node_id: arcFromId,
@@ -566,17 +592,22 @@ export default function MaterialFlowPanel() {
         capacity_tonnes_per_period: Number(arcCap) || 1000000,
         cost_per_tonne: 1.0,
       });
+      if (!guard.isCurrent(token)) return;
       setShowArcForm(false);
       const refreshed = await flowAPI.getNetworkFull(effectiveNetworkId);
+      if (!guard.isCurrent(token)) return;
       setNetworkFull(refreshed);
       showToast('Connected flow arc', 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to connect nodes', 'error');
+      if (guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Failed to connect nodes', 'error');
+      }
     }
   };
 
   const handleConnect = async (params) => {
     if (!effectiveNetworkId || !flowAPI?.createArc || !params.source || !params.target) return;
+    const token = guard.begin('connectArc');
     try {
       await flowAPI.createArc(effectiveNetworkId, {
         from_node_id: params.source,
@@ -584,11 +615,15 @@ export default function MaterialFlowPanel() {
         capacity_tonnes_per_period: 50000,
         cost_per_tonne: 1.5,
       });
+      if (!guard.isCurrent(token)) return;
       const refreshed = await flowAPI.getNetworkFull(effectiveNetworkId);
+      if (!guard.isCurrent(token)) return;
       setNetworkFull(refreshed);
       showToast('Created material flow arc', 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to connect nodes', 'error');
+      if (guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Failed to connect nodes', 'error');
+      }
     }
   };
 
@@ -603,37 +638,50 @@ export default function MaterialFlowPanel() {
       });
     }
     if (flowAPI?.getArcObjectives) {
+      const token = guard.begin('selectEdge');
       const objs = await flowAPI.getArcObjectives(edge.id).catch(() => []);
-      setArcObjectives(Array.isArray(objs) ? objs : []);
+      if (guard.isCurrent(token)) {
+        setArcObjectives(Array.isArray(objs) ? objs : []);
+      }
     }
   };
 
   const handleSaveArc = async () => {
     if (!selectedArcId || !flowAPI?.updateArc) return;
+    const token = guard.begin('saveArc');
     try {
       await flowAPI.updateArc(selectedArcId, {
         capacity_tonnes_per_period: Number(arcForm.capacity) || 0,
         cost_per_tonne: Number(arcForm.cost_per_tonne) || 0,
         benefit_per_tonne: Number(arcForm.benefit_per_tonne) || 0,
       });
+      if (!guard.isCurrent(token)) return;
       const refreshed = await flowAPI.getNetworkFull(effectiveNetworkId);
+      if (!guard.isCurrent(token)) return;
       setNetworkFull(refreshed);
       showToast('Updated flow arc limits & costs', 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to update arc', 'error');
+      if (guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Failed to update arc', 'error');
+      }
     }
   };
 
   const handleDeleteArc = async () => {
     if (!selectedArcId || !flowAPI?.deleteArc) return;
+    const token = guard.begin('deleteArc');
     try {
       await flowAPI.deleteArc(selectedArcId);
+      if (!guard.isCurrent(token)) return;
       setSelectedArcId(null);
       const refreshed = await flowAPI.getNetworkFull(effectiveNetworkId);
+      if (!guard.isCurrent(token)) return;
       setNetworkFull(refreshed);
       showToast('Deleted flow arc', 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to delete arc', 'error');
+      if (guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Failed to delete arc', 'error');
+      }
     }
   };
 

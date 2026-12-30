@@ -4,6 +4,7 @@ import { haulageAPI } from '../../../services/api';
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { useAsyncContextGuard, isAbortError } from '../../../hooks/useAsyncContextGuard';
 
 const DEFAULT_SEGMENTS = [
   { name: 'Bench Exit Ramp', length_m: 450, grade_pct: 8.5 },
@@ -43,6 +44,12 @@ export default function HaulagePanel() {
   const [fleetSizing, setFleetSizing] = useState(null);
   const [loadingRoute, setLoadingRoute] = useState(false);
   const [loadingFleet, setLoadingFleet] = useState(false);
+  const guard = useAsyncContextGuard(`${currentSiteId || ''}::${activeScheduleVersionId || ''}`);
+
+  useEffect(() => {
+    setLoadingRoute(false);
+    setLoadingFleet(false);
+  }, [currentSiteId, activeScheduleVersionId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -87,6 +94,7 @@ export default function HaulagePanel() {
   };
 
   const handleEvaluateRoute = async () => {
+    const token = guard.begin('route');
     setLoadingRoute(true);
     try {
       const vertices3d = segmentsToVertices3D(segments);
@@ -95,15 +103,18 @@ export default function HaulagePanel() {
         truck_model: selectedTruck,
         rolling_resistance_pct: Math.max(0.5, Number(rollingResistance) || 3.0),
       });
+      if (!guard.isCurrent(token)) return;
       setRouteResult(out);
       showToast(
         `Cycle: ${out.cycle_time_min} min · ${out.truck_productivity_tph} t/h (${out.truck_name})`,
         'success'
       );
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Failed to evaluate haul route', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Failed to evaluate haul route', 'error');
+      }
     } finally {
-      setLoadingRoute(false);
+      if (guard.isCurrent(token)) setLoadingRoute(false);
     }
   };
 
@@ -112,6 +123,7 @@ export default function HaulagePanel() {
       showToast('Select a site and schedule version first', 'error');
       return;
     }
+    const token = guard.begin('fleet');
     setLoadingFleet(true);
     try {
       const out = await haulageAPI.fleetSizing({
@@ -123,6 +135,7 @@ export default function HaulagePanel() {
         availability: Math.max(0.1, Math.min(1.0, (Number(availabilityPct) || 85) / 100.0)),
         utilization: 0.82,
       });
+      if (!guard.isCurrent(token)) return;
       setFleetSizing(out);
       if (out.route_metrics) setRouteResult(out.route_metrics);
       showToast(
@@ -130,9 +143,11 @@ export default function HaulagePanel() {
         'success'
       );
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Fleet sizing failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Fleet sizing failed', 'error');
+      }
     } finally {
-      setLoadingFleet(false);
+      if (guard.isCurrent(token)) setLoadingFleet(false);
     }
   };
 

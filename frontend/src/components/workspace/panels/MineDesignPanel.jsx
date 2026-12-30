@@ -20,6 +20,7 @@ import {
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { useAsyncContextGuard, isAbortError } from '../../../hooks/useAsyncContextGuard';
 
 const SUB_TABS = [
   { id: 'pit-opt', label: 'Pit Optimizer (RF)' },
@@ -134,14 +135,21 @@ export default function MineDesignPanel() {
   const [dumpBatter, setDumpBatter] = useState(37);
   const [dumpSwell, setDumpSwell] = useState(1.25);
   const [dumpResult, setDumpResult] = useState(null);
+  const guard = useAsyncContextGuard(currentSiteId || '');
+
+  useEffect(() => {
+    setBusy(false);
+  }, [currentSiteId]);
 
   const loadDesignAssets = () => {
     if (!currentSiteId) return;
+    const token = guard.begin('loadDesignAssets');
     Promise.allSettled([
       cadStringAPI?.listBySite ? cadStringAPI.listBySite(currentSiteId) : Promise.resolve([]),
       surfaceAPI?.listBySite ? surfaceAPI.listBySite(currentSiteId) : Promise.resolve([]),
       geologyStudioAPI?.listSeams ? geologyStudioAPI.listSeams(currentSiteId) : Promise.resolve([]),
     ]).then(([strRes, surfRes, seamRes]) => {
+      if (!guard.isCurrent(token)) return;
       const sList = strRes.status === 'fulfilled' && Array.isArray(strRes.value) ? strRes.value : [];
       const closedPolys = sList.filter((s) => (s.vertices || s.vertex_data || []).length >= 3);
       setCadStrings(closedPolys);
@@ -189,6 +197,7 @@ export default function MineDesignPanel() {
       showToast('Select a closed CAD pit string or draw a polygon in 3D first', 'warning');
       return;
     }
+    const token = guard.begin('projectPit');
     setBusy(true);
     try {
       const res = await pitDesignAPI.projectPit({
@@ -207,6 +216,7 @@ export default function MineDesignPanel() {
         name_prefix: pitPrefix || 'Pit',
         ...(useSlopeDomains ? { slope_domains: slopeSectors } : {}),
       });
+      if (!guard.isCurrent(token)) return;
       setPitResult(res);
       setDesignSurfId(res.surface_id);
       if (res?.carved_surface_id && topoSurfaceId) {
@@ -220,9 +230,11 @@ export default function MineDesignPanel() {
         'success'
       );
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Pit shell projection failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Pit shell projection failed', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
@@ -232,6 +244,7 @@ export default function MineDesignPanel() {
       showToast('Select a closed pit boundary polygon first', 'warning');
       return;
     }
+    const token = guard.begin('generateMiningModel');
     setBusy(true);
     try {
       const res = await pitDesignAPI.generateMiningModel({
@@ -250,6 +263,7 @@ export default function MineDesignPanel() {
         replace_existing: replaceExisting,
         auto_precedence: autoPrec,
       });
+      if (!guard.isCurrent(token)) return;
       setMmResult(res);
       bumpSceneRevision();
       showToast(
@@ -257,9 +271,11 @@ export default function MineDesignPanel() {
         'success'
       );
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Mining model generation failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Mining model generation failed', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
@@ -268,6 +284,7 @@ export default function MineDesignPanel() {
       showToast('Select both Base (Topography) and Design (Pit/Dump) surfaces', 'warning');
       return;
     }
+    const token = guard.begin('cutFill');
     setBusy(true);
     try {
       const verts = getActivePolygon();
@@ -278,15 +295,18 @@ export default function MineDesignPanel() {
         boundary_vertices: verts,
         grid_spacing_m: Number(cutFillGrid),
       });
+      if (!guard.isCurrent(token)) return;
       setCutFillResult(res);
       showToast(
         `Cut: ${Math.round(res.cut_volume_bcm).toLocaleString()} BCM · Fill: ${Math.round(res.fill_volume_bcm).toLocaleString()} BCM`,
         'success'
       );
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Cut/fill calculation failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Cut/fill calculation failed', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
@@ -296,6 +316,7 @@ export default function MineDesignPanel() {
       showToast('Select a closed dump footprint string first', 'warning');
       return;
     }
+    const token = guard.begin('designDump');
     setBusy(true);
     try {
       const res = await pitDesignAPI.designDump({
@@ -308,6 +329,7 @@ export default function MineDesignPanel() {
         swell_factor: Number(dumpSwell),
         name_prefix: 'NorthSpoil',
       });
+      if (!guard.isCurrent(token)) return;
       setDumpResult(res);
       loadDesignAssets();
       bumpSceneRevision();
@@ -316,9 +338,11 @@ export default function MineDesignPanel() {
         'success'
       );
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Dump design failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Dump design failed', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
@@ -328,6 +352,7 @@ export default function MineDesignPanel() {
       showToast('Select a closed ultimate pit boundary polygon first', 'warning');
       return;
     }
+    const token = guard.begin('generatePushbacks');
     setBusy(true);
     try {
       const res = await pitDesignAPI.generatePushbacks({
@@ -341,14 +366,17 @@ export default function MineDesignPanel() {
         top_surface_id: topoSurfaceId || null,
         name_prefix: phasePrefix || 'Phase',
       });
+      if (!guard.isCurrent(token)) return;
       setPushbackRes(res);
       loadDesignAssets();
       bumpSceneRevision();
       showToast(`Generated ${res.phases_created} pushback shells (Ult SR ${res.ultimate_strip_ratio} BCM/t)`, 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Pushback generation failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Pushback generation failed', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
@@ -358,6 +386,7 @@ export default function MineDesignPanel() {
       showToast('Select a closed blast block polygon first', 'warning');
       return;
     }
+    const token = guard.begin('designBlast');
     setBusy(true);
     try {
       const res = await pitDesignAPI.designBlastPattern({
@@ -378,19 +407,23 @@ export default function MineDesignPanel() {
         hole_delay_ms: Number(holeDelayMs),
         monitor_distance_m: Number(monitorDistM),
       });
+      if (!guard.isCurrent(token)) return;
       setBlastRes(res);
       setBlastPreviewHoles?.(res.holes || []);
       const x80 = res.kuz_ram?.x80_mm ? ` · X80 ${res.kuz_ram.x80_mm}mm` : '';
       showToast(`Designed ${res.total_holes} blast holes (${res.powder_factor_kg_bcm} kg/BCM${x80})`, 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Blast pattern calculation failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Blast pattern calculation failed', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
   const handleRunPitOptimizer = async () => {
     if (!currentSiteId || !pitDesignAPI?.runPitOptimizer) return;
+    const token = guard.begin('runPitOptimizer');
     setBusy(true);
     try {
       const res = await pitDesignAPI.runPitOptimizer({
@@ -403,13 +436,16 @@ export default function MineDesignPanel() {
         bench_height_m: Number(benchHeight),
         discount_rate_pct: Number(optDiscount),
       });
+      if (!guard.isCurrent(token)) return;
       setOptRes(res);
       setSelectedRf(res.optimal_rf || 1.0);
       showToast(`Solved 9 nested RF shells (Optimal ${res.optimal_shell_id})`, 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Pit optimization failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Pit optimization failed', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 
@@ -419,6 +455,7 @@ export default function MineDesignPanel() {
       showToast('Select a solved shell with valid crest boundary first', 'warning');
       return;
     }
+    const token = guard.begin('materializeOptShell');
     setBusy(true);
     try {
       const solvedBenchHeight = Number(sh.bench_height_m ?? optRes?.parameters?.bench_height_m ?? benchHeight);
@@ -437,6 +474,7 @@ export default function MineDesignPanel() {
         top_surface_id: topoSurfaceId || undefined,
         three_phase_pushbacks: threePhase,
       });
+      if (!guard.isCurrent(token)) return;
       const carvedId = res?.carved_surface_id || res?.pit_shell?.carved_surface_id;
       const sourceTopoId = res?.carved_from_surface_id || topoSurfaceId;
       if (carvedId && sourceTopoId) {
@@ -447,9 +485,11 @@ export default function MineDesignPanel() {
       bumpSceneRevision();
       showToast(`Materialized ${sh.shell_id} into 3D Model Space${threePhase ? ' + 3 Pushbacks' : ''}`, 'success');
     } catch (err) {
-      showToast(err?.response?.data?.detail || 'Shell materialization failed', 'error');
+      if (!isAbortError(err) && guard.isCurrent(token)) {
+        showToast(err?.response?.data?.detail || 'Shell materialization failed', 'error');
+      }
     } finally {
-      setBusy(false);
+      if (guard.isCurrent(token)) setBusy(false);
     }
   };
 

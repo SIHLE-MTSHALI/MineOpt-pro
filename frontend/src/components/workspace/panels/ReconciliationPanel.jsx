@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -14,6 +14,7 @@ import {
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { useAsyncContextGuard } from '../../../hooks/useAsyncContextGuard';
 
 export default function ReconciliationPanel() {
   const { currentSiteId } = useSite();
@@ -30,25 +31,23 @@ export default function ReconciliationPanel() {
   const [adjTonnes, setAdjTonnes] = useState('');
   const [adjReason, setAdjReason] = useState('Monthly drone volume survey');
   const [loading, setLoading] = useState(false);
-  const reqSeqRef = useRef(0);
-  const prevSiteRef = useRef(currentSiteId);
+  const asyncGuard = useAsyncContextGuard(`${currentSiteId || ''}::${activeScheduleVersionId || ''}`);
 
-  const refresh = useCallback(async () => {
-    if (!currentSiteId) {
-      reqSeqRef.current += 1;
+  const refresh = useCallback(async (expectedSite = currentSiteId, expectedVersion = activeScheduleVersionId) => {
+    if (!expectedSite) {
+      asyncGuard.abort('refresh');
       setLoading(false);
       return;
     }
-    const mySeq = ++reqSeqRef.current;
-    const reqSite = currentSiteId;
+    const tok = asyncGuard.begin('refresh');
     setLoading(true);
     try {
       const [kpiRes, surfRes, netRes] = await Promise.allSettled([
-        reconciliationAPI.getKpis(reqSite, activeScheduleVersionId),
-        surfaceAPI?.listBySite ? surfaceAPI.listBySite(reqSite) : Promise.resolve([]),
-        flowAPI?.listNetworks ? flowAPI.listNetworks(reqSite) : Promise.resolve([]),
+        reconciliationAPI.getKpis(expectedSite, expectedVersion),
+        surfaceAPI?.listBySite ? surfaceAPI.listBySite(expectedSite) : Promise.resolve([]),
+        flowAPI?.listNetworks ? flowAPI.listNetworks(expectedSite) : Promise.resolve([]),
       ]);
-      if (mySeq !== reqSeqRef.current) return;
+      if (!asyncGuard.isCurrent(tok)) return;
       if (kpiRes.status === 'fulfilled') setKpis(kpiRes.value);
       else setKpis(null);
       if (surfRes.status === 'fulfilled' && Array.isArray(surfRes.value)) {
@@ -61,7 +60,7 @@ export default function ReconciliationPanel() {
       }
       if (netRes.status === 'fulfilled' && Array.isArray(netRes.value) && netRes.value.length > 0) {
         const netFull = await flowAPI.getNetworkFull(netRes.value[0].network_id).catch(() => null);
-        if (mySeq !== reqSeqRef.current) return;
+        if (!asyncGuard.isCurrent(tok)) return;
         const sps = (netFull?.nodes || []).filter((n) =>
           (n.node_type || '').toLowerCase().includes('stockpile')
         );
@@ -72,42 +71,45 @@ export default function ReconciliationPanel() {
         setAdjNodeId('');
       }
     } finally {
-      if (mySeq === reqSeqRef.current) setLoading(false);
+      if (asyncGuard.isCurrent(tok)) setLoading(false);
     }
-  }, [currentSiteId, activeScheduleVersionId]);
+  }, [currentSiteId, activeScheduleVersionId, asyncGuard]);
 
   useEffect(() => {
-    if (prevSiteRef.current !== currentSiteId) {
-      prevSiteRef.current = currentSiteId;
-      reqSeqRef.current += 1;
-      setLoading(false);
-      setKpis(null);
-      setSurfaces([]);
-      setStockpiles([]);
-      setSelectedSurfaceId('');
-      setAdjNodeId('');
-    }
-    refresh();
-  }, [currentSiteId, refresh]);
+    setLoading(false);
+    setKpis(null);
+    setSurfaces([]);
+    setStockpiles([]);
+    setSelectedSurfaceId('');
+    setAdjNodeId('');
+    setAdjTonnes('');
+    refresh(currentSiteId, activeScheduleVersionId);
+  }, [currentSiteId, activeScheduleVersionId, refresh]);
 
   const handleSurveyDeplete = async () => {
     if (!currentSiteId || !selectedSurfaceId) {
       showToast('Select a surveyed DTM surface first', 'error');
       return;
     }
+    const reqSite = currentSiteId;
+    const reqVer = activeScheduleVersionId;
+    const tok = asyncGuard.begin('survey');
     try {
       const res = await reconciliationAPI.surveyDeplete({
-        site_id: currentSiteId,
+        site_id: reqSite,
         surface_id: selectedSurfaceId,
         density_t_m3: Number(density) || 1.45,
       });
-      await refresh();
+      if (!asyncGuard.isCurrent(tok)) return;
+      await refresh(reqSite, reqVer);
+      if (!asyncGuard.isCurrent(tok)) return;
       if (bumpSceneRevision) bumpSceneRevision();
       showToast(
         `Survey depleted ${res.blocks_depleted || 0} blocks (${Math.round(res.total_depleted_tonnes || 0).toLocaleString()} t)`,
         'success'
       );
     } catch (err) {
+      if (!asyncGuard.isCurrent(tok)) return;
       showToast(err?.response?.data?.detail || 'Survey depletion failed', 'error');
     }
   };
@@ -115,13 +117,19 @@ export default function ReconciliationPanel() {
   const handleActualsUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file || !currentSiteId) return;
+    const reqSite = currentSiteId;
+    const reqVer = activeScheduleVersionId;
+    const tok = asyncGuard.begin('actuals');
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const res = await reconciliationAPI.importActualsCsv(currentSiteId, fd);
-      await refresh();
+      const res = await reconciliationAPI.importActualsCsv(reqSite, fd);
+      if (!asyncGuard.isCurrent(tok)) return;
+      await refresh(reqSite, reqVer);
+      if (!asyncGuard.isCurrent(tok)) return;
       showToast(`Imported ${res.records_imported || 0} operational actual records`, 'success');
     } catch (err) {
+      if (!asyncGuard.isCurrent(tok)) return;
       showToast(err?.response?.data?.detail || 'Actuals CSV import failed', 'error');
     } finally {
       e.target.value = '';
@@ -131,19 +139,25 @@ export default function ReconciliationPanel() {
   const handleStockpileAdjust = async (e) => {
     e.preventDefault();
     if (!adjNodeId || adjTonnes === '') return;
+    const reqSite = currentSiteId;
+    const reqVer = activeScheduleVersionId;
+    const tok = asyncGuard.begin('stockpile');
     try {
       const res = await reconciliationAPI.adjustStockpile({
         node_id: adjNodeId,
         surveyed_tonnes: Number(adjTonnes),
         reason: adjReason || 'Survey volume adjustment',
       });
+      if (!asyncGuard.isCurrent(tok)) return;
       setAdjTonnes('');
-      await refresh();
+      await refresh(reqSite, reqVer);
+      if (!asyncGuard.isCurrent(tok)) return;
       showToast(
         `Adjusted ${res.node_name} (${res.delta_tonnes >= 0 ? '+' : ''}${res.delta_tonnes} t)`,
         'success'
       );
     } catch (err) {
+      if (!asyncGuard.isCurrent(tok)) return;
       showToast(err?.response?.data?.detail || 'Stockpile adjustment failed', 'error');
     }
   };

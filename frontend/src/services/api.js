@@ -297,12 +297,17 @@ export const resourcesAPI = {
 // =============================================================================
 
 export const shiftSchedulingAPI = {
-  getRosterOverview: async (siteId, calendarId = null) =>
-    (
+  getRosterOverview: async (siteId, calendarId = null, scheduleVersionId = null, config = {}) => {
+    const params = {};
+    if (calendarId) params.calendar_id = calendarId;
+    if (scheduleVersionId) params.schedule_version_id = scheduleVersionId;
+    return (
       await api.get(`/shift-scheduling/roster/${siteId}`, {
-        params: calendarId ? { calendar_id: calendarId } : {},
+        ...config,
+        params,
       })
-    ).data,
+    ).data;
+  },
   solve: async (payload) => (await api.post('/shift-scheduling/solve', payload)).data,
   listTemplates: async (siteId) =>
     (await api.get('/shift-scheduling/roster-templates', { params: { site_id: siteId } })).data,
@@ -886,14 +891,16 @@ export const csvExportAPI = {
 export const scheduleExportAPI = {
   listFormats: async (versionId) =>
     (await api.get(`/schedule/versions/${versionId}/export/formats`)).data,
-  fetchExportBlob: async (versionId, format, params = {}) =>
+  fetchExportBlob: async (versionId, format, params = {}, config = {}) =>
     api.get(`/schedule/versions/${versionId}/export`, {
+      ...config,
       params: { format, ...params },
       responseType: 'blob',
       timeout: 120000,
     }),
-  downloadExport: async (versionId, format, params = {}) => {
+  downloadExport: async (versionId, format, params = {}, config = {}) => {
     const resp = await api.get(`/schedule/versions/${versionId}/export`, {
+      ...config,
       params: { format, ...params },
       responseType: 'blob',
       timeout: 120000,
