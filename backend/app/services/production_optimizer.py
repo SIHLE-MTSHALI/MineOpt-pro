@@ -13,7 +13,8 @@ Google OR-Tools MILP formulation enforcing:
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
@@ -345,6 +346,17 @@ class ProductionOptimizer:
                             "notes": rp.notes,
                         }
                     )
+        # Preserve pre-pin capacity for sub-period lag=0 finish-to-start duration fractions (SOL-9-06)
+        orig_cap: Dict[Tuple[int, int], float] = dict(cap)
+        from .time_contract import period_utc_bounds as _p_utc_bounds, resolve_site_timezone as _resolve_tz, to_site_local_naive as _to_local_naive, to_utc_aware as _to_utc_aware
+
+        cal_tz = _resolve_tz(db, config.site_id, calendar_id=selected_cal.calendar_id)
+        period_utc_pairs: List[Tuple[datetime, datetime]] = []
+        for p in periods:
+            su, eu = _p_utc_bounds(p, cal_tz)
+            s_aw = su.replace(tzinfo=timezone.utc) if su is not None else _to_utc_aware(p.start_datetime, cal_tz, strict_dst=False)
+            e_aw = eu.replace(tzinfo=timezone.utc) if eu is not None else _to_utc_aware(p.end_datetime, cal_tz, strict_dst=False)
+            period_utc_pairs.append((s_aw, e_aw))
 
         # 3. Load non-locked ActivityAreas & expand slice_states
         areas: List[ActivityArea] = (
@@ -503,6 +515,8 @@ class ProductionOptimizer:
         pinned_by_period_coal: Dict[int, float] = defaultdict(float)
         pinned_slice_periods: List[Tuple[str, int, int, float]] = []  # (area_id, slice_index, t_idx, qty)
         pinned_area_period_qty: Dict[Tuple[str, int], float] = defaultdict(float)
+        pinned_area_res_period_qty: Dict[Tuple[str, int, int], float] = defaultdict(float)
+        pinned_area_period_utc: Dict[Tuple[str, int], List[Tuple[datetime, datetime, float]]] = defaultdict(list)
 
         for pt in pinned_tasks:
             qty = max(0.0, float(pt.planned_quantity or 0.0))
@@ -592,6 +606,7 @@ class ProductionOptimizer:
                     pt_waste += take
                 pinned_slice_periods.append((pt.activity_area_id, slices[s_i].slice_index, t_idx, take))
                 pinned_area_period_qty[(pt.activity_area_id, t_idx)] += take
+                pinned_area_res_period_qty[(pt.activity_area_id, r_idx, t_idx)] += take
 
             if rem > 1e-4:
                 return ProductionScheduleResult(
@@ -605,6 +620,31 @@ class ProductionOptimizer:
                         f"Pinned task '{pt.task_id}' ({qty:.2f}t) exceeds available tonnage in area '{pt.activity_area_id}' by {rem:.2f}t."
                     ],
                 )
+
+            p_su_t, p_eu_t = period_utc_pairs[t_idx]
+            p_obj_t = periods[t_idx]
+
+            def _pin_utc(attr: str, p_raw: Optional[datetime], p_aw: datetime) -> datetime:
+                tag_k = "start_utc" if attr == "start_datetime" else "end_utc"
+                raw_iso = tags.get(tag_k) if isinstance(tags, dict) else None
+                if isinstance(raw_iso, str) and raw_iso.strip():
+                    try:
+                        txt = raw_iso.strip()
+                        if txt.endswith("Z") or txt.endswith("z"):
+                            txt = txt[:-1] + "+00:00"
+                        dt_p = datetime.fromisoformat(txt)
+                        return dt_p.replace(tzinfo=timezone.utc) if dt_p.tzinfo is None else dt_p.astimezone(timezone.utc)
+                    except ValueError:
+                        pass
+                raw_dt = getattr(pt, attr, None)
+                if raw_dt is None or raw_dt == p_raw:
+                    return p_aw
+                return _to_utc_aware(raw_dt, cal_tz, strict_dst=False)
+
+            pt_su = _pin_utc("start_datetime", p_obj_t.start_datetime, p_su_t)
+            pt_eu = _pin_utc("end_datetime", p_obj_t.end_datetime, p_eu_t)
+            # R2-H2: Record full pinned task qty (not last slice loop var `take`) after exhaustion check
+            pinned_area_period_utc[(pt.activity_area_id, t_idx)].append((pt_su, pt_eu, qty))
 
             pinned_total_tonnes += qty
             pinned_coal_tonnes += pt_coal
@@ -669,21 +709,29 @@ class ProductionOptimizer:
         ]
 
         # Validate pinned tasks against BOTH explicit area-to-area precedence rules
-        # AND original vertical slice order (PROD-03, PROD-R1) — even when zero unpinned slices remain!
+        # AND original vertical slice order (PROD-03, PROD-R1, SOL-9-05, SOL-9-06) — even when zero unpinned slices remain!
         if pinned_area_period_qty and prec_rules:
             for pr in prec_rules:
                 pred_id = pr.predecessor_area_id
                 succ_id = pr.successor_area_id
+                is_ss = (pr.rule_type or "").strip().lower() == "start_start"
                 lag = max(0, int(pr.lag_periods or 0))
-                if (pr.rule_type or "").strip().lower() != "start_start":
-                    lag = max(1, lag)
-                raw_min_pct = pr.min_completion_pct
-                min_frac = max(0.01, min(1.0, (float(raw_min_pct) if raw_min_pct is not None else 100.0) / 100.0))
                 succ_pin_periods = [t_i for (aid, t_i), q_p in pinned_area_period_qty.items() if aid == succ_id and q_p > 1e-6]
                 if not succ_pin_periods:
                     continue
                 pred_orig_tot = orig_area_total.get(pred_id, 0.0)
                 pred_rem_unpinned = sum(slices[s_i].tonnes for s_i in area_slice_indices.get(pred_id, []))
+                if is_ss:
+                    req_tonnes = max(min(pred_orig_tot, 2e-4), min(1.0, 1e-3 * pred_orig_tot)) if pred_orig_tot > 1e-4 else 0.0
+                    min_frac = 0.0
+                else:
+                    raw_min_pct = pr.min_completion_pct
+                    min_frac = max(0.0, min(1.0, (float(raw_min_pct) if raw_min_pct is not None else 100.0) / 100.0))
+                    req_tonnes = (
+                        min_frac * pred_orig_tot
+                        if min_frac > 0.0
+                        else (max(min(pred_orig_tot, 2e-4), min(1.0, 1e-3 * pred_orig_tot)) if pred_orig_tot > 1e-4 else 0.0)
+                    )
                 for t_succ in succ_pin_periods:
                     req_t = t_succ - lag
                     if req_t < 0 and pred_orig_tot > 1e-6:
@@ -709,8 +757,8 @@ class ProductionOptimizer:
                     )
                     max_possible_by_req = max(0.0, pred_orig_tot - pred_pinned_after_req)
                     if pred_orig_tot > 1e-6 and (
-                        (pred_rem_unpinned <= 1e-6 and pred_pinned_by_req + 1e-4 < min_frac * pred_orig_tot)
-                        or (max_possible_by_req + 1e-4 < min_frac * pred_orig_tot)
+                        (pred_rem_unpinned <= 1e-6 and pred_pinned_by_req + 1e-4 < req_tonnes)
+                        or (max_possible_by_req + 1e-4 < req_tonnes)
                     ):
                         return ProductionScheduleResult(
                             success=False,
@@ -723,9 +771,73 @@ class ProductionOptimizer:
                                 f"Pinned task in successor area '{succ_id}' at period '{periods[t_succ].name}' "
                                 f"violates PrecedenceRule '{pr.name}': predecessor can complete at most "
                                 f"{(pred_pinned_by_req if pred_rem_unpinned <= 1e-6 else max_possible_by_req):.1f}t "
-                                f"of required {min_frac * pred_orig_tot:.1f}t by period end."
+                                f"of required {req_tonnes:.1f}t by period end."
                             ],
                         )
+                    # H2 / M1: For lag=0 rules, check same-period pinned timestamps (SS start order, FS cumulative completion).
+                    if lag == 0 and pred_orig_tot > 1e-4:
+                        pred_pinned_before = sum(
+                            q_p for (aid, t_i), q_p in pinned_area_period_qty.items()
+                            if aid == pred_id and t_i < t_succ
+                        )
+                        pred_spans = pinned_area_period_utc.get((pred_id, t_succ), [])
+                        succ_spans = pinned_area_period_utc.get((succ_id, t_succ), [])
+                        if pred_spans and succ_spans and pred_pinned_before + 1e-4 < req_tonnes:
+                            succ_start_min = min(s for s, _e, _q in succ_spans)
+                            if is_ss or min_frac <= 0.0:
+                                # R2-L6: min_pct==0.0 finish rules share start-order parity with start_start
+                                if pred_rem_unpinned <= 1e-6:
+                                    pred_start_min = min(s for s, _e, _q in pred_spans)
+                                    if succ_start_min < pred_start_min:
+                                        return ProductionScheduleResult(
+                                            success=False,
+                                            solver_status="INVALID_PIN",
+                                            schedule_version_id=config.schedule_version_id,
+                                            opening_tonnes=opening_tonnes,
+                                            unmined_closing_tonnes=opening_tonnes,
+                                            valuation_source=valuation_source,
+                                            diagnostics=[
+                                                f"Pinned task in successor area '{succ_id}' at period '{periods[t_succ].name}' "
+                                                f"starts before same-period predecessor '{pred_id}' starts (PrecedenceRule '{pr.name}', lag=0)."
+                                            ],
+                                        )
+                            elif min_frac >= 1.0 - 1e-6:
+                                pred_end_max = max(e for _s, e, _q in pred_spans)
+                                if pred_end_max > succ_start_min:
+                                    return ProductionScheduleResult(
+                                        success=False,
+                                        solver_status="INVALID_PIN",
+                                        schedule_version_id=config.schedule_version_id,
+                                        opening_tonnes=opening_tonnes,
+                                        unmined_closing_tonnes=opening_tonnes,
+                                        valuation_source=valuation_source,
+                                        diagnostics=[
+                                            f"Pinned task in successor area '{succ_id}' at period '{periods[t_succ].name}' "
+                                            f"starts before same-period predecessor '{pred_id}' finishes (PrecedenceRule '{pr.name}', lag=0)."
+                                        ],
+                                    )
+                            elif pred_rem_unpinned <= 1e-6:
+                                # M1: Exact linear cumulative pinned quantity at succ_start_min
+                                done_by_succ = pred_pinned_before
+                                for ps_u, pe_u, pq_p in pred_spans:
+                                    if succ_start_min >= pe_u:
+                                        done_by_succ += pq_p
+                                    elif succ_start_min > ps_u and pe_u > ps_u:
+                                        done_by_succ += pq_p * ((succ_start_min - ps_u).total_seconds() / (pe_u - ps_u).total_seconds())
+                                if done_by_succ + 1e-4 < req_tonnes:
+                                    return ProductionScheduleResult(
+                                        success=False,
+                                        solver_status="INVALID_PIN",
+                                        schedule_version_id=config.schedule_version_id,
+                                        opening_tonnes=opening_tonnes,
+                                        unmined_closing_tonnes=opening_tonnes,
+                                        valuation_source=valuation_source,
+                                        diagnostics=[
+                                            f"Pinned task in successor area '{succ_id}' at period '{periods[t_succ].name}' "
+                                            f"starts when predecessor '{pred_id}' reaches only {done_by_succ:.1f}t of {req_tonnes:.1f}t "
+                                            f"(PrecedenceRule '{pr.name}', lag=0)."
+                                        ],
+                                    )
 
         # Validate pinned successor slices against original vertical slice order (PROD-03, PROD-R1).
         if pinned_by_slice_period:
@@ -1144,21 +1256,142 @@ class ProductionOptimizer:
                 if vars_next_t:
                     solver.Add(sum(vars_next_t) == 0)
 
-        # Constraint D: Explicit PrecedenceRule constraints (includes pinned tonnages & fully-pinned predecessors — PROD-03)
+        # Constraint D: Explicit PrecedenceRule constraints (SOL-9-05 start_start, SOL-9-06 lag=0 FS/SS, H2, M2, M3)
+        lag0_rules = [
+            pr for pr in valid_prec_rules
+            if max(0, int(pr.lag_periods or 0)) == 0
+        ]
+        lag0_areas = sorted({
+            a for pr in lag0_rules for a in (pr.predecessor_area_id, pr.successor_area_id) if a
+        })
+        tau_start: Dict[Tuple[str, int], Any] = {}
+        tau_end: Dict[Tuple[str, int], Any] = {}
+        _var_seq = 0
+        for aid in lag0_areas:
+            a_slices = area_slice_indices.get(aid, [])
+            a_rem_tonnes = sum(slices[s_i].tonnes for s_i in a_slices)
+            for t_idx in range(num_periods):
+                _var_seq += 1
+                ts_v = solver.NumVar(0.0, 1.0, f"ts_{_var_seq}_t{t_idx}")
+                te_v = solver.NumVar(0.0, 1.0, f"te_{_var_seq}_t{t_idx}")
+                solver.Add(te_v >= ts_v)
+                tau_start[(aid, t_idx)] = ts_v
+                tau_end[(aid, t_idx)] = te_v
+                all_vars_at: List[Any] = []
+                for r_idx in range(num_res):
+                    c_rt = orig_cap.get((r_idx, t_idx), 0.0)
+                    if c_rt <= 1e-6:
+                        continue
+                    vars_ar = [x[(s_i, r_idx, t_idx)] for s_i in a_slices if (s_i, r_idx, t_idx) in x]
+                    all_vars_at.extend(vars_ar)
+                    pin_ar = pinned_area_res_period_qty.get((aid, r_idx, t_idx), 0.0)
+                    if vars_ar or pin_ar > 1e-6:
+                        expr_ar = pin_ar + (sum(vars_ar) if vars_ar else 0.0)
+                        solver.Add(te_v - ts_v >= expr_ar / c_rt)
+                pin_spans = pinned_area_period_utc.get((aid, t_idx), [])
+                if pin_spans:
+                    p_su_t, p_eu_t = period_utc_pairs[t_idx]
+                    p_dur_s = (p_eu_t - p_su_t).total_seconds()
+                    if p_dur_s > 0:
+                        pin_s_f = max(0.0, min(1.0, (min(s for s, _e, _q in pin_spans) - p_su_t).total_seconds() / p_dur_s))
+                        pin_e_f = max(0.0, min(1.0, (max(e for _s, e, _q in pin_spans) - p_su_t).total_seconds() / p_dur_s))
+                        solver.Add(ts_v <= pin_s_f)
+                        solver.Add(te_v >= pin_e_f)
+                        # R2-H1: Require real unpinned work (>1e-4 persistence cutoff) to unlock ts_v < pin_s_f
+                        if all_vars_at and a_rem_tonnes > 1e-4:
+                            unpin_eps = max(min(a_rem_tonnes, 2e-4), min(1.0, 1e-3 * a_rem_tonnes))
+                            _var_seq += 1
+                            unpin_act = solver.BoolVar(f"upa_{_var_seq}_t{t_idx}")
+                            sum_at = sum(all_vars_at)
+                            solver.Add(sum_at <= a_rem_tonnes * unpin_act)
+                            solver.Add(sum_at >= unpin_eps * unpin_act)
+                            solver.Add(ts_v >= pin_s_f * (1 - unpin_act))
+                        else:
+                            solver.Add(ts_v >= pin_s_f)
+
         area_done_var: Dict[Tuple[str, float, int], Any] = {}
+        area_started_var: Dict[Tuple[str, int], Any] = {}
         for pr in valid_prec_rules:
             pred_id = pr.predecessor_area_id
             succ_id = pr.successor_area_id
-            raw_min_pct = pr.min_completion_pct
-            min_frac = max(0.01, min(1.0, (float(raw_min_pct) if raw_min_pct is not None else 100.0) / 100.0))
+            is_ss = (pr.rule_type or "").strip().lower() == "start_start"
             lag = max(0, int(pr.lag_periods or 0))
-            if (pr.rule_type or "").strip().lower() != "start_start":
-                lag = max(1, lag)
-            key_prefix = (pred_id, round(min_frac, 4))
+            pred_slices = area_slice_indices.get(pred_id, [])
+            pred_total = orig_area_total.get(pred_id, sum(slices[s_i].tonnes for s_i in pred_slices))
 
-            if (key_prefix[0], key_prefix[1], 0) not in area_done_var:
-                pred_slices = area_slice_indices.get(pred_id, [])
-                pred_total = orig_area_total.get(pred_id, sum(slices[s_i].tonnes for s_i in pred_slices))
+            if is_ss:
+                # SOL-9-05 / M3: Pure monotonic start-order gate above persistence cutoff (1e-4).
+                start_eps = max(min(pred_total, 2e-4), min(1.0, 1e-3 * pred_total)) if pred_total > 1e-4 else 0.0
+                if (pred_id, 0) not in area_started_var:
+                    cum_pred_s: Any = 0.0
+                    for t_idx in range(num_periods):
+                        cum_pred_s = cum_pred_s + pinned_area_period_qty.get((pred_id, t_idx), 0.0)
+                        vars_pt = [
+                            x[(s_i, r_idx, t_idx)]
+                            for s_i in pred_slices
+                            for r_idx in range(num_res)
+                            if (s_i, r_idx, t_idx) in x
+                        ]
+                        if vars_pt:
+                            cum_pred_s = cum_pred_s + sum(vars_pt)
+                        _var_seq += 1
+                        as_var = solver.BoolVar(f"astart_{_var_seq}_t{t_idx}")
+                        area_started_var[(pred_id, t_idx)] = as_var
+                        if start_eps > 0.0:
+                            solver.Add(cum_pred_s >= start_eps * as_var)
+                        if t_idx > 0:
+                            solver.Add(as_var >= area_started_var[(pred_id, t_idx - 1)])
+
+                succ_pin_ts = {
+                    t_i for (aid, t_i), q_p in pinned_area_period_qty.items()
+                    if aid == succ_id and q_p > 1e-6
+                }
+                for t_succ_pin in succ_pin_ts:
+                    req_tp = t_succ_pin - lag
+                    if req_tp >= 0:
+                        solver.Add(area_started_var[(pred_id, req_tp)] == 1)
+
+                for s_succ_idx in area_slice_indices.get(succ_id, []):
+                    s_succ = slices[s_succ_idx]
+                    for t_idx in range(num_periods):
+                        vars_st = [
+                            x[(s_succ_idx, r_idx, t_idx)]
+                            for r_idx in range(num_res)
+                            if (s_succ_idx, r_idx, t_idx) in x
+                        ]
+                        if not vars_st:
+                            continue
+                        req_t = t_idx - lag
+                        if req_t < 0:
+                            solver.Add(sum(vars_st) == 0)
+                        else:
+                            solver.Add(
+                                sum(vars_st) <= s_succ.tonnes * area_started_var[(pred_id, req_t)]
+                            )
+
+                # H2: Sub-period start order parity for lag=0 start_start (pinned preds & mixed FS+SS chains)
+                if lag == 0:
+                    for t_idx in range(num_periods):
+                        if t_idx == 0:
+                            solver.Add(tau_start[(succ_id, 0)] >= tau_start[(pred_id, 0)])
+                        else:
+                            solver.Add(
+                                tau_start[(succ_id, t_idx)]
+                                >= tau_start[(pred_id, t_idx)] - area_started_var[(pred_id, t_idx - 1)]
+                            )
+                continue
+
+            raw_min_pct = pr.min_completion_pct
+            min_frac = max(0.0, min(1.0, (float(raw_min_pct) if raw_min_pct is not None else 100.0) / 100.0))
+            req_t_tonnes = (
+                min_frac * pred_total
+                if min_frac > 0.0
+                else (max(min(pred_total, 2e-4), min(1.0, 1e-3 * pred_total)) if pred_total > 1e-4 else 0.0)
+            )
+            # M2 / R2-M4: Exact 6dp dict key + monotonic OR-Tools variable name (zero collision)
+            done_key = round(req_t_tonnes, 6)
+
+            if (pred_id, done_key, 0) not in area_done_var:
                 cum_pred: Any = 0.0
                 for t_idx in range(num_periods):
                     cum_pred = cum_pred + pinned_area_period_qty.get((pred_id, t_idx), 0.0)
@@ -1170,9 +1403,13 @@ class ProductionOptimizer:
                     ]
                     if vars_pt:
                         cum_pred = cum_pred + sum(vars_pt)
-                    ad_var = solver.BoolVar(f"adone_{pred_id[:8]}_{int(min_frac*100)}_t{t_idx}")
-                    area_done_var[(pred_id, round(min_frac, 4), t_idx)] = ad_var
-                    solver.Add(cum_pred >= min_frac * pred_total * ad_var)
+                    _var_seq += 1
+                    ad_var = solver.BoolVar(f"adone_{_var_seq}_t{t_idx}")
+                    area_done_var[(pred_id, done_key, t_idx)] = ad_var
+                    if req_t_tonnes > 0.0:
+                        solver.Add(cum_pred >= req_t_tonnes * ad_var)
+                    if t_idx > 0:
+                        solver.Add(ad_var >= area_done_var[(pred_id, done_key, t_idx - 1)])
 
             # Enforce predecessor completion before BOTH unpinned AND pinned successor tasks.
             succ_pin_ts = {
@@ -1182,7 +1419,7 @@ class ProductionOptimizer:
             for t_succ_pin in succ_pin_ts:
                 req_tp = t_succ_pin - lag
                 if req_tp >= 0:
-                    solver.Add(area_done_var[(pred_id, round(min_frac, 4), req_tp)] == 1)
+                    solver.Add(area_done_var[(pred_id, done_key, req_tp)] == 1)
 
             for s_succ_idx in area_slice_indices.get(succ_id, []):
                 s_succ = slices[s_succ_idx]
@@ -1200,7 +1437,20 @@ class ProductionOptimizer:
                     else:
                         solver.Add(
                             sum(vars_st)
-                            <= s_succ.tonnes * area_done_var[(pred_id, round(min_frac, 4), req_t)]
+                            <= s_succ.tonnes * area_done_var[(pred_id, done_key, req_t)]
+                        )
+
+            # SOL-9-06 / R3-M2: Within-period sequential timing for lag=0 finish rules
+            # (min_frac <= 0.0 shares start-order parity with start_start and pre-solve check).
+            if lag == 0:
+                pred_tau_ref = tau_start if min_frac <= 0.0 else tau_end
+                for t_idx in range(num_periods):
+                    if t_idx == 0:
+                        solver.Add(tau_start[(succ_id, 0)] >= pred_tau_ref[(pred_id, 0)])
+                    else:
+                        solver.Add(
+                            tau_start[(succ_id, t_idx)]
+                            >= pred_tau_ref[(pred_id, t_idx)] - area_done_var[(pred_id, done_key, t_idx - 1)]
                         )
 
         # Constraint E: Soft HorizonTarget tonnage tracking INCLUDING pinned excess (PROD-04, PROD-06)
@@ -1333,6 +1583,51 @@ class ProductionOptimizer:
 
         usage_rt: Dict[Tuple[int, int], float] = defaultdict(float)
 
+        # R2-L9: Precompute integer-microsecond bounds for lag=0 areas & snap <=10ms solver primal-tolerance noise
+        resolved_us: Dict[Tuple[str, int], Tuple[int, int]] = {}
+        for (aid, t_idx) in tau_start.keys():
+            p_su_t, p_eu_t = period_utc_pairs[t_idx]
+            dur_us = int(round((p_eu_t - p_su_t).total_seconds() * 1_000_000))
+            if dur_us > 0:
+                ts_val = max(0.0, min(1.0, float(tau_start[(aid, t_idx)].solution_value())))
+                te_val = max(ts_val, min(1.0, float(tau_end[(aid, t_idx)].solution_value())))
+                s_us = max(0, min(dur_us, int(round(ts_val * dur_us))))
+                e_us = max(s_us, min(dur_us, int(round(te_val * dur_us))))
+                resolved_us[(aid, t_idx)] = (s_us, e_us)
+        if lag0_rules and resolved_us:
+            for _pass in range(len(lag0_rules) + 1):
+                changed = False
+                for pr in lag0_rules:
+                    p_id, s_id = pr.predecessor_area_id, pr.successor_area_id
+                    is_ss_l = (pr.rule_type or "").strip().lower() == "start_start"
+                    pred_total_l = orig_area_total.get(p_id, 0.0)
+                    raw_mp = pr.min_completion_pct
+                    min_f_l = max(0.0, min(1.0, (float(raw_mp) if raw_mp is not None else 100.0) / 100.0))
+                    req_t_l = (
+                        min_f_l * pred_total_l
+                        if min_f_l > 0.0
+                        else (max(min(pred_total_l, 2e-4), min(1.0, 1e-3 * pred_total_l)) if pred_total_l > 1e-4 else 0.0)
+                    )
+                    done_k_l = round(req_t_l, 6)
+                    for t_idx in range(num_periods):
+                        if (p_id, t_idx) not in resolved_us or (s_id, t_idx) not in resolved_us:
+                            continue
+                        if t_idx > 0:
+                            if is_ss_l:
+                                prev_v = area_started_var.get((p_id, t_idx - 1))
+                            else:
+                                prev_v = area_done_var.get((p_id, done_k_l, t_idx - 1))
+                            if prev_v is not None and float(prev_v.solution_value()) > 0.5:
+                                continue
+                        ps_u, pe_u = resolved_us[(p_id, t_idx)]
+                        ss_u, se_u = resolved_us[(s_id, t_idx)]
+                        ref_u = ps_u if (is_ss_l or min_f_l <= 0.0) else pe_u
+                        if 0 < ref_u - ss_u <= 10_000:
+                            resolved_us[(s_id, t_idx)] = (ref_u, max(se_u, ref_u))
+                            changed = True
+                if not changed:
+                    break
+
         for (s_idx, r_idx, t_idx), var in sorted(
             x.items(), key=lambda item: (item[0][2], item[0][1], item[0][0])
         ):
@@ -1363,6 +1658,26 @@ class ProductionOptimizer:
             total_cost += qty_round * unit_cost
             total_benefit += qty_round * unit_val
 
+            t_start_dt = period.start_datetime
+            t_end_dt = period.end_datetime
+            task_kpi_tags: Dict[str, Any] = {
+                "slice_index": s_item.slice_index,
+                "is_coal": s_item.is_coal,
+                "area_name": s_item.area_name,
+                "solver": f"ortools-{solver_name.lower()}",
+                "capacity_tonnes": round(eff_cap, 2),
+            }
+            if (s_item.area_id, t_idx) in resolved_us:
+                p_su_t, _p_eu_t = period_utc_pairs[t_idx]
+                s_us, e_us = resolved_us[(s_item.area_id, t_idx)]
+                t_start_utc = p_su_t + timedelta(microseconds=s_us)
+                t_end_utc = p_su_t + timedelta(microseconds=e_us)
+                t_start_dt = _to_local_naive(t_start_utc, cal_tz)
+                t_end_dt = _to_local_naive(t_end_utc, cal_tz)
+                # H1: Persist exact UTC instants in kpi_tags so DST fall-back repeated hours never lose fold
+                task_kpi_tags["start_utc"] = t_start_utc.isoformat()
+                task_kpi_tags["end_utc"] = t_end_utc.isoformat()
+
             db.add(
                 Task(
                     task_id=str(uuid.uuid4()),
@@ -1371,21 +1686,15 @@ class ProductionOptimizer:
                     activity_id=s_item.activity_id,
                     period_id=period.period_id,
                     activity_area_id=s_item.area_id,
-                    start_datetime=period.start_datetime,
-                    end_datetime=period.end_datetime,
+                    start_datetime=t_start_dt,
+                    end_datetime=t_end_dt,
                     planned_quantity=qty_round,
                     material_type_id=s_item.material_type_id,
                     task_type="Mining",
                     status="Scheduled",
                     rate_factor_applied=rate_factor,
                     expected_quality_vector=s_item.quality_vector,
-                    kpi_tags={
-                        "slice_index": s_item.slice_index,
-                        "is_coal": s_item.is_coal,
-                        "area_name": s_item.area_name,
-                        "solver": f"ortools-{solver_name.lower()}",
-                        "capacity_tonnes": round(eff_cap, 2),
-                    },
+                    kpi_tags=task_kpi_tags,
                 )
             )
             tasks_created += 1

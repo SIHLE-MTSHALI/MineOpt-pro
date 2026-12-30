@@ -14,6 +14,11 @@ import uuid
 from datetime import datetime
 
 
+def _default_min_completion_pct(context) -> float:
+    rt = str(context.get_current_parameters().get("rule_type") or "").strip().lower()
+    return 0.0 if rt == "start_start" else 100.0
+
+
 class PrecedenceRule(Base):
     """
     A directed constraint: predecessor must complete before successor starts.
@@ -52,8 +57,8 @@ class PrecedenceRule(Base):
     # Timing lag (number of periods successor must wait after predecessor)
     lag_periods = Column(Integer, default=0)
 
-    # Percentage of predecessor that must be complete (0-100)
-    min_completion_pct = Column(Float, default=100.0)
+    # Percentage of predecessor that must be complete (0-100; default 0 for start_start, 100 otherwise)
+    min_completion_pct = Column(Float, default=_default_min_completion_pct)
 
     # Active flag
     is_active = Column(Boolean, default=True)

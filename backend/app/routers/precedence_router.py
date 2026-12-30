@@ -5,10 +5,11 @@ CRUD for precedence rules, template management, and validation.
 """
 
 from fastapi import APIRouter, HTTPException, Depends, Query
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from ..schemas.base import FiniteBaseModel
 from typing import List, Dict, Optional, Any
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from statistics import median
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -21,7 +22,7 @@ router = APIRouter(prefix="/precedence", tags=["Precedence"])
 
 class RuleCreate(FiniteBaseModel):
     site_id: str
-    rule_type: str = Field("activity_sequence", pattern="^(activity_sequence|bench_sequence|start_start|custom)$")
+    rule_type: str = Field("activity_sequence", pattern="^(activity_sequence|bench_sequence|finish_start|start_start|custom)$")
     name: Optional[str] = None
     description: Optional[str] = None
     predecessor_activity_id: Optional[str] = None
@@ -29,7 +30,7 @@ class RuleCreate(FiniteBaseModel):
     successor_activity_id: Optional[str] = None
     successor_area_id: Optional[str] = None
     lag_periods: int = Field(0, ge=0)
-    min_completion_pct: float = Field(100.0, ge=0.0, le=100.0)
+    min_completion_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
 
     @field_validator("rule_type", mode="before")
     @classmethod
@@ -37,6 +38,13 @@ class RuleCreate(FiniteBaseModel):
         if isinstance(v, str):
             return v.strip().lower()
         return v
+
+    @model_validator(mode="after")
+    def _default_min_completion_pct(self) -> "RuleCreate":
+        # SOL-9-05: start_start is a start-order gate (default 0.0%); finish rules default to 100.0%.
+        if self.min_completion_pct is None:
+            self.min_completion_pct = 0.0 if self.rule_type == "start_start" else 100.0
+        return self
 
 
 class RuleResponse(FiniteBaseModel):
@@ -285,7 +293,7 @@ def validate_precedence(
     Validate all active precedence rules for a site (cross-area, AND semantics,
     rule types, lag_periods, min_completion_pct, missing predecessors, and cycles).
     """
-    from ..domain.models_calendar import Period
+    from ..domain.models_calendar import Calendar, Period
     from ..domain.models_scheduling import ScheduleVersion, Task
 
     rules = (
@@ -337,32 +345,159 @@ def validate_precedence(
     )
 
     from ..domain.models_resource import ActivityArea
-    from ..services.time_contract import resolve_site_timezone, to_utc_aware
+    from ..services.calendar_service import get_default_calendar
+    from ..services.time_contract import period_utc_bounds, resolve_site_timezone, to_utc_aware
 
-    # Map periods PER calendar_id (never flatten mixed calendars into one lag index!)
+    # Map periods PER calendar_id sorted by persisted UTC start (SOL-9-03/04).
     period_ids = sorted({t.period_id for t in tasks if t.period_id})
     period_map: Dict[str, Period] = {}
     period_idx_by_cal: Dict[str, Dict[str, int]] = {}
+    cal_periods_utc_cache: Dict[str, List[tuple]] = {}
+    cal_obj_cache: Dict[str, Optional[Calendar]] = {}
     cal_tz_map: Dict[str, str] = {}
     site_default_tz = resolve_site_timezone(db, site_id)
+
+    def _period_utc_aw(p_obj: Period, tz_name: str) -> tuple:
+        su, eu = period_utc_bounds(p_obj, tz_name)
+        return (
+            su.replace(tzinfo=timezone.utc) if su is not None else None,
+            eu.replace(tzinfo=timezone.utc) if eu is not None else None,
+        )
+
+    def _load_cal_periods_utc(cid: str) -> List[tuple]:
+        if cid not in cal_periods_utc_cache:
+            if cid not in cal_tz_map:
+                cal_tz_map[cid] = resolve_site_timezone(db, site_id, calendar_id=cid)
+            tz_c = cal_tz_map[cid]
+            if cid not in cal_obj_cache:
+                cal_obj_cache[cid] = db.query(Calendar).filter(Calendar.calendar_id == cid).first()
+            c_pers = db.query(Period).filter(Period.calendar_id == cid).all()
+            utc_max = datetime.max.replace(tzinfo=timezone.utc)
+            c_pers.sort(key=lambda p: (_period_utc_aw(p, tz_c)[0] or utc_max, p.period_id))
+            idx_map: Dict[str, int] = {}
+            bounds_list: List[tuple] = []
+            for idx, p in enumerate(c_pers):
+                period_map[p.period_id] = p
+                idx_map[p.period_id] = idx
+                su_aw, eu_aw = _period_utc_aw(p, tz_c)
+                if su_aw is not None and eu_aw is not None and eu_aw > su_aw:
+                    bounds_list.append((su_aw, eu_aw, p))
+            period_idx_by_cal[cid] = idx_map
+            cal_periods_utc_cache[cid] = bounds_list
+        return cal_periods_utc_cache[cid]
+
     if period_ids:
         cal_ids = sorted({
             p.calendar_id
             for p in db.query(Period).filter(Period.period_id.in_(period_ids)).all()
         })
         for cid in cal_ids:
-            cal_tz_map[cid] = resolve_site_timezone(db, site_id, calendar_id=cid)
-            cal_periods = (
-                db.query(Period)
-                .filter(Period.calendar_id == cid)
-                .order_by(Period.start_datetime.asc(), Period.period_id.asc())
-                .all()
-            )
-            idx_map: Dict[str, int] = {}
-            for idx, p in enumerate(cal_periods):
-                period_map[p.period_id] = p
-                idx_map[p.period_id] = idx
-            period_idx_by_cal[cid] = idx_map
+            _load_cal_periods_utc(cid)
+
+    _GRANULARITY_HOURS = {
+        "shift": 12.0,
+        "day": 24.0,
+        "week": 168.0,
+        "fortnight": 336.0,
+        "month": 720.0,
+        "quarter": 2160.0,
+        "semiannual": 4380.0,
+        "year": 8760.0,
+    }
+    _default_cal_obj = get_default_calendar(db, site_id)
+    if _default_cal_obj is None:
+        _default_cal_obj = (
+            db.query(Calendar)
+            .filter(Calendar.site_id == site_id)
+            .order_by(Calendar.created_at.asc())
+            .first()
+        )
+    if _default_cal_obj is not None:
+        cal_obj_cache.setdefault(_default_cal_obj.calendar_id, _default_cal_obj)
+
+    def _resolve_lag_seconds(
+        ref_cal_id: Optional[str],
+        anchor_utc: Optional[datetime],
+        lag_n: int,
+        *,
+        is_start_anchor: bool = False,
+    ) -> float:
+        """Derive lag duration in seconds from reference calendar periods/granularity (SOL-9-04, M7)."""
+        if lag_n <= 0:
+            return 0.0
+        target_cid = ref_cal_id or (_default_cal_obj.calendar_id if _default_cal_obj is not None else None)
+        if target_cid is not None:
+            bounds = _load_cal_periods_utc(target_cid)
+            if bounds and anchor_utc is not None:
+                med_secs = max(0.0, median((pe_u - ps_u).total_seconds() for ps_u, pe_u, _p in bounds))
+                for k, (ps_u, pe_u, _p) in enumerate(bounds):
+                    matched = (
+                        (ps_u <= anchor_utc < pe_u)
+                        if is_start_anchor
+                        else (ps_u < anchor_utc <= pe_u)
+                    )
+                    if matched:
+                        if is_start_anchor:
+                            if k + lag_n < len(bounds):
+                                return max(0.0, (bounds[k + lag_n][0] - ps_u).total_seconds())
+                            avail = len(bounds) - 1 - k
+                            span = (bounds[-1][0] - ps_u).total_seconds() if avail > 0 else 0.0
+                            return max(0.0, span + max(0, lag_n - avail) * med_secs)
+                        elif anchor_utc == pe_u:
+                            if k + lag_n < len(bounds):
+                                return max(0.0, (bounds[k + lag_n][1] - pe_u).total_seconds())
+                            avail = len(bounds) - 1 - k
+                            span = (bounds[-1][1] - pe_u).total_seconds() if avail > 0 else 0.0
+                            return max(0.0, span + max(0, lag_n - avail) * med_secs)
+                        else:
+                            # Anchor strictly inside period k: lag_n periods spans k .. k+lag_n-1
+                            if k + lag_n - 1 < len(bounds):
+                                return max(0.0, (bounds[k + lag_n - 1][1] - ps_u).total_seconds())
+                            avail = len(bounds) - k
+                            span = (bounds[-1][1] - ps_u).total_seconds()
+                            return max(0.0, span + max(0, lag_n - avail) * med_secs)
+                # M7 / R2-L8: If anchor lands in a gap between periods (or at P_k.start when not is_start_anchor),
+                # anchor cleanly to the period starting at anchor_utc (if any) or the most recent ended period.
+                exact_start_idx = next(
+                    (k for k, (ps_u, _pe_u, _p) in enumerate(bounds) if ps_u == anchor_utc),
+                    None,
+                )
+                if exact_start_idx is not None:
+                    if exact_start_idx + lag_n < len(bounds):
+                        return max(0.0, (bounds[exact_start_idx + lag_n][0] - bounds[exact_start_idx][0]).total_seconds())
+                    avail = len(bounds) - 1 - exact_start_idx
+                    span = (bounds[-1][0] - bounds[exact_start_idx][0]).total_seconds() if avail > 0 else 0.0
+                    return max(0.0, span + max(0, lag_n - avail) * med_secs)
+                prev_idx = None
+                for k, (_ps_u, pe_u, _p) in enumerate(bounds):
+                    if pe_u <= anchor_utc:
+                        prev_idx = k
+                if prev_idx is not None:
+                    if is_start_anchor and prev_idx + 1 < len(bounds):
+                        ps_nxt = bounds[prev_idx + 1][0]
+                        if prev_idx + 1 + lag_n < len(bounds):
+                            return max(0.0, (bounds[prev_idx + 1 + lag_n][0] - ps_nxt).total_seconds())
+                        # R3-M3: Extrapolate from ps_nxt using med_secs (never fall through to pe_prev gap!)
+                        avail = len(bounds) - 1 - (prev_idx + 1)
+                        span = (bounds[-1][0] - ps_nxt).total_seconds() if avail > 0 else 0.0
+                        return max(0.0, span + max(0, lag_n - avail) * med_secs)
+                    pe_prev = bounds[prev_idx][1]
+                    if prev_idx + lag_n < len(bounds):
+                        return max(0.0, (bounds[prev_idx + lag_n][1] - pe_prev).total_seconds())
+                    avail = len(bounds) - 1 - prev_idx
+                    span = (bounds[-1][1] - pe_prev).total_seconds() if avail > 0 else 0.0
+                    return max(0.0, span + max(0, lag_n - avail) * med_secs)
+                return lag_n * med_secs
+            cal_obj = cal_obj_cache.get(target_cid)
+            if cal_obj is not None:
+                if cal_obj.default_period_hours and float(cal_obj.default_period_hours) > 0:
+                    return lag_n * float(cal_obj.default_period_hours) * 3600.0
+                g_key = (cal_obj.period_granularity_type or "").strip().lower()
+                if g_key in _GRANULARITY_HOURS:
+                    return lag_n * _GRANULARITY_HOURS[g_key] * 3600.0
+        return lag_n * 24.0 * 3600.0
+
+    from ..services.production_optimizer import production_optimizer as _prod_opt
 
     area_tonnes_map: Dict[str, float] = {}
     referenced_areas = {r.predecessor_area_id for r in rules if r.predecessor_area_id}
@@ -371,13 +506,14 @@ def validate_precedence(
             tot_t = 0.0
             if isinstance(ar.slice_states, list):
                 for sl in ar.slice_states:
-                    if isinstance(sl, dict) and sl.get("tonnes") is not None:
-                        try:
-                            tv = float(sl["tonnes"])
-                            if tv > 0.0:
-                                tot_t += tv
-                        except (TypeError, ValueError):
-                            pass
+                    if not isinstance(sl, dict):
+                        continue
+                    # M4: Exact parity with production_optimizer (skip completed slices & reuse extractor)
+                    if str(sl.get("status", "")).lower() in {"complete", "completed", "mined"}:
+                        continue
+                    tv = _prod_opt._extract_slice_tonnes(sl)
+                    if tv > 1e-6:
+                        tot_t += tv
             if tot_t > 0.0:
                 area_tonnes_map[ar.area_id] = tot_t
 
@@ -388,23 +524,40 @@ def validate_precedence(
         return p.calendar_id, period_idx_by_cal.get(p.calendar_id, {}).get(p.period_id)
 
     def _task_utc(t: Task, attr: str) -> Optional[datetime]:
+        # H1: Prefer exact UTC instant stored in kpi_tags (sub-period DST fall-back safe)
+        tags = t.kpi_tags if isinstance(t.kpi_tags, dict) else None
+        if tags:
+            tag_key = "start_utc" if attr == "start_datetime" else "end_utc"
+            raw_iso = tags.get(tag_key)
+            if isinstance(raw_iso, str) and raw_iso.strip():
+                try:
+                    txt = raw_iso.strip()
+                    if txt.endswith("Z") or txt.endswith("z"):
+                        txt = txt[:-1] + "+00:00"
+                    dt_parsed = datetime.fromisoformat(txt)
+                    if dt_parsed.tzinfo is None:
+                        return dt_parsed.replace(tzinfo=timezone.utc)
+                    return dt_parsed.astimezone(timezone.utc)
+                except ValueError:
+                    pass
         raw = getattr(t, attr, None)
-        if raw is None:
-            return None
         p = period_map.get(t.period_id) if t.period_id else None
         tz = cal_tz_map.get(p.calendar_id, site_default_tz) if p is not None else site_default_tz
+        if p is not None:
+            p_su_aw, p_eu_aw = _period_utc_aw(p, tz)
+            p_raw = p.start_datetime if attr == "start_datetime" else p.end_datetime
+            p_aw = p_su_aw if attr == "start_datetime" else p_eu_aw
+            if raw is None or (p_aw is not None and raw == p_raw):
+                return p_aw
+        if raw is None:
+            return None
         return to_utc_aware(raw, tz, strict_dst=False)
 
     def _task_sort_utc(t: Task) -> datetime:
         u = _task_utc(t, "start_datetime")
         if u is not None:
             return u
-        p = period_map.get(t.period_id) if t.period_id else None
-        if p is not None and p.start_datetime is not None:
-            return to_utc_aware(p.start_datetime, cal_tz_map.get(p.calendar_id, site_default_tz), strict_dst=False)
         return datetime.max.replace(tzinfo=timezone.utc)
-
-    from datetime import timezone
 
     def _task_order_key(t: Task):
         return (_task_sort_utc(t), t.task_id)
@@ -441,14 +594,20 @@ def validate_precedence(
             continue
 
         lag = max(0, int(rule.lag_periods or 0))
-        min_pct = max(0.0, min(100.0, float(rule.min_completion_pct if rule.min_completion_pct is not None else 100.0)))
+        norm_rule_type = str(rule.rule_type or "activity_sequence").strip().lower()
+        if norm_rule_type == "start_start":
+            default_pct = 0.0
+        else:
+            default_pct = 100.0
+        min_pct = max(0.0, min(100.0, float(rule.min_completion_pct if rule.min_completion_pct is not None else default_pct)))
         succ_sorted = sorted(succ_tasks, key=_task_order_key)
         pred_sorted = sorted(pred_tasks, key=_task_order_key)
         first_succ = succ_sorted[0]
         pred_cals = {c for c, _ in (_task_cal_and_idx(t) for t in pred_sorted) if c is not None}
         succ_cals = {c for c, _ in (_task_cal_and_idx(t) for t in succ_sorted) if c is not None}
-        same_single_cal = len(pred_cals) == 1 and pred_cals == succ_cals
-        if pred_cals and succ_cals and not same_single_cal:
+        all_cals = pred_cals | succ_cals
+        # M6: Reject any multi-calendar rule even when one side is period-less
+        if len(all_cals) > 1:
             violations.append({
                 "violation_type": "mixed_calendar",
                 "rule_id": rule.rule_id,
@@ -463,10 +622,21 @@ def validate_precedence(
             })
             continue
 
+        # SOL-9-03: Only take the period-index fast path when EVERY predecessor and successor is indexed
+        # on the same single calendar. Mixed indexed + period-less rules always use UTC timestamp evaluation.
+        all_preds_indexed = all(_task_cal_and_idx(t)[0] is not None for t in pred_sorted)
+        all_succs_indexed = all(_task_cal_and_idx(t)[0] is not None for t in succ_sorted)
+        same_single_cal = (
+            all_preds_indexed
+            and all_succs_indexed
+            and len(pred_cals) == 1
+            and pred_cals == succ_cals
+        )
+        ref_cal_id = next(iter(all_cals)) if len(all_cals) == 1 else None
+
         _sc, succ_pidx = _task_cal_and_idx(first_succ)
 
-        norm_rule_type = str(rule.rule_type or "activity_sequence").strip().lower()
-        if norm_rule_type not in {"activity_sequence", "bench_sequence", "start_start", "custom"}:
+        if norm_rule_type not in {"activity_sequence", "bench_sequence", "finish_start", "start_start", "custom"}:
             violations.append({
                 "violation_type": "unsupported_rule_type",
                 "rule_id": rule.rule_id,
@@ -476,12 +646,18 @@ def validate_precedence(
             })
             continue
         if norm_rule_type == "start_start":
-            # SOL-8-01: Check ALL predecessors (max required index / start UTC), not just pred_sorted[0].
+            # SOL-9-03 / SOL-9-05: Area-level start_start gates on earliest start of predecessor area;
+            # activity-only start_start gates on all predecessor tasks.
+            is_area_level = rule.predecessor_area_id is not None
             if same_single_cal and succ_pidx is not None:
                 pred_indexed = [(pt, _task_cal_and_idx(pt)[1]) for pt in pred_sorted]
                 valid_pred_idx = [(pt, idx) for pt, idx in pred_indexed if idx is not None]
                 if valid_pred_idx:
-                    req_pred, req_pidx = max(valid_pred_idx, key=lambda item: item[1])
+                    req_pred, req_pidx = (
+                        min(valid_pred_idx, key=lambda item: item[1])
+                        if is_area_level
+                        else max(valid_pred_idx, key=lambda item: item[1])
+                    )
                     if succ_pidx < req_pidx + lag:
                         violations.append({
                             "violation_type": "precedence_violation",
@@ -499,55 +675,115 @@ def validate_precedence(
                             ),
                         })
                     elif lag == 0:
-                        for pt in pred_sorted:
-                            _pc, p_idx = _task_cal_and_idx(pt)
-                            p_utc = _task_utc(pt, "start_datetime")
-                            if p_utc is None:
-                                continue
-                            for st in succ_sorted:
-                                _stc, st_idx = _task_cal_and_idx(st)
-                                if st_idx != p_idx:
+                        if is_area_level:
+                            if succ_pidx == req_pidx:
+                                p_starts = [
+                                    (_task_utc(pt, "start_datetime"), pt)
+                                    for pt, idx in valid_pred_idx
+                                    if idx == req_pidx and _task_utc(pt, "start_datetime") is not None
+                                ]
+                                s_starts = [
+                                    (_task_utc(st, "start_datetime"), st)
+                                    for st in succ_sorted
+                                    if _task_cal_and_idx(st)[1] == succ_pidx and _task_utc(st, "start_datetime") is not None
+                                ]
+                                if p_starts and s_starts:
+                                    earliest_p_utc, earliest_pt = min(p_starts, key=lambda it: it[0])
+                                    for st_utc, st in s_starts:
+                                        if st_utc < earliest_p_utc:
+                                            violations.append({
+                                                "violation_type": "precedence_violation",
+                                                "rule_id": rule.rule_id,
+                                                "rule_name": rule.name,
+                                                "rule_type": norm_rule_type,
+                                                "predecessor_task_id": earliest_pt.task_id,
+                                                "successor_task_id": st.task_id,
+                                                "message": (
+                                                    f"Start-to-start violation: successor starts before predecessor starts "
+                                                    f"(rule: {rule.name or norm_rule_type})"
+                                                ),
+                                            })
+                        else:
+                            for pt in pred_sorted:
+                                _pc, p_idx = _task_cal_and_idx(pt)
+                                p_utc = _task_utc(pt, "start_datetime")
+                                if p_utc is None:
                                     continue
-                                st_utc = _task_utc(st, "start_datetime")
-                                if st_utc is not None and st_utc < p_utc:
-                                    violations.append({
-                                        "violation_type": "precedence_violation",
-                                        "rule_id": rule.rule_id,
-                                        "rule_name": rule.name,
-                                        "rule_type": norm_rule_type,
-                                        "predecessor_task_id": pt.task_id,
-                                        "successor_task_id": st.task_id,
-                                        "message": (
-                                            f"Start-to-start violation: successor starts before predecessor starts "
-                                            f"(rule: {rule.name or norm_rule_type})"
-                                        ),
-                                    })
+                                for st in succ_sorted:
+                                    _stc, st_idx = _task_cal_and_idx(st)
+                                    if st_idx != p_idx:
+                                        continue
+                                    st_utc = _task_utc(st, "start_datetime")
+                                    if st_utc is not None and st_utc < p_utc:
+                                        violations.append({
+                                            "violation_type": "precedence_violation",
+                                            "rule_id": rule.rule_id,
+                                            "rule_name": rule.name,
+                                            "rule_type": norm_rule_type,
+                                            "predecessor_task_id": pt.task_id,
+                                            "successor_task_id": st.task_id,
+                                            "message": (
+                                                f"Start-to-start violation: successor starts before predecessor starts "
+                                                f"(rule: {rule.name or norm_rule_type})"
+                                            ),
+                                        })
             else:
-                # Period-less / cross-period timestamp branch: enforce ALL predecessors + lag equivalent
-                lag_secs = lag * 24.0 * 3600.0
-                for pt in pred_sorted:
-                    p_utc = _task_utc(pt, "start_datetime")
-                    if p_utc is None:
-                        continue
-                    for st in succ_sorted:
-                        st_utc = _task_utc(st, "start_datetime")
-                        if st_utc is not None and (st_utc - p_utc).total_seconds() < lag_secs - 1e-3:
-                            violations.append({
-                                "violation_type": "precedence_violation",
-                                "rule_id": rule.rule_id,
-                                "rule_name": rule.name,
-                                "rule_type": norm_rule_type,
-                                "predecessor_task_id": pt.task_id,
-                                "successor_task_id": st.task_id,
-                                "lag_periods": lag,
-                                "message": (
-                                    f"Start-to-start violation: successor starts before predecessor start"
-                                    f"{f' + {lag} period(s)' if lag > 0 else ''} (rule: {rule.name or norm_rule_type})"
-                                ),
-                            })
+                # Period-less / mixed indexed+period-less UTC timestamp branch (SOL-9-03, SOL-9-04)
+                pred_starts = [(_task_utc(pt, "start_datetime"), pt) for pt in pred_sorted]
+                succ_starts = [(_task_utc(st, "start_datetime"), st) for st in succ_sorted]
+                if any(u is None for u, _ in pred_starts) or any(u is None for u, _ in succ_starts):
+                    violations.append({
+                        "violation_type": "precedence_violation",
+                        "rule_id": rule.rule_id,
+                        "rule_name": rule.name,
+                        "rule_type": norm_rule_type,
+                        "predecessor_task_id": pred_sorted[0].task_id,
+                        "successor_task_id": first_succ.task_id,
+                        "lag_periods": lag,
+                        "message": (
+                            f"Missing start timestamps to verify start-to-start precedence "
+                            f"(rule: {rule.name or norm_rule_type})"
+                        ),
+                    })
+                elif is_area_level:
+                    p_utc, first_pt = min(pred_starts, key=lambda it: it[0])
+                    st_utc, first_st = min(succ_starts, key=lambda it: it[0])
+                    lag_secs = _resolve_lag_seconds(ref_cal_id, p_utc, lag, is_start_anchor=True)
+                    if (st_utc - p_utc).total_seconds() < lag_secs - 1e-3:
+                        violations.append({
+                            "violation_type": "precedence_violation",
+                            "rule_id": rule.rule_id,
+                            "rule_name": rule.name,
+                            "rule_type": norm_rule_type,
+                            "predecessor_task_id": first_pt.task_id,
+                            "successor_task_id": first_st.task_id,
+                            "lag_periods": lag,
+                            "message": (
+                                f"Start-to-start violation: successor starts before predecessor start"
+                                f"{f' + {lag} period(s)' if lag > 0 else ''} (rule: {rule.name or norm_rule_type})"
+                            ),
+                        })
+                else:
+                    for p_utc, pt in pred_starts:
+                        lag_secs = _resolve_lag_seconds(ref_cal_id, p_utc, lag, is_start_anchor=True)
+                        for st_utc, st in succ_starts:
+                            if (st_utc - p_utc).total_seconds() < lag_secs - 1e-3:
+                                violations.append({
+                                    "violation_type": "precedence_violation",
+                                    "rule_id": rule.rule_id,
+                                    "rule_name": rule.name,
+                                    "rule_type": norm_rule_type,
+                                    "predecessor_task_id": pt.task_id,
+                                    "successor_task_id": st.task_id,
+                                    "lag_periods": lag,
+                                    "message": (
+                                        f"Start-to-start violation: successor starts before predecessor start"
+                                        f"{f' + {lag} period(s)' if lag > 0 else ''} (rule: {rule.name or norm_rule_type})"
+                                    ),
+                                })
             continue
 
-        # Finish/completion-based rules: activity_sequence, bench_sequence, custom
+        # Finish/completion-based rules: activity_sequence, bench_sequence, finish_start, custom
         scheduled_pred_qty = sum(max(0.0, float(t.planned_quantity or 0.0)) for t in pred_sorted)
         pred_total_qty = scheduled_pred_qty
         if norm_rule_type == "bench_sequence" and rule.predecessor_area_id in area_tonnes_map:
@@ -565,15 +801,21 @@ def validate_precedence(
                 _ptc, pidx = _task_cal_and_idx(pt)
                 if pidx is None:
                     continue
-                qty_by_pidx[pidx] = qty_by_pidx.get(pidx, 0.0) + max(0.0, float(pt.planned_quantity or 0.0))
+                pq_v = max(0.0, float(pt.planned_quantity or 0.0))
+                qty_by_pidx[pidx] = qty_by_pidx.get(pidx, 0.0) + pq_v
                 task_by_pidx[pidx] = pt
             for pidx in sorted(qty_by_pidx.keys()):
                 cum_qty += qty_by_pidx[pidx]
-                if cum_qty >= target_qty - 1e-6:
+                # R2-M3: When min_pct == 0.0 on a positive-total predecessor, require >0t (not a 0t dummy task)
+                ready_now = (qty_by_pidx[pidx] > 0.0) if min_pct <= 0.0 else (cum_qty >= target_qty - 1e-6)
+                if ready_now:
                     ready_pidx = pidx
                     ready_task = task_by_pidx[pidx]
                     threshold_reached = True
                     break
+        elif same_single_cal and pred_total_qty <= 0.0 and min_pct <= 0.0:
+            ready_task = pred_sorted[0]
+            _rc, ready_pidx = _task_cal_and_idx(ready_task)
 
         if not threshold_reached and same_single_cal:
             violations.append({
@@ -619,8 +861,14 @@ def validate_precedence(
                         continue
                     if min_pct >= 100.0 - 1e-6:
                         for pt in same_preds:
+                            pt_start_utc = _task_utc(pt, "start_datetime")
                             pt_end_utc = _task_utc(pt, "end_datetime")
-                            if st_utc is None or pt_end_utc is None or st_utc < pt_end_utc:
+                            if (
+                                st_utc is None
+                                or pt_end_utc is None
+                                or (pt_start_utc is not None and pt_end_utc < pt_start_utc)
+                                or ((float(pt.planned_quantity or 0.0) > 0.0 or pred_total_qty <= 0.0) and st_utc < pt_end_utc)
+                            ):
                                 violations.append({
                                     "violation_type": "precedence_violation",
                                     "rule_id": rule.rule_id,
@@ -640,6 +888,64 @@ def validate_precedence(
                             for p in pred_tasks
                             if _task_cal_and_idx(p)[1] is not None and s_idx is not None and _task_cal_and_idx(p)[1] < s_idx
                         )
+                        if min_pct <= 0.0:
+                            # M5 / R2-M3: Unified min_pct==0 semantics — pred must have started (positive qty, or earliest task if total==0)
+                            if pred_total_qty <= 0.0:
+                                p_starts = [
+                                    _task_utc(p, "start_datetime")
+                                    for p in same_preds
+                                    if _task_utc(p, "start_datetime") is not None
+                                ]
+                                earlier_started = any(
+                                    _task_cal_and_idx(p)[1] is not None and s_idx is not None and _task_cal_and_idx(p)[1] < s_idx
+                                    for p in pred_tasks
+                                )
+                                if earlier_started:
+                                    continue
+                                if not p_starts or st_utc is None or st_utc < min(p_starts):
+                                    violations.append({
+                                        "violation_type": "precedence_violation",
+                                        "rule_id": rule.rule_id,
+                                        "rule_name": rule.name,
+                                        "rule_type": norm_rule_type,
+                                        "predecessor_task_id": same_preds[0].task_id,
+                                        "successor_task_id": st.task_id,
+                                        "min_completion_pct": min_pct,
+                                        "message": (
+                                            f"Successor starts before predecessor begins "
+                                            f"(min_completion_pct=0%; rule: {rule.name or norm_rule_type})"
+                                        ),
+                                    })
+                                continue
+                            earlier_started = any(
+                                float(p.planned_quantity or 0.0) > 0.0
+                                and _task_cal_and_idx(p)[1] is not None
+                                and s_idx is not None
+                                and _task_cal_and_idx(p)[1] < s_idx
+                                for p in pred_tasks
+                            )
+                            if earlier_started:
+                                continue
+                            pos_p_starts = [
+                                _task_utc(p, "start_datetime")
+                                for p in same_preds
+                                if float(p.planned_quantity or 0.0) > 0.0 and _task_utc(p, "start_datetime") is not None
+                            ]
+                            if not pos_p_starts or st_utc is None or st_utc < min(pos_p_starts):
+                                violations.append({
+                                    "violation_type": "precedence_violation",
+                                    "rule_id": rule.rule_id,
+                                    "rule_name": rule.name,
+                                    "rule_type": norm_rule_type,
+                                    "predecessor_task_id": same_preds[0].task_id,
+                                    "successor_task_id": st.task_id,
+                                    "min_completion_pct": min_pct,
+                                    "message": (
+                                        f"Successor starts before predecessor begins "
+                                        f"(min_completion_pct=0%; rule: {rule.name or norm_rule_type})"
+                                    ),
+                                })
+                            continue
                         if cum_before_qty >= target_qty - 1e-6:
                             continue
                         if st_utc is None:
@@ -660,7 +966,11 @@ def validate_precedence(
                         missing_ts = any(
                             _task_utc(p, "start_datetime") is None
                             or _task_utc(p, "end_datetime") is None
-                            or _task_utc(p, "end_datetime") <= _task_utc(p, "start_datetime")
+                            or (
+                                _task_utc(p, "end_datetime") <= _task_utc(p, "start_datetime")
+                                if float(p.planned_quantity or 0.0) > 0.0
+                                else _task_utc(p, "end_datetime") < _task_utc(p, "start_datetime")
+                            )
                             for p in same_preds
                         )
                         if missing_ts:
@@ -682,6 +992,8 @@ def validate_precedence(
                         done_qty = 0.0
                         for pt in same_preds:
                             pq = max(0.0, float(pt.planned_quantity or 0.0))
+                            if pq <= 0.0:
+                                continue
                             ps_u = _task_utc(pt, "start_datetime")
                             pe_u = _task_utc(pt, "end_datetime")
                             if st_utc >= pe_u:
@@ -705,50 +1017,131 @@ def validate_precedence(
                                 ),
                             })
         else:
-            # Period-less tasks: enforce proportional completion AND lag_periods equivalent elapsed duration (SOL-8-01)
-            lag_secs = lag * 24.0 * 3600.0
-            for st in succ_tasks:
-                st_utc = _task_utc(st, "start_datetime")
-                for pt in pred_tasks:
-                    pt_start_utc = _task_utc(pt, "start_datetime")
-                    pt_end_utc = _task_utc(pt, "end_datetime")
-                    if st_utc is None or pt_end_utc is None or (
-                        min_pct < 100.0 - 1e-6 and (pt_start_utc is None or pt_end_utc <= pt_start_utc)
-                    ):
-                        violations.append({
-                            "violation_type": "precedence_violation",
-                            "rule_id": rule.rule_id,
-                            "rule_name": rule.name,
-                            "rule_type": norm_rule_type,
-                            "predecessor_task_id": pt.task_id,
-                            "successor_task_id": st.task_id,
-                            "lag_periods": lag,
-                            "min_completion_pct": min_pct,
-                            "message": (
-                                f"Missing valid timestamps to verify period-less precedence "
-                                f"(rule: {rule.name or norm_rule_type})"
-                            ),
-                        })
+            # Period-less / mixed indexed+period-less UTC timestamp branch (SOL-9-03, SOL-9-04, M5, L4):
+            # Reject inverted timestamps unconditionally; require start/end strictly ordered on positive-qty
+            # predecessors for partial-% rules.
+            def _pred_ts_invalid(pt: Task) -> bool:
+                ps_u = _task_utc(pt, "start_datetime")
+                pe_u = _task_utc(pt, "end_datetime")
+                if pe_u is None:
+                    return True
+                if ps_u is not None and pe_u < ps_u:
+                    return True
+                if 0.0 < min_pct < 100.0 - 1e-6 and float(pt.planned_quantity or 0.0) > 0.0:
+                    if ps_u is None or pe_u <= ps_u:
+                        return True
+                return False
+
+            missing_pred_ts = any(_pred_ts_invalid(pt) for pt in pred_sorted)
+            missing_succ_ts = any(_task_utc(st, "start_datetime") is None for st in succ_sorted)
+            if missing_pred_ts or missing_succ_ts:
+                violations.append({
+                    "violation_type": "precedence_violation",
+                    "rule_id": rule.rule_id,
+                    "rule_name": rule.name,
+                    "rule_type": norm_rule_type,
+                    "predecessor_task_id": pred_sorted[-1].task_id,
+                    "successor_task_id": first_succ.task_id,
+                    "lag_periods": lag,
+                    "min_completion_pct": min_pct,
+                    "message": (
+                        f"Missing valid timestamps to verify period-less/mixed precedence "
+                        f"(rule: {rule.name or norm_rule_type})"
+                    ),
+                })
+                continue
+
+            if pred_total_qty > 0.0 and (
+                (min_pct <= 0.0 and scheduled_pred_qty <= 0.0)
+                or scheduled_pred_qty < target_qty - 1e-6
+            ):
+                violations.append({
+                    "violation_type": "precedence_violation",
+                    "rule_id": rule.rule_id,
+                    "rule_name": rule.name,
+                    "rule_type": norm_rule_type,
+                    "predecessor_task_id": pred_sorted[-1].task_id,
+                    "successor_task_id": first_succ.task_id,
+                    "min_completion_pct": min_pct,
+                    "message": (
+                        f"Predecessor completes only {scheduled_pred_qty:,.1f} / {pred_total_qty:,.1f} t "
+                        f"(< {min_pct:.0f}% required before successor '{first_succ.task_id}')."
+                    ),
+                })
+                continue
+
+            ready_utc: Optional[datetime] = None
+            if pred_total_qty <= 0.0:
+                ready_utc = (
+                    min((_task_utc(pt, "start_datetime") or _task_utc(pt, "end_datetime")) for pt in pred_sorted)
+                    if min_pct <= 0.0
+                    else max(_task_utc(pt, "end_datetime") for pt in pred_sorted)
+                )
+            elif min_pct <= 0.0:
+                pos_starts = [
+                    _task_utc(pt, "start_datetime") or _task_utc(pt, "end_datetime")
+                    for pt in pred_sorted
+                    if float(pt.planned_quantity or 0.0) > 0.0
+                ]
+                ready_utc = min(pos_starts) if pos_starts else min(_task_utc(pt, "end_datetime") for pt in pred_sorted)
+            elif min_pct >= 100.0 - 1e-6:
+                pos_ends = [
+                    _task_utc(pt, "end_datetime")
+                    for pt in pred_sorted
+                    if float(pt.planned_quantity or 0.0) > 0.0
+                ]
+                ready_utc = max(pos_ends) if pos_ends else max(_task_utc(pt, "end_datetime") for pt in pred_sorted)
+            else:
+                # Exact piecewise-linear cumulative quantity sweep across all predecessor intervals
+                intervals = []
+                pts_set = set()
+                for pt in pred_sorted:
+                    pq = max(0.0, float(pt.planned_quantity or 0.0))
+                    if pq <= 0.0:
                         continue
-                    if min_pct < 100.0 - 1e-6:
-                        req_utc = pt_start_utc + (pt_end_utc - pt_start_utc) * (min_pct / 100.0)
-                    else:
-                        req_utc = pt_end_utc
-                    if (st_utc - req_utc).total_seconds() < lag_secs - 1e-3:
-                        violations.append({
-                            "violation_type": "precedence_violation",
-                            "rule_id": rule.rule_id,
-                            "rule_name": rule.name,
-                            "rule_type": norm_rule_type,
-                            "predecessor_task_id": pt.task_id,
-                            "successor_task_id": st.task_id,
-                            "lag_periods": lag,
-                            "min_completion_pct": min_pct,
-                            "message": (
-                                f"Successor task starts before predecessor reaches {min_pct:.0f}% completion"
-                                f"{f' + lag {lag} period(s)' if lag > 0 else ''} (rule: {rule.name or norm_rule_type})"
-                            ),
-                        })
+                    ps_u = _task_utc(pt, "start_datetime")
+                    pe_u = _task_utc(pt, "end_datetime")
+                    dur_s = (pe_u - ps_u).total_seconds()
+                    if dur_s <= 0.0:
+                        continue
+                    intervals.append((ps_u, pe_u, pq / dur_s))
+                    pts_set.add(ps_u)
+                    pts_set.add(pe_u)
+                breakpoints = sorted(pts_set)
+                cum_q = 0.0
+                for bi in range(len(breakpoints) - 1):
+                    t0_u, t1_u = breakpoints[bi], breakpoints[bi + 1]
+                    rate_q = sum(r_q for ps_u, pe_u, r_q in intervals if ps_u <= t0_u and pe_u >= t1_u)
+                    seg_q = rate_q * (t1_u - t0_u).total_seconds()
+                    if cum_q + seg_q >= target_qty - 1e-6:
+                        if rate_q > 0.0:
+                            need_s = max(0.0, (target_qty - cum_q) / rate_q)
+                            ready_utc = t0_u + timedelta(seconds=need_s)
+                        else:
+                            ready_utc = t0_u
+                        break
+                    cum_q += seg_q
+                if ready_utc is None:
+                    ready_utc = breakpoints[-1] if breakpoints else max(_task_utc(pt, "end_datetime") for pt in pred_sorted)
+
+            lag_secs = _resolve_lag_seconds(ref_cal_id, ready_utc, lag, is_start_anchor=False)
+            for st in succ_sorted:
+                st_utc = _task_utc(st, "start_datetime")
+                if (st_utc - ready_utc).total_seconds() < lag_secs - 1e-3:
+                    violations.append({
+                        "violation_type": "precedence_violation",
+                        "rule_id": rule.rule_id,
+                        "rule_name": rule.name,
+                        "rule_type": norm_rule_type,
+                        "predecessor_task_id": pred_sorted[-1].task_id,
+                        "successor_task_id": st.task_id,
+                        "lag_periods": lag,
+                        "min_completion_pct": min_pct,
+                        "message": (
+                            f"Successor task starts before predecessor reaches {min_pct:.0f}% completion"
+                            f"{f' + lag {lag} period(s)' if lag > 0 else ''} (rule: {rule.name or norm_rule_type})"
+                        ),
+                    })
 
     return {
         "schedule_version_id": version.version_id,

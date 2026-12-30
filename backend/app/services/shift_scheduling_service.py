@@ -11,7 +11,8 @@ Solves customizable mining crew/personnel-to-equipment shift assignments with:
 """
 
 from collections import defaultdict
-from datetime import date, datetime
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from typing import Dict, List, Optional, Tuple
 import uuid
 
@@ -73,11 +74,47 @@ class ShiftSchedulingService:
     """Google OR-Tools CP-SAT shift scheduling and ResourcePeriodParameters roll-up."""
 
     @staticmethod
+    def period_utc_interval(
+        period: Period,
+        tz_name: str = "UTC",
+    ) -> Tuple[Optional[datetime], Optional[datetime]]:
+        """Return UTC-aware ``(start_utc, end_utc)`` preferring persisted UTC columns (SOL-9-02)."""
+        from .time_contract import period_utc_bounds
+
+        su, eu = period_utc_bounds(period, tz_name)
+        s_aw = su.replace(tzinfo=timezone.utc) if su is not None else None
+        e_aw = eu.replace(tzinfo=timezone.utc) if eu is not None else None
+        return s_aw, e_aw
+
+    @staticmethod
+    def classify_shift_scale_period(
+        period: Period,
+        tz_name: str = "UTC",
+    ) -> Tuple[bool, float]:
+        """Return ``(is_shift_scale, elapsed_hours)`` allowing 25h DST fall-back days (SOL-9-02)."""
+        from .time_contract import elapsed_hours_between
+
+        s_utc, e_utc = ShiftSchedulingService.period_utc_interval(period, tz_name)
+        if s_utc is not None and e_utc is not None:
+            el_h = max(0.0, (e_utc - s_utc).total_seconds() / 3600.0)
+        elif period.start_datetime is not None and period.end_datetime is not None:
+            el_h = max(0.0, elapsed_hours_between(period.start_datetime, period.end_datetime, tz_name))
+        else:
+            el_h = max(0.0, float(period.calculated_duration_hours or 0.0))
+        if period.start_datetime is not None and period.end_datetime is not None:
+            wall_h = max(0.0, (period.end_datetime - period.start_datetime).total_seconds() / 3600.0)
+        else:
+            wall_h = el_h
+        # Accept <=24h wall-clock (allowing up to 25h elapsed on DST fall-back; rejects non-DST 25h custom!)
+        return (wall_h <= 24.0 + 1e-6 and el_h <= 25.0 + 1e-6), el_h
+
+    @staticmethod
     def evaluate_crew_shift(
         crew: Optional[Crew],
         template: Optional[RosterTemplate],
         period: Period,
         anchor_date: date,
+        tz_name: str = "UTC",
     ) -> Tuple[bool, str]:
         """
         Determine whether a crew is rostered on duty during `period`.
@@ -97,7 +134,14 @@ class ShiftSchedulingService:
         if not pattern:
             return False, "EMPTY_PATTERN"
 
-        period_date = period.start_datetime.date()
+        from .time_contract import to_site_local_naive
+
+        p_s_utc, _p_e_utc = ShiftSchedulingService.period_utc_interval(period, tz_name)
+        period_date = (
+            to_site_local_naive(p_s_utc, tz_name).date()
+            if p_s_utc is not None
+            else period.start_datetime.date()
+        )
         eff_anchor = getattr(template, "roster_epoch_date", None) or anchor_date
         day_offset = (period_date - eff_anchor).days + int(crew.cycle_offset_days or 0)
         idx = day_offset % len(pattern)
@@ -121,12 +165,17 @@ class ShiftSchedulingService:
         period: Period,
         tz_name: str = "UTC",
     ) -> bool:
-        """Return True if a leave or maintenance window overlaps a scheduling period (TZ-aware)."""
-        w_start = ShiftSchedulingService._align_dt(window.start_datetime, period.end_datetime, tz_name=tz_name)
-        w_end = ShiftSchedulingService._align_dt(window.end_datetime, period.start_datetime, tz_name=tz_name)
-        p_start = ShiftSchedulingService._align_dt(period.start_datetime, period.start_datetime, tz_name=tz_name)
-        p_end = ShiftSchedulingService._align_dt(period.end_datetime, period.start_datetime, tz_name=tz_name)
-        return w_start < p_end and w_end > p_start
+        """Return True if a leave or maintenance window overlaps a scheduling period (UTC-instant safe)."""
+        from .time_contract import to_utc_aware
+
+        p_s_utc, p_e_utc = ShiftSchedulingService.period_utc_interval(period, tz_name)
+        if p_s_utc is None:
+            p_s_utc = to_utc_aware(period.start_datetime, tz_name, strict_dst=False)
+        if p_e_utc is None:
+            p_e_utc = to_utc_aware(period.end_datetime, tz_name, strict_dst=False)
+        w_s_utc = to_utc_aware(window.start_datetime, tz_name, strict_dst=False)
+        w_e_utc = to_utc_aware(window.end_datetime, tz_name, strict_dst=False)
+        return w_s_utc < p_e_utc and w_e_utc > p_s_utc
 
     @staticmethod
     def _align_dt(dt_val: datetime, ref: datetime, tz_name: str = "UTC") -> datetime:
@@ -237,9 +286,14 @@ class ShiftSchedulingService:
         note_prefix: str = "Shift roll-up",
         schedule_version_id: Optional[str] = None,
     ) -> Optional[Dict]:
-        """Shared RPP availability roll-up excluding Retired units and upserting missing rows (SIX-11)."""
-        p_dur = max(0.0, float(period.calculated_duration_hours or 0.0))
-        if p_dur > 24.0 + 1e-6:
+        """Shared RPP availability roll-up excluding Retired units and upserting missing rows (SIX-11, SOL-9-02)."""
+        from .time_contract import resolve_site_timezone
+
+        tz_name = resolve_site_timezone(
+            db, site_id, calendar_id=getattr(period, "calendar_id", None)
+        )
+        is_shift, p_dur = self.classify_shift_scale_period(period, tz_name)
+        if not is_shift:
             return None
         res_units = (
             db.query(EquipmentUnit)
@@ -347,19 +401,7 @@ class ShiftSchedulingService:
         from .time_contract import elapsed_hours_between as _el_h_between, period_utc_bounds as _p_utc_bounds
 
         def _is_shift_scale_dur(p_obj: Period, p_tz: str) -> tuple[bool, float]:
-            ps_u, pe_u = _p_utc_bounds(p_obj, p_tz)
-            if ps_u is not None and pe_u is not None:
-                el_h = max(0.0, (pe_u - ps_u).total_seconds() / 3600.0)
-            elif p_obj.start_datetime is not None and p_obj.end_datetime is not None:
-                el_h = max(0.0, _el_h_between(p_obj.start_datetime, p_obj.end_datetime, p_tz))
-            else:
-                el_h = max(0.0, float(p_obj.calculated_duration_hours or 0.0))
-            if p_obj.start_datetime is not None and p_obj.end_datetime is not None:
-                wall_h = max(0.0, (p_obj.end_datetime - p_obj.start_datetime).total_seconds() / 3600.0)
-            else:
-                wall_h = el_h
-            # Accept <=24h wall-clock (allowing up to 25h elapsed on DST fall-back; rejects non-DST 25h custom!)
-            return (wall_h <= 24.0 + 1e-6 and el_h <= 25.0 + 1e-6), el_h
+            return self.classify_shift_scale_period(p_obj, p_tz)
 
         cur_is_shift, cur_dur_h = _is_shift_scale_dur(period, tz_name)
         if not bool(period.is_working_period):
@@ -398,12 +440,13 @@ class ShiftSchedulingService:
                 )
                 .all()
             )
-            # SHIFT-R1: Pass shift start/end datetimes (not Period ORM object!).
+            # SHIFT-R1 / SOL-9-02: Compare qualification validity against persisted UTC instants when available.
+            p_s_utc_q, p_e_utc_q = self.period_utc_interval(period, tz_name)
             if not self.has_valid_qualification(
                 pqs,
                 unit.required_qualification_id,
-                period.start_datetime,
-                period.end_datetime,
+                p_s_utc_q if p_s_utc_q is not None else period.start_datetime,
+                p_e_utc_q if p_e_utc_q is not None else period.end_datetime,
                 tz_name=tz_name,
             ):
                 errors.append(
@@ -425,7 +468,7 @@ class ShiftSchedulingService:
                 else None
             )
             anchor = getattr(template, "roster_epoch_date", None) or date(2026, 1, 1)
-            on_duty, reason = self.evaluate_crew_shift(crew, template, period, anchor)
+            on_duty, reason = self.evaluate_crew_shift(crew, template, period, anchor, tz_name=tz_name)
             if not on_duty:
                 errors.append(f"{person.full_name} is not rostered on duty ({reason}).")
 
@@ -732,30 +775,30 @@ class ShiftSchedulingService:
         ) = self._resolve_fatigue_rules(db, site_id, fatigue_rule_set_id)
 
         # Fixed default roster epoch prevents cycle phase drift when query start shifts (SHIFT-05).
-        from .time_contract import elapsed_hours_between, period_utc_bounds as _solve_p_ub, resolve_site_timezone
+        from .time_contract import resolve_site_timezone, to_site_local_naive
 
         solve_tz = resolve_site_timezone(
             db, site_id, calendar_id=(periods[0].calendar_id if periods else None)
         )
         anchor_date = date(2026, 1, 1)
 
-        def _solve_period_hours(p_obj: Period) -> float:
-            su, eu = _solve_p_ub(p_obj, solve_tz)
-            if su is not None and eu is not None:
-                return max(0.0, (eu - su).total_seconds() / 3600.0)
-            if p_obj.start_datetime is not None and p_obj.end_datetime is not None:
-                return max(0.0, elapsed_hours_between(p_obj.start_datetime, p_obj.end_datetime, solve_tz))
-            return max(0.0, p_obj.calculated_duration_hours)
-
-        period_hours = [_solve_period_hours(p) for p in periods]
-        # SHIFT-R2 / SOL-8-02: Accept <=24h wall-clock (allowing 25h DST fall-back; reject non-DST >24h).
-        is_shift_scale = [
-            (
-                (max(0.0, (p.end_datetime - p.start_datetime).total_seconds() / 3600.0) if (p.start_datetime and p.end_datetime) else h) <= 24.0 + 1e-6
-                and h <= 25.0 + 1e-6
-            )
-            for p, h in zip(periods, period_hours)
+        # SOL-9-02: Sort target periods by persisted UTC start (never naive wall clock during fall-back).
+        _utc_max = datetime.max.replace(tzinfo=timezone.utc)
+        periods.sort(
+            key=lambda p: (self.period_utc_interval(p, solve_tz)[0] or _utc_max, p.period_id)
+        )
+        target_utc_bounds: List[Tuple[Optional[datetime], Optional[datetime]]] = [
+            self.period_utc_interval(p, solve_tz) for p in periods
         ]
+        target_local_dates: List[date] = [
+            to_site_local_naive(su, solve_tz).date() if su is not None else p.start_datetime.date()
+            for p, (su, _eu) in zip(periods, target_utc_bounds)
+        ]
+
+        # SHIFT-R2 / SOL-8-02 / SOL-9-02: Unified shift-scale classifier allowing 25h DST fall-back days.
+        period_class = [self.classify_shift_scale_period(p, solve_tz) for p in periods]
+        is_shift_scale = [c[0] for c in period_class]
+        period_hours = [c[1] for c in period_class]
         non_shift_working = [
             periods[i]
             for i, p in enumerate(periods)
@@ -824,11 +867,12 @@ class ShiftSchedulingService:
                         for w in person_windows.get(person.personnel_id, [])
                     ):
                         continue
+                    p_s_utc_q, p_e_utc_q = target_utc_bounds[t_idx]
                     if not self.has_valid_qualification(
                         quals_by_person.get(person.personnel_id, []),
                         unit.required_qualification_id,
-                        period.start_datetime,
-                        period.end_datetime,
+                        p_s_utc_q if p_s_utc_q is not None else period.start_datetime,
+                        p_e_utc_q if p_e_utc_q is not None else period.end_datetime,
                         tz_name=solve_tz,
                     ):
                         continue
@@ -840,7 +884,7 @@ class ShiftSchedulingService:
                             else None
                         )
                         on_duty, token = self.evaluate_crew_shift(
-                            crew, tpl, period, anchor_date
+                            crew, tpl, period, anchor_date, tz_name=solve_tz
                         )
                         if not on_duty:
                             if token in {"NO_CREW", "INACTIVE_CREW", "NO_TEMPLATE", "INACTIVE_TEMPLATE", "EMPTY_PATTERN"}:
@@ -869,22 +913,19 @@ class ShiftSchedulingService:
         work: Dict[Tuple[int, int], cp_model.IntVar] = {}
         person_shift_counts: List[cp_model.IntVar] = []
 
-        # Precompute calendar-date groupings & raw contiguous windows for fatigue rules
-        date_to_periods: Dict[date, List[int]] = defaultdict(list)
-        night_date_to_periods: Dict[date, List[int]] = defaultdict(list)
-        for t_idx, period in enumerate(periods):
-            d = period.start_datetime.date()
-            date_to_periods[d].append(t_idx)
-            if _normalize_shift_token(period.group_shift) == "night":
-                night_date_to_periods[d].append(t_idx)
-        sorted_dates = sorted(date_to_periods.keys())
-        sorted_night_dates = sorted(night_date_to_periods.keys())
+        # SOL-9-01 / SOL-9-02: Load ALL existing Assigned shifts on OTHER calendars for this site/version
+        # as fixed workload events so CP-SAT enforces overlap, min_rest, max_consec_shifts (span + contiguous DP),
+        # max_consec_nights, and rolling 7-day hours identically to validate_assignment_candidate.
+        @dataclass
+        class _FatigueEvent:
+            s_utc: datetime
+            e_utc: datetime
+            dur_sec: int
+            local_date: date
+            is_night: bool
+            var: Optional[cp_model.IntVar]
+            is_fixed: bool
 
-        # Per-period shift-scale classification (SHIFT-01 / SOL-8-02): stay in exact parity with is_shift_scale!
-        is_shift_period = is_shift_scale
-
-        # Cross-calendar overlap guard: prevent CP-SAT from assigning an operator to any period
-        # that overlaps an existing Assigned shift on another calendar for this site/version (M2 / W43-H1).
         other_cal_q = (
             db.query(ShiftAssignment, Period)
             .join(Period, Period.period_id == ShiftAssignment.period_id)
@@ -899,9 +940,9 @@ class ShiftSchedulingService:
         else:
             other_cal_q = other_cal_q.filter(ShiftAssignment.schedule_version_id.is_(None))
         other_cal_assigned = other_cal_q.all()
+
+        fixed_events_by_person: Dict[int, List[_FatigueEvent]] = defaultdict(list)
         if other_cal_assigned:
-            from .time_contract import period_utc_bounds as _p_ub
-            target_utc_bounds = [_p_ub(p, solve_tz) for p in periods]
             other_tz_cache: Dict[str, str] = {}
             p_id_to_idx = {p.personnel_id: i for i, p in enumerate(personnel)}
             for oa, op_per in other_cal_assigned:
@@ -910,78 +951,38 @@ class ShiftSchedulingService:
                     continue
                 ocid = op_per.calendar_id or ""
                 if ocid not in other_tz_cache:
-                    other_tz_cache[ocid] = resolve_site_timezone(db, site_id, calendar_id=ocid) if ocid else solve_tz
-                o_su, o_eu = _p_ub(op_per, other_tz_cache[ocid])
+                    other_tz_cache[ocid] = (
+                        resolve_site_timezone(db, site_id, calendar_id=ocid) if ocid else solve_tz
+                    )
+                op_tz = other_tz_cache[ocid]
+                op_is_shift, op_dur_h = self.classify_shift_scale_period(op_per, op_tz)
+                if not op_is_shift:
+                    continue
+                o_su, o_eu = self.period_utc_interval(op_per, op_tz)
                 if o_su is None or o_eu is None:
                     continue
-                for t_idx, (t_su, t_eu) in enumerate(target_utc_bounds):
-                    if t_su is None or t_eu is None:
-                        continue
-                    if o_su < t_eu and t_su < o_eu:
-                        for u_idx in range(len(units)):
-                            if (p_idx_o, u_idx, t_idx) in x:
-                                model.Add(x[(p_idx_o, u_idx, t_idx)] == 0)
+                import math as _fmath
+                fixed_events_by_person[p_idx_o].append(
+                    _FatigueEvent(
+                        s_utc=o_su,
+                        e_utc=o_eu,
+                        dur_sec=int(_fmath.ceil(op_dur_h * 3600.0 - 1e-6)),
+                        local_date=to_site_local_naive(o_su, solve_tz).date(),
+                        is_night=(_normalize_shift_token(op_per.group_shift) == "night"),
+                        var=None,
+                        is_fixed=True,
+                    )
+                )
 
-        # Rest conflict pairs: t1 < t2 where BOTH are shift-scale and gap < min_rest_hours (DST-aware)
-        rest_conflict_pairs: List[Tuple[int, int]] = []
-        if min_rest_hours > 0:
-            for t1 in range(len(periods)):
-                if not is_shift_period[t1]:
-                    continue
-                end1 = periods[t1].end_datetime
-                for t2 in range(t1 + 1, len(periods)):
-                    if not is_shift_period[t2]:
-                        continue
-                    gap_hours = elapsed_hours_between(end1, periods[t2].start_datetime, solve_tz)
-                    if gap_hours < min_rest_hours - 1e-6:
-                        rest_conflict_pairs.append((t1, t2))
-                    else:
-                        break
-
-        # Build temporally contiguous runs of shift-scale periods (SHIFT-02, DST-aware)
-        contiguous_shift_runs: List[List[int]] = []
-        cur_run: List[int] = []
-        for t_idx in range(len(periods)):
-            if not is_shift_period[t_idx]:
-                if cur_run:
-                    contiguous_shift_runs.append(cur_run)
-                    cur_run = []
-                continue
-            if not cur_run:
-                cur_run.append(t_idx)
-            else:
-                prev_end = periods[cur_run[-1]].end_datetime
-                gap_h = elapsed_hours_between(prev_end, periods[t_idx].start_datetime, solve_tz)
-                if gap_h <= 24.0 + 1e-6:
-                    cur_run.append(t_idx)
-                else:
-                    contiguous_shift_runs.append(cur_run)
-                    cur_run = [t_idx]
-        if cur_run:
-            contiguous_shift_runs.append(cur_run)
-
-        # Rolling 7-day windows over shift-scale periods only (DST-aware)
-        seven_day_windows: List[List[int]] = []
-        for t0 in range(len(periods)):
-            if not is_shift_period[t0]:
-                continue
-            start0 = periods[t0].start_datetime
-            win = [t0]
-            for t in range(t0 + 1, len(periods)):
-                if not is_shift_period[t]:
-                    continue
-                if elapsed_hours_between(start0, periods[t].start_datetime, solve_tz) < 7 * 24.0 - 1e-6:
-                    win.append(t)
-                else:
-                    break
-            if win:
-                seven_day_windows.append(win)
-
-        max_weekly_tenths = int(round(max_weekly_hours * 10))
-        period_tenths = [int(round(h * 10)) for h in period_hours]
+        # Exact integer-second precision eliminates rounding drift vs validator (L1)
+        import math as _math
+        max_weekly_sec = int(_math.floor(max_weekly_hours * 3600.0 + 1e-6))
+        period_sec = [int(_math.ceil(h * 3600.0 - 1e-6)) for h in period_hours]
+        is_night_period = [_normalize_shift_token(p.group_shift) == "night" for p in periods]
 
         for p_idx in range(len(personnel)):
             active_ts: List[int] = []
+            person_var_events: List[_FatigueEvent] = []
             for t_idx in range(len(periods)):
                 vars_t = [
                     x[(p_idx, u_idx, t_idx)]
@@ -994,60 +995,127 @@ class ShiftSchedulingService:
                 model.Add(sum(vars_t) == w_var)
                 work[(p_idx, t_idx)] = w_var
                 active_ts.append(t_idx)
+                t_su, t_eu = target_utc_bounds[t_idx]
+                if is_shift_scale[t_idx] and t_su is not None and t_eu is not None:
+                    person_var_events.append(
+                        _FatigueEvent(
+                            s_utc=t_su,
+                            e_utc=t_eu,
+                            dur_sec=period_sec[t_idx],
+                            local_date=target_local_dates[t_idx],
+                            is_night=is_night_period[t_idx],
+                            var=w_var,
+                            is_fixed=False,
+                        )
+                    )
 
-            # 1. Min rest hours between consecutive shifts (covers Day -> immediate Night flip)
-            for t1, t2 in rest_conflict_pairs:
-                if (p_idx, t1) in work and (p_idx, t2) in work:
-                    model.Add(work[(p_idx, t1)] + work[(p_idx, t2)] <= 1)
+            events: List[_FatigueEvent] = sorted(
+                person_var_events + fixed_events_by_person.get(p_idx, []),
+                key=lambda e: (e.s_utc, e.e_utc, 0 if e.is_fixed else 1),
+            )
+            has_var_events = bool(person_var_events)
 
-            # 2a. Max consecutive shifts by contiguous calendar-day span (including bridged off-days — SIX-12)
-            if len(sorted_dates) > 0:
-                for d0 in sorted_dates:
-                    day_slice = [d for d in sorted_dates if 0 <= (d - d0).days <= max_consec_shifts]
-                    vars_win = [
-                        work[(p_idx, t_idx)]
-                        for d in day_slice
-                        for t_idx in date_to_periods[d]
-                        if (p_idx, t_idx) in work
+            if has_var_events:
+                # 1. Cross-calendar overlap & min rest hours between shifts (persisted UTC instants)
+                n_ev = len(events)
+                for i in range(n_ev):
+                    ei = events[i]
+                    for j in range(i + 1, n_ev):
+                        ej = events[j]
+                        if ei.is_fixed and ej.is_fixed:
+                            continue
+                        overlaps = (
+                            (ei.s_utc < ej.e_utc and ej.s_utc < ei.e_utc)
+                            or (ei.s_utc == ei.e_utc and ej.s_utc <= ei.s_utc < ej.e_utc)
+                            or (ej.s_utc == ej.e_utc and ei.s_utc <= ej.s_utc < ei.e_utc)
+                        )
+                        if not overlaps:
+                            gap_h = (ej.s_utc - ei.e_utc).total_seconds() / 3600.0
+                            if min_rest_hours <= 0 or gap_h >= min_rest_hours - 1e-6:
+                                continue
+                        if ei.is_fixed:
+                            model.Add(ej.var == 0)
+                        elif ej.is_fixed:
+                            model.Add(ei.var == 0)
+                        else:
+                            model.Add(ei.var + ej.var <= 1)
+
+                # 2a. Max consecutive shifts by calendar-day span (including cross-calendar fixed shifts)
+                ev_dates = sorted({e.local_date for e in events})
+                for d0 in ev_dates:
+                    w_ev = [e for e in events if 0 <= (e.local_date - d0).days <= max_consec_shifts]
+                    vars_w = [e.var for e in w_ev if not e.is_fixed]
+                    if not vars_w:
+                        continue
+                    fixed_cnt = sum(1 for e in w_ev if e.is_fixed)
+                    if fixed_cnt >= max_consec_shifts:
+                        for v in vars_w:
+                            model.Add(v == 0)
+                    else:
+                        model.Add(sum(vars_w) <= max_consec_shifts - fixed_cnt)
+
+                # 2b. Max consecutive shifts in temporally contiguous runs (exact DP with touches_var)
+                if n_ev > max_consec_shifts:
+                    m_cap = n_ev
+                    chain_vars = []
+                    touch_vars = []
+                    for i in range(m_cap):
+                        ei = events[i]
+                        act_i = 1 if ei.is_fixed else ei.var
+                        ch_i = model.NewIntVar(0, m_cap, f"ch_p{p_idx}_{i}")
+                        tv_i = model.NewBoolVar(f"tv_p{p_idx}_{i}")
+                        chain_vars.append(ch_i)
+                        touch_vars.append(tv_i)
+                        model.Add(ch_i >= act_i)
+                        if not ei.is_fixed:
+                            model.Add(tv_i >= ei.var)
+                        for j in range(i):
+                            ej = events[j]
+                            if ej.e_utc <= ei.s_utc:
+                                gap_h = (ei.s_utc - ej.e_utc).total_seconds() / 3600.0
+                                if gap_h <= 24.0 + 1e-6:
+                                    act_j = 1 if ej.is_fixed else ej.var
+                                    model.Add(ch_i >= chain_vars[j] + 1 - m_cap * (2 - act_i - act_j))
+                                    model.Add(tv_i >= touch_vars[j] - (2 - act_i - act_j))
+                        # Only constrain chains that include at least one decision variable (touches_i == 1)
+                        model.Add(ch_i <= max_consec_shifts + m_cap * (1 - tv_i))
+
+                # 3. Max consecutive night shifts (calendar-day span including cross-calendar fixed nights)
+                night_events = [e for e in events if e.is_night]
+                night_dates = sorted({e.local_date for e in night_events})
+                for nd0 in night_dates:
+                    w_nev = [
+                        e for e in night_events if 0 <= (e.local_date - nd0).days <= max_consec_nights
                     ]
-                    if len(vars_win) > max_consec_shifts:
-                        model.Add(sum(vars_win) <= max_consec_shifts)
+                    vars_nw = [e.var for e in w_nev if not e.is_fixed]
+                    if not vars_nw:
+                        continue
+                    fixed_ncnt = sum(1 for e in w_nev if e.is_fixed)
+                    if fixed_ncnt >= max_consec_nights:
+                        for v in vars_nw:
+                            model.Add(v == 0)
+                    else:
+                        model.Add(sum(vars_nw) <= max_consec_nights - fixed_ncnt)
 
-            # 2b. Cap contiguous shift bursts ONLY within temporally contiguous runs (SHIFT-02)
-            for run in contiguous_shift_runs:
-                if len(run) > max_consec_shifts:
-                    win_len = max_consec_shifts + 1
-                    for i in range(len(run) - win_len + 1):
-                        vars_win = [
-                            work[(p_idx, t_idx)]
-                            for t_idx in run[i : i + win_len]
-                            if (p_idx, t_idx) in work
-                        ]
-                        if len(vars_win) > max_consec_shifts:
-                            model.Add(sum(vars_win) <= max_consec_shifts)
-
-            # 3. Max consecutive night shifts (calendar-day span matching validator — SIX-12)
-            if len(sorted_night_dates) > 0:
-                for nd0 in sorted_night_dates:
-                    night_slice = [d for d in sorted_night_dates if 0 <= (d - nd0).days <= max_consec_nights]
-                    vars_n = [
-                        work[(p_idx, t_idx)]
-                        for d in night_slice
-                        for t_idx in night_date_to_periods[d]
-                        if (p_idx, t_idx) in work
+                # 4. Rolling 7-day hours cap across combined UTC windows (fixed + variable anchors)
+                for e0 in events:
+                    w_hev = [
+                        e
+                        for e in events
+                        if -1e-6 <= (e.s_utc - e0.s_utc).total_seconds() / 3600.0 < 7 * 24.0 - 1e-6
                     ]
-                    if len(vars_n) > max_consec_nights:
-                        model.Add(sum(vars_n) <= max_consec_nights)
-
-            # 4. Rolling 7-day hours cap (always enforced over shift-scale windows — SHIFT-01)
-            for win in seven_day_windows:
-                terms = [
-                    period_tenths[t_idx] * work[(p_idx, t_idx)]
-                    for t_idx in win
-                    if (p_idx, t_idx) in work
-                ]
-                if terms:
-                    model.Add(sum(terms) <= max_weekly_tenths)
+                    var_hev = [e for e in w_hev if not e.is_fixed]
+                    if not var_hev:
+                        continue
+                    fixed_sec = sum(e.dur_sec for e in w_hev if e.is_fixed)
+                    if fixed_sec >= max_weekly_sec:
+                        for e in var_hev:
+                            model.Add(e.var == 0)
+                    else:
+                        model.Add(
+                            sum(e.dur_sec * e.var for e in var_hev)
+                            <= max_weekly_sec - fixed_sec
+                        )
 
             p_cnt = model.NewIntVar(0, len(periods), f"cnt_p{p_idx}")
             model.Add(p_cnt == sum(work[(p_idx, t_idx)] for t_idx in active_ts))
@@ -1298,6 +1366,8 @@ class ShiftSchedulingService:
         )
 
         return {
+            "solved": True,
+            "success": True,
             "status": status_name,
             "site_id": site_id,
             "calendar_id": calendar_id,
