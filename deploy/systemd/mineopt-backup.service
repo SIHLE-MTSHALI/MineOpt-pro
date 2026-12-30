@@ -1,0 +1,18 @@
+[Unit]
+Description=MineOpt Pro Database & Raster Backup (mode 600) with Restore Verification
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/mineopt-pro
+EnvironmentFile=-/opt/mineopt-pro/.env
+Environment=BACKUP_DIR=/var/backups/mineopt
+Environment=METRICS_TEXTFILE_DIR=/var/lib/node_exporter/textfile_collector
+Environment=RETENTION_DAYS=30
+Environment=VERIFY_RESTORE=true
+UMask=0077
+ExecStart=/opt/mineopt-pro/scripts/backup_and_verify.sh
+# Optional off-host replication / encryption hook (uncomment & configure rclone/aws/restic/age target):
+# ExecStartPost=/usr/local/bin/mineopt-offhost-sync.sh

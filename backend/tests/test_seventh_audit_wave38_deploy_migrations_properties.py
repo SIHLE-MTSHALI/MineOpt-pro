@@ -84,7 +84,8 @@ def test_dep7_compose_dev_and_prod_overlays():
     assert 'ENVIRONMENT: production' in prod
     assert 'COOKIE_SECURE: "true"' in prod
     assert "CORS_ORIGINS: ${CORS_ORIGINS:?" in prod
-    assert "TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:?" in prod
+    assert "TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.28.0.10}" in prod
+    assert 'TRUST_PROXY_HEADERS: "true"' in prod
     assert prod.count("REDIS_PASSWORD: ${REDIS_PASSWORD:?") >= 2
     assert "SECRET_KEY: ${SECRET_KEY:?" in prod
     assert "alembic upgrade head" not in prod
@@ -122,7 +123,7 @@ def test_dep7_frontend_dockerfile_and_nginx_edge_hardening():
     dockerfile = (REPO_ROOT / "frontend" / "Dockerfile").read_text(encoding="utf-8")
     nginx = (REPO_ROOT / "frontend" / "nginx.conf").read_text(encoding="utf-8")
 
-    assert "FROM nginxinc/nginx-unprivileged:1.27-alpine" in dockerfile
+    assert "FROM nginxinc/nginx-unprivileged:1.28-alpine" in dockerfile
     assert "FROM nginx:alpine" not in dockerfile
     assert "EXPOSE 8080" in dockerfile
     assert "http://127.0.0.1:8080/health" in dockerfile

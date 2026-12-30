@@ -28,6 +28,10 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+      alertmanager:
+        condition: service_started
+      blackbox-exporter:
+        condition: service_started
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -35,8 +39,60 @@ services:
       - mineopt-network
     restart: unless-stopped
 
-  # DB-only ad-hoc backup container (for full DB + raster_storage + pg_restore verification + pruning,
-  # use scripts/backup_and_verify.sh on the host).
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: mineopt-alertmanager
+    profiles: ["ops"]
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./docs/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - mineopt-network
+    restart: unless-stopped
+
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.25.0
+    container_name: mineopt-blackbox-exporter
+    profiles: ["ops"]
+    command:
+      - "--config.file=/etc/blackbox_exporter/config.yml"
+    volumes:
+      - ./docs/monitoring/blackbox.yml:/etc/blackbox_exporter/config.yml:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - mineopt-network
+    restart: unless-stopped
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: mineopt-node-exporter
+    profiles: ["ops"]
+    command:
+      - "--path.rootfs=/host"
+      - "--collector.textfile.directory=/textfile_collector"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
+    volumes:
+      - /:/host:ro,rslave
+      - ${METRICS_TEXTFILE_DIR:-/var/lib/node_exporter/textfile_collector}:/textfile_collector:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - mineopt-network
+    restart: unless-stopped
+
+  # DB-only ad-hoc backup container (for full DB + raster_storage + pg_restore verification + pruning
+  # + scheduled systemd timer, use scripts/backup_and_verify.sh and deploy/systemd/mineopt-backup.*).
   backup-runner:
     image: postgis/postgis:16-3.4-alpine
     container_name: mineopt-backup-runner
@@ -45,6 +101,7 @@ services:
     command:
       - |
         set -eu
+        umask 077
         TS=$$(date -u +%Y%m%dT%H%M%SZ)_$$$$
         TMP="/backups/.mineopt_$${TS}.dump.tmp"
         OUT="/backups/mineopt_$${TS}.dump"
@@ -53,6 +110,7 @@ services:
         pg_dump -h postgres -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -Fc --no-owner --no-acl > "$${TMP}"
         HASH=$$(sha256sum "$${TMP}" | awk '{print $$1}')
         printf '%s  %s\n' "$${HASH}" "$$(basename "$${OUT}")" > "$${TMP}.sha256"
+        chmod 600 "$${TMP}" "$${TMP}.sha256"
         mv "$${TMP}" "$${OUT}"
         mv "$${TMP}.sha256" "$${OUT}.sha256"
         DONE=1
@@ -62,7 +120,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-mineopt_pro}
       PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set for backups}  # ggignore
     volumes:
-      - ./backups:/backups
+      - ${BACKUP_DIR:-/var/backups/mineopt}:/backups
     depends_on:
       postgres:
         condition: service_healthy
@@ -72,3 +130,4 @@ services:
 
 volumes:
   prometheus_data:
+  alertmanager_data:

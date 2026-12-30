@@ -146,9 +146,13 @@ jobs:
             docker compose config --format json > /tmp/compose_dev.json
           POSTGRES_PASSWORD="$PG_TEST_VAL" REDIS_PASSWORD="$REDIS_TEST_VAL" \
             SECRET_KEY="$SK_TEST_VAL" \
+            TRUST_PROXY_HEADERS="false" \
             CORS_ORIGINS=https://mineopt.example.com \
-            TRUSTED_PROXY_IPS=172.18.0.10 \
             docker compose -f docker-compose.yml -f docker-compose.prod.yml config --format json > /tmp/compose_prod.json
+          POSTGRES_PASSWORD="$PG_TEST_VAL" REDIS_PASSWORD="$REDIS_TEST_VAL" \
+            SECRET_KEY="$SK_TEST_VAL" \
+            CORS_ORIGINS=https://mineopt.example.com \
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ops.yml --profile ops --profile backup config -q
           REDIS_TEST_VAL="$REDIS_TEST_VAL" PG_TEST_VAL="$PG_TEST_VAL" python - <<'PY'
           import json, os
           dev = json.load(open("/tmp/compose_dev.json", encoding="utf-8"))
@@ -160,6 +164,8 @@ jobs:
           prod_be = prod["services"]["backend"]
           assert prod_be["environment"]["ENVIRONMENT"] == "production"
           assert prod_be["environment"]["COOKIE_SECURE"] == "true"
+          assert prod_be["environment"]["TRUST_PROXY_HEADERS"] == "true", "DEP-9-01: prod must hardcode TRUST_PROXY_HEADERS=true"
+          assert prod_be["environment"]["TRUSTED_PROXY_IPS"] == "172.28.0.10", f"DEP-9-02: unexpected TRUSTED_PROXY_IPS: {prod_be['environment'].get('TRUSTED_PROXY_IPS')}"
           assert prod_be["environment"]["REDIS_PASSWORD"] == os.environ["REDIS_TEST_VAL"]
           assert "DATABASE_URL" not in prod_be["environment"]
           assert prod_be["environment"]["POSTGRES_PASSWORD"] == os.environ["PG_TEST_VAL"]
@@ -173,7 +179,21 @@ jobs:
           assert fe_ports and all(p.get("host_ip") == "127.0.0.1" for p in fe_ports), (
               f"Prod frontend must bind loopback only behind TLS terminator: {fe_ports}"
           )
-          print("Docker Compose dev & prod overlay validation OK")
+          print("Docker Compose dev, prod & ops overlay validation OK")
+          PY
+      - name: Verify tracked shell scripts are executable (100755) and pure Unix LF
+        working-directory: .
+        run: |
+          python - <<'PY'
+          import pathlib, subprocess
+          out = subprocess.check_output(["git", "ls-files", "-s", "*.sh"], text=True).strip()
+          assert out, "No tracked .sh files found"
+          for line in out.splitlines():
+              mode, _sha, _stage, path = line.split(None, 3)
+              assert mode == "100755", f"DEP-9-04: {path} has git mode {mode}, expected 100755"
+              raw = pathlib.Path(path).read_bytes()
+              assert b"\r" not in raw, f"Shell script {path} must use pure Unix LF"
+          print(f"Shell script mode & LF OK: {len(out.splitlines())} scripts")
           PY
 
   postgres-migrations:
@@ -343,7 +363,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
