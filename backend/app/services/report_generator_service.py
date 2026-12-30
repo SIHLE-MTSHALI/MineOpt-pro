@@ -981,9 +981,10 @@ class ReportGeneratorService:
         header_html = render_brand_header(
             title=report.metadata.title,
             category="Operational Schedule Report",
-            meta_lines=[
-                f"<strong>Generated:</strong> {_esc(report.metadata.generated_at)} &middot; <strong>Site:</strong> {_esc(report.metadata.site_name or 'Active Site')}"
-            ],
+            meta_pairs=[[
+                ("Generated", report.metadata.generated_at),
+                ("Site", report.metadata.site_name or "Active Site"),
+            ]],
             doc_ref=str(report.metadata.report_type).replace("_", " ").upper(),
         )
         footer_html = render_brand_footer(f"Schedule Version {report.metadata.schedule_version_id or 'N/A'}")
@@ -1096,9 +1097,11 @@ class ReportGeneratorService:
         header_html = render_brand_header(
             title=report.metadata.title,
             category="Operational Schedule PDF",
-            meta_lines=[
-                f"<strong>Site:</strong> {site_esc} &middot; <strong>Schedule Version:</strong> {ver_esc} &middot; <strong>Generated:</strong> {gen_esc}"
-            ],
+            meta_pairs=[[
+                ("Site", report.metadata.site_name or "N/A"),
+                ("Schedule Version", report.metadata.schedule_version_id or "N/A"),
+                ("Generated", report.metadata.generated_at),
+            ]],
             doc_ref=str(report.metadata.report_type).replace("_", " ").upper(),
         )
         doc = f"""<!DOCTYPE html>

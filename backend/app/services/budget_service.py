@@ -1644,9 +1644,12 @@ class BudgetService:
         header_html = render_brand_header(
             title=f"LOM Financial & Operating Budget Report — {rep['scenario_name']}",
             category="LOM Financial Valuation",
-            meta_lines=[
-                f"<strong>Site:</strong> {html.escape(rep['site_name'])} &middot; <strong>Scenario:</strong> {html.escape(rep['scenario_name'])} &middot; <strong>Source:</strong> {html.escape(rep['schedule_version_name'])} &middot; <strong>Basis:</strong> {html.escape(rep['valuation_basis'])}"
-            ],
+            meta_pairs=[[
+                ("Site", rep["site_name"]),
+                ("Scenario", rep["scenario_name"]),
+                ("Source", rep["schedule_version_name"]),
+                ("Basis", rep["valuation_basis"]),
+            ]],
             doc_ref=f"Evaluated {rep['evaluated_at'][:10]}",
         )
         footer_html = render_brand_footer(f"Discount Rate {rep['discount_rate_pct']}% · Currency {rep['currency']} · Tax: Depreciation + Loss CF")

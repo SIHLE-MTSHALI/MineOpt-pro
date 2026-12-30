@@ -533,9 +533,11 @@ class ScheduleExportService:
         header_html = render_brand_header(
             title=f"Stakeholder Schedule Deck — {sv.name}",
             category=f"{audience.title()} Presentation Deck",
-            meta_lines=[
-                f"<strong>Site:</strong> {_esc(site_name)} &middot; <strong>Status:</strong> {_esc(sv.status)} &middot; <strong>Generated:</strong> {_esc(b['generated_at'][:19])} UTC"
-            ],
+            meta_pairs=[[
+                ("Site", site_name),
+                ("Status", sv.status),
+                ("Generated", f"{b['generated_at'][:19]} UTC"),
+            ]],
             doc_ref=f"VER {sv.version_id[:8].upper()}",
         )
         footer_html = render_brand_footer(f"{site_name} · {sv.name}")
@@ -723,7 +725,7 @@ render(0);
                     + render_brand_header(
                         title=f"Board-Pack Schedule Report — {sv.name}",
                         category="Executive Board Pack",
-                        meta_lines=[f"Site: {_esc(site_name)} · Status: {_esc(sv.status)}"],
+                        meta_lines=[f"Site: {site_name} · Status: {sv.status}"],
                         doc_ref=f"VER {sv.version_id[:8].upper()}",
                     )
                     + f"<h2>1. Executive KPIs</h2><table><tr><th>Total (t)</th><th>Coal (t)</th><th>Waste (t)</th><th>Strip Ratio</th></tr>"
