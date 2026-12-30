@@ -4,6 +4,17 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.060.000 — 2026-12-30 — Wave 49: Deployment Hardening, Full Observability Loop & Portability (Phase I Complete)
+
+- **GitHub Issue:** `#245`
+- **Key Changes:**
+  - `docker-compose.prod.yml`, `frontend/docker-entrypoint.d/15-mineopt-realip.sh`, `frontend/Dockerfile`, `frontend/nginx.conf`, `.env.example`: `DEP-9-01/02/07` hardcoded `TRUST_PROXY_HEADERS: "true"`, deterministic `frontend` IP `172.28.0.10` outside `ip_range: 172.28.0.128/25`, strict `set -f` CIDR validator rejecting `0.0.0.0/0`/`::/0`/globs, `node:22-alpine` & `nginxinc/nginx-unprivileged:1.28-alpine`.
+  - `.gitignore`, `scripts/backup_and_verify.sh`, `docker-compose.ops.yml`, `deploy/systemd/mineopt-backup.{service,timer}`: `DEP-9-03/04/05/06/07` gitignored `/secrets/` & `/backups/`, `umask 077`, `chmod 700/600`, out-of-repo physical path check before `mkdir -p`, `alpine:3.21`, fail-closed `${COMPOSE_PROJECT_NAME}_raster_storage`, `tar -tzf` verification, `basename` `.sha256`, `WITH (FORCE)` cleanup, atomic textfile metrics preserving `backup_last_success_timestamp_seconds`, git mode `100755` LF on all `.sh` files, systemd timer.
+  - `backend/app/main.py`, `docs/monitoring/{prometheus,alerts,alertmanager,blackbox}.yml`, `.github/workflows/ci.yml`, `.gitattributes`, `pytest.ini`: `DEP-9-06` & `PORT-9-01` non-double-counting live `http_5xx_total`, full Alertmanager/blackbox/node-exporter loop, CI guards (`TRUST_PROXY_HEADERS="false"` render test, `docker-compose.ops.yml`, `.sh` `100755`+LF, `node-version: "22"`), LF `.gitattributes`, root `pytest.ini`.
+  - Tests & Docs: Added `backend/tests/test_ninth_audit_wave49_ops_ci_portability.py` (7 oracle tests); updated `test_eighth_audit_wave44_ops_docs_rc.py` (`\bsed\s+`) & `test_seventh_audit_wave38_deploy_migrations_properties.py`; updated `docs/OPERATIONS_RUNBOOK.md` & `docs/AUDIT_EVIDENCE_LEDGER.md` (Phase I complete — all Ninth Deep Audit items CLOSED). Verified `34/34` backend + `2/2` bare root `pytest` + `ruff check` clean.
+
+---
+
 ## v2.059.000 — 2026-12-30 — Wave 48: Scale-Invariant XIRR, Canonical Exports & Async UI Race Guards
 
 - **GitHub Issue:** `#244`

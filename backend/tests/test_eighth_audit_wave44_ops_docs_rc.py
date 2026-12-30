@@ -59,7 +59,7 @@ def test_backup_and_verify_script_unix_lf_and_safety_guards():
     assert txt.startswith("#!/usr/bin/env bash\n")
     for token in ("set -euo pipefail", "pg_dump", "pg_restore", "sha256sum", "trap cleanup EXIT", "alembic_version", "printf '%s  %s\\n'"):
         assert token in txt, f"Missing '{token}' in scripts/backup_and_verify.sh"
-    assert "sed " not in txt, "Avoid unescaped sed path replacement in scripts/backup_and_verify.sh"
+    assert re.search(r"\bsed\s+", txt) is None, "Avoid unescaped sed path replacement in scripts/backup_and_verify.sh"
 
 
 def test_docker_compose_ops_overlay_valid_and_mounts_monitoring():

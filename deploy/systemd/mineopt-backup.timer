@@ -1,0 +1,11 @@
+[Unit]
+Description=Run MineOpt Pro Backup & Verification Daily
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+Unit=mineopt-backup.service
+
+[Install]
+WantedBy=timers.target

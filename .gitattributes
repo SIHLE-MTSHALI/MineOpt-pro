@@ -1,1 +1,18 @@
+* text=auto
+
+# Shell scripts, monitoring configs, systemd units, and Nginx configs MUST always check out as pure Unix LF
 *.sh text eol=lf
+docs/monitoring/*.yml text eol=lf
+deploy/systemd/* text eol=lf
+frontend/nginx.conf text eol=lf
+frontend/docker-entrypoint.d/* text eol=lf
+
+# Source files consistent LF across Linux/Windows contributors
+*.py text eol=lf
+*.js text eol=lf
+*.jsx text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

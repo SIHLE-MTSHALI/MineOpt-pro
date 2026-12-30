@@ -6,9 +6,9 @@ Operational guide for deploying, securing, monitoring, backing up, upgrading, an
 
 ## 1. Architecture & Runtime Topology
 
-- **Reverse Proxy / TLS Terminator** (host Nginx, Caddy, Traefik, or cloud load balancer): terminates HTTPS (TLS 1.2/1.3) and forwards traffic to the unprivileged `frontend` container (`127.0.0.1:3000 -> container:8080`). When running behind an outer reverse proxy, configure `set_real_ip_from <outer-proxy-ip>` and `real_ip_header X-Forwarded-For` inside the Nginx container (and preserve `X-Forwarded-Proto`) so client rate limiting does not collapse all traffic onto the Docker bridge gateway IP.
-- **Frontend (`nginxinc/nginx-unprivileged:1.27-alpine`, port `8080`)**: serves static SPA bundles, applies strict security headers (`frame-src 'self' blob:` for deck previews), and overwrites `X-Forwarded-For` with `$remote_addr` before proxying `/api/` to `backend:8000`.
-- **Backend (`python:3.12-slim`, non-root `appuser`, port `8000` internal only)**: `backend/docker-entrypoint.sh` injects URL-encoded `REDIS_PASSWORD` into `REDIS_URL` (when missing), executes `python -m app.cli migrate --with-lock` **once**, exports `RUN_MIGRATIONS_ON_STARTUP=false`, and `exec`s the Uvicorn command (`--workers 4`).
+- **Reverse Proxy / TLS Terminator** (host Nginx, Caddy, Traefik, or cloud load balancer): terminates HTTPS (TLS 1.2/1.3) and forwards traffic to the unprivileged `frontend` container (`127.0.0.1:3000 -> container:8080`). Set `OUTER_TRUSTED_PROXIES` (comma-separated exact IPv4/IPv6 addresses or CIDRs, including the Docker bridge gateway `172.28.0.1` when proxying from the host) so `frontend/docker-entrypoint.d/15-mineopt-realip.sh` dynamically generates `/tmp/mineopt-realip.conf` with strict `set_real_ip_from` validation (rejecting wildcards such as `0.0.0.0/0` and `::/0`) and preserves client IP rate limiting.
+- **Frontend (`nginxinc/nginx-unprivileged:1.28-alpine`, built on `node:22-alpine`, port `8080`, static IP `172.28.0.10`)**: serves static SPA bundles, applies strict security headers (`frame-src 'self' blob:` for deck previews), dynamically includes `/tmp/mineopt-realip.conf`, and overwrites `X-Forwarded-For` with `$remote_addr` before proxying `/api/` to `backend:8000`.
+- **Backend (`python:3.12-slim`, non-root `appuser`, port `8000` internal only)**: `backend/docker-entrypoint.sh` injects URL-encoded `REDIS_PASSWORD` into `REDIS_URL` (when missing), executes `python -m app.cli migrate --with-lock` **once**, exports `RUN_MIGRATIONS_ON_STARTUP=false`, and `exec`s the Uvicorn command (`--workers 4`). `docker-compose.prod.yml` hardcodes `TRUST_PROXY_HEADERS: "true"` and defaults `TRUSTED_PROXY_IPS` to `${TRUSTED_PROXY_IPS:-172.28.0.10}` (outside the dynamic pool `ip_range: 172.28.0.128/25` on subnet `172.28.0.0/24`).
 - **PostgreSQL 16 + PostGIS 3.4 & Redis 7**: internal Docker network only (`ports: !reset []` clears base Compose port mappings in production).
 
 ### Outer TLS Proxy Example (Nginx)
@@ -54,7 +54,11 @@ Copy `.env.example` to `.env` (never commit `.env`) and populate every required 
 | `REDIS_PASSWORD` | **Required in prod** | Automatically URL-encoded and injected into `REDIS_URL` by `docker-entrypoint.sh` |
 | `SECRET_KEY` | **Required** | >=32 chars, >=12 unique chars, Shannon entropy >=3.0 bits/char (`python -c "import secrets; print(secrets.token_urlsafe(48))"`) |
 | `CORS_ORIGINS` | **Required in prod** | Exact comma-separated HTTPS origins (e.g., `https://mineopt.example.com`) |
-| `TRUSTED_PROXY_IPS` | **Required in prod** | Exact reverse-proxy IP or tight CIDR (avoid blanket RFC1918 ranges) |
+| `TRUSTED_PROXY_IPS` | Optional (`172.28.0.10`) | Defaults to the deterministic `frontend` container IP `172.28.0.10` (`TRUST_PROXY_HEADERS` is hardcoded `"true"` in `docker-compose.prod.yml`) |
+| `OUTER_TRUSTED_PROXIES` | Required behind outer TLS proxy | Comma-separated exact IPv4/IPv6 IPs or tight CIDRs (e.g., `172.28.0.1,10.0.0.0/8`); wildcards (`0.0.0.0/0`, `::/0`) and globs are rejected at container startup |
+| `BACKUP_DIR` | Recommended (`/var/backups/mineopt`) | Must live outside the repository working tree (enforced before `mkdir -p`/`chmod 700` via physical path resolution; `/backups/` and `/secrets/` are gitignored) |
+| `METRICS_TEXTFILE_DIR` | Optional (`/var/lib/node_exporter/textfile_collector`) | Atomic Prometheus textfile metrics output preserving `backup_last_success_timestamp_seconds` on failed backups |
+| `ALLOW_MISSING_RASTER_VOLUME` | Optional (`false`) | Set `true` only on hosts that intentionally have no `raster_storage` volume; otherwise `backup_and_verify.sh` fails closed |
 | `COOKIE_SECURE` | Locked `"true"` in prod overlay | Enables `Secure` refresh cookies and `Strict-Transport-Security` |
 | `METRICS_SCRAPE_TOKEN` | Recommended | Protects `/health/metrics` (`X-Metrics-Token` or Bearer token) |
 | `RUN_MIGRATIONS_ON_STARTUP` | Optional (`true`) | Set `false` when running migrations as a separate pre-deploy job |
@@ -70,7 +74,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
-To enable Prometheus scraping and alerting rules (`docs/monitoring/prometheus.yml` + `docs/monitoring/alerts.yml`):
+To enable the full `--profile ops` observability loop (`prometheus`, `alertmanager`, `blackbox-exporter`, `node-exporter`) with alerting rules (`docs/monitoring/prometheus.yml`, `docs/monitoring/alerts.yml`, `docs/monitoring/alertmanager.yml`, `docs/monitoring/blackbox.yml`):
 
 ```bash
 : "${METRICS_SCRAPE_TOKEN:?Set METRICS_SCRAPE_TOKEN before creating secret file}"
@@ -79,10 +83,10 @@ printf '%s' "$METRICS_SCRAPE_TOKEN" > secrets/mineopt_metrics_token
 # prom/prometheus runs as nobody (UID/GID 65534); pre-create and grant read access before `up`.
 chown 65534:65534 secrets/mineopt_metrics_token
 chmod 400 secrets/mineopt_metrics_token
-docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ops.yml --profile ops up -d prometheus
+docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ops.yml --profile ops up -d
 ```
 
-*(Alternatively, run `chmod 700 secrets && chmod 644 secrets/mineopt_metrics_token` if not using `chown`. Prometheus listens strictly on `127.0.0.1:9090` with localhost-only `--web.enable-lifecycle`.)*
+*(Prometheus probes `backend:8000/health/metrics`, `blackbox-exporter` probes `http://backend:8000/health/ready`, `node-exporter` reports host disk and backup textfile metrics, and `alertmanager:9093` routes `MineOptHttp5xxSpike`, `MineOptReadinessProbeFailed`, `MineOptBackupStale` with `absent(...)`, and `MineOptHostDiskLow` excluding `squashfs`/pseudo-fs. Prometheus listens strictly on `127.0.0.1:9090` with localhost-only `--web.enable-lifecycle`. Both `/secrets/` and `/backups/` are gitignored.)*
 
 Verify backend readiness without exposing port `8000` externally:
 
@@ -109,13 +113,21 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml exec backend \
 
 ### Automated Backup & Non-Destructive Restore Drill
 
-Use [`scripts/backup_and_verify.sh`](../scripts/backup_and_verify.sh) (pure Unix LF) to capture PostgreSQL via `pg_dump -Fc` + `raster_storage`, verify SHA-256 checksums, run a `pg_restore` drill into an ephemeral scratch database (`mineopt_restore_verify_<ts>_<pid>`), assert table count > 0 and valid `alembic_version`, clean up automatically via `trap`, and prune expired backups:
+Use [`scripts/backup_and_verify.sh`](../scripts/backup_and_verify.sh) (pure Unix LF, git mode `100755`, `umask 077`, `chmod 700/600`, `ALPINE_IMAGE=alpine:3.21`) to capture PostgreSQL via `pg_dump -Fc` + `${COMPOSE_PROJECT_NAME}_raster_storage` (fails closed unless `ALLOW_MISSING_RASTER_VOLUME=true`), archive under `umask 077` inside Alpine, validate archives with `tar -tzf`, verify `basename` SHA-256 checksums, run a `pg_restore` drill into an ephemeral scratch database (`mineopt_restore_verify_<ts>_<pid>` with `DROP DATABASE ... WITH (FORCE)` cleanup), emit atomic Prometheus textfile metrics (preserving `backup_last_success_timestamp_seconds` on failure), and prune expired backups:
 
 ```bash
-BACKUP_DIR=/var/backups/mineopt RETENTION_DAYS=30 ./scripts/backup_and_verify.sh
+BACKUP_DIR=/var/backups/mineopt METRICS_TEXTFILE_DIR=/var/lib/node_exporter/textfile_collector RETENTION_DAYS=30 ./scripts/backup_and_verify.sh
 ```
 
-For containerized ad-hoc dumps without shell scripts on the host:
+To schedule automated daily backups on Linux hosts with systemd, install the provided unencrypted (`mode 600`) unit and timer from [`deploy/systemd/`](../deploy/systemd/) (which load `EnvironmentFile=-/opt/mineopt-pro/.env` and set `UMask=0077`):
+
+```bash
+sudo cp deploy/systemd/mineopt-backup.service deploy/systemd/mineopt-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now mineopt-backup.timer
+```
+
+For containerized ad-hoc dumps without shell scripts on the host (mounting `${BACKUP_DIR:-/var/backups/mineopt}:/backups` with `umask 077`):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ops.yml \

@@ -30,6 +30,8 @@ coverage/
 
 # Project Specific
 /data/
+/secrets/
+/backups/
 *.log
 backend/mineopt_pro.db
 backend/storage/

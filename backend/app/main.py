@@ -177,6 +177,8 @@ async def add_security_headers(request: Request, call_next):
         response = await call_next(request)
     finally:
         correlation_id_var.reset(token)
+    if response.status_code >= 500:
+        increment_metric("http_5xx_total")
     response.headers["X-Correlation-ID"] = cid
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
@@ -200,6 +202,7 @@ async def unhandled_exception_handler(_request: Request, exc: Exception):
     """Log unhandled errors server-side without leaking tracebacks or secrets."""
     cid = get_correlation_id() or set_correlation_id()
     increment_metric("unhandled_exceptions_total")
+    increment_metric("http_5xx_total")
     _logger.error("Unhandled server error [correlation_id=%s]: %s", cid, type(exc).__name__)
     return JSONResponse(
         status_code=500,
