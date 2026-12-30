@@ -184,28 +184,7 @@ jobs:
 
           # Determine previous semantic version tag strictly smaller than TAG using integer-tuple sort
           # (avoids Git versioncmp treating zero-padded segments like v2.056.000 as fractions vs v2.55.0).
-          PREV_TAG="$(python - "$TAG" <<'PY'
-import re, subprocess, sys
-cur = sys.argv[1].strip()
-pat = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-m_cur = pat.match(cur)
-if not m_cur:
-    sys.exit(0)
-cur_key = tuple(int(x) for x in m_cur.groups())
-raw = subprocess.check_output(["git", "tag", "-l", "v*.*.*"], text=True)
-tags = []
-for line in raw.splitlines():
-    t = line.strip()
-    m = pat.match(t)
-    if m:
-        key = tuple(int(x) for x in m.groups())
-        if key < cur_key:
-            tags.append((key, t))
-if tags:
-    tags.sort(key=lambda it: it[0])
-    print(tags[-1][1])
-PY
-)"
+          PREV_TAG="$(python backend/scripts/prev_tag.py "$TAG")"
 
           TITLE="$(python backend/scripts/extract_release_notes.py \
             --version "$VERSION" \
