@@ -24,6 +24,31 @@ _TRUE_STRINGS = {"true", "1", "yes", "y", "t"}
 _FALSE_STRINGS = {"false", "0", "no", "n", "f", ""}
 
 
+def parse_strict_bool(val: Any) -> Optional[bool]:
+    """Parse boolean strictly without Python truthiness traps.
+
+    Returns ``True``, ``False``, or ``None`` when value is absent/unrecognized.
+    """
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+        return None
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in _TRUE_STRINGS:
+            return True
+        if norm in _FALSE_STRINGS:
+            return False
+        return None
+    return None
+
+
 def _resolve_ore_tokens(commodity_profile: Optional[str]) -> set:
     if not commodity_profile:
         return set(_COAL_CATEGORY_TOKENS) | set(_COMMODITY_ORE_TOKENS)

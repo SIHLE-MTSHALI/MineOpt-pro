@@ -12,7 +12,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain.models_resource import QualityField
-from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
+from ..services.security import (
+    UserContext,
+    assert_site_access,
+    get_current_user,
+    scope_query_to_user_sites,
+)
 from ..services.quality_service import (
     QualityService, 
     quality_service,
@@ -316,11 +321,16 @@ def seed_thermal_coal_fields(site_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/fields/seed-profile/{site_id}")
-def seed_profile_fields(site_id: str, db: Session = Depends(get_db)):
+def seed_profile_fields(
+    site_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Seed base and derived quality fields from the site's commodity profile (Wave 50)."""
     from ..domain.models_core import Site
     from ..services.commodity_profiles import seed_profile_quality_fields
 
+    assert_site_access(db, current_user, site_id, resource_type="site", resource_id=site_id)
     site = db.query(Site).filter(Site.site_id == site_id).first()
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")
@@ -334,12 +344,17 @@ def seed_profile_fields(site_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/validate-formula")
-def validate_quality_formula(request: FormulaValidateRequest, db: Session = Depends(get_db)):
+def validate_quality_formula(
+    request: FormulaValidateRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Statically validate and optionally preview-evaluate a derived quality formula (Wave 50)."""
     from ..services.formula_evaluator import evaluate_formula, validate_formula
 
     available = None
     if request.site_id:
+        assert_site_access(db, current_user, request.site_id, resource_type="site", resource_id=request.site_id)
         available = [
             f.name
             for f in db.query(QualityField).filter(QualityField.site_id == request.site_id).all()
@@ -358,7 +373,11 @@ def validate_quality_formula(request: FormulaValidateRequest, db: Session = Depe
 # =============================================================================
 
 @router.post("/blend")
-def calculate_blend(request: BlendRequest, db: Session = Depends(get_db)):
+def calculate_blend(
+    request: BlendRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """
     Calculate blended quality from multiple sources.
     When ``site_id`` is supplied, loads site QualityField definitions so derived
@@ -367,6 +386,7 @@ def calculate_blend(request: BlendRequest, db: Session = Depends(get_db)):
     """
     site_fields = None
     if request.site_id:
+        assert_site_access(db, current_user, request.site_id, resource_type="site", resource_id=request.site_id)
         site_fields = db.query(QualityField).filter(QualityField.site_id == request.site_id).all()
     result = quality_service.calculate_blend_quality(request.sources, fields=site_fields)
     return {

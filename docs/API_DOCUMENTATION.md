@@ -1,7 +1,7 @@
 # MineOpt Pro — API Reference (Generated from OpenAPI)
 
-> **Auto-generated from live FastAPI `app.openapi()` for version `2.060.000`.**
-> Total mounted operations: **449** across **37** router tags.
+> **Auto-generated from live FastAPI `app.openapi()` for version `2.061.000`.**
+> Total mounted operations: **454** across **37** router tags.
 > Regenerate with `python backend/scripts/generate_api_docs.py` (verified in CI with `--check`).
 
 ## Authentication
@@ -172,6 +172,7 @@
 | Method | Path | Auth | Summary |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/config/activity-areas` | JWT + Site Scope | Get Activity Areas |
+| `GET` | `/config/commodity-profiles` | JWT + Site Scope | Get Commodity Profiles |
 | `GET` | `/config/geology/site/{site_id}/blocks` | JWT + Site Scope | Get Geology Blocks |
 | `GET` | `/config/material-types` | JWT + Site Scope | Get Material Types |
 | `POST` | `/config/material-types` | JWT + Site Scope | Create Material Type |
@@ -189,8 +190,10 @@
 | `PUT` | `/config/settings/site/{site_id}` | JWT + Site Scope | Update Site Settings |
 | `GET` | `/config/sites` | JWT + Site Scope | Get Sites |
 | `POST` | `/config/sites` | JWT + Site Scope | Create Site |
+| `GET` | `/config/sites/commodity-profiles` | JWT + Site Scope | Get Commodity Profiles |
 | `PUT` | `/config/sites/{site_id}` | JWT + Site Scope | Update Site |
 | `DELETE` | `/config/sites/{site_id}` | JWT + Site Scope | Delete Site |
+| `GET` | `/config/sites/{site_id}/terminology` | JWT + Site Scope | Get Site Terminology |
 | `GET` | `/config/washplant/site/{site_id}` | JWT + Site Scope | Get Washplant Config |
 
 ### Coordinate Reference Systems
@@ -395,6 +398,7 @@
 | `GET` | `/quality/defaults/thermal-coal` | JWT + Site Scope | Get Thermal Coal Defaults |
 | `GET` | `/quality/fields` | JWT + Site Scope | List Quality Fields |
 | `POST` | `/quality/fields` | JWT + Site Scope | Create Quality Field |
+| `POST` | `/quality/fields/seed-profile/{site_id}` | JWT + Site Scope | Seed Profile Fields |
 | `POST` | `/quality/fields/seed-thermal-coal/{site_id}` | JWT + Site Scope | Seed Thermal Coal Fields |
 | `GET` | `/quality/fields/site/{site_id}` | JWT + Site Scope | Get Quality Fields |
 | `GET` | `/quality/fields/{field_id}` | JWT + Site Scope | Get Quality Field |
@@ -404,6 +408,7 @@
 | `POST` | `/quality/simulate` | JWT + Site Scope | Run Quality Simulation |
 | `POST` | `/quality/simulate/quick` | JWT + Site Scope | Run Quick Simulation |
 | `GET` | `/quality/site/{site_id}/specs` | JWT + Site Scope | Get Quality Specs |
+| `POST` | `/quality/validate-formula` | JWT + Site Scope | Validate Quality Formula |
 
 ### Raster/DEM
 

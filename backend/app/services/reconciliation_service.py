@@ -371,6 +371,8 @@ class ReconciliationService:
                     "period_id", "record_date", "date", "area_or_node", "area_name",
                     "node_name", "area_id", "node_id", "notes", "comment", "comments",
                     "material_type", "material_type_id", "site_id", "record_id",
+                    "row", "row_number", "id", "batch", "batch_id", "truck_id",
+                    "shift", "shift_no", "load_count", "loads",
                 }
                 orig_headers = {
                     str(k or "").strip().lower(): str(k or "").strip()

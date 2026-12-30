@@ -11,6 +11,7 @@ from ..domain import models_core, models_calendar, models_resource, models_flow,
 from ..services import seed_service
 from ..services.security import (
     UserContext,
+    assert_site_access,
     filter_query_by_site,
     get_current_user,
     require_role,
@@ -78,9 +79,14 @@ def get_commodity_profiles():
 
 
 @router.get("/sites/{site_id}/terminology")
-def get_site_terminology(site_id: str, db: Session = Depends(get_db)):
+def get_site_terminology(
+    site_id: str,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
     """Return resolved project-specific commodity terminology glossary."""
     from ..services.commodity_profiles import resolve_site_terminology
+    assert_site_access(db, current_user, site_id, resource_type="site", resource_id=site_id)
     site = db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first()
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")
@@ -262,16 +268,19 @@ class MaterialTypeUpdateRequest(FiniteBaseModel):
 @router.post("/material-types", status_code=201)
 def create_material_type(payload: MaterialTypeCreateRequest, db: Session = Depends(get_db)):
     """Create a material/lithology type for a site."""
-    if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
+    site = db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first()
+    if not site:
         raise HTTPException(status_code=404, detail="Site not found")
+    is_waste = payload.category.lower() in {"waste", "overburden", "interburden"}
+    profile_id = str(getattr(site, "commodity_profile", None) or "coal").strip().lower()
+    default_group = "Waste" if is_waste else ("Coal" if profile_id == "coal" else "Ore")
     mat = models_resource.MaterialType(
         site_id=payload.site_id,
         name=payload.name.strip(),
         category=payload.category,
         default_density=payload.default_density,
         moisture_basis_for_quantity=payload.moisture_basis_for_quantity,
-        reporting_group=payload.reporting_group
-        or ("Waste" if payload.category.lower() in {"waste", "overburden", "interburden"} else "Coal"),
+        reporting_group=payload.reporting_group or default_group,
     )
     db.add(mat)
     db.commit()

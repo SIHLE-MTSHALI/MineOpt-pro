@@ -4,6 +4,19 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.061.000 — 2026-12-30 — Wave 50: Pillar 1A — Multi-Commodity Profiles, Living Glossary & Dynamic QualityField Core
+
+- **GitHub Issue:** `#246`
+- **Key Changes:**
+  - `backend/migrations/versions/m9b3c4d5e6f7_wave50_commodity_profiles_and_quality_formulas.py`, `backend/app/domain/models_core.py`, `backend/app/domain/models_resource.py`: `Site.commodity_profile`/`terminology_overrides` and `QualityField.{field_type, formula_expression, is_key_grade, display_precision, display_order}`.
+  - `backend/app/services/commodity_profiles.py`, `backend/app/services/formula_evaluator.py`, `backend/app/services/quality_service.py`: 8 presets + `custom_stratified` (`coal` preserves `Coal`/`Seam`/`CHPP`/`SANS 10320`), safe AST evaluator with cycle detection, linear-then-ratio post-blend derived evaluation with `min` operand coverage.
+  - `backend/app/services/material_classification.py`, `backend/app/services/borehole_import_service.py`, `backend/app/services/reconciliation_service.py`: commodity-aware ore classification + unlimited dynamic multi-commodity CSV ingestion (skipping numeric ID metadata cols).
+  - `backend/app/routers/config_router.py`, `backend/app/routers/quality_router.py`: commodity profile & terminology endpoints, `seed-profile`, `validate-formula`, `site_id`-aware `/blend` (with `assert_site_access` cross-tenant 403 guards), commodity-aware `MaterialType.reporting_group` default, fixed `quality_router.py` ORM column mapping.
+  - `frontend/src/hooks/useCommodityTerminology.js`, `frontend/src/services/api.js`, `ProjectSetupModal.jsx`, `ScheduleGanttPanel.jsx`: live glossary preview, overrides, preset seeding, derived formula editor, dynamic ore labels.
+  - Tests: `test_wave50_multi_commodity_and_dynamic_quality.py` (9 tests) + `Wave50CommodityTerminology.test.jsx` (3 tests); `48/48` backend pytest, Ruff clean, PG offline `--sql` exit `0`, Jest `28/28` (`83/83`), Vite build clean.
+
+---
+
 ## v2.060.000 — 2026-12-30 — Wave 49: Deployment Hardening, Full Observability Loop & Portability (Phase I Complete)
 
 - **GitHub Issue:** `#245`
