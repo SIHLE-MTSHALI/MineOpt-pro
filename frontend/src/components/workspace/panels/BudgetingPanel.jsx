@@ -78,6 +78,9 @@ export default function BudgetingPanel() {
     loadAbortRef.current?.abort();
     forkAbortRef.current?.abort();
     exportAbortRef.current?.abort();
+    compareAbortRef.current?.abort();
+    compareSeqRef.current += 1;
+    setCompareBusy(false);
   };
 
   const abortAllRequests = () => {
@@ -152,6 +155,7 @@ export default function BudgetingPanel() {
         setDraft(null);
         setEvalRes(null);
         setMcRes(null);
+        setCompareRes(null);
       }
     } catch (err) {
       if (isAbortErr(err) || reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
@@ -160,6 +164,7 @@ export default function BudgetingPanel() {
       setDraft(null);
       setEvalRes(null);
       setMcRes(null);
+      setCompareRes(null);
       showToast(err?.response?.data?.detail || 'Failed to load budget scenarios', 'error');
     } finally {
       endBusy(opToken);
@@ -228,6 +233,7 @@ export default function BudgetingPanel() {
 
   const handleSelectCalendar = async (calId) => {
     setSelectedCalendarId(calId);
+    setCompareRes(null);
     if (!selectedId || !currentSiteId) return;
     const reqSite = currentSiteId;
     const reqSeq = ++scenarioOpSeqRef.current;
@@ -270,6 +276,7 @@ export default function BudgetingPanel() {
       );
       if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
       setDraft({ ...updated });
+      setCompareRes(null);
       setScenarios((prev) => prev.map((s) => (s.scenario_id === updated.scenario_id ? updated : s)));
       const ev = await budgetAPI.evaluate(updated.scenario_id, evalConfig(controller));
       if (reqSeq !== scenarioOpSeqRef.current || activeSiteRef.current !== reqSite) return;
@@ -416,6 +423,7 @@ export default function BudgetingPanel() {
       setCompareRes(res);
     } catch (err) {
       if (isAbortErr(err) || reqSeq !== compareSeqRef.current || activeSiteRef.current !== reqSite) return;
+      setCompareRes(null);
       showToast(err?.response?.data?.detail || 'Scenario comparison failed', 'error');
     } finally {
       if (reqSeq === compareSeqRef.current) setCompareBusy(false);

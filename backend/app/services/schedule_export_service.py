@@ -285,6 +285,8 @@ class ScheduleExportService:
         site = self.db.query(Site).filter(Site.site_id == sv.site_id).first()
         pb = Playback4DService(self.db).build_playback_4d(version_id)
 
+        if period_ids is not None and not period_ids:
+            raise ValueError("period_ids cannot be blank; omit period_ids to export the active schedule horizon.")
         all_pb_pids = [p["period_id"] for p in pb["periods"]]
         if period_ids:
             req_pset = set(period_ids)
@@ -302,21 +304,85 @@ class ScheduleExportService:
             active_pids = list(all_pb_pids)
             active_pset = set(active_pids)
 
-        tasks_q = self.db.query(Task).filter(Task.schedule_version_id == version_id)
-        if period_ids:
-            tasks_q = tasks_q.filter(Task.period_id.in_(active_pids))
-        tasks = tasks_q.all()
+        # EXP-8-02: Always filter bundle records by active_pids (horizon/playback period set),
+        # preventing out-of-horizon tasks/flows/decisions/wp_ops/areas from leaking into exports.
+        if active_pids:
+            tasks = (
+                self.db.query(Task)
+                .filter(Task.schedule_version_id == version_id, Task.period_id.in_(active_pids))
+                .all()
+            )
+            flows = (
+                self.db.query(FlowResult)
+                .filter(FlowResult.schedule_version_id == version_id, FlowResult.period_id.in_(active_pids))
+                .all()
+            )
+            decs = (
+                self.db.query(DecisionExplanation)
+                .filter(DecisionExplanation.schedule_version_id == version_id, DecisionExplanation.period_id.in_(active_pids))
+                .all()
+            )
+        else:
+            tasks = []
+            flows = []
+            decs = []
+
+        # EXP-8-02: Recompute cumulative KPIs, strip ratio, and per-area cumulative fields strictly over the selected subset!
+        subset_total_t = sum(float(f["kpis"]["period_total_t"]) for f in pb["period_frames"])
+        cum_coal = cum_waste = cum_total = 0.0
+        area_cum_map: Dict[str, float] = {}
+        area_lookup = {a["area_id"]: a for a in pb["areas"]}
+        for f in pb["period_frames"]:
+            cum_coal += float(f["kpis"]["period_coal_t"])
+            cum_waste += float(f["kpis"]["period_waste_t"])
+            cum_total += float(f["kpis"]["period_total_t"])
+            f["kpis"]["cum_coal_t"] = round(cum_coal, 2)
+            f["kpis"]["cum_waste_t"] = round(cum_waste, 2)
+            f["kpis"]["cum_total_t"] = round(cum_total, 2)
+            f["kpis"]["cum_strip_ratio"] = round(cum_waste / cum_coal, 3) if cum_coal > 0.0 else None
+            f["kpis"]["pct_complete"] = round((cum_total / subset_total_t) * 100.0, 2) if subset_total_t > 0.0 else 0.0
+            active_cnt = partial_cnt = mined_cnt = 0
+            for aid, st in (f.get("area_states") or {}).items():
+                pt = float(st.get("period_tonnes") or 0.0)
+                if pt > 0.0:
+                    area_cum_map[aid] = area_cum_map.get(aid, 0.0) + pt
+                subset_cum = round(area_cum_map.get(aid, 0.0), 2)
+                st["cum_mined_tonnes"] = subset_cum
+                a_meta = area_lookup.get(aid) or {}
+                tot_a = float(a_meta.get("total_planned_tonnes") or 0.0)
+                if tot_a > 0.0:
+                    mf = min(1.0, max(0.0, subset_cum / tot_a))
+                    st["mined_fraction"] = round(mf, 4)
+                    if "top_rl" in a_meta and "bottom_rl" in a_meta:
+                        z_t = float(a_meta["top_rl"])
+                        z_b = float(a_meta["bottom_rl"])
+                        st["current_top_rl"] = round(z_t - mf * max(0.0, z_t - z_b), 3)
+                if period_ids:
+                    if pt > 0.0:
+                        st["state"] = "active_coal" if a_meta.get("is_coal") else "active_waste"
+                        active_cnt += 1
+                    elif subset_cum > 0.0:
+                        if tot_a > 0.0 and subset_cum >= tot_a - 1e-6:
+                            st["state"] = "mined"
+                            mined_cnt += 1
+                        else:
+                            st["state"] = "partial"
+                            partial_cnt += 1
+                    else:
+                        st["state"] = "future"
+                else:
+                    stv = st.get("state")
+                    if stv in {"active_coal", "active_waste"}:
+                        active_cnt += 1
+                    elif stv == "partial":
+                        partial_cnt += 1
+                    elif stv == "mined":
+                        mined_cnt += 1
+            f["kpis"]["active_area_count"] = active_cnt
+            f["kpis"]["partial_area_count"] = partial_cnt
+            f["kpis"]["mined_area_count"] = mined_cnt
 
         resources = {r.resource_id: r for r in self.db.query(Resource).filter(Resource.site_id == sv.site_id).all()}
-        flows_q = self.db.query(FlowResult).filter(FlowResult.schedule_version_id == version_id)
-        if period_ids:
-            flows_q = flows_q.filter(FlowResult.period_id.in_(active_pids))
-        flows = flows_q.all()
-
-        decs_q = self.db.query(DecisionExplanation).filter(DecisionExplanation.schedule_version_id == version_id)
-        if period_ids:
-            decs_q = decs_q.filter(DecisionExplanation.period_id.in_(active_pids))
-        decs = decs_q.all()
 
         node_map = {
             n.node_id: n.name
@@ -327,25 +393,47 @@ class ScheduleExportService:
                 .all()
             )
         }
-        if include_chpp:
-            wp_q = self.db.query(WashPlantOperatingPoint).filter(
-                WashPlantOperatingPoint.schedule_version_id == version_id
+        if include_chpp and active_pids:
+            wp_ops = (
+                self.db.query(WashPlantOperatingPoint)
+                .filter(
+                    WashPlantOperatingPoint.schedule_version_id == version_id,
+                    WashPlantOperatingPoint.period_id.in_(active_pids),
+                )
+                .all()
             )
-            if period_ids:
-                wp_q = wp_q.filter(WashPlantOperatingPoint.period_id.in_(active_pids))
-            wp_ops = wp_q.all()
         else:
             wp_ops = []
 
+        # EXP-8-04 (Option A): Version-scoped shifts.csv with explicit manifest disclosure on legacy fallback.
+        shifts_scope = "excluded"
+        excluded_untagged_shift_count = 0
         if include_shifts and active_pids:
-            shifts = (
+            ver_shifts = (
                 self.db.query(ShiftAssignment)
                 .filter(
                     ShiftAssignment.site_id == sv.site_id,
                     ShiftAssignment.period_id.in_(active_pids),
+                    ShiftAssignment.schedule_version_id == version_id,
                 )
                 .all()
             )
+            legacy_shifts = (
+                self.db.query(ShiftAssignment)
+                .filter(
+                    ShiftAssignment.site_id == sv.site_id,
+                    ShiftAssignment.period_id.in_(active_pids),
+                    ShiftAssignment.schedule_version_id.is_(None),
+                )
+                .all()
+            )
+            if ver_shifts:
+                shifts = ver_shifts
+                shifts_scope = "version_scoped"
+                excluded_untagged_shift_count = len(legacy_shifts)
+            else:
+                shifts = legacy_shifts
+                shifts_scope = "legacy_site_level_untagged" if legacy_shifts else "none"
         else:
             shifts = []
 
@@ -354,8 +442,11 @@ class ScheduleExportService:
             for e in self.db.query(EquipmentUnit).filter(EquipmentUnit.site_id == sv.site_id).all()
         }
 
-        # Filter areas to active subset when period_ids is specified so counts/GeoJSON stay consistent
-        if period_ids:
+        has_horizon = bool(
+            getattr(sv, "horizon_start_period_id", None) or getattr(sv, "horizon_end_period_id", None)
+        )
+        # Filter areas to active subset whenever period_ids or horizon bounds are active (even if tasks == [])
+        if period_ids or has_horizon:
             used_area_ids = {t.activity_area_id for t in tasks if t.activity_area_id}
             active_areas = [a for a in pb["areas"] if a["area_id"] in used_area_ids]
         else:
@@ -367,7 +458,12 @@ class ScheduleExportService:
                 return (1, float(m.group(0)), str(bl or ""))
             return (0, float("-inf"), str(bl or ""))
 
-        # Bench summary
+        # Bench summary aligned strictly with Playback4DService coal/waste classification (EXP-8-02 / W43-M2)
+        from ..domain.models_resource import MaterialType as _MaterialType
+        mat_cat_map = {
+            m.material_type_id: (m.category or "")
+            for m in self.db.query(_MaterialType).filter(_MaterialType.site_id == sv.site_id).all()
+        }
         area_map = {a["area_id"]: a for a in pb["areas"]}
         bench_agg: Dict[str, Dict[str, Any]] = {}
         for t in tasks:
@@ -375,14 +471,26 @@ class ScheduleExportService:
             bl = a["bench_level"] if a else "Unassigned"
             tags = t.kpi_tags if isinstance(t.kpi_tags, dict) else {}
             parsed_coal = parse_strict_bool(tags.get("is_coal")) if "is_coal" in tags else None
-            is_c = parsed_coal if parsed_coal is not None else bool(a and a["is_coal"])
+            mat_cat = mat_cat_map.get(t.material_type_id, "") if t.material_type_id else ""
+            if parsed_coal is not None:
+                is_c = parsed_coal
+            elif t.material_type_id and t.material_type_id in mat_cat_map:
+                # Strict exact parity with Playback4DService: (m.category or "").strip().lower() == "coal"
+                is_c = (mat_cat.strip().lower() == "coal")
+            else:
+                is_c = bool(a and a["is_coal"])
             qty = max(0.0, float(t.planned_quantity or 0.0))
-            rec = bench_agg.setdefault(bl, {"bench_level": bl, "coal_t": 0.0, "waste_t": 0.0, "task_count": 0, "areas": set()})
+            rec = bench_agg.setdefault(
+                bl,
+                {"bench_level": bl, "coal_t": 0.0, "waste_t": 0.0, "task_count": 0, "areas": set(), "categories": set()},
+            )
             if is_c:
                 rec["coal_t"] += qty
             else:
                 rec["waste_t"] += qty
             rec["task_count"] += 1
+            if mat_cat:
+                rec["categories"].add(mat_cat)
             if t.activity_area_id:
                 rec["areas"].add(t.activity_area_id)
         bench_rows = [
@@ -394,6 +502,7 @@ class ScheduleExportService:
                 "waste_t": round(v["waste_t"], 2),
                 "total_t": round(v["coal_t"] + v["waste_t"], 2),
                 "strip_ratio": round(v["waste_t"] / v["coal_t"], 3) if v["coal_t"] > 0 else None,
+                "material_categories": sorted(v["categories"]),
             }
             for v in sorted(bench_agg.values(), key=lambda x: _bench_sort_key(x["bench_level"]), reverse=True)
         ]
@@ -406,6 +515,9 @@ class ScheduleExportService:
             "playback": pb,
             "active_areas": active_areas,
             "period_filter": active_pids if period_ids else None,
+            "has_horizon": has_horizon,
+            "shifts_scope": shifts_scope,
+            "excluded_untagged_shift_count": excluded_untagged_shift_count,
             "tasks": tasks,
             "resources": resources,
             "flows": flows,
@@ -943,12 +1055,24 @@ render(0);
         _autofit(ws6)
 
         # Sheet 7: Shift & Equipment
+        # Note: Row 2 is a WORKBOOK_SCOPE metadata summary row documenting shifts_scope and
+        # excluded_untagged_shift_count even when zero shift assignment rows exist.
         ws7 = wb.create_sheet("7. Shift & Equipment")
-        _safe_append(ws7, ["Period ID", "Equipment Unit", "Status", "Productive Hours"])
-        _style_header(ws7, 1, 4)
+        _safe_append(ws7, ["Period ID", "Schedule Version ID", "Scope", "Equipment Unit", "Status", "Productive Hours"])
+        _style_header(ws7, 1, 6)
+        _safe_append(ws7, [
+            "WORKBOOK_SCOPE",
+            b["version"].version_id,
+            b.get("shifts_scope", "none"),
+            f"excluded_untagged={b.get('excluded_untagged_shift_count', 0)}",
+            "SUMMARY",
+            0.0,
+        ])
         for sh in b["shifts"]:
             _safe_append(ws7, [
                 sh.period_id or "",
+                sh.schedule_version_id or "",
+                b.get("shifts_scope", "none"),
                 b["equip_map"].get(sh.equipment_unit_id, sh.equipment_unit_id or ""),
                 sh.status or "",
                 float(sh.planned_productive_hours or 0.0),
@@ -1077,32 +1201,50 @@ render(0);
             z_bot = float(a["bottom_rl"])
             mat_tag = "COAL" if a["is_coal"] else "WASTE"
             color = 40 if a["is_coal"] else 140
-            # Emit a 3D bench solid on EVERY period layer where this area is actively mined (EXP-7-04)
-            emitted_any = False
+            # Emit monotonic incremental phased 3D cut slices strictly inside [z_bot, z_top] (EXP-8-03 / H2)
+            actual_depth = max(0.0, z_top - z_bot)
+            active_entries: List[Tuple[int, float]] = []
             for f_idx, fr in enumerate(frames):
                 st = (fr.get("area_states") or {}).get(a["area_id"]) or {}
-                if float(st.get("period_tonnes") or 0.0) > 0.0 or st.get("state") in {"active_coal", "active_waste"}:
-                    p_num = int(fr.get("period_index", f_idx)) + 1
-                    layer_name = f"SCHED_P{p_num:02d}_{mat_tag}"
+                pt = float(st.get("period_tonnes") or 0.0)
+                if pt > 0.0 or st.get("state") in {"active_coal", "active_waste"}:
+                    active_entries.append((f_idx, max(0.0, pt)))
+
+            if active_entries:
+                if actual_depth > 1e-6:
+                    tot_area_t = sum(pt for _idx, pt in active_entries)
+                    cur_top = z_top
+                    cum_frac = 0.0
+                    for i_ent, (f_idx, pt) in enumerate(active_entries):
+                        fr = frames[f_idx]
+                        frac = (pt / tot_area_t) if tot_area_t > 0.0 else (1.0 / len(active_entries))
+                        cum_frac = min(1.0, cum_frac + frac)
+                        slice_bot = z_bot if i_ent == len(active_entries) - 1 else max(z_bot, z_top - actual_depth * cum_frac)
+                        rt, rb = round(cur_top, 4), round(slice_bot, 4)
+                        if rb < rt:
+                            p_num = int(fr.get("period_index", f_idx)) + 1
+                            layer_name = f"SCHED_P{p_num:02d}_{mat_tag}"
+                            _emit_3d_solid(
+                                layer_name,
+                                pts_2d,
+                                rt,
+                                rb,
+                                f"{a['name']} ({a['bench_level']}) P{p_num}",
+                                color,
+                            )
+                            cur_top = slice_bot
+                # Skip degenerate/reversed RL scheduled areas instead of fabricating a 1m SCHED_UNSCHED solid (W43-L2)
+            else:
+                if z_bot < z_top:
+                    layer_name = f"SCHED_UNSCHED_{mat_tag}"
                     _emit_3d_solid(
                         layer_name,
                         pts_2d,
                         z_top,
                         z_bot,
-                        f"{a['name']} ({a['bench_level']}) P{p_num}",
+                        f"{a['name']} ({a['bench_level']})",
                         color,
                     )
-                    emitted_any = True
-            if not emitted_any:
-                layer_name = f"SCHED_UNSCHED_{mat_tag}"
-                _emit_3d_solid(
-                    layer_name,
-                    pts_2d,
-                    z_top,
-                    z_bot,
-                    f"{a['name']} ({a['bench_level']})",
-                    color,
-                )
 
         sbuf = io.StringIO()
         doc.write(sbuf)
@@ -1116,11 +1258,12 @@ render(0);
         frames = pb["period_frames"]
         areas = b.get("active_areas", pb["areas"])
         site = b.get("site")
-        src_epsg: Optional[int] = int(site.crs_epsg) if (site is not None and getattr(site, "crs_epsg", None)) else None
+        src_epsg: Optional[int] = int(site.crs_epsg) if (site is not None and getattr(site, "crs_epsg", None) is not None) else None
         src_wkt: Optional[str] = (getattr(site, "crs_wkt", None) or "").strip() or None if site is not None else None
 
         transformer = None
-        crs_meta: Dict[str, Any]
+        crs_meta: Dict[str, Any] = {}
+        epsg_err: Optional[str] = None
         if src_epsg == 4326:
             crs_meta = {"source_epsg": 4326, "reprojected_to": None, "rfc7946_wgs84": True}
         elif src_epsg is not None and PYPROJ_AVAILABLE:
@@ -1128,41 +1271,54 @@ render(0);
                 transformer = CRSService()._get_transformer(src_epsg, 4326)
                 crs_meta = {"source_epsg": src_epsg, "reprojected_to": "EPSG:4326", "rfc7946_wgs84": True}
             except Exception as exc:
-                crs_meta = {
-                    "source_epsg": src_epsg,
-                    "reprojected_to": None,
-                    "rfc7946_wgs84": False,
-                    "warning": f"Failed to initialize EPSG:{src_epsg} -> EPSG:4326 transform: {exc}",
-                }
-        elif src_wkt and PYPROJ_AVAILABLE:
+                epsg_err = str(exc)
+
+        # EXP-8-06: Fall through to valid crs_wkt when EPSG transform init fails
+        if transformer is None and src_epsg != 4326 and src_wkt and PYPROJ_AVAILABLE:
             try:
                 from pyproj import CRS, Transformer
 
                 transformer = Transformer.from_crs(CRS.from_wkt(src_wkt), CRS.from_epsg(4326), always_xy=True)
-                crs_meta = {"source_epsg": None, "source_wkt": True, "reprojected_to": "EPSG:4326", "rfc7946_wgs84": True}
+                crs_meta = {
+                    "source_epsg": src_epsg,
+                    "source_wkt": True,
+                    "reprojected_to": "EPSG:4326",
+                    "rfc7946_wgs84": True,
+                }
+                if epsg_err:
+                    crs_meta["warning"] = f"EPSG:{src_epsg} init failed ({epsg_err}); used crs_wkt fallback."
             except Exception as exc:
                 crs_meta = {
-                    "source_epsg": None,
+                    "source_epsg": src_epsg,
                     "source_wkt": True,
                     "reprojected_to": None,
                     "rfc7946_wgs84": False,
-                    "warning": f"Failed to initialize WKT -> EPSG:4326 transform: {exc}",
+                    "warning": (
+                        f"EPSG:{src_epsg} init failed ({epsg_err}); WKT fallback also failed: {exc}"
+                        if epsg_err
+                        else f"Failed to initialize WKT -> EPSG:4326 transform: {exc}"
+                    ),
                 }
-        elif src_epsg is not None or src_wkt:
-            crs_meta = {
-                "source_epsg": src_epsg,
-                "source_wkt": bool(src_wkt),
-                "reprojected_to": None,
-                "rfc7946_wgs84": False,
-                "warning": "pyproj unavailable; coordinates exported in source projected CRS instead of WGS84.",
-            }
-        else:
-            crs_meta = {
-                "source_epsg": None,
-                "reprojected_to": None,
-                "rfc7946_wgs84": False,
-                "warning": "Local unprojected mine coordinates; configure site crs_epsg for RFC 7946 WGS84.",
-            }
+        elif not crs_meta:
+            if src_epsg is not None or src_wkt:
+                crs_meta = {
+                    "source_epsg": src_epsg,
+                    "source_wkt": bool(src_wkt),
+                    "reprojected_to": None,
+                    "rfc7946_wgs84": False,
+                    "warning": (
+                        f"Failed to initialize EPSG:{src_epsg} -> EPSG:4326 transform: {epsg_err}"
+                        if epsg_err
+                        else "pyproj unavailable; coordinates exported in source projected CRS instead of WGS84."
+                    ),
+                }
+            else:
+                crs_meta = {
+                    "source_epsg": None,
+                    "reprojected_to": None,
+                    "rfc7946_wgs84": False,
+                    "warning": "Local unprojected mine coordinates; configure site crs_epsg for RFC 7946 WGS84.",
+                }
 
         # Aggregate tonnage-weighted quality & active planned tonnes per area across exported tasks
         area_qual_acc: Dict[str, Dict[str, float]] = {}
@@ -1186,7 +1342,7 @@ render(0);
                 acc["cv_num"] += float(cv_raw) * qty
                 acc["cv_den"] += qty
 
-        is_filtered = bool(b.get("period_filter"))
+        is_filtered = bool(b.get("period_filter") or b.get("has_horizon"))
         last_frame = frames[-1] if frames else None
         features = []
         for a in areas:
@@ -1290,9 +1446,32 @@ render(0);
 
         assignments_el = ET.SubElement(proj, f"{{{ns}}}Assignments")
         a_uid = 1
+        from .time_contract import elapsed_hours_between as _el_h_between, resolve_site_timezone as _res_tz
+        from ..domain.models_calendar import Calendar as _Calendar, Period as _Period
+        site_id_msp = b["version"].site_id
+        default_site_tz = _res_tz(self.db, site_id_msp)
+        all_msp_pids = list({
+            p["period_id"] for p in b["playback"]["periods"] if p.get("period_id")
+        } | {
+            t.period_id for t_list in tasks_by_period.values() for t in t_list if t.period_id
+        })
+        tz_by_period: Dict[str, str] = {}
+        if all_msp_pids:
+            for pid_row, cal_tz_row in (
+                self.db.query(_Period.period_id, _Calendar.timezone)
+                .outerjoin(_Calendar, _Calendar.calendar_id == _Period.calendar_id)
+                .filter(_Period.period_id.in_(all_msp_pids))
+                .all()
+            ):
+                if pid_row:
+                    tz_by_period[pid_row] = cal_tz_row or default_site_tz
+
         for p in b["playback"]["periods"]:
             p_uid = uid
-            period_uid_map[p["period_id"]] = p_uid
+            pid_key = p["period_id"]
+            if pid_key not in tz_by_period:
+                tz_by_period[pid_key] = default_site_tz
+            period_uid_map[pid_key] = p_uid
             t_el = ET.SubElement(tasks_el, f"{{{ns}}}Task")
             ET.SubElement(t_el, f"{{{ns}}}UID").text = str(p_uid)
             ET.SubElement(t_el, f"{{{ns}}}ID").text = str(p_uid)
@@ -1312,9 +1491,17 @@ render(0);
                 ET.SubElement(c_el, f"{{{ns}}}Name").text = _xml_safe(f"{a_name} ({float(task.planned_quantity or 0):,.0f}t)")
                 ET.SubElement(c_el, f"{{{ns}}}OutlineLevel").text = "2"
                 ET.SubElement(c_el, f"{{{ns}}}Summary").text = "0"
-                raw_hrs = task.duration_hours
-                if (raw_hrs is None or float(raw_hrs) <= 0.0) and task.start_datetime and task.end_datetime:
-                    raw_hrs = max(0.0, (task.end_datetime - task.start_datetime).total_seconds() / 3600.0)
+                # EXP-8-01: Compute MSP XML Duration using cached period timezone & DST-aware UTC elapsed hours!
+                raw_hrs = None
+                if task.start_datetime and task.end_datetime:
+                    t_pid_key = task.period_id or p.get("period_id")
+                    t_tz = tz_by_period.get(t_pid_key, default_site_tz)
+                    try:
+                        raw_hrs = max(0.0, _el_h_between(task.start_datetime, task.end_datetime, t_tz))
+                    except ValueError:
+                        raw_hrs = max(0.0, (task.end_datetime - task.start_datetime).total_seconds() / 3600.0)
+                if raw_hrs is None or float(raw_hrs) <= 0.0:
+                    raw_hrs = task.duration_hours
                 if raw_hrs is None or float(raw_hrs) <= 0.0:
                     raw_hrs = float(p["duration_hours"] or 8.0)
                 total_mins = max(1, int(round(float(raw_hrs) * 60.0)))
@@ -1454,10 +1641,12 @@ render(0);
                 zf.writestr(
                     "shifts.csv",
                     _csv_bytes(
-                        ["period_id", "equipment_unit", "status", "productive_hours"],
+                        ["period_id", "schedule_version_id", "shifts_scope", "equipment_unit", "status", "productive_hours"],
                         [
                             [
                                 sh.period_id or "",
+                                sh.schedule_version_id or "",
+                                b.get("shifts_scope", "none"),
                                 b["equip_map"].get(sh.equipment_unit_id, sh.equipment_unit_id or ""),
                                 sh.status or "",
                                 float(sh.planned_productive_hours or 0.0),
@@ -1475,6 +1664,8 @@ render(0);
                         "schedule_version_name": b["version"].name,
                         "generated_at": b["generated_at"],
                         "period_filter": b.get("period_filter"),
+                        "shifts_scope": b.get("shifts_scope", "none"),
+                        "excluded_untagged_shift_count": b.get("excluded_untagged_shift_count", 0),
                         "kpis": b["kpis"],
                         "files": exported_files,
                     },

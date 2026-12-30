@@ -4,6 +4,16 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.54.0 — 2026-12-30 — Wave 43: Export Accuracy, Phased 3D DXF, Version-Scoped Shifts & UI State Sync
+
+- **GitHub Issue:** `#233`
+- **Key Changes:**
+  - `backend/migrations/versions/k7f1a2b3c4d5_wave43_shift_version_scope.py`, `backend/app/domain/models_shift_scheduling.py`: `EXP-8-04` Option A nullable `shift_assignments.schedule_version_id` FK (`ON DELETE CASCADE`), split partial unique indexes (`uq_shift_assign_ver_person_period`, `uq_shift_assign_legacy_person_period`), fail-closed `downgrade()` duplicate check, guarded SQLite FK drop.
+  - `backend/app/routers/shift_scheduling_router.py`, `backend/app/services/shift_scheduling_service.py`, `backend/app/services/budget_service.py`: full `schedule_version_id` scoping across `solve_roster`, `recompute_resource_period_availability`, `validate_assignment_candidate`, `reassign_shift_assignment`, `GET /shift-scheduling/roster/{site_id}` (default `IS NULL`, empty-calendar guard, read-only version-scoped `capacity_rollup` incl. `0.0` unmanned pairs), and `budget_service._gather_period_volumes` (calendar-scoped legacy fallback + `shifts_scope` / `excluded_untagged_shift_count` provenance); shared `ResourcePeriodParameters` preserved on version-scoped writes.
+  - `backend/app/routers/schedule_export_router.py`, `backend/app/services/schedule_export_service.py`: `EXP-8-01..06` blank `period_ids` 422, always-filtered bundle & recomputed cumulative KPIs/area states, `bench_rows` exact parity with `Playback4DService`, monotonic phased 3D DXF slices with degenerate-RL guards, GeoJSON `crs_wkt` fallback, batch-loaded DST-aware MSP XML `<Duration>`, `shifts.csv`/`manifest.json`/XLSX Sheet 7 `WORKBOOK_SCOPE` disclosures.
+  - `frontend/src/components/workspace/panels/{ScheduleGanttPanel,ReconciliationPanel,BudgetingPanel}.jsx`, `frontend/src/components/workspace/modals/ScheduleExportModal.jsx`: `EXP-8-07/08` strict calendar filter, `rAF`-throttled `MutationObserver` viewport check, `reqSeqRef` cross-site race guard, `compareAbortRef`/`compareSeqRef`/`compareBusy` cleanup.
+  - Tests: `backend/tests/test_eighth_audit_wave43_exports_dxf_shifts_ui.py` (7 tests) + `StaticPool` flake fix in `test_fourth_audit_wave12_prod_and_shift.py`; 12/12 Wave 43+12, 81/81 export+shift+budget, ruff clean, PG `--sql` exit 0, Jest 26/26 (73 tests), Vite build 5.20s; 5 adversarial self-audit rounds converged to `Verdict: CLEAN` (0C/0H/0M).
+
 ## v2.53.0 — 2026-12-30 — Wave 42: UTC-Instant DST Contract, Exact Rolle-Cascade XIRR, Precedence & Shift Parity
 
 - **GitHub Issue:** `#232`
