@@ -200,6 +200,8 @@ export const healthAPI = {
 
 export const configAPI = {
   getSites: async () => (await api.get('/config/sites')).data,
+  getCommodityProfiles: async () => (await api.get('/config/commodity-profiles')).data,
+  getSiteTerminology: async (siteId) => (await api.get(`/config/sites/${siteId}/terminology`)).data,
   createSite: async (payload) => {
     const res = await api.post('/config/sites', payload);
     clearCache();
@@ -229,6 +231,10 @@ export const configAPI = {
   updateQualityField: async (id, payload) =>
     (await api.put(`/config/quality-fields/${id}`, payload)).data,
   deleteQualityField: async (id) => (await api.delete(`/config/quality-fields/${id}`)).data,
+  seedProfileQualityFields: async (siteId) =>
+    (await api.post(`/quality/fields/seed-profile/${siteId}`)).data,
+  validateQualityFormula: async (payload) =>
+    (await api.post('/quality/validate-formula', payload)).data,
   getActivityAreas: async (siteId = null) =>
     (await api.get('/config/activity-areas', { params: siteId ? { site_id: siteId } : {} })).data,
   getNetworkNodes: async (siteId = null) =>

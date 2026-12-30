@@ -135,6 +135,8 @@ class Site(Base):
     time_zone = Column(String, default="UTC")
     unit_system = Column(String, default="Metric")
     default_quality_basis_preferences = Column(JSON)  # e.g. {"CV": "ARB"}
+    commodity_profile = Column(String, nullable=False, default="coal", server_default="coal")
+    terminology_overrides = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), default=_utcnow)
 
     # Coordinate Reference System fields

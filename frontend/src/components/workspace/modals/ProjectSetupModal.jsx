@@ -4,6 +4,7 @@ import { calendarAPI, configAPI, crsAPI, resourcesAPI } from '../../../services/
 import { useSite } from '../../../context/SiteContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
+import { COMMODITY_TERMINOLOGY_DEFAULTS, useCommodityTerminology } from '../../../hooks/useCommodityTerminology';
 
 const TABS = [
   { id: 'site', label: 'Site & CRS', icon: Building2 },
@@ -15,6 +16,7 @@ const TABS = [
 
 export default function ProjectSetupModal({ isOpen, onClose }) {
   const { currentSiteId, currentSite, selectSite, reloadSites } = useSite();
+  const terminology = useCommodityTerminology();
   const { showToast } = useToast();
   const bumpSceneRevision = useWorkspaceStore((s) => s.bumpSceneRevision);
 
@@ -35,6 +37,13 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
   const [crsName, setCrsName] = useState('WGS 84 / UTM zone 35S');
   const [timeZone, setTimeZone] = useState('Africa/Johannesburg');
   const [crsList, setCrsList] = useState([]);
+  const [commodityProfile, setCommodityProfile] = useState('coal');
+  const [commodityProfiles, setCommodityProfiles] = useState([]);
+  const [seedDefaultQualities, setSeedDefaultQualities] = useState(true);
+  const [showTermOverrides, setShowTermOverrides] = useState(false);
+  const [overrideOreLabel, setOverrideOreLabel] = useState('');
+  const [overrideUnitLabel, setOverrideUnitLabel] = useState('');
+  const [overridePlantLabel, setOverridePlantLabel] = useState('');
 
   // Domain references
   const [materials, setMaterials] = useState([]);
@@ -47,6 +56,10 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
   const [qUnits, setQUnits] = useState('%');
   const [qBasis, setQBasis] = useState('ADB');
   const [qDir, setQDir] = useState('Max');
+  const [qFieldType, setQFieldType] = useState('base');
+  const [qFormula, setQFormula] = useState('');
+  const [qIsKeyGrade, setQIsKeyGrade] = useState(false);
+  const [qPrecision, setQPrecision] = useState('2');
 
   const [calendars, setCalendars] = useState([]);
   const [calName, setCalName] = useState('Main Production Calendar');
@@ -110,6 +123,12 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
       .getSystems()
       .then((res) => setCrsList(Array.isArray(res) ? res : res?.systems || []))
       .catch(() => {});
+    if (typeof configAPI.getCommodityProfiles === 'function') {
+      configAPI
+        .getCommodityProfiles()
+        .then((res) => setCommodityProfiles(Array.isArray(res?.profiles) ? res.profiles : []))
+        .catch(() => {});
+    }
     if (currentSiteId) {
       loadRefs(currentSiteId);
     }
@@ -122,19 +141,30 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
     if (!siteName.trim()) return;
     setBusy(true);
     try {
-      const created = await configAPI.createSite({
+      const overrides = {};
+      if (overrideOreLabel.trim()) overrides.ore_label = overrideOreLabel.trim();
+      if (overrideUnitLabel.trim()) overrides.unit_label = overrideUnitLabel.trim();
+      if (overridePlantLabel.trim()) overrides.plant_label = overridePlantLabel.trim();
+      const payload = {
         name: siteName.trim(),
         crs_epsg: Number(crsEpsg) || 32735,
         crs_name: crsName.trim() || `EPSG:${crsEpsg}`,
         time_zone: timeZone.trim() || 'UTC',
         unit_system: 'Metric',
-      });
+        commodity_profile: commodityProfile,
+        seed_default_qualities: seedDefaultQualities,
+        ...(Object.keys(overrides).length > 0 ? { terminology_overrides: overrides } : {}),
+      };
+      const created = await configAPI.createSite(payload);
       setSiteName('');
+      setOverrideOreLabel('');
+      setOverrideUnitLabel('');
+      setOverridePlantLabel('');
       await reloadSites();
       selectSite(created.site_id);
       await loadRefs(created.site_id);
       bumpSceneRevision();
-      showToast(`Created mine project "${created.name}"`, 'success');
+      showToast(`Created mine project "${created.name}" (${commodityProfile})`, 'success');
     } catch (err) {
       showToast(err?.response?.data?.detail || 'Failed to create mine site', 'error');
     } finally {
@@ -170,12 +200,39 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
         units: qUnits,
         basis: qBasis,
         constraint_direction_default: qDir,
+        field_type: qFieldType,
+        formula_expression: qFieldType === 'derived' ? qFormula.trim() : null,
+        is_key_grade: qIsKeyGrade,
+        display_precision: Number.isFinite(Number(qPrecision)) ? Number(qPrecision) : 2,
       });
       setQName('');
+      setQFormula('');
+      setQFieldType('base');
+      setQIsKeyGrade(false);
       await loadRefs(currentSiteId);
       showToast('Quality field added', 'success');
     } catch (err) {
       showToast(err?.response?.data?.detail || 'Failed to add quality field', 'error');
+    }
+  };
+
+  const handleSeedProfileQualities = async () => {
+    if (!currentSiteId || typeof configAPI.seedProfileQualityFields !== 'function') return;
+    setBusy(true);
+    try {
+      const res = await configAPI.seedProfileQualityFields(currentSiteId);
+      await loadRefs(currentSiteId);
+      const count = res?.fields_created?.length || 0;
+      showToast(
+        count > 0
+          ? `Seeded ${count} ${terminology.ore_label} quality fields`
+          : 'All preset quality fields are already present',
+        'success'
+      );
+    } catch (err) {
+      showToast(err?.response?.data?.detail || 'Failed to seed preset fields', 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -475,7 +532,87 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
                     ))}
                   </select>
                 </label>
+                <label className="block space-y-1 col-span-2">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Commodity Profile (Stratified Deposit)</span>
+                  <select
+                    aria-label="Commodity Profile"
+                    value={commodityProfile}
+                    onChange={(e) => setCommodityProfile(e.target.value)}
+                    className="w-full rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1.5"
+                  >
+                    {(commodityProfiles.length > 0
+                      ? commodityProfiles.map((p) => ({ id: p.id, label: p.label }))
+                      : Object.values(COMMODITY_TERMINOLOGY_DEFAULTS).map((p) => ({
+                          id: p.commodity_profile,
+                          label: p.profile_label,
+                        }))
+                    ).map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
+              {(() => {
+                const live =
+                  commodityProfiles.find((p) => p.id === commodityProfile)?.terminology ||
+                  COMMODITY_TERMINOLOGY_DEFAULTS[commodityProfile] ||
+                  COMMODITY_TERMINOLOGY_DEFAULTS.coal;
+                return (
+                  <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/70 p-2.5 text-[11px] space-y-2">
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[var(--text-secondary)]">
+                      <span>Ore: <strong className="text-[var(--text-primary)]">{overrideOreLabel.trim() || live.ore_label}</strong></span>
+                      <span>Unit: <strong className="text-[var(--text-primary)]">{overrideUnitLabel.trim() || live.unit_label}</strong></span>
+                      <span>Plant: <strong className="text-[var(--text-primary)]">{overridePlantLabel.trim() || live.plant_label}</strong></span>
+                      <span>Key Grade: <strong className="text-[var(--text-primary)]">{live.key_grade_label}</strong></span>
+                      <span>Standard: <strong className="text-[var(--text-primary)]">{live.reporting_standard}</strong></span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={seedDefaultQualities}
+                          onChange={(e) => setSeedDefaultQualities(e.target.checked)}
+                        />
+                        <span>Seed default materials &amp; base/derived quality fields</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowTermOverrides((v) => !v)}
+                        className="text-[11px] text-[var(--accent-primary)] hover:underline"
+                      >
+                        {showTermOverrides ? 'Hide custom wording' : 'Customize wording'}
+                      </button>
+                    </div>
+                    {showTermOverrides && (
+                      <div className="grid grid-cols-3 gap-2 pt-1">
+                        <input
+                          aria-label="Custom Ore Label"
+                          value={overrideOreLabel}
+                          onChange={(e) => setOverrideOreLabel(e.target.value)}
+                          placeholder={`Ore (${live.ore_label})`}
+                          className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                        />
+                        <input
+                          aria-label="Custom Unit Label"
+                          value={overrideUnitLabel}
+                          onChange={(e) => setOverrideUnitLabel(e.target.value)}
+                          placeholder={`Unit (${live.unit_label})`}
+                          className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                        />
+                        <input
+                          aria-label="Custom Plant Label"
+                          value={overridePlantLabel}
+                          onChange={(e) => setOverridePlantLabel(e.target.value)}
+                          placeholder={`Plant (${live.plant_label})`}
+                          className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
               <button
                 type="submit"
                 disabled={busy}
@@ -558,62 +695,135 @@ export default function ProjectSetupModal({ isOpen, onClose }) {
 
           {tab === 'qualities' && (
             <div className="space-y-3">
-              <form onSubmit={handleAddQuality} className="flex flex-wrap items-end gap-2">
-                <label className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">Field Code</span>
-                  <input
-                    required
-                    value={qName}
-                    onChange={(e) => setQName(e.target.value)}
-                    placeholder="Ash_ADB"
-                    className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">Units</span>
-                  <input
-                    value={qUnits}
-                    onChange={(e) => setQUnits(e.target.value)}
-                    className="w-20 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">Basis</span>
-                  <select
-                    value={qBasis}
-                    onChange={(e) => setQBasis(e.target.value)}
-                    className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
-                  >
-                    <option value="ADB">ADB</option>
-                    <option value="ARB">ARB</option>
-                    <option value="DB">DB</option>
-                    <option value="DAF">DAF</option>
-                  </select>
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-[11px] text-[var(--text-secondary)]">Constraint</span>
-                  <select
-                    value={qDir}
-                    onChange={(e) => setQDir(e.target.value)}
-                    className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
-                  >
-                    <option value="Max">Max</option>
-                    <option value="Min">Min</option>
-                  </select>
-                </label>
+              <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                <span>
+                  Profile: <strong>{terminology.profile_label}</strong> · Key Grade: <strong>{terminology.key_grade_label}</strong>
+                </span>
                 <button
-                  type="submit"
-                  disabled={!currentSiteId}
-                  className="inline-flex items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 py-1.5 font-medium text-white"
+                  type="button"
+                  disabled={!currentSiteId || busy}
+                  onClick={handleSeedProfileQualities}
+                  className="rounded border border-[var(--border-strong)] px-2 py-1 hover:bg-[var(--surface-2)] disabled:opacity-50"
                 >
-                  <Plus className="h-3.5 w-3.5" /> Add
+                  Seed Preset Fields
                 </button>
+              </div>
+              <form onSubmit={handleAddQuality} className="space-y-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-0)]/50 p-2">
+                <div className="flex flex-wrap items-end gap-2">
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Field Code</span>
+                    <input
+                      required
+                      value={qName}
+                      onChange={(e) => setQName(e.target.value)}
+                      placeholder={terminology.isCoal ? 'Ash_ADB' : 'Cr_Fe_Ratio'}
+                      className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Type</span>
+                    <select
+                      aria-label="Field Type"
+                      value={qFieldType}
+                      onChange={(e) => setQFieldType(e.target.value)}
+                      className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                    >
+                      <option value="base">Base Assay</option>
+                      <option value="derived">Derived Formula</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Units</span>
+                    <input
+                      value={qUnits}
+                      onChange={(e) => setQUnits(e.target.value)}
+                      className="w-16 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Basis</span>
+                    <select
+                      value={qBasis}
+                      onChange={(e) => setQBasis(e.target.value)}
+                      className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                    >
+                      <option value="ADB">ADB</option>
+                      <option value="ARB">ARB</option>
+                      <option value="DB">DB</option>
+                      <option value="DAF">DAF</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Constraint</span>
+                    <select
+                      value={qDir}
+                      onChange={(e) => setQDir(e.target.value)}
+                      className="rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                    >
+                      <option value="Max">Max</option>
+                      <option value="Min">Min</option>
+                      <option value="Target">Target</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">Decimals</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="6"
+                      value={qPrecision}
+                      onChange={(e) => setQPrecision(e.target.value)}
+                      className="w-14 rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1 pb-1 text-[11px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={qIsKeyGrade}
+                      onChange={(e) => setQIsKeyGrade(e.target.checked)}
+                    />
+                    Key Grade
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={!currentSiteId}
+                    className="inline-flex items-center gap-1 rounded bg-[var(--accent-primary)] px-2.5 py-1.5 font-medium text-white"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add
+                  </button>
+                </div>
+                {qFieldType === 'derived' && (
+                  <label className="block space-y-1">
+                    <span className="block text-[11px] text-[var(--text-secondary)]">
+                      Formula Expression (evaluated post-blend, e.g. <code>(Cr2O3 * 0.6842) / (FeO * 0.7773)</code> or <code>SiO2 / (Al2O3 + Fe2O3)</code>)
+                    </span>
+                    <input
+                      required
+                      aria-label="Formula Expression"
+                      value={qFormula}
+                      onChange={(e) => setQFormula(e.target.value)}
+                      placeholder="Mn / Fe"
+                      className="w-full rounded border border-[var(--border-strong)] bg-[var(--surface-0)] px-2 py-1 font-mono"
+                    />
+                  </label>
+                )}
               </form>
               <div className="rounded border border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)]">
                 {qualities.map((q) => (
-                  <div key={q.quality_field_id} className="flex items-center justify-between px-3 py-1.5">
+                  <div key={q.quality_field_id} className="flex items-center justify-between px-3 py-1.5 gap-2">
                     <span>
-                      <strong>{q.name}</strong> ({q.units}, {q.basis}) · {q.constraint_direction_default}
+                      <strong>{q.name}</strong>{' '}
+                      {q.is_key_grade && (
+                        <span className="rounded bg-[var(--accent-primary)]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-primary)]">
+                          KEY
+                        </span>
+                      )}{' '}
+                      {q.field_type === 'derived' && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-mono text-amber-400">
+                          = {q.formula_expression}
+                        </span>
+                      )}{' '}
+                      ({q.units}, {q.basis}) · {q.constraint_direction_default || 'Info'}
                     </span>
                     <button
                       type="button"

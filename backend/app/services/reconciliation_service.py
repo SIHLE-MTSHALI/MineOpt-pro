@@ -357,19 +357,42 @@ class ReconciliationService:
                     node_id = nodes.get(loc_name)
                     area_id = None if node_id else areas.get(loc_name)
 
+                # Wave 50: ingest ALL dynamic numeric quality columns (not just Ash/CV/Moisture/Sulphur)
                 qvec: Dict[str, float] = {}
-                for qk, alias in (("Ash", "ash"), ("CV", "cv"), ("Moisture", "moisture"), ("Sulphur", "sulphur")):
-                    val = norm.get(alias) or norm.get(qk.lower())
-                    if val:
-                        try:
-                            qf = float(val)
-                        except ValueError:
-                            continue
-                        if not math.isfinite(qf):
-                            raise ValueError(
-                                f"INVALID_ASSAY_VALUE: quality '{qk}' value '{val}' must be finite."
-                            )
-                        qvec[qk] = qf
+                _canonical_q_aliases = {
+                    "ash": "Ash",
+                    "cv": "CV",
+                    "moisture": "Moisture",
+                    "sulphur": "Sulphur",
+                    "sulfur": "Sulphur",
+                }
+                _meta_cols = {
+                    "tonnes", "actual_tonnes", "qty", "source_type", "source",
+                    "period_id", "record_date", "date", "area_or_node", "area_name",
+                    "node_name", "area_id", "node_id", "notes", "comment", "comments",
+                    "material_type", "material_type_id", "site_id", "record_id",
+                    "row", "row_number", "id", "batch", "batch_id", "truck_id",
+                    "shift", "shift_no", "load_count", "loads",
+                }
+                orig_headers = {
+                    str(k or "").strip().lower(): str(k or "").strip()
+                    for k in row.keys()
+                    if k is not None and str(k).strip()
+                }
+                for col_lower, raw_val in norm.items():
+                    if not col_lower or col_lower in _meta_cols or raw_val == "":
+                        continue
+                    qk = _canonical_q_aliases.get(col_lower, orig_headers.get(col_lower, col_lower))
+                    try:
+                        qf = float(raw_val)
+                    except ValueError:
+                        # Non-numeric extra metadata columns are ignored cleanly; Inf/NaN are rejected below.
+                        continue
+                    if not math.isfinite(qf):
+                        raise ValueError(
+                            f"INVALID_ASSAY_VALUE: quality '{qk}' value '{raw_val}' must be finite."
+                        )
+                    qvec[qk] = qf
 
                 self.db.add(
                     ActualProductionRecord(
