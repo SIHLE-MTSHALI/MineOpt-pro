@@ -27,6 +27,7 @@ import { useToast } from '../../../context/ToastContext';
 import { parseStrictBool } from '../../../cad/miningGeometry';
 import { useWorkspaceStore } from '../../../store/workspaceStore';
 import { useAsyncContextGuard } from '../../../hooks/useAsyncContextGuard';
+import { useCommodityTerminology } from '../../../hooks/useCommodityTerminology';
 
 const ALL_CALENDARS_VALUE = '__ALL__';
 
@@ -39,6 +40,7 @@ const SUB_TABS = [
 
 export default function ScheduleGanttPanel() {
   const { currentSiteId } = useSite();
+  const terminology = useCommodityTerminology();
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const { showToast } = useToast();
 
@@ -1201,7 +1203,7 @@ export default function ScheduleGanttPanel() {
           Total: <strong>{kpis.totalTonnes.toLocaleString()} t</strong>
         </span>
         <span className="text-[var(--status-ok-text)]">
-          Coal: <strong>{kpis.coalTonnes.toLocaleString()} t</strong>
+          {terminology.ore_label}: <strong>{kpis.coalTonnes.toLocaleString()} t</strong>
         </span>
         <span className="text-[var(--text-secondary)]">
           Waste: <strong>{kpis.wasteTonnes.toLocaleString()} t</strong>
@@ -1596,7 +1598,7 @@ export default function ScheduleGanttPanel() {
                 </svg>
               ) : (
                 <div className="text-[11px] text-[var(--text-muted)] py-6 text-center">
-                  No coal production tasks scheduled yet. Run MILP optimization to compute period blending compliance.
+                  No {terminology.ore_label.toLowerCase()} production tasks scheduled yet. Run MILP optimization to compute period blending compliance.
                 </div>
               )}
             </div>
@@ -1606,7 +1608,7 @@ export default function ScheduleGanttPanel() {
                 <thead className="bg-[var(--surface-0)] border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
                   <tr>
                     <th className="py-1.5 px-2">Period</th>
-                    <th className="py-1.5 px-2 text-right">ROM Coal (kt)</th>
+                    <th className="py-1.5 px-2 text-right">{terminology.feed_label} (kt)</th>
                     <th className="py-1.5 px-2 text-right">Waste (kt)</th>
                     <th className="py-1.5 px-2 text-right">Strip Ratio</th>
                     <th className="py-1.5 px-2 text-right">Blended Ash %</th>
@@ -1676,7 +1678,7 @@ export default function ScheduleGanttPanel() {
                       <th className="py-1.5 px-2">Version</th>
                       <th className="py-1.5 px-2">Status</th>
                       <th className="py-1.5 px-2 text-right">Total (t)</th>
-                      <th className="py-1.5 px-2 text-right">Coal (t)</th>
+                      <th className="py-1.5 px-2 text-right">{terminology.ore_label} (t)</th>
                       <th className="py-1.5 px-2 text-right">Waste (t)</th>
                       <th className="py-1.5 px-2 text-right">SR</th>
                       <th className="py-1.5 px-2 text-right">Pinned</th>

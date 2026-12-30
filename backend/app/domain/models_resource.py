@@ -33,6 +33,11 @@ class QualityField(Base):
     constraint_direction_default = Column(String) # Max, Min, Target
     penalty_function_type = Column(String, default="Linear")
     penalty_parameters = Column(JSON) # {slope: 10}
+    field_type = Column(String, nullable=False, default="base", server_default="base")  # base | derived
+    formula_expression = Column(String, nullable=True)
+    is_key_grade = Column(Boolean, nullable=False, default=False, server_default="false")
+    display_precision = Column(Integer, nullable=False, default=2, server_default="2")
+    display_order = Column(Integer, nullable=False, default=0, server_default="0")
     
     site = relationship("Site", back_populates="quality_fields")
 

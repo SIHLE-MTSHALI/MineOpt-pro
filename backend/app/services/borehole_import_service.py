@@ -390,38 +390,41 @@ class BoreholeImportService:
         return mappings
     
     def _detect_quality_columns(self, result: TabularParseResult) -> List[str]:
-        """Detect which columns contain quality values."""
+        """Detect unlimited multi-commodity numeric assay/quality columns (Wave 50)."""
         quality_keywords = [
-            "CV", "ASH", "MOISTURE", "SULPHUR", "VM", "FC", "RD", "YIELD",
-            "TS", "IM", "TM", "HGI", "PHOSPHORUS", "SODIUM"
+            # Coal
+            "CV", "ASH", "MOISTURE", "SULPHUR", "SULFUR", "VM", "FC", "RD", "YIELD",
+            "TS", "IM", "TM", "HGI", "PHOSPHORUS", "SODIUM", "GCV", "NCV",
+            # Stratified metals & industrial minerals
+            "FE", "SIO2", "AL2O3", "CR2O3", "FEO", "FE2O3", "MN", "P2O5", "CAO",
+            "MGO", "TIO2", "LOI", "RSIO2", "SO3", "K2O", "NA2O", "NACL", "CASO4",
+            "INSOL", "CO2", "LSF", "SIM", "AM", "MER", "GRADE", "PURITY", "SG",
         ]
-        
-        quality_cols = []
+        skip_exact = {
+            "HOLEID", "HOLE_ID", "BHID", "DHID", "FROM", "FROM_DEPTH", "DEPTH_FROM",
+            "TO", "TO_DEPTH", "DEPTH_TO", "SEAM", "SEAM_NAME", "HORIZON", "UNIT",
+            "LITHOLOGY", "LITH", "ROCK_TYPE", "LITH_CODE", "SAMPLE", "SAMPLE_ID",
+            "SAMPLEID", "RECOVERY", "CORE_RECOVERY", "LENGTH", "THICKNESS", "INTERVAL",
+            "EASTING", "NORTHING", "ELEVATION", "RL", "X", "Y", "Z", "TOP", "BOTTOM",
+            "ROW", "ROW_NUMBER", "ID", "NOTES", "COMMENT", "COMMENTS",
+        }
+
+        quality_cols: List[str] = []
+        from .tabular_parser import ColumnType
         for col in result.columns:
-            col_upper = col.name.upper()
-            
-            # Skip known non-quality columns
-            if col_upper in [
-                "HOLEID", "HOLE_ID", "FROM", "FROM_DEPTH", "DEPTH_FROM",
-                "TO", "TO_DEPTH", "DEPTH_TO", "SEAM", "SEAM_NAME",
-                "LITHOLOGY", "LITH", "ROCK_TYPE", "SAMPLE"
-            ]:
+            col_upper = col.name.strip().upper()
+            if col_upper in skip_exact:
                 continue
-            
-            # Check if column name contains a quality keyword
-            for keyword in quality_keywords:
-                if keyword in col_upper:
+            if any(keyword == col_upper or (len(keyword) >= 3 and keyword in col_upper) for keyword in quality_keywords):
+                if col.inferred_type in (ColumnType.FLOAT, ColumnType.INTEGER):
                     quality_cols.append(col.name)
-                    break
-            else:
-                # Also include numeric columns that could be quality values
-                from .tabular_parser import ColumnType
-                if col.inferred_type == ColumnType.FLOAT:
-                    # Check if values are in reasonable quality ranges
-                    if col.min_value is not None and col.max_value is not None:
-                        if 0 <= col.min_value and col.max_value <= 100:
-                            quality_cols.append(col.name)
-        
+                continue
+            # Also accept any arbitrary numeric assay column (no artificial 0..100 ceiling)
+            if col.inferred_type == ColumnType.FLOAT:
+                quality_cols.append(col.name)
+            elif col.inferred_type == ColumnType.INTEGER and col_upper in {"P", "S", "F", "CL"}:
+                quality_cols.append(col.name)
+
         return quality_cols
     
     def _parse_collar_row(

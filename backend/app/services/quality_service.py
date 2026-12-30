@@ -400,14 +400,20 @@ class QualityService:
                 warnings=["No sources provided for blending"]
             )
         
-        # Build field aggregation rules map
+        # Build field aggregation rules map & separate derived formula fields (Wave 50)
         field_rules = {}
+        derived_defs = []
         if fields:
             for f in fields:
                 rule = getattr(f, 'aggregation_rule', 'WeightedAverage')
                 field_rules[f.name] = rule
+                ftype = str(getattr(f, 'field_type', 'base') or 'base').strip().lower()
+                fexpr = getattr(f, 'formula_expression', None)
+                if ftype == 'derived' and fexpr:
+                    derived_defs.append((f.name, str(fexpr)))
+        derived_name_set = {name.lower() for name, _expr in derived_defs}
         
-        # Collect all field names present
+        # Collect all base field names present
         all_fields = set()
         for src in sources:
             qv = src.get('quality_vector', {})
@@ -421,6 +427,9 @@ class QualityService:
         total_tonnes = sum(s.get('quantity_tonnes', 0) for s in sources)
         
         for field_name in all_fields:
+            if field_name.lower() in derived_name_set:
+                # Linear-then-ratio: never linearly average derived ratio/modulus fields
+                continue
             rule = field_rules.get(field_name, 'WeightedAverage')
             bad_nonfinite = False
             measured_tonnes = 0.0
@@ -506,6 +515,41 @@ class QualityService:
                             weight_total += tonnes
                 if weight_total > 0:
                     result[field_name] = round(weighted_sum / weight_total, 4)
+
+        # Evaluate derived formula fields in topological order (linear-then-ratio, Wave 50)
+        if derived_defs:
+            from .formula_evaluator import evaluate_formula, topological_sort_derived_fields
+            prec_map = {
+                f.name.lower(): int(getattr(f, 'display_precision', 4) if getattr(f, 'display_precision', None) is not None else 4)
+                for f in (fields or [])
+            }
+            try:
+                ordered_derived = topological_sort_derived_fields(derived_defs)
+            except ValueError as exc:
+                warnings.append(f"Derived quality formula error: {exc}")
+                ordered_derived = []
+            cov_lower = {k.lower(): v for k, v in field_coverage.items()}
+            for dname, dexpr, dvars in ordered_derived:
+                try:
+                    dval = evaluate_formula(dexpr, result)
+                except ValueError as exc:
+                    warnings.append(f"Invalid derived formula for '{dname}': {exc}")
+                    continue
+                if dval is not None and math.isfinite(dval):
+                    nd = max(0, min(6, prec_map.get(dname.lower(), 4)))
+                    result[dname] = round(dval, nd)
+                    if dvars:
+                        dcov = min((cov_lower.get(v, 0.0) for v in dvars), default=0.0)
+                    else:
+                        dcov = 1.0 if total_tonnes > 0 else 0.0
+                    field_coverage[dname] = round(dcov, 4)
+                    cov_lower[dname.lower()] = field_coverage[dname]
+                    if total_tonnes > 0 and dcov < 1.0 - 1e-6:
+                        partial_fields.append(dname)
+                else:
+                    warnings.append(
+                        f"Derived field '{dname}' could not be evaluated from blended base qualities (missing operand or zero divisor)."
+                    )
         
         return BlendQualityResult(
             quality_vector=result,

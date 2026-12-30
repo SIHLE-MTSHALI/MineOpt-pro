@@ -36,30 +36,54 @@ class QualityFieldCreate(FiniteBaseModel):
     site_id: str
     name: str
     display_name: Optional[str] = None
+    description: Optional[str] = None
     unit: Optional[str] = None
+    units: Optional[str] = None
     unit_basis: Optional[str] = None  # ARB, ADB, DB, DAF
+    basis: Optional[str] = None
     aggregation_rule: str = "WeightedAverage"  # WeightedAverage, Sum, Min, Max
     penalty_function_type: Optional[str] = "Linear"  # Linear, Quadratic, Step
     missing_data_policy: str = "Warning"  # Error, Warning, Ignore, UseDefault
     default_value: Optional[float] = None
-    display_precision: int = 2
+    constraint_direction_default: Optional[str] = None
+    field_type: str = "base"  # base | derived
+    formula_expression: Optional[str] = None
+    is_key_grade: bool = False
+    display_precision: int = Field(2, ge=0, le=6)
+    display_order: int = 0
 
 
 class QualityFieldUpdate(FiniteBaseModel):
     """Request body for updating a quality field."""
     display_name: Optional[str] = None
+    description: Optional[str] = None
     unit: Optional[str] = None
+    units: Optional[str] = None
     unit_basis: Optional[str] = None
+    basis: Optional[str] = None
     aggregation_rule: Optional[str] = None
     penalty_function_type: Optional[str] = None
     missing_data_policy: Optional[str] = None
     default_value: Optional[float] = None
-    display_precision: Optional[int] = None
+    constraint_direction_default: Optional[str] = None
+    field_type: Optional[str] = None
+    formula_expression: Optional[str] = None
+    is_key_grade: Optional[bool] = None
+    display_precision: Optional[int] = Field(None, ge=0, le=6)
+    display_order: Optional[int] = None
+
+
+class FormulaValidateRequest(FiniteBaseModel):
+    """Request body for validating a derived quality formula."""
+    expression: str
+    site_id: Optional[str] = None
+    sample_values: Optional[Dict[str, float]] = None
 
 
 class BlendRequest(FiniteBaseModel):
     """Request body for blend calculation."""
     sources: List[Dict]  # Each: {quality_vector: {...}, quantity_tonnes: float}
+    site_id: Optional[str] = None
 
 
 class ConstraintCheckRequest(FiniteBaseModel):
@@ -165,8 +189,9 @@ def get_quality_field(field_id: str, db: Session = Depends(get_db)):
 
 @router.post("/fields")
 def create_quality_field(field: QualityFieldCreate, db: Session = Depends(get_db)):
-    """Create a new quality field for a site."""
-    # Check for duplicate name
+    """Create a new quality field (base or derived formula) for a site."""
+    from ..routers.config_router import _validate_site_quality_formula
+
     existing = db.query(QualityField)\
         .filter(QualityField.site_id == field.site_id)\
         .filter(QualityField.name == field.name)\
@@ -176,19 +201,25 @@ def create_quality_field(field: QualityFieldCreate, db: Session = Depends(get_db
             status_code=400, 
             detail=f"Quality field '{field.name}' already exists for this site"
         )
-    
+    ftype = (field.field_type or "base").strip().lower()
+    _validate_site_quality_formula(db, field.site_id, field.name.strip(), ftype, field.formula_expression)
     db_field = QualityField(
         quality_field_id=str(uuid.uuid4()),
         site_id=field.site_id,
-        name=field.name,
-        display_name=field.display_name or field.name,
-        unit=field.unit,
-        unit_basis=field.unit_basis,
+        name=field.name.strip(),
+        description=field.description or field.display_name or field.name.strip(),
+        units=field.units or field.unit,
+        basis=field.basis or field.unit_basis,
         aggregation_rule=field.aggregation_rule,
         penalty_function_type=field.penalty_function_type,
         missing_data_policy=field.missing_data_policy,
         default_value=field.default_value,
-        display_precision=field.display_precision
+        constraint_direction_default=field.constraint_direction_default,
+        field_type=ftype,
+        formula_expression=field.formula_expression.strip() if (ftype == "derived" and field.formula_expression) else None,
+        is_key_grade=bool(field.is_key_grade),
+        display_precision=int(field.display_precision),
+        display_order=int(field.display_order),
     )
     db.add(db_field)
     db.commit()
@@ -203,6 +234,8 @@ def update_quality_field(
     db: Session = Depends(get_db)
 ):
     """Update a quality field."""
+    from ..routers.config_router import _validate_site_quality_formula
+
     field = db.query(QualityField)\
         .filter(QualityField.quality_field_id == field_id)\
         .first()
@@ -210,11 +243,21 @@ def update_quality_field(
     if not field:
         raise HTTPException(status_code=404, detail="Quality field not found")
     
-    # Apply updates
-    update_data = updates.dict(exclude_unset=True)
+    update_data = updates.model_dump(exclude_unset=True)
+    next_type = (update_data.get("field_type") if update_data.get("field_type") is not None else getattr(field, "field_type", "base")).strip().lower()
+    next_expr = update_data["formula_expression"] if "formula_expression" in update_data else getattr(field, "formula_expression", None)
+    _validate_site_quality_formula(db, field.site_id, field.name, next_type, next_expr, exclude_id=field.quality_field_id)
+
+    alias_map = {"display_name": "description", "unit": "units", "unit_basis": "basis"}
     for key, value in update_data.items():
-        if value is not None:
-            setattr(field, key, value)
+        if key == "formula_expression":
+            field.formula_expression = value.strip() if (next_type == "derived" and isinstance(value, str) and value.strip()) else None
+        elif key == "field_type":
+            field.field_type = next_type
+        elif value is not None:
+            setattr(field, alias_map.get(key, key), value)
+    if next_type == "base":
+        field.formula_expression = None
     
     db.commit()
     db.refresh(field)
@@ -243,8 +286,7 @@ def seed_thermal_coal_fields(site_id: str, db: Session = Depends(get_db)):
     Creates CV, Ash, Moisture, Sulphur, VM, FC, HGI, and size fields.
     """
     created = []
-    for field_def in THERMAL_COAL_QUALITY_FIELDS:
-        # Check if already exists
+    for idx, field_def in enumerate(THERMAL_COAL_QUALITY_FIELDS):
         existing = db.query(QualityField)\
             .filter(QualityField.site_id == site_id)\
             .filter(QualityField.name == field_def["name"])\
@@ -255,11 +297,12 @@ def seed_thermal_coal_fields(site_id: str, db: Session = Depends(get_db)):
                 quality_field_id=str(uuid.uuid4()),
                 site_id=site_id,
                 name=field_def["name"],
-                display_name=field_def["display_name"],
-                unit=field_def["unit"],
-                unit_basis=field_def.get("unit_basis"),
+                description=field_def.get("display_name", field_def["name"]),
+                units=field_def.get("unit"),
+                basis=field_def.get("unit_basis"),
                 aggregation_rule=field_def["aggregation_rule"],
-                display_precision=field_def["display_precision"]
+                display_precision=field_def.get("display_precision", 2),
+                display_order=idx * 10,
             )
             db.add(db_field)
             created.append(field_def["name"])
@@ -272,6 +315,44 @@ def seed_thermal_coal_fields(site_id: str, db: Session = Depends(get_db)):
     }
 
 
+@router.post("/fields/seed-profile/{site_id}")
+def seed_profile_fields(site_id: str, db: Session = Depends(get_db)):
+    """Seed base and derived quality fields from the site's commodity profile (Wave 50)."""
+    from ..domain.models_core import Site
+    from ..services.commodity_profiles import seed_profile_quality_fields
+
+    site = db.query(Site).filter(Site.site_id == site_id).first()
+    if not site:
+        raise HTTPException(status_code=404, detail="Site not found")
+    created = seed_profile_quality_fields(db, site)
+    db.commit()
+    return {
+        "site_id": site_id,
+        "commodity_profile": getattr(site, "commodity_profile", "coal"),
+        "fields_created": created,
+    }
+
+
+@router.post("/validate-formula")
+def validate_quality_formula(request: FormulaValidateRequest, db: Session = Depends(get_db)):
+    """Statically validate and optionally preview-evaluate a derived quality formula (Wave 50)."""
+    from ..services.formula_evaluator import evaluate_formula, validate_formula
+
+    available = None
+    if request.site_id:
+        available = [
+            f.name
+            for f in db.query(QualityField).filter(QualityField.site_id == request.site_id).all()
+        ]
+    try:
+        res = validate_formula(request.expression, available_fields=available)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if request.sample_values is not None:
+        res["sample_result"] = evaluate_formula(request.expression, request.sample_values)
+    return res
+
+
 # =============================================================================
 # Quality Calculation Endpoints
 # =============================================================================
@@ -280,12 +361,14 @@ def seed_thermal_coal_fields(site_id: str, db: Session = Depends(get_db)):
 def calculate_blend(request: BlendRequest, db: Session = Depends(get_db)):
     """
     Calculate blended quality from multiple sources.
-    
-    Each source should have:
-    - quality_vector: {field_name: value, ...}
-    - quantity_tonnes: float
+    When ``site_id`` is supplied, loads site QualityField definitions so derived
+    formula fields (LSF, SiM, AM, Cr:Fe, Mn:Fe, A/S, MER) are computed after
+    mass-weighted blending of base fields (linear-then-ratio).
     """
-    result = quality_service.calculate_blend_quality(request.sources)
+    site_fields = None
+    if request.site_id:
+        site_fields = db.query(QualityField).filter(QualityField.site_id == request.site_id).all()
+    result = quality_service.calculate_blend_quality(request.sources, fields=site_fields)
     return {
         "quality_vector": result.quality_vector,
         "total_tonnes": result.total_tonnes,

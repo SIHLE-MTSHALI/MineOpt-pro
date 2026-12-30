@@ -52,6 +52,9 @@ class SiteCreateRequest(FiniteBaseModel):
     crs_name: Optional[str] = "WGS 84 / UTM zone 35S"
     crs_wkt: Optional[str] = None
     default_quality_basis_preferences: Optional[Dict[str, Any]] = None
+    commodity_profile: str = "coal"
+    terminology_overrides: Optional[Dict[str, str]] = None
+    seed_default_qualities: bool = False
 
 
 class SiteUpdateRequest(FiniteBaseModel):
@@ -62,6 +65,26 @@ class SiteUpdateRequest(FiniteBaseModel):
     crs_name: Optional[str] = None
     crs_wkt: Optional[str] = None
     default_quality_basis_preferences: Optional[Dict[str, Any]] = None
+    commodity_profile: Optional[str] = None
+    terminology_overrides: Optional[Dict[str, str]] = None
+
+
+@router.get("/commodity-profiles")
+@router.get("/sites/commodity-profiles")
+def get_commodity_profiles():
+    """Return all built-in multi-commodity stratified deposit profiles & glossaries (Wave 50)."""
+    from ..services.commodity_profiles import list_commodity_profiles
+    return {"profiles": list_commodity_profiles()}
+
+
+@router.get("/sites/{site_id}/terminology")
+def get_site_terminology(site_id: str, db: Session = Depends(get_db)):
+    """Return resolved project-specific commodity terminology glossary."""
+    from ..services.commodity_profiles import resolve_site_terminology
+    site = db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first()
+    if not site:
+        raise HTTPException(status_code=404, detail="Site not found")
+    return resolve_site_terminology(site)
 
 
 @router.post("/sites", status_code=201)
@@ -71,6 +94,26 @@ def create_site(
     current_user: UserContext = Depends(get_current_user),
 ):
     """Create a blank mine site project and grant creator access."""
+    from ..services.commodity_profiles import (
+        get_commodity_profile,
+        seed_profile_material_types,
+        seed_profile_quality_fields,
+    )
+    try:
+        profile = get_commodity_profile(payload.commodity_profile)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    cleaned_overrides = (
+        {
+            str(k).strip(): str(v).strip()
+            for k, v in (payload.terminology_overrides or {}).items()
+            if str(k).strip() and isinstance(v, str) and v.strip()
+        }
+        if payload.terminology_overrides is not None
+        else None
+    )
+
     site = models_core.Site(
         name=payload.name.strip(),
         time_zone=payload.time_zone,
@@ -79,10 +122,16 @@ def create_site(
         crs_name=payload.crs_name,
         crs_wkt=payload.crs_wkt,
         default_quality_basis_preferences=payload.default_quality_basis_preferences
-        or {"CV": "ARB", "Ash": "ADB"},
+        or profile["default_quality_basis_preferences"],
+        commodity_profile=profile["id"],
+        terminology_overrides=cleaned_overrides,
     )
     db.add(site)
     db.flush()
+
+    if payload.seed_default_qualities:
+        seed_profile_quality_fields(db, site)
+        seed_profile_material_types(db, site)
 
     if current_user and current_user.user_id:
         user_exists = (
@@ -105,11 +154,31 @@ def create_site(
 
 @router.put("/sites/{site_id}")
 def update_site(site_id: str, payload: SiteUpdateRequest, db: Session = Depends(get_db)):
-    """Update mine site metadata or CRS definition."""
+    """Update mine site metadata, commodity profile, terminology overrides, or CRS definition."""
+    from ..services.commodity_profiles import get_commodity_profile
     site = db.query(models_core.Site).filter(models_core.Site.site_id == site_id).first()
     if not site:
         raise HTTPException(status_code=404, detail="Site not found")
-    for k, v in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    if "commodity_profile" in updates and updates["commodity_profile"] is not None:
+        try:
+            prof = get_commodity_profile(updates["commodity_profile"])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        updates["commodity_profile"] = prof["id"]
+    if "terminology_overrides" in updates:
+        raw_ov = updates["terminology_overrides"]
+        updates["terminology_overrides"] = (
+            {
+                str(k).strip(): str(v).strip()
+                for k, v in raw_ov.items()
+                if str(k).strip() and isinstance(v, str) and v.strip()
+            }
+            if isinstance(raw_ov, dict)
+            else None
+        )
+        setattr(site, "terminology_overrides", updates.pop("terminology_overrides"))
+    for k, v in updates.items():
         if v is not None:
             setattr(site, k, v)
     db.commit()
@@ -269,6 +338,11 @@ class QualityFieldCreateRequest(FiniteBaseModel):
     aggregation_rule: str = "WeightedAverage"
     constraint_direction_default: Optional[str] = "Max"
     default_value: Optional[float] = None
+    field_type: str = "base"  # base | derived
+    formula_expression: Optional[str] = None
+    is_key_grade: bool = False
+    display_precision: int = Field(2, ge=0, le=6)
+    display_order: int = 0
 
 
 class QualityFieldUpdateRequest(FiniteBaseModel):
@@ -279,6 +353,50 @@ class QualityFieldUpdateRequest(FiniteBaseModel):
     aggregation_rule: Optional[str] = None
     constraint_direction_default: Optional[str] = None
     default_value: Optional[float] = None
+    field_type: Optional[str] = None
+    formula_expression: Optional[str] = None
+    is_key_grade: Optional[bool] = None
+    display_precision: Optional[int] = Field(None, ge=0, le=6)
+    display_order: Optional[int] = None
+
+
+def _validate_site_quality_formula(
+    db: Session,
+    site_id: str,
+    field_name: str,
+    field_type: str,
+    formula_expression: Optional[str],
+    exclude_id: Optional[str] = None,
+) -> None:
+    from ..services.formula_evaluator import parse_formula, topological_sort_derived_fields
+
+    ftype = (field_type or "base").strip().lower()
+    if ftype not in {"base", "derived"}:
+        raise HTTPException(status_code=422, detail="field_type must be 'base' or 'derived'")
+    if ftype == "derived":
+        if not formula_expression or not formula_expression.strip():
+            raise HTTPException(status_code=422, detail="Derived quality field requires a non-empty formula_expression")
+        try:
+            parse_formula(formula_expression)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        siblings = (
+            db.query(models_resource.QualityField)
+            .filter(models_resource.QualityField.site_id == site_id)
+            .all()
+        )
+        derived_pairs = [
+            (s.name, s.formula_expression)
+            for s in siblings
+            if s.quality_field_id != exclude_id
+            and str(getattr(s, "field_type", "base") or "base").lower() == "derived"
+            and getattr(s, "formula_expression", None)
+        ]
+        derived_pairs.append((field_name, formula_expression))
+        try:
+            topological_sort_derived_fields(derived_pairs)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/quality-fields")
@@ -291,23 +409,31 @@ def get_quality_fields(
     query = filter_query_by_site(db.query(models_resource.QualityField), models_resource.QualityField.site_id, current_user)
     if site_id:
         query = query.filter(models_resource.QualityField.site_id == site_id)
-    return query.all()
+    return query.order_by(models_resource.QualityField.display_order, models_resource.QualityField.name).all()
 
 
 @router.post("/quality-fields", status_code=201)
 def create_quality_field(payload: QualityFieldCreateRequest, db: Session = Depends(get_db)):
-    """Create a quality parameter definition (e.g., CV_ARB, Ash_ADB, TS_ADB)."""
+    """Create a quality parameter definition (e.g., CV_ARB, Ash_ADB, Fe, Cr_Fe_Ratio)."""
     if not db.query(models_core.Site).filter(models_core.Site.site_id == payload.site_id).first():
         raise HTTPException(status_code=404, detail="Site not found")
+    clean_name = payload.name.strip()
+    ftype = (payload.field_type or "base").strip().lower()
+    _validate_site_quality_formula(db, payload.site_id, clean_name, ftype, payload.formula_expression)
     qf = models_resource.QualityField(
         site_id=payload.site_id,
-        name=payload.name.strip(),
+        name=clean_name,
         description=payload.description,
         units=payload.units,
         basis=payload.basis,
         aggregation_rule=payload.aggregation_rule,
         constraint_direction_default=payload.constraint_direction_default,
         default_value=payload.default_value,
+        field_type=ftype,
+        formula_expression=payload.formula_expression.strip() if (ftype == "derived" and payload.formula_expression) else None,
+        is_key_grade=bool(payload.is_key_grade),
+        display_precision=int(payload.display_precision),
+        display_order=int(payload.display_order),
     )
     db.add(qf)
     db.commit()
@@ -328,9 +454,20 @@ def update_quality_field(
     )
     if not qf:
         raise HTTPException(status_code=404, detail="QualityField not found")
-    for k, v in payload.model_dump(exclude_unset=True).items():
-        if v is not None:
+    updates = payload.model_dump(exclude_unset=True)
+    next_name = (updates.get("name") or qf.name).strip()
+    next_type = (updates.get("field_type") if updates.get("field_type") is not None else getattr(qf, "field_type", "base")).strip().lower()
+    next_expr = updates["formula_expression"] if "formula_expression" in updates else getattr(qf, "formula_expression", None)
+    _validate_site_quality_formula(db, qf.site_id, next_name, next_type, next_expr, exclude_id=qf.quality_field_id)
+    for k, v in updates.items():
+        if k == "formula_expression":
+            setattr(qf, k, v.strip() if (next_type == "derived" and isinstance(v, str) and v.strip()) else None)
+        elif k == "field_type":
+            setattr(qf, k, next_type)
+        elif v is not None:
             setattr(qf, k, v)
+    if next_type == "base":
+        qf.formula_expression = None
     db.commit()
     db.refresh(qf)
     return qf
