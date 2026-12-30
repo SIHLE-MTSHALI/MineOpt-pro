@@ -720,26 +720,26 @@ class Playback4DService:
 
         if not excav_items:
             zs = [v[2] for v in src_verts]
+            n_v = len(src_verts)
+            valid_src_tris = [
+                [int(t[0]), int(t[1]), int(t[2])]
+                for t in src_tris
+                if len(t) >= 3 and 0 <= int(t[0]) < n_v and 0 <= int(t[1]) < n_v and 0 <= int(t[2]) < n_v
+            ]
+            out_v_early = [[round(x, 3), round(y, 3), round(z, 3)] for x, y, z in src_verts]
             return {
                 "period_id": frame["period_id"],
                 "period_name": frame["period_name"],
                 "source_surface_id": source.surface_id,
                 "source_surface_name": source.name,
-                "vertices": [[round(x, 3), round(y, 3), round(z, 3)] for x, y, z in src_verts],
-                "triangles": src_tris,
-                "vertex_count": len(src_verts),
-                "triangle_count": len(src_tris),
+                "vertices": out_v_early,
+                "triangles": valid_src_tris,
+                "vertex_count": len(out_v_early),
+                "triangle_count": len(valid_src_tris),
                 "depressed_vertex_count": 0,
                 "min_rl": round(min(zs), 3) if zs else None,
                 "max_rl": round(max(zs), 3) if zs else None,
-                "manifold_audit": {
-                    "degenerate_triangles": 0,
-                    "duplicate_index_triangles": 0,
-                    "non_manifold_edges": 0,
-                    "t_junction_count": 0,
-                    "boundary_edges": 0,
-                    "is_conformal": True,
-                },
+                "manifold_audit": self._audit_mesh_manifold(out_v_early, valid_src_tris),
             }
 
         # Sort deepest target_z first so overlapping blocks keep the deepest cut floor
@@ -907,32 +907,33 @@ class Playback4DService:
 
         if not eff_items:
             zs = [v[2] for v in src_verts]
+            n_v = len(src_verts)
+            valid_src_tris = [
+                [int(t[0]), int(t[1]), int(t[2])]
+                for t in src_tris
+                if len(t) >= 3 and 0 <= int(t[0]) < n_v and 0 <= int(t[1]) < n_v and 0 <= int(t[2]) < n_v
+            ]
+            out_v_early = [[round(x, 3), round(y, 3), round(z, 3)] for x, y, z in src_verts]
             return {
                 "period_id": frame["period_id"],
                 "period_name": frame["period_name"],
                 "source_surface_id": source.surface_id,
                 "source_surface_name": source.name,
-                "vertices": [[round(x, 3), round(y, 3), round(z, 3)] for x, y, z in src_verts],
-                "triangles": src_tris,
-                "vertex_count": len(src_verts),
-                "triangle_count": len(src_tris),
+                "vertices": out_v_early,
+                "triangles": valid_src_tris,
+                "vertex_count": len(out_v_early),
+                "triangle_count": len(valid_src_tris),
                 "depressed_vertex_count": 0,
                 "min_rl": round(min(zs), 3) if zs else None,
                 "max_rl": round(max(zs), 3) if zs else None,
-                "manifold_audit": {
-                    "degenerate_triangles": 0,
-                    "duplicate_index_triangles": 0,
-                    "non_manifold_edges": 0,
-                    "t_junction_count": 0,
-                    "boundary_edges": 0,
-                    "is_conformal": True,
-                },
+                "manifold_audit": self._audit_mesh_manifold(out_v_early, valid_src_tris),
             }
 
         # Canonical 2D/3D vertex registry (1 mm snapping across terrain, floors & walls)
         out_verts: List[List[float]] = []
         v_cache: Dict[Tuple[int, int, int], int] = {}
         out_tris: List[List[int]] = []
+        pillar_zs: Dict[Tuple[int, int], set] = {}
 
         def _tri_area_3d(v0: List[float], v1: List[float], v2: List[float]) -> float:
             abx, aby, abz = v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]
@@ -949,6 +950,7 @@ class Playback4DService:
                 idx = len(out_verts)
                 out_verts.append([key[0] / 1000.0, key[1] / 1000.0, key[2] / 1000.0])
                 v_cache[key] = idx
+            pillar_zs.setdefault((key[0], key[1]), set()).add(key[2])
             return idx
 
         def _emit_tri(i0: int, i1: int, i2: int) -> bool:
@@ -972,21 +974,33 @@ class Playback4DService:
                 split_pts_2d.append((sx, sy))
             return (sx, sy)
 
-        def _snap_poly_coords(pg: Polygon) -> Polygon:
-            ext = [_reg_split(float(x), float(y)) for x, y in list(pg.exterior.coords)[:-1]]
+        def _snap_poly_coords(pg: Polygon) -> List[Polygon]:
+            """Snap coordinates to 1 mm grid, repair via buffer(0), THEN register split vertices."""
+            def _qpt(x: float, y: float) -> Tuple[float, float]:
+                return (int(round(x * 1000.0)) / 1000.0, int(round(y * 1000.0)) / 1000.0)
+
+            ext = [_qpt(float(x), float(y)) for x, y in list(pg.exterior.coords)[:-1]]
             if len(ext) < 3:
-                return Polygon()
+                return []
             ext.append(ext[0])
             holes = []
             for h in pg.interiors:
-                hc = [_reg_split(float(x), float(y)) for x, y in list(h.coords)[:-1]]
+                hc = [_qpt(float(x), float(y)) for x, y in list(h.coords)[:-1]]
                 if len(hc) >= 3:
                     hc.append(hc[0])
                     holes.append(hc)
             sp = Polygon(ext, holes)
             if not sp.is_valid:
                 sp = sp.buffer(0)
-            return sp
+            valid_polys = _extract_polygons(sp)
+            # Register ALL vertices strictly AFTER buffer(0) cleanup (GEO-9-01)
+            for vp in valid_polys:
+                for x, y in list(vp.exterior.coords)[:-1]:
+                    _reg_split(float(x), float(y))
+                for h in vp.interiors:
+                    for x, y in list(h.coords)[:-1]:
+                        _reg_split(float(x), float(y))
+            return valid_polys
 
         for ti, cut_list in cut_by_tri.items():
             tpg = src_tri_polys[ti]
@@ -994,14 +1008,12 @@ class Playback4DService:
             rem = tpg.difference(cut_union)
             rems: List[Polygon] = []
             for pg in _extract_polygons(rem):
-                sp = _snap_poly_coords(pg)
-                rems.extend(_extract_polygons(sp))
+                rems.extend(_snap_poly_coords(pg))
             terrain_rem_by_tri[ti] = rems
 
         snapped_eff_items: List[Tuple[Polygon, float]] = []
         for pg, tz in eff_items:
-            sp = _snap_poly_coords(pg)
-            for mpg in _extract_polygons(sp):
+            for mpg in _snap_poly_coords(pg):
                 snapped_eff_items.append((mpg, tz))
         eff_items = snapped_eff_items
 
@@ -1167,7 +1179,9 @@ class Playback4DService:
                     edge_floors.setdefault(ek, []).append((f_idx, target_z))
             sub_eff_rings.append(p_rings)
 
+        # Pass 3A: Emit all floor caps first so pillar_zs captures every floor RL
         depressed_count = 0
+        wall_panels: List[Tuple[Tuple[int, int], Tuple[int, int], float, float, float, float, int, int, int]] = []
         for f_idx, (pg, target_z) in enumerate(sub_eff_items):
             for p0, p1, p2 in _triangulate_polygon_cdt(pg):
                 if _emit_tri(
@@ -1177,6 +1191,7 @@ class Playback4DService:
                 ):
                     depressed_count += 1
 
+            z_bot_mm = int(round(target_z * 1000.0))
             for _r_idx, rc_pts in sub_eff_rings[f_idx]:
                 for i in range(len(rc_pts) - 1):
                     sx0, sy0 = rc_pts[i]
@@ -1211,17 +1226,52 @@ class Playback4DService:
                     if h0 <= 1e-4 and h1 <= 1e-4:
                         continue
 
-                    i_t0 = _emit_v(sx0, sy0, top0)
-                    i_t1 = _emit_v(sx1, sy1, top1)
-                    i_b0 = _emit_v(sx0, sy0, target_z)
-                    i_b1 = _emit_v(sx1, sy1, target_z)
-                    if i_t0 != i_b0 and i_t1 != i_b1:
-                        _emit_tri(i_t0, i_b1, i_b0)
-                        _emit_tri(i_t0, i_t1, i_b1)
-                    elif i_t0 != i_b0:
-                        _emit_tri(i_t0, i_b1, i_b0)
-                    elif i_t1 != i_b1:
-                        _emit_tri(i_t0, i_t1, i_b1)
+                    top0_mm = int(round(top0 * 1000.0))
+                    top1_mm = int(round(top1 * 1000.0))
+                    pillar_zs.setdefault(k0, set()).update((z_bot_mm, top0_mm))
+                    pillar_zs.setdefault(k1, set()).update((z_bot_mm, top1_mm))
+                    wall_panels.append((k0, k1, sx0, sy0, sx1, sy1, z_bot_mm, top0_mm, top1_mm))
+
+        # Pass 3B: Emit vertical wall panels via monotone two-pointer Z-chain zip (GEO-9-01)
+        # Eliminates all vertical pillar T-junctions across staggered multi-RL adjacent blocks.
+        for k0, k1, sx0, sy0, sx1, sy1, z_bot_mm, top0_mm, top1_mm in wall_panels:
+            left_zs = sorted(z for z in pillar_zs.get(k0, ()) if z_bot_mm <= z <= top0_mm)
+            right_zs = sorted(z for z in pillar_zs.get(k1, ()) if z_bot_mm <= z <= top1_mm)
+            if not left_zs or left_zs[0] != z_bot_mm:
+                left_zs.insert(0, z_bot_mm)
+            if left_zs[-1] != top0_mm:
+                left_zs.append(top0_mm)
+            if not right_zs or right_zs[0] != z_bot_mm:
+                right_zs.insert(0, z_bot_mm)
+            if right_zs[-1] != top1_mm:
+                right_zs.append(top1_mm)
+
+            if len(left_zs) == 1 and len(right_zs) == 1:
+                continue
+
+            l_ids = [_emit_v(sx0, sy0, z / 1000.0) for z in left_zs]
+            r_ids = [_emit_v(sx1, sy1, z / 1000.0) for z in right_zs]
+            li = 0
+            rj = 0
+            nl = len(left_zs)
+            nr = len(right_zs)
+            span_l = max(1, top0_mm - z_bot_mm)
+            span_r = max(1, top1_mm - z_bot_mm)
+            while li < nl - 1 or rj < nr - 1:
+                if li == nl - 1:
+                    advance_left = False
+                elif rj == nr - 1:
+                    advance_left = True
+                else:
+                    tl_next = (left_zs[li + 1] - z_bot_mm) / span_l
+                    tr_next = (right_zs[rj + 1] - z_bot_mm) / span_r
+                    advance_left = tl_next <= tr_next
+                if advance_left:
+                    _emit_tri(l_ids[li + 1], r_ids[rj], l_ids[li])
+                    li += 1
+                else:
+                    _emit_tri(l_ids[li], r_ids[rj + 1], r_ids[rj])
+                    rj += 1
 
         manifold_audit = self._audit_mesh_manifold(out_verts, out_tris)
         min_rl = min((v[2] for v in out_verts), default=None)

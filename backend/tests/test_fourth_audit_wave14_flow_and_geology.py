@@ -192,9 +192,9 @@ def test_geo_r1_r8_exact_frustum_volume_and_pre_clamp_ramp_audit():
         clip_to_surface_id=topo_id,
     )
     assert res["excavation_volume_bcm"] == pytest.approx(81333.33, abs=0.5)
-    assert res["geometry_audit"]["volume_basis"] == "cut_below_terrain_frustum"
+    assert res["geometry_audit"]["volume_basis"] == "exact_tin_prismoidal_clipped"
 
-    # Upward direction has distinct volume_basis and exposes pre-clamp ramp metric (GEO-R8)
+    # Upward direction also uses exact_tin_prismoidal_clipped and exposes pre-clamp ramp metric (GEO-R8)
     res_up = pds.project_pit_benches(
         site_id="w14-geo",
         base_vertices=[[20, 20, 90], [80, 20, 90], [80, 80, 90], [20, 80, 90]],
@@ -207,7 +207,7 @@ def test_geo_r1_r8_exact_frustum_volume_and_pre_clamp_ramp_audit():
         ramp_gradient_pct=10.0,
         clip_to_surface_id=topo_id,
     )
-    assert res_up["geometry_audit"]["volume_basis"] == "upward_frustum_clipped_to_terrain"
+    assert res_up["geometry_audit"]["volume_basis"] == "exact_tin_prismoidal_clipped"
     assert "max_z_above_terrain_pre_clamp_m" in res_up["ramp_audit"]
     assert "max_z_above_terrain_post_clamp_m" in res_up["ramp_audit"]
     db.close()

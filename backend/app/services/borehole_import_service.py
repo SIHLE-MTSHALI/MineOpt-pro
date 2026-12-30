@@ -435,19 +435,29 @@ class BoreholeImportService:
         if not hole_id:
             return None
         
-        easting = float(values.get(mappings.get("Easting", "Easting"), 0))
-        northing = float(values.get(mappings.get("Northing", "Northing"), 0))
-        elevation = float(values.get(mappings.get("Elevation", "Elevation"), 0))
-        if not (math.isfinite(easting) and math.isfinite(northing) and math.isfinite(elevation)):
-            raise ValueError(f"Row {row_number} ({hole_id}): collar coordinates must be finite")
+        from .spatial_validation import validate_coord_finite_bounded
+
+        easting = validate_coord_finite_bounded(
+            values.get(mappings.get("Easting", "Easting"), 0),
+            label=f"Row {row_number} ({hole_id}) easting",
+        )
+        northing = validate_coord_finite_bounded(
+            values.get(mappings.get("Northing", "Northing"), 0),
+            label=f"Row {row_number} ({hole_id}) northing",
+        )
+        elevation = validate_coord_finite_bounded(
+            values.get(mappings.get("Elevation", "Elevation"), 0),
+            label=f"Row {row_number} ({hole_id}) elevation",
+        )
         
         total_depth = None
         depth_str = values.get(mappings.get("TotalDepth", "TotalDepth"), "")
         if depth_str is not None and str(depth_str).strip() != "":
-            td_val = float(depth_str)
-            if not math.isfinite(td_val) or td_val <= 0.0:
-                raise ValueError(f"Row {row_number} ({hole_id}): total_depth must be finite and > 0")
-            total_depth = td_val
+            from .spatial_validation import validate_finite_positive
+            total_depth = validate_finite_positive(
+                depth_str,
+                label=f"Row {row_number} ({hole_id}) total_depth",
+            )
         
         azimuth = 0.0
         az_str = values.get(mappings.get("Azimuth", "Azimuth"), "")

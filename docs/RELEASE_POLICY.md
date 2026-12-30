@@ -4,12 +4,13 @@ MineOpt Pro uses **effort- and impact-proportional Semantic Versioning (`MAJOR.M
 
 ---
 
-## Core Principle: Numbers Are Unbounded
+## Core Principle: Fixed-Width Triple-Digit Versioning (`X.YYY.ZZZ`)
 
-Semantic Version segments (`MAJOR`, `MINOR`, `PATCH`) are **plain non-negative integers with no upper limit** — versions like `2.6.14`, `2.18.3`, or `2.42.0` are completely normal and expected.
+Starting after `v2.55.0` (from `v2.056.000` through `v3.000.000` and beyond), MineOpt Pro uses **fixed-width triple-digit `MAJOR.MINOR.PATCH` notation (`X.YYY.ZZZ`)** so version chronology is unambiguous at a glance (e.g. `2.056.000` → `2.060.000` → `3.000.000` → `3.001.000`).
 
-- **Never** bump `MINOR` just because `PATCH` reached `.9` or `.10`.
-- **Never** bump `MAJOR` just because `MINOR` reached `.9` or `.10`.
+- **Always update `VERSION`, `frontend/package.json`, and `frontend/package-lock.json` (both root `"version"` and `packages[""].version`) directly** — never run `npm version` or `npm pkg fix`, because npm's SemVer 2.0.0 normalizer rejects or strips leading zeros.
+- `.github/workflows/release.yml` sorts tags by integer tuple `(int(major), int(minor), int(patch))` when computing `PREV_TAG`, ensuring exact monotonicity across historic unpadded tags (`v2.55.0`) and triple-digit tags (`v2.056.000`+).
+- **Evidence Ledger Closure Rule:** Release notes and changelogs must never declare audit findings "closed" or "CLEAN" unless every finding ID maps to an executable oracle regression test recorded in [`docs/AUDIT_EVIDENCE_LEDGER.md`](AUDIT_EVIDENCE_LEDGER.md).
 - Always choose the **smallest** version bump that accurately reflects the scope, effort, and compatibility impact of the change.
 
 ---

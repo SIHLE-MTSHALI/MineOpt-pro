@@ -661,12 +661,14 @@ class PitDesignService:
         pit_surface_id: str,
         outer_ring_2d: Optional[List[List[float]]] = None,
         name: str = "Excavated Mine Topography",
+        outer_boundary_geom: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Conformal CDT carve of a polygonal open-pit daylight opening out of base Topography DTM (GEO-8-04)."""
+        """Conformal CDT carve of a polygonal/MultiPolygon open-pit daylight opening out of base Topography DTM (GEO-8-04)."""
         from shapely import constrained_delaunay_triangles
         from shapely.geometry import LineString as _LS
         from shapely.prepared import prep as _prep
         from shapely.strtree import STRtree as _STRtree
+        from .spatial_validation import validate_vertices_bounded
 
         surf_svc = SurfaceService(self.db)
         topo_tin = surf_svc.load_surface(base_surface_id)
@@ -674,21 +676,28 @@ class PitDesignService:
         if not topo_tin or not pit_tin:
             raise ValueError("Both base_surface_id and pit_surface_id must exist")
 
-        if outer_ring_2d and len(outer_ring_2d) >= 3:
+        if outer_boundary_geom is not None:
+            outer_poly = outer_boundary_geom if outer_boundary_geom.is_valid else outer_boundary_geom.buffer(0)
+            if outer_poly is None or outer_poly.is_empty or outer_poly.area <= 1e-9:
+                raise ValueError("Carving boundary geometry is empty or invalid")
+        elif outer_ring_2d and len(outer_ring_2d) >= 3:
+            validate_vertices_bounded(outer_ring_2d, label="carve boundary vertex")
             ring = self._ensure_ccw_ring([(float(v[0]), float(v[1])) for v in outer_ring_2d])
             outer_poly = ShapelyPolygon(ring)
+            if not outer_poly.is_valid:
+                outer_poly = outer_poly.buffer(0)
         else:
             pit_pts = [(v.x, v.y) for v in pit_tin.vertices]
             if len(pit_pts) < 3:
                 raise ValueError("Pit surface has insufficient vertices for carving")
             outer_poly = ShapelyPolygon(pit_pts).convex_hull
+            if not outer_poly.is_valid:
+                outer_poly = outer_poly.buffer(0)
 
-        if not outer_poly.is_valid:
-            outer_poly = outer_poly.buffer(0)
-        outer_poly = self._largest_polygon(outer_poly)
-        if outer_poly is None or outer_poly.is_empty:
+        if outer_poly is None or outer_poly.is_empty or outer_poly.area <= 1e-9:
             raise ValueError("Carving boundary polygon is empty or invalid")
 
+        # Preserve full Polygon (with holes) / MultiPolygon geometry instead of truncating to largest lobe
         outer_prep = _prep(outer_poly)
 
         # Build canonical 3D vertex emitter (1mm snap)
@@ -1047,6 +1056,179 @@ class PitDesignService:
             out.append((p_curr[0] + sign * step * nx, p_curr[1] + sign * step * ny))
         return out
 
+    @staticmethod
+    def _integrate_tin_prismoidal_volume(
+        design_tin: TINSurface,
+        terrain_tin: TINSurface,
+        surf_svc: SurfaceService,
+    ) -> Dict[str, Any]:
+        """Exact triangle-pair prismoidal volume between design TIN and terrain TIN (GEO-9-03).
+
+        Intersects each valid 2D design triangle T_i against overlapping terrain triangles G_j,
+        splits any sub-triangle along the exact analytical Δz = 0 contour line, and integrates
+        V = (A / 3) * (|dz0| + |dz1| + |dz2|) into cut_bcm (design below terrain) and fill_bcm
+        (design above terrain).
+        """
+        from shapely.ops import unary_union as _uu
+        from shapely.strtree import STRtree as _STRtree
+
+        def _extract_pgs(geom: Any) -> List[ShapelyPolygon]:
+            if geom is None or geom.is_empty:
+                return []
+            if geom.geom_type == "Polygon":
+                return [geom] if geom.area > 1e-10 else []
+            if hasattr(geom, "geoms"):
+                out: List[ShapelyPolygon] = []
+                for g in geom.geoms:
+                    out.extend(_extract_pgs(g))
+                return out
+            return []
+
+        def _plane_z(px: float, py: float, a: Point3D, b: Point3D, c: Point3D) -> float:
+            denom = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y)
+            if abs(denom) <= 1e-12:
+                return (a.z + b.z + c.z) / 3.0
+            w0 = ((b.y - c.y) * (px - c.x) + (c.x - b.x) * (py - c.y)) / denom
+            w1 = ((c.y - a.y) * (px - c.x) + (a.x - c.x) * (py - c.y)) / denom
+            w2 = 1.0 - w0 - w1
+            return w0 * a.z + w1 * b.z + w2 * c.z
+
+        def _split_tri_by_zero(
+            pts_dz: List[Tuple[float, float, float]]
+        ) -> Tuple[List[List[Tuple[float, float, float]]], List[List[Tuple[float, float, float]]]]:
+            """Clip triangle (x, y, dz) into positive (dz >= 0) and negative (dz <= 0) convex polygons."""
+            def _clip(keep_pos: bool) -> List[Tuple[float, float, float]]:
+                out_p: List[Tuple[float, float, float]] = []
+                n = len(pts_dz)
+                for idx in range(n):
+                    p0 = pts_dz[idx]
+                    p1 = pts_dz[(idx + 1) % n]
+                    in0 = (p0[2] >= 0.0) if keep_pos else (p0[2] <= 0.0)
+                    in1 = (p1[2] >= 0.0) if keep_pos else (p1[2] <= 0.0)
+                    if in0 and in1:
+                        out_p.append(p1)
+                    elif in0 and not in1:
+                        denom = p0[2] - p1[2]
+                        if abs(denom) > 1e-15:
+                            t = p0[2] / denom
+                            out_p.append((p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]), 0.0))
+                    elif (not in0) and in1:
+                        denom = p0[2] - p1[2]
+                        if abs(denom) > 1e-15:
+                            t = p0[2] / denom
+                            out_p.append((p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]), 0.0))
+                        out_p.append(p1)
+                return out_p
+
+            pos_poly = _clip(True)
+            neg_poly = _clip(False)
+
+            def _fan(poly_pts: List[Tuple[float, float, float]]) -> List[List[Tuple[float, float, float]]]:
+                if len(poly_pts) < 3:
+                    return []
+                return [[poly_pts[0], poly_pts[k], poly_pts[k + 1]] for k in range(1, len(poly_pts) - 1)]
+
+            return _fan(pos_poly), _fan(neg_poly)
+
+        g_polys: List[ShapelyPolygon] = []
+        g_data: List[Tuple[Point3D, Point3D, Point3D]] = []
+        n_gv = len(terrain_tin.vertices)
+        for gt in terrain_tin.triangles:
+            if not (0 <= gt.i < n_gv and 0 <= gt.j < n_gv and 0 <= gt.k < n_gv):
+                continue
+            ga, gb, gc = terrain_tin.vertices[gt.i], terrain_tin.vertices[gt.j], terrain_tin.vertices[gt.k]
+            pg = ShapelyPolygon([(ga.x, ga.y), (gb.x, gb.y), (gc.x, gc.y)])
+            if pg.area > 1e-10:
+                g_polys.append(pg)
+                g_data.append((ga, gb, gc))
+
+        if not g_polys:
+            return {
+                "cut_bcm": 0.0,
+                "fill_bcm": 0.0,
+                "net_bcm": 0.0,
+                "covered_area_m2": 0.0,
+                "design_plan_area_m2": 0.0,
+                "footprint_coverage_ratio": 0.0,
+                "has_overlapping_design_faces": False,
+            }
+
+        g_tree = _STRtree(g_polys)
+        n_dv = len(design_tin.vertices)
+        d_polys: List[ShapelyPolygon] = []
+        covered_polys: List[ShapelyPolygon] = []
+        raw_design_area_sum = 0.0
+        cut_bcm = 0.0
+        fill_bcm = 0.0
+
+        for dt in design_tin.triangles:
+            if not (0 <= dt.i < n_dv and 0 <= dt.j < n_dv and 0 <= dt.k < n_dv):
+                continue
+            da, db, dc = design_tin.vertices[dt.i], design_tin.vertices[dt.j], design_tin.vertices[dt.k]
+            dpg = ShapelyPolygon([(da.x, da.y), (db.x, db.y), (dc.x, dc.y)])
+            if dpg.area <= 1e-10:
+                continue
+            d_polys.append(dpg)
+            raw_design_area_sum += float(dpg.area)
+            for gi_raw in g_tree.query(dpg):
+                gi = int(gi_raw)
+                gpg = g_polys[gi]
+                if not dpg.intersects(gpg):
+                    continue
+                inter = dpg.intersection(gpg)
+                ga, gb, gc = g_data[gi]
+                for ipg in _extract_pgs(inter):
+                    coords = list(ipg.exterior.coords)[:-1]
+                    if len(coords) < 3:
+                        continue
+                    # Record intersection once so coplanar dz==0 and folded faces never double-count area
+                    covered_polys.append(ipg)
+                    # Convex polygon fan (T_i and G_j are convex -> intersection is convex)
+                    p0 = (float(coords[0][0]), float(coords[0][1]))
+                    for idx_c in range(1, len(coords) - 1):
+                        p1 = (float(coords[idx_c][0]), float(coords[idx_c][1]))
+                        p2 = (float(coords[idx_c + 1][0]), float(coords[idx_c + 1][1]))
+                        pts_dz = [
+                            (px, py, _plane_z(px, py, ga, gb, gc) - _plane_z(px, py, da, db, dc))
+                            for px, py in (p0, p1, p2)
+                        ]
+                        sub_pos, sub_neg = _split_tri_by_zero(pts_dz)
+                        for tri_p in sub_pos:
+                            if max(p[2] for p in tri_p) <= 1e-12:
+                                continue
+                            area2 = abs(
+                                (tri_p[1][0] - tri_p[0][0]) * (tri_p[2][1] - tri_p[0][1])
+                                - (tri_p[1][1] - tri_p[0][1]) * (tri_p[2][0] - tri_p[0][0])
+                            )
+                            if area2 > 1e-12:
+                                area_t = 0.5 * area2
+                                cut_bcm += (area_t / 3.0) * (abs(tri_p[0][2]) + abs(tri_p[1][2]) + abs(tri_p[2][2]))
+                        for tri_n in sub_neg:
+                            if min(p[2] for p in tri_n) >= -1e-12:
+                                continue
+                            area2 = abs(
+                                (tri_n[1][0] - tri_n[0][0]) * (tri_n[2][1] - tri_n[0][1])
+                                - (tri_n[1][1] - tri_n[0][1]) * (tri_n[2][0] - tri_n[0][0])
+                            )
+                            if area2 > 1e-12:
+                                area_t = 0.5 * area2
+                                fill_bcm += (area_t / 3.0) * (abs(tri_n[0][2]) + abs(tri_n[1][2]) + abs(tri_n[2][2]))
+
+        covered_area_m2 = float(_uu(covered_polys).area) if covered_polys else 0.0
+        design_plan_area_m2 = float(_uu(d_polys).area) if d_polys else 0.0
+        cov_ratio = (covered_area_m2 / design_plan_area_m2) if design_plan_area_m2 > 1e-9 else 0.0
+        if 1.0 < cov_ratio <= 1.0 + 1e-6:
+            cov_ratio = 1.0
+        return {
+            "cut_bcm": round(cut_bcm, 3),
+            "fill_bcm": round(fill_bcm, 3),
+            "net_bcm": round(cut_bcm - fill_bcm, 3),
+            "covered_area_m2": round(covered_area_m2, 3),
+            "design_plan_area_m2": round(design_plan_area_m2, 3),
+            "footprint_coverage_ratio": round(max(0.0, cov_ratio), 6),
+            "has_overlapping_design_faces": bool(raw_design_area_sum > design_plan_area_m2 + 1e-2),
+        }
+
     def project_pit_benches(
         self,
         site_id: str,
@@ -1072,6 +1254,8 @@ class PitDesignService:
         """
         if len(base_vertices) < 3:
             raise ValueError("Base polygon requires at least 3 vertices")
+        from .spatial_validation import validate_vertices_bounded
+        validate_vertices_bounded(base_vertices, label="pit base vertex")
         dir_norm = (direction or "").strip().lower()
         if dir_norm not in {"up", "down"}:
             raise ValueError(f"Invalid projection direction '{direction}'. Must be 'down' or 'up'.")
@@ -1514,57 +1698,307 @@ class PitDesignService:
                 if tz is not None and v.z > float(tz):
                     tin.vertices[idx_v] = Point3D(x=v.x, y=v.y, z=float(tz))
 
-        # Triangle-level terrain footprint clip & vertex+interior clearance audit (SIX-05).
+        # Conformal 2D terrain footprint clip & vertex+interior clearance audit (GEO-8-04, GEO-9-03).
         triangles_dropped_outside = 0
+        triangles_clipped_to_terrain = 0
         vertices_above_terrain = 0
         interior_samples_above_terrain = 0
         max_z_above_terrain_m = 0.0
         worst_clearance_point: Optional[List[float]] = None
+        terrain_footprint: Optional[Any] = None
         if clip_tin is not None and tin.triangles:
-            orig_tags = list(getattr(tin, "_tri_is_cap", [False] * len(tin.triangles)))
-            kept_tris = []
-            kept_tags = []
-            used_vids = set()
-            for ti, tri in enumerate(tin.triangles):
-                pts_tri = [tin.vertices[tri.i], tin.vertices[tri.j], tin.vertices[tri.k]]
-                # Drop any triangle with a vertex outside the terrain TIN footprint.
-                if all(surf_svc.query_elevation(clip_tin, p.x, p.y) is not None for p in pts_tri):
-                    kept_tris.append(tri)
-                    kept_tags.append(orig_tags[ti] if ti < len(orig_tags) else False)
-                    used_vids.update((tri.i, tri.j, tri.k))
-                else:
-                    triangles_dropped_outside += 1
-            if not kept_tris:
-                raise ValueError(
-                    "Projected pit surface lies outside terrain coverage after clipping; "
-                    "no valid terrain-bounded triangles remain."
-                )
-            if triangles_dropped_outside > 0:
-                from .surface_service import Triangle as _TinTri
+            from shapely import constrained_delaunay_triangles as _cdt_clip
+            from shapely.geometry import LineString as _LS_clip
+            from shapely.ops import unary_union as _uu_clip
+            from shapely.prepared import prep as _prep_clip
+            from shapely.strtree import STRtree as _STRtree_clip
+            from .surface_service import Triangle as _TinTri
 
-                old_to_new: Dict[int, int] = {}
-                new_verts = []
-                for old_i in sorted(used_vids):
-                    old_to_new[old_i] = len(new_verts)
-                    new_verts.append(tin.vertices[old_i])
-                new_tris = [
-                    _TinTri(
-                        i=old_to_new[t.i],
-                        j=old_to_new[t.j],
-                        k=old_to_new[t.k],
+            def _extract_clip_polys(geom: Any) -> List[ShapelyPolygon]:
+                if geom is None or geom.is_empty:
+                    return []
+                if geom.geom_type == "Polygon":
+                    return [geom] if geom.area > 1e-8 else []
+                if hasattr(geom, "geoms"):
+                    out_p: List[ShapelyPolygon] = []
+                    for g in geom.geoms:
+                        out_p.extend(_extract_clip_polys(g))
+                    return out_p
+                return []
+
+            n_cv = len(clip_tin.vertices)
+            valid_clip_tris = []
+            for ct in clip_tin.triangles:
+                if 0 <= ct.i < n_cv and 0 <= ct.j < n_cv and 0 <= ct.k < n_cv:
+                    ca, cb, cc = clip_tin.vertices[ct.i], clip_tin.vertices[ct.j], clip_tin.vertices[ct.k]
+                    cpg = ShapelyPolygon([(ca.x, ca.y), (cb.x, cb.y), (cc.x, cc.y)])
+                    if cpg.area > 1e-9:
+                        valid_clip_tris.append(cpg)
+            if valid_clip_tris:
+                terrain_footprint = _uu_clip(valid_clip_tris).buffer(0)
+                fp_prep = _prep_clip(terrain_footprint)
+            else:
+                fp_prep = None
+
+            orig_tags = list(getattr(tin, "_tri_is_cap", [False] * len(tin.triangles)))
+            # Identify if any triangle extends outside exact terrain footprint
+            needs_clip = False
+            if terrain_footprint is not None and not terrain_footprint.is_empty:
+                for tri in tin.triangles:
+                    pa, pb, pc = tin.vertices[tri.i], tin.vertices[tri.j], tin.vertices[tri.k]
+                    tpg = ShapelyPolygon([(pa.x, pa.y), (pb.x, pb.y), (pc.x, pc.y)])
+                    if tpg.area > 1e-9 and not fp_prep.covers(tpg):
+                        needs_clip = True
+                        break
+                    elif tpg.area <= 1e-9 and not all(
+                        surf_svc.query_elevation(clip_tin, p.x, p.y) is not None for p in (pa, pb, pc)
+                    ):
+                        needs_clip = True
+                        break
+
+            if needs_clip and terrain_footprint is not None and not terrain_footprint.is_empty:
+                cap_was_clipped = False
+                # Pass 1: Clip each triangle against exact terrain footprint & register post-buffer(0) split pts
+                split_pts_2d: List[Tuple[float, float]] = []
+                split_seen: set = set()
+
+                def _reg_sp(px: float, py: float) -> Tuple[float, float]:
+                    kx, ky = int(round(px * 1000.0)), int(round(py * 1000.0))
+                    sx, sy = kx / 1000.0, ky / 1000.0
+                    if (kx, ky) not in split_seen:
+                        split_seen.add((kx, ky))
+                        split_pts_2d.append((sx, sy))
+                    return (sx, sy)
+
+                def _snap_and_reg(pg: ShapelyPolygon) -> List[ShapelyPolygon]:
+                    def _qp(x: float, y: float) -> Tuple[float, float]:
+                        return (int(round(x * 1000.0)) / 1000.0, int(round(y * 1000.0)) / 1000.0)
+
+                    ext = [_qp(float(x), float(y)) for x, y in list(pg.exterior.coords)[:-1]]
+                    if len(ext) < 3:
+                        return []
+                    ext.append(ext[0])
+                    holes = []
+                    for h in pg.interiors:
+                        hc = [_qp(float(x), float(y)) for x, y in list(h.coords)[:-1]]
+                        if len(hc) >= 3:
+                            hc.append(hc[0])
+                            holes.append(hc)
+                    sp = ShapelyPolygon(ext, holes)
+                    if not sp.is_valid:
+                        sp = sp.buffer(0)
+                    vps = _extract_clip_polys(sp)
+                    for vp in vps:
+                        for x, y in list(vp.exterior.coords)[:-1]:
+                            _reg_sp(float(x), float(y))
+                        for h in vp.interiors:
+                            for x, y in list(h.coords)[:-1]:
+                                _reg_sp(float(x), float(y))
+                    return vps
+
+                # Store (piece_poly, a, b, c, is_cap, orig_nz)
+                clipped_entries: List[Tuple[ShapelyPolygon, Point3D, Point3D, Point3D, bool, float]] = []
+                for ti, tri in enumerate(tin.triangles):
+                    pa, pb, pc = tin.vertices[tri.i], tin.vertices[tri.j], tin.vertices[tri.k]
+                    is_cap = orig_tags[ti] if ti < len(orig_tags) else False
+                    orig_nz = (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x)
+                    tpg = ShapelyPolygon([(pa.x, pa.y), (pb.x, pb.y), (pc.x, pc.y)])
+                    if tpg.area <= 1e-9:
+                        if all(surf_svc.query_elevation(clip_tin, p.x, p.y) is not None for p in (pa, pb, pc)):
+                            clipped_entries.append((tpg, pa, pb, pc, is_cap, orig_nz))
+                        else:
+                            triangles_dropped_outside += 1
+                            if is_cap:
+                                cap_was_clipped = True
+                        continue
+                    if fp_prep.covers(tpg):
+                        for spg in _snap_and_reg(tpg):
+                            clipped_entries.append((spg, pa, pb, pc, is_cap, orig_nz))
+                    elif not fp_prep.intersects(tpg):
+                        triangles_dropped_outside += 1
+                        if is_cap:
+                            cap_was_clipped = True
+                    else:
+                        inter = tpg.intersection(terrain_footprint)
+                        pieces = _extract_clip_polys(inter)
+                        if not pieces:
+                            triangles_dropped_outside += 1
+                            if is_cap:
+                                cap_was_clipped = True
+                        else:
+                            triangles_clipped_to_terrain += 1
+                            if is_cap:
+                                cap_was_clipped = True
+                            for pc_pg in pieces:
+                                for spg in _snap_and_reg(pc_pg):
+                                    clipped_entries.append((spg, pa, pb, pc, is_cap, orig_nz))
+
+                if not clipped_entries:
+                    raise ValueError(
+                        "Projected pit surface lies outside terrain coverage after clipping; "
+                        "no valid terrain-bounded triangles remain."
                     )
-                    for t in kept_tris
-                ]
+
+                split_tree = _STRtree_clip([ShapelyPoint(p) for p in split_pts_2d]) if split_pts_2d else None
+
+                def _sub_ring(coords: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+                    if split_tree is None or len(coords) < 2:
+                        return coords
+                    dedup: List[Tuple[float, float]] = []
+                    for p in coords[:-1]:
+                        sp_pt = _reg_sp(float(p[0]), float(p[1]))
+                        if not dedup or sp_pt != dedup[-1]:
+                            dedup.append(sp_pt)
+                    if len(dedup) >= 2 and dedup[0] == dedup[-1]:
+                        dedup.pop()
+                    if len(dedup) < 3:
+                        return []
+                    out_r: List[Tuple[float, float]] = []
+                    n_d = len(dedup)
+                    for ie in range(n_d):
+                        p0, p1 = dedup[ie], dedup[(ie + 1) % n_d]
+                        out_r.append(p0)
+                        rev = p0 > p1
+                        a_p, b_p = (p1, p0) if rev else (p0, p1)
+                        dx_e, dy_e = b_p[0] - a_p[0], b_p[1] - a_p[1]
+                        elen = math.hypot(dx_e, dy_e)
+                        if elen <= 1e-6:
+                            continue
+                        seg = _LS_clip([a_p, b_p])
+                        t_min = min(0.25, 1e-4 / elen)
+                        mids: List[Tuple[float, float, float, float]] = []
+                        for ci in split_tree.query(seg.buffer(1.5e-3)):
+                            qx, qy = split_pts_2d[int(ci)]
+                            if (qx, qy) == a_p or (qx, qy) == b_p:
+                                continue
+                            tp = ((qx - a_p[0]) * dx_e + (qy - a_p[1]) * dy_e) / (elen * elen)
+                            if t_min < tp < 1.0 - t_min:
+                                dp = seg.distance(ShapelyPoint(qx, qy))
+                                if dp <= 5e-4:
+                                    mids.append((tp, dp, qx, qy))
+                        mids.sort(key=lambda sp_m: sp_m[0])
+                        kept_m: List[Tuple[float, float, float, float]] = []
+                        for sp_m in mids:
+                            if not kept_m or sp_m[0] - kept_m[-1][0] > t_min:
+                                kept_m.append(sp_m)
+                            elif sp_m[1] < kept_m[-1][1]:
+                                kept_m[-1] = sp_m
+                        inter_p = [(qx, qy) for _, _, qx, qy in kept_m]
+                        if rev:
+                            inter_p.reverse()
+                        out_r.extend(inter_p)
+                    out_r.append(out_r[0])
+                    return out_r
+
+                def _design_z(px: float, py: float, a: Point3D, b: Point3D, c: Point3D) -> float:
+                    denom = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y)
+                    if abs(denom) <= 1e-12:
+                        return (a.z + b.z + c.z) / 3.0
+                    w0 = ((b.y - c.y) * (px - c.x) + (c.x - b.x) * (py - c.y)) / denom
+                    w1 = ((c.y - a.y) * (px - c.x) + (a.x - c.x) * (py - c.y)) / denom
+                    w2 = 1.0 - w0 - w1
+                    return w0 * a.z + w1 * b.z + w2 * c.z
+
+                def _boundary_snap_tz(px: float, py: float) -> Optional[float]:
+                    tz_d = surf_svc.query_elevation(clip_tin, px, py)
+                    if tz_d is not None:
+                        return float(tz_d)
+                    # tiny 1mm boundary snap for vertices right on footprint edge
+                    for ox, oy in ((1e-3, 0.0), (-1e-3, 0.0), (0.0, 1e-3), (0.0, -1e-3)):
+                        tz_s = surf_svc.query_elevation(clip_tin, px + ox, py + oy)
+                        if tz_s is not None:
+                            return float(tz_s)
+                    return None
+
+                new_verts: List[Point3D] = []
+                new_v_map: Dict[Tuple[int, int, int], int] = {}
+                new_tris: List[_TinTri] = []
+                new_tags: List[bool] = []
+                cap_down = bool(getattr(tin, "_cap_outward_down", dir_norm == "up"))
+
+                def _emit_cv(x: float, y: float, z: float) -> int:
+                    tz_s = _boundary_snap_tz(x, y)
+                    if tz_s is not None and z > tz_s:
+                        z = tz_s
+                    key = (int(round(x * 1000.0)), int(round(y * 1000.0)), int(round(z * 1000.0)))
+                    idx = new_v_map.get(key)
+                    if idx is None:
+                        idx = len(new_verts)
+                        new_verts.append(Point3D(x=key[0] / 1000.0, y=key[1] / 1000.0, z=key[2] / 1000.0))
+                        new_v_map[key] = idx
+                    return idx
+
+                pit_clip_warnings: List[str] = []
+                for pg, pa, pb, pc, is_cap, orig_nz in clipped_entries:
+                    if pg.area <= 1e-9:
+                        # Preserve valid vertical/near-vertical wall triangles kept in Pass 1
+                        ids_v = [
+                            _emit_cv(pa.x, pa.y, pa.z),
+                            _emit_cv(pb.x, pb.y, pb.z),
+                            _emit_cv(pc.x, pc.y, pc.z),
+                        ]
+                        if len(set(ids_v)) == 3:
+                            new_tris.append(_TinTri(i=ids_v[0], j=ids_v[1], k=ids_v[2]))
+                            new_tags.append(is_cap)
+                        continue
+                    sub_ext = _sub_ring([(float(c[0]), float(c[1])) for c in pg.exterior.coords])
+                    if len(sub_ext) < 4:
+                        continue
+                    sub_holes = [
+                        hc for h in pg.interiors
+                        if len(hc := _sub_ring([(float(c[0]), float(c[1])) for c in h.coords])) >= 4
+                    ]
+                    spg = ShapelyPolygon(sub_ext, sub_holes)
+                    if not spg.is_valid:
+                        spg = spg.buffer(0)
+                    for vpg in _extract_clip_polys(spg):
+                        vp_prep = _prep_clip(vpg)
+                        for ctri in _extract_clip_polys(_cdt_clip(vpg)):
+                            if not vp_prep.covers(ctri.representative_point()):
+                                continue
+                            pts = list(ctri.exterior.coords)[:-1]
+                            if len(pts) != 3:
+                                continue
+                            ids = [
+                                _emit_cv(float(px), float(py), _design_z(float(px), float(py), pa, pb, pc))
+                                for px, py in pts
+                            ]
+                            if len(set(ids)) < 3:
+                                continue
+                            q0, q1, q2 = new_verts[ids[0]], new_verts[ids[1]], new_verts[ids[2]]
+                            nz_new = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x)
+                            if is_cap:
+                                if (cap_down and nz_new > 0.0) or ((not cap_down) and nz_new < 0.0):
+                                    ids[1], ids[2] = ids[2], ids[1]
+                            elif orig_nz * nz_new < 0.0:
+                                ids[1], ids[2] = ids[2], ids[1]
+                            new_tris.append(_TinTri(i=ids[0], j=ids[1], k=ids[2]))
+                            new_tags.append(is_cap)
+
+                if not new_tris:
+                    raise ValueError(
+                        "Projected pit surface lies outside terrain coverage after conformal clipping; "
+                        "no valid terrain-bounded triangles remain."
+                    )
                 tin.vertices = new_verts
                 tin.triangles = new_tris
-                tin._tri_is_cap = kept_tags
-                # Non-tautological cap-coverage tracking: if any cap face was clipped outside terrain,
-                # preserve pre-clip area and mark partial_terrain_clip instead of setting expected=measured.
-                cap_was_clipped = sum(1 for c in kept_tags if c) < sum(1 for c in orig_tags if c)
-                if cap_was_clipped and getattr(tin, "_expected_cap_area_m2", None) is not None:
-                    tin._expected_cap_area_m2_pre_clip = tin._expected_cap_area_m2
-                    tin._expected_cap_area_m2 = None
-                    tin._cap_coverage_basis = "partial_terrain_clip"
+                tin._tri_is_cap = new_tags
+                # Non-tautological exact expected cap area: (cap_ring_poly ∩ terrain_footprint).area
+                cap_ring_src = rings_3d[0] if dir_norm == "up" else rings_3d[-1]
+                if cap_was_clipped:
+                    if getattr(tin, "_expected_cap_area_m2", None) is not None:
+                        tin._expected_cap_area_m2_pre_clip = tin._expected_cap_area_m2
+                    try:
+                        cap_pg = ShapelyPolygon([(p[0], p[1]) for p in cap_ring_src])
+                        if not cap_pg.is_valid:
+                            cap_pg = cap_pg.buffer(0)
+                        tin._expected_cap_area_m2 = float(cap_pg.intersection(terrain_footprint).area)
+                    except Exception as _cap_exc:
+                        tin._expected_cap_area_m2 = None
+                        pit_clip_warnings.append(
+                            f"Failed to compute clipped expected cap area: {_cap_exc}"
+                        )
+                    tin._cap_coverage_basis = "clipped_to_terrain_footprint"
                 if hasattr(tin, "_compute_bounds"):
                     tin._compute_bounds()
 
@@ -1726,30 +2160,57 @@ class PitDesignService:
         surf_id = surf_svc.save_surface(tin, site_id, source_type="pit_design")
         self.db.commit()
 
+        pit_warnings: List[str] = list(locals().get("pit_clip_warnings", []))
         carved_surface_id = None
         if carve_into_surface_id and rings_3d:
-            # H-06: Always carve using the CREST (daylight) ring — rings_3d[0] for down, rings_3d[-1] for up!
+            # H-06 / GEO-8-04: Always carve using the CREST (daylight) ring clipped to terrain_footprint
+            # preserving MultiPolygon lobes and interior holes (no truncation to _largest_polygon).
             crest_ring = rings_3d[0] if dir_norm == "down" else rings_3d[-1]
+            carve_ring_2d = [[p[0], p[1]] for p in crest_ring]
+            carve_geom = None
+            if terrain_footprint is not None and not terrain_footprint.is_empty:
+                try:
+                    cpg = ShapelyPolygon([(p[0], p[1]) for p in crest_ring])
+                    if not cpg.is_valid:
+                        cpg = cpg.buffer(0)
+                    clipped_c = cpg.intersection(terrain_footprint)
+                    if clipped_c is not None and not clipped_c.is_empty and clipped_c.area > 1e-9:
+                        carve_geom = clipped_c
+                except Exception as _carve_exc:
+                    pit_warnings.append(
+                        f"Crest carve footprint clipping failed ({_carve_exc}); falling back to unclipped crest ring."
+                    )
             carve_res = self.carve_pit_into_surface(
                 site_id=site_id,
                 base_surface_id=carve_into_surface_id,
                 pit_surface_id=surf_id,
-                outer_ring_2d=[[p[0], p[1]] for p in crest_ring],
+                outer_ring_2d=None if carve_geom is not None else carve_ring_2d,
+                outer_boundary_geom=carve_geom,
                 name=f"Excavated Topography ({name_prefix})",
             )
             carved_surface_id = carve_res["surface_id"]
 
-        # Geotechnical & volumetric summary using exact prismoidal mid-section rule (GEO-R1).
+        # Geotechnical & volumetric summary: exact triangle-pair prismoidal integration when terrain-clipped (GEO-9-03).
         top_area_m2 = max(all_ring_areas) if all_ring_areas else 0.0
         base_area_m2 = min(all_ring_areas) if all_ring_areas else 0.0
         all_zs = [v.z for v in tin.vertices] if tin.vertices else [base_z]
         min_z = float(min(all_zs))
         max_z = float(max(all_zs))
         pit_depth_m = abs(max_z - min_z)
-        excav_bcm = sum(
-            (dh / 6.0) * (a0 + 4.0 * amid + a1)
-            for a0, amid, a1, dh in bench_frustums
-        )
+        prism_vol: Optional[Dict[str, Any]] = None
+        if clip_tin is not None:
+            prism_vol = self._integrate_tin_prismoidal_volume(tin, clip_tin, surf_svc)
+            excav_bcm = float(prism_vol["cut_bcm"])
+            if prism_vol["footprint_coverage_ratio"] < 0.99:
+                pit_warnings.append(
+                    f"Partial terrain coverage ({prism_vol['footprint_coverage_ratio'] * 100:.1f}%) "
+                    "for clipped prismoidal volume integration."
+                )
+        else:
+            excav_bcm = sum(
+                (dh / 6.0) * (a0 + 4.0 * amid + a1)
+                for a0, amid, a1, dh in bench_frustums
+            )
         horiz_step = dx_face + berm_width_m
         osa_deg = (
             math.degrees(math.atan2(bench_height_m, max(0.1, horiz_step)))
@@ -1788,15 +2249,24 @@ class PitDesignService:
             "worst_clearance_point": worst_clearance_point,
             "outside_terrain_vertices": outside_terrain_vertices,
             "triangles_dropped_outside_terrain": triangles_dropped_outside,
+            "triangles_clipped_to_terrain": triangles_clipped_to_terrain,
             "base_terrain_mismatch_m": round(base_mismatch_max, 3),
             "raw_base_mean_z": round(mean_raw_z, 3),
             "min_z": round(min_z, 3),
             "max_z": round(max_z, 3),
             **winding_audit,
             "volume_basis": (
-                ("upward_frustum_clipped_to_terrain" if clip_tin is not None else "upward_unclipped_frustum")
-                if dir_norm == "up"
-                else ("cut_below_terrain_frustum" if clip_tin is not None else "unclipped_frustum")
+                "exact_tin_prismoidal_clipped" if clip_tin is not None else "unclipped_frustum"
+            ),
+            **(
+                {
+                    "cut_bcm": prism_vol["cut_bcm"],
+                    "fill_bcm": prism_vol["fill_bcm"],
+                    "net_bcm": prism_vol["net_bcm"],
+                    "footprint_coverage_ratio": prism_vol["footprint_coverage_ratio"],
+                }
+                if prism_vol is not None
+                else {}
             ),
         }
 
@@ -1821,6 +2291,7 @@ class PitDesignService:
             "ramp_length_m": round(ramp_length_m, 1),
             "ramp_gradient_pct": measured_overall_grade_pct if ramp_width_m > 0 else 0.0,
             "slope_domains_applied": len(domains),
+            **({"warnings": pit_warnings} if pit_warnings else {}),
         }
 
     def slice_polygon_into_blocks(
@@ -1844,6 +2315,8 @@ class PitDesignService:
         """
         if len(boundary_vertices) < 3:
             raise ValueError("Boundary polygon requires at least 3 vertices")
+        from .spatial_validation import validate_vertices_bounded
+        validate_vertices_bounded(boundary_vertices, label="slice boundary vertex")
         bench_h = max(0.5, float(top_rl) - float(bottom_rl))
         mid_rl = 0.5 * (float(top_rl) + float(bottom_rl))
 
@@ -1942,11 +2415,17 @@ class PitDesignService:
                     w_cx, w_cy = float(world_poly.centroid.x), float(world_poly.centroid.y)
                     wminx, wminy, wmaxx, wmaxy = world_poly.bounds
 
-                    # Interrogate overlapping blocks for grade vector & density
+                    # Interrogate overlapping blocks using exact polygon containment (M7)
+                    from shapely.prepared import prep as _prep_blk
+                    wp_prep = _prep_blk(world_poly)
                     q_accum: Dict[str, List[Tuple[float, float]]] = {}
                     dens_samples: List[float] = []
                     for blk in bm_blocks:
-                        if wminx <= blk.centroid_x <= wmaxx and wminy <= blk.centroid_y <= wmaxy:
+                        if (
+                            wminx <= blk.centroid_x <= wmaxx
+                            and wminy <= blk.centroid_y <= wmaxy
+                            and wp_prep.covers(ShapelyPoint(blk.centroid_x, blk.centroid_y))
+                        ):
                             dens = float(blk.density or eff_density)
                             dens_samples.append(dens)
                             if isinstance(blk.quality_vector, dict):
@@ -2016,9 +2495,23 @@ class PitDesignService:
         swell_factor: float = 1.25,
         name_prefix: str = "Dump",
     ) -> Dict[str, Any]:
-        """Project upward waste dump lifts and calculate loose/bank capacity."""
+        """Project upward waste dump lifts and calculate loose/bank capacity (prismoidal, top-capped)."""
         if len(toe_vertices) < 3:
             raise ValueError("Dump footprint requires at least 3 vertices")
+        from .spatial_validation import (
+            validate_coord_finite_bounded,
+            validate_finite_positive,
+            validate_vertices_bounded,
+        )
+        validate_vertices_bounded(toe_vertices, label="dump toe vertex")
+        if not isinstance(num_lifts, int) or isinstance(num_lifts, bool) or num_lifts < 1:
+            raise ValueError(f"num_lifts must be an integer >= 1, got {num_lifts!r}")
+        lift_height_m = validate_finite_positive(lift_height_m, label="lift_height_m")
+        swell_factor = validate_finite_positive(swell_factor, label="swell_factor")
+        batter_angle_deg = validate_coord_finite_bounded(batter_angle_deg, label="batter_angle_deg", max_abs=90.0)
+        berm_width_m = validate_coord_finite_bounded(berm_width_m, label="berm_width_m")
+        if berm_width_m < 0.0:
+            raise ValueError(f"berm_width_m cannot be negative, got {berm_width_m}")
         ring_2d = self._ensure_ccw_ring([(float(v[0]), float(v[1])) for v in toe_vertices])
         base_z = float(sum(float(v[2]) if len(v) > 2 else 0.0 for v in toe_vertices) / len(toe_vertices))
         cur_poly = ShapelyPolygon(ring_2d)
@@ -2038,7 +2531,12 @@ class PitDesignService:
             top_poly = self._largest_polygon(top_poly)
             if top_poly is None:
                 break
-            loose_m3 = 0.5 * (cur_poly.area + top_poly.area) * lift_height_m
+            mid_poly = cur_poly.buffer(-0.5 * dx_face, join_style=2, mitre_limit=5.0)
+            mid_lg = self._largest_polygon(mid_poly) if not mid_poly.is_empty else None
+            a0 = float(cur_poly.area)
+            a1 = float(top_poly.area)
+            amid = float(mid_lg.area) if mid_lg is not None else 0.25 * (a0 + a1 + 2.0 * math.sqrt(max(0.0, a0 * a1)))
+            loose_m3 = (lift_height_m / 6.0) * (a0 + 4.0 * amid + a1)
             bank_m3 = loose_m3 / max(swell_factor, 1.0)
             cum_loose_m3 += loose_m3
             cur_z += lift_height_m
@@ -2067,27 +2565,42 @@ class PitDesignService:
                     "cumulative_loose_m3": round(cum_loose_m3, 1),
                 }
             )
-            berm_poly = top_poly.buffer(-berm_width_m, join_style=2, mitre_limit=5.0)
-            if berm_poly.is_empty:
-                break
-            berm_poly = self._largest_polygon(berm_poly)
-            if berm_poly is None:
-                break
-            cur_poly = berm_poly
-            if l < num_lifts:
-                ext_b = list(berm_poly.exterior.coords)[:-1]
-                rings_3d.append([(float(x), float(y), cur_z) for x, y in ext_b])
+            if berm_width_m > 1e-6:
+                berm_poly = top_poly.buffer(-berm_width_m, join_style=2, mitre_limit=5.0)
+                if berm_poly.is_empty:
+                    break
+                berm_poly = self._largest_polygon(berm_poly)
+                if berm_poly is None:
+                    break
+                cur_poly = berm_poly
+                if l < num_lifts:
+                    ext_b = list(berm_poly.exterior.coords)[:-1]
+                    rings_3d.append([(float(x), float(y), cur_z) for x, y in ext_b])
+            else:
+                cur_poly = top_poly
+
+        if len(rings_3d) < 2 or not lifts_summary:
+            return {
+                "surface_id": None,
+                "lifts": [],
+                "pinched_out": True,
+                "total_loose_m3": 0.0,
+                "total_bank_m3": 0.0,
+                "warnings": ["Dump footprint pinched out before completing a single lift."],
+            }
 
         tin = self._stitch_rings_to_tin(
             rings_3d,
             name=f"{name_prefix}_DumpShell_{len(lifts_summary)}L",
             surface_type=SurfaceType.DUMP_DESIGN.value,
+            cap_floor_ring=True,
         )
         surf_id = SurfaceService(self.db).save_surface(tin, site_id, source_type="dump_design")
         self.db.commit()
         return {
             "surface_id": surf_id,
             "lifts": lifts_summary,
+            "pinched_out": len(lifts_summary) < num_lifts,
             "total_loose_m3": round(cum_loose_m3, 1),
             "total_bank_m3": round(cum_loose_m3 / max(swell_factor, 1.0), 1),
         }
@@ -2106,6 +2619,8 @@ class PitDesignService:
         Compute a 2D geological & mine-design cross-section along segment `start -> end`
         with swath projection of boreholes, TIN surface profiles, mining blocks, and block model cells.
         """
+        from .spatial_validation import validate_vertices_bounded
+        validate_vertices_bounded([start, end], label="section endpoint")
         x0, y0 = float(start[0]), float(start[1])
         x1, y1 = float(end[0]), float(end[1])
         dx, dy = x1 - x0, y1 - y0
@@ -2300,11 +2815,13 @@ class PitDesignService:
 
         pp = None
         poly = None
-        if boundary_vertices and len(boundary_vertices) >= 3:
-            poly = ShapelyPolygon([(float(v[0]), float(v[1])) for v in boundary_vertices])
-            if not poly.is_valid:
-                poly = poly.buffer(0)
-            if poly.is_empty or poly.area <= 1e-9:
+        if boundary_vertices is not None:
+            if isinstance(boundary_vertices, list):
+                from .spatial_validation import validate_vertices_bounded
+                if len(boundary_vertices) >= 1 and isinstance(boundary_vertices[0], (list, tuple)):
+                    validate_vertices_bounded(boundary_vertices, label="cut/fill boundary vertex")
+            poly, pp = SurfaceService._normalize_boundary(boundary_vertices)
+            if poly is None or poly.is_empty or poly.area <= 1e-9:
                 return {
                     "base_surface": base_tin.name,
                     "design_surface": des_tin.name,
@@ -2322,7 +2839,6 @@ class PitDesignService:
             max_x = min(max_x, bx1)
             min_y = max(min_y, by0)
             max_y = min(max_y, by1)
-            pp = prep(poly)
 
         if max_x <= min_x or max_y <= min_y:
             return {
@@ -2338,10 +2854,12 @@ class PitDesignService:
                 "sample_cells": 0,
             }
 
-        # Integrate full footprint including exact clipped boundary edge cells (GEO-7-03).
+        # Integrate full footprint including exact clipped boundary edge cells (GEO-7-03, GEO-9-02).
         from shapely.geometry import box as _sh_box
+        from .spatial_validation import validate_grid_cell_budget
 
         step = max(5.0, float(grid_spacing_m))
+        validate_grid_cell_budget(min_x, max_x, min_y, max_y, step)
         x_bounds: List[Tuple[float, float]] = []
         xc = min_x
         while xc < max_x - 1e-9:
@@ -2359,37 +2877,44 @@ class PitDesignService:
         cells = 0
         for x0, x1 in x_bounds:
             for y0, y1 in y_bounds:
+                pieces: List[Tuple[float, float, float]] = []
                 if poly is not None:
                     cell_box = _sh_box(x0, y0, x1, y1)
                     if pp is not None and not pp.intersects(cell_box):
                         continue
                     if pp is not None and pp.covers(cell_box):
-                        cell_area = (x1 - x0) * (y1 - y0)
-                        px, py = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+                        pieces.append(((x1 - x0) * (y1 - y0), 0.5 * (x0 + x1), 0.5 * (y0 + y1)))
                     else:
                         clipped = poly.intersection(cell_box)
                         if clipped.is_empty or clipped.area <= 1e-9:
                             continue
-                        cell_area = float(clipped.area)
-                        cent = clipped.centroid
-                        pt_s = cent if clipped.covers(cent) else clipped.representative_point()
-                        px, py = float(pt_s.x), float(pt_s.y)
+                        sub_geoms = (
+                            [clipped]
+                            if clipped.geom_type == "Polygon"
+                            else [g for g in getattr(clipped, "geoms", []) if g.geom_type == "Polygon"]
+                        )
+                        for sg in sub_geoms:
+                            if sg.area <= 1e-9:
+                                continue
+                            cent = sg.centroid
+                            pt_s = cent if sg.covers(cent) else sg.representative_point()
+                            pieces.append((float(sg.area), float(pt_s.x), float(pt_s.y)))
                 else:
-                    cell_area = (x1 - x0) * (y1 - y0)
-                    px, py = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
-                zb = surf_svc.query_elevation(base_tin, px, py)
-                zd = surf_svc.query_elevation(des_tin, px, py)
-                if zb is None or zd is None:
-                    continue
-                cells += 1
-                area_m2 += cell_area
-                dz = float(zb) - float(zd)
-                if dz > 0:
-                    cut_vol += dz * cell_area
-                    max_cut = max(max_cut, dz)
-                elif dz < 0:
-                    fill_vol += (-dz) * cell_area
-                    max_fill = max(max_fill, -dz)
+                    pieces.append(((x1 - x0) * (y1 - y0), 0.5 * (x0 + x1), 0.5 * (y0 + y1)))
+                for cell_area, px, py in pieces:
+                    zb = surf_svc.query_elevation(base_tin, px, py)
+                    zd = surf_svc.query_elevation(des_tin, px, py)
+                    if zb is None or zd is None:
+                        continue
+                    cells += 1
+                    area_m2 += cell_area
+                    dz = float(zb) - float(zd)
+                    if dz > 0:
+                        cut_vol += dz * cell_area
+                        max_cut = max(max_cut, dz)
+                    elif dz < 0:
+                        fill_vol += (-dz) * cell_area
+                        max_fill = max(max_fill, -dz)
         return {
             "base_surface": base_tin.name,
             "design_surface": des_tin.name,

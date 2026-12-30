@@ -147,6 +147,20 @@ class BlockModelService:
         result = BlockModelResult(success=False)
         
         try:
+            from .spatial_validation import validate_coord_finite_bounded, validate_finite_positive
+
+            validate_finite_positive(config.block_size_x, label="block_size_x")
+            validate_finite_positive(config.block_size_y, label="block_size_y")
+            validate_finite_positive(config.block_size_z, label="block_size_z")
+            if config.padding is not None:
+                validate_coord_finite_bounded(config.padding, label="padding")
+            if config.origin_x is not None:
+                validate_coord_finite_bounded(config.origin_x, label="origin_x")
+            if config.origin_y is not None:
+                validate_coord_finite_bounded(config.origin_y, label="origin_y")
+            if config.origin_z is not None:
+                validate_coord_finite_bounded(config.origin_z, label="origin_z")
+
             # Get extent from boreholes if needed
             if collar_ids:
                 extent = self._calculate_extent_from_boreholes(collar_ids)
@@ -161,15 +175,21 @@ class BlockModelService:
                     if config.origin_z is None:
                         config.origin_z = min_z - config.padding
                     
-                    # Calculate counts
+                    # Calculate counts (pre-division overflow guard against tiny block sizes)
                     if config.count_x is None:
-                        range_x = (max_x + config.padding) - config.origin_x
+                        range_x = max(0.0, (max_x + config.padding) - config.origin_x)
+                        if range_x > MAX_BLOCK_MODEL_CELLS * config.block_size_x:
+                            raise ValueError(f"Block model X span exceeds safe limit ({MAX_BLOCK_MODEL_CELLS:,} cells)")
                         config.count_x = int(range_x / config.block_size_x) + 1
                     if config.count_y is None:
-                        range_y = (max_y + config.padding) - config.origin_y
+                        range_y = max(0.0, (max_y + config.padding) - config.origin_y)
+                        if range_y > MAX_BLOCK_MODEL_CELLS * config.block_size_y:
+                            raise ValueError(f"Block model Y span exceeds safe limit ({MAX_BLOCK_MODEL_CELLS:,} cells)")
                         config.count_y = int(range_y / config.block_size_y) + 1
                     if config.count_z is None:
-                        range_z = (max_z + config.padding) - config.origin_z
+                        range_z = max(0.0, (max_z + config.padding) - config.origin_z)
+                        if range_z > MAX_BLOCK_MODEL_CELLS * config.block_size_z:
+                            raise ValueError(f"Block model Z span exceeds safe limit ({MAX_BLOCK_MODEL_CELLS:,} cells)")
                         config.count_z = int(range_z / config.block_size_z) + 1
             
             # Validate required fields
@@ -189,6 +209,10 @@ class BlockModelService:
                     f"Block model requests {total_cells:,} cells, exceeding MAX_BLOCK_MODEL_CELLS={MAX_BLOCK_MODEL_CELLS:,}."
                 )
             
+            rot_val = float(config.rotation or 0.0)
+            if not math.isfinite(rot_val):
+                raise ValueError(f"Block model rotation must be finite, got {config.rotation!r}")
+
             # Create block model definition
             model = BlockModelDefinition(
                 site_id=config.site_id,
@@ -203,7 +227,7 @@ class BlockModelService:
                 count_x=config.count_x,
                 count_y=config.count_y,
                 count_z=config.count_z,
-                rotation=config.rotation or 0.0,
+                rotation=rot_val,
                 status="Draft"
             )
             

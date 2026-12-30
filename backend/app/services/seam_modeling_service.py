@@ -498,6 +498,7 @@ class SeamModelingService:
 
         bow_grid = topo_grid - float(bow_depth_m)
         prev_floor = None
+        has_overlying_valid = np.zeros((ny, nx), dtype=bool)
         total_coal_m = np.zeros((ny, nx), dtype=float)
         total_rom_t_grid = np.zeros((ny, nx), dtype=float)
         total_waste_m = np.zeros((ny, nx), dtype=float)
@@ -546,13 +547,16 @@ class SeamModelingService:
 
             # Enforce conformable non-crossing stratigraphy below BOW & overlying seam floor
             # Clamp THICKNESS to available space — never push floor_g downward through underlying seams!
-            upper_cap = bow_grid if prev_floor is None else np.minimum(bow_grid, prev_floor - 0.3)
+            # GEO-M5: Only subtract 0.3m interburden standoff where a valid overlying seam actually exists!
+            if prev_floor is None:
+                upper_cap = bow_grid
+            else:
+                upper_cap = np.where(has_overlying_valid, np.minimum(bow_grid, prev_floor - 0.3), bow_grid)
             raw_floor_g = roof_g - thk_g
             roof_clamped = np.minimum(roof_g, upper_cap)
             floor_g = np.minimum(raw_floor_g, roof_clamped)
             eff_thk_g = np.maximum(0.0, roof_clamped - floor_g)
             clamped_cells = int(np.sum(hull_mask & (roof_clamped < roof_g - 1e-6)))
-            prev_floor = np.where(hull_mask, np.minimum(upper_cap, floor_g), prev_floor if prev_floor is not None else floor_g)
 
             # Extrapolation distance check (borehole distance proxy — requires CP review)
             tree = cKDTree(pts_s)
@@ -565,10 +569,24 @@ class SeamModelingService:
             valid_s = hull_mask & (~extrap_mask) & (eff_thk_g >= float(min_mining_thickness_m))
             any_seam_valid |= valid_s
 
-            # Overburden / Interburden thickness above this seam
-            ob_above_g = np.maximum(0.0, (topo_grid - roof_clamped) if prev_floor is None else (
-                (topo_grid - roof_clamped) if sname == ordered_seams[0] else np.maximum(0.0, upper_cap - roof_clamped)
-            ))
+            # Overburden / Interburden thickness above this seam (using pre-update prev_floor)
+            if prev_floor is None or sname == ordered_seams[0]:
+                ob_above_g = np.maximum(0.0, topo_grid - roof_clamped)
+            else:
+                # GEO-M5: Where no valid overlying seam exists, overburden is full depth from topo_grid
+                ob_above_g = np.where(
+                    has_overlying_valid,
+                    np.maximum(0.0, prev_floor - roof_clamped),
+                    np.maximum(0.0, topo_grid - roof_clamped),
+                )
+
+            # GEO-M5: Only advance prev_floor where this seam is actually VALID so absent/pinched upper seams
+            # never erase overburden cover for lower seams!
+            if prev_floor is None:
+                prev_floor = np.where(valid_s, np.minimum(upper_cap, floor_g), topo_grid)
+            else:
+                prev_floor = np.where(valid_s, np.minimum(upper_cap, floor_g), prev_floor)
+            has_overlying_valid |= valid_s
 
             # Stratigraphic roof/floor loss & dilution calculations per valid cell
             rec_thk_g = np.where(valid_s, np.maximum(0.0, eff_thk_g - loss_m_total), 0.0)

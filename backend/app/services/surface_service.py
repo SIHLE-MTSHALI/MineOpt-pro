@@ -180,11 +180,14 @@ class SurfaceService:
         Create a TIN surface from 3D points using Delaunay triangulation.
         Optionally prunes boundary triangles whose longest XY edge exceeds `max_edge_length`.
         """
+        from .spatial_validation import validate_vertices_bounded
+
         if len(points) < 3:
             raise ValueError("At least 3 points required for triangulation")
+        validate_vertices_bounded(points, label="TIN point")
 
         # Convert to numpy array for scipy
-        pts_array = np.array(points)
+        pts_array = np.array(points, dtype=float)
 
         # 2D Delaunay triangulation (on XY plane)
         pts_2d = pts_array[:, :2]
@@ -491,18 +494,18 @@ class SurfaceService:
         bx, by, bz,
         cx, cy, cz
     ) -> float:
-        """Calculate 3D triangle area using cross product."""
-        # Vectors AB and AC
+        """Calculate 3D triangle area using overflow-safe cross product."""
+        from .spatial_validation import validate_finite_derived
+
         abx, aby, abz = bx - ax, by - ay, bz - az
         acx, acy, acz = cx - ax, cy - ay, cz - az
-        
-        # Cross product AB x AC
-        cx = aby * acz - abz * acy
-        cy = abz * acx - abx * acz
-        cz = abx * acy - aby * acx
-        
-        # Area = 0.5 * |cross product|
-        return 0.5 * math.sqrt(cx*cx + cy*cy + cz*cz)
+
+        nx = aby * acz - abz * acy
+        ny = abz * acx - abx * acz
+        nz = abx * acy - aby * acx
+
+        area = 0.5 * math.hypot(nx, ny, nz)
+        return validate_finite_derived(area, label="triangle_area_3d")
     
     # =========================================================================
     # VOLUME CALCULATIONS
@@ -622,6 +625,8 @@ class SurfaceService:
             if min_x >= max_x or min_y >= max_y:
                 return VolumeResult(volume_m3=0.0)
 
+        from .spatial_validation import validate_grid_cell_budget
+        validate_grid_cell_budget(min_x, max_x, min_y, max_y, grid_spacing)
         nx = max(1, math.ceil((max_x - min_x) / grid_spacing))
         ny = max(1, math.ceil((max_y - min_y) / grid_spacing))
 
@@ -761,8 +766,10 @@ class SurfaceService:
             max_y = min(max_y, by1)
         
         if min_x < max_x and min_y < max_y:
-            for i in range(int((max_x - min_x) / grid_spacing) + 1):
-                for j in range(int((max_y - min_y) / grid_spacing) + 1):
+            from .spatial_validation import validate_grid_cell_budget
+            nx_t, ny_t = validate_grid_cell_budget(min_x, max_x, min_y, max_y, grid_spacing)
+            for i in range(nx_t):
+                for j in range(ny_t):
                     x = min_x + i * grid_spacing
                     y = min_y + j * grid_spacing
                     if boundary_prep_t is not None and not boundary_prep_t.covers(_ShPt(x, y)):
@@ -821,10 +828,13 @@ class SurfaceService:
             existing, design, grid_spacing, boundary
         )
         
-        # Apply swell factor to fill volume
+        # Apply swell factor to fill volume and keep net_volume/volume_m3 consistent (GEO-M6)
         result.fill_volume = result.fill_volume * swell_factor
+        result.net_volume = result.cut_volume - result.fill_volume
+        if hasattr(result, "volume_m3"):
+            result.volume_m3 = result.net_volume
         result.swell_factor = swell_factor
-        
+
         return result
     
     def _point_in_polygon(
@@ -956,9 +966,21 @@ class SurfaceService:
         created_by: Optional[str] = None,
         source_type: Optional[str] = None,
         source_reference: Optional[str] = None,
+        commit: bool = True,
     ) -> str:
-        """Save a TIN surface to the database."""
+        """Save a TIN surface to the database (flushing without commit when commit=False)."""
         from ..domain.models_surface import Surface
+        from .spatial_validation import validate_finite_derived, validate_vertices_bounded
+
+        validate_vertices_bounded(surface.to_vertex_list(), label="surface vertex")
+        area_m2 = validate_finite_derived(
+            self.calculate_surface_area(surface), label="surface area_m2"
+        )
+        extent_min, extent_max = surface.get_extent()
+        validate_vertices_bounded(
+            [[extent_min.x, extent_min.y, extent_min.z], [extent_max.x, extent_max.y, extent_max.z]],
+            label="surface extent",
+        )
 
         surface_id = str(uuid.uuid4())
 
@@ -983,11 +1005,14 @@ class SurfaceService:
             surface.to_triangle_list()
         )
         
-        # Calculate area
-        db_surface.area_m2 = self.calculate_surface_area(surface)
+        # Store validated finite area
+        db_surface.area_m2 = area_m2
         
         self.db.add(db_surface)
-        self.db.commit()
+        if commit:
+            self.db.commit()
+        else:
+            self.db.flush()
         
         return surface_id
     
@@ -1059,9 +1084,10 @@ class SurfaceService:
         key_to_idx: Dict[Tuple[int, int], int] = {}
 
         def _reg(p: Tuple[float, float, float]) -> int:
-            px, py, pz = float(p[0]), float(p[1]), float(p[2])
-            if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
-                raise ValueError(f"Non-finite vertex in breakline TIN input: {p!r}")
+            from .spatial_validation import validate_coord_finite_bounded
+            px = validate_coord_finite_bounded(p[0], label="breakline TIN vertex X")
+            py = validate_coord_finite_bounded(p[1], label="breakline TIN vertex Y")
+            pz = validate_coord_finite_bounded(p[2], label="breakline TIN vertex Z")
             k = (int(round(px * 1_000_000)), int(round(py * 1_000_000)))
             existing = key_to_idx.get(k)
             if existing is not None:
@@ -1270,27 +1296,34 @@ class SurfaceService:
             TINSurface.
         """
         from scipy.interpolate import griddata
+        from .spatial_validation import (
+            validate_coord_finite_bounded,
+            validate_grid_cell_budget,
+            validate_vertices_bounded,
+        )
 
         # Gather all known (x, y, z) from contour lines
         known_points = []
         for c in contours:
-            elev = float(c.get("elevation", 0))
+            elev = validate_coord_finite_bounded(c.get("elevation", 0), label="contour elevation")
             for pt in c.get("points", []):
                 x = pt[0]
                 y = pt[1]
-                z = pt[2] if len(pt) > 2 else elev
+                z = elev if (len(pt) <= 2 or pt[2] is None) else pt[2]
                 known_points.append((x, y, z))
 
         if len(known_points) < 3:
             raise ValueError("Not enough contour points for interpolation")
+        validate_vertices_bounded(known_points, label="contour point")
 
-        pts = np.array(known_points)
+        pts = np.array(known_points, dtype=float)
         xy = pts[:, :2]
         z_vals = pts[:, 2]
 
-        # Build regular grid within extent
+        # Build regular grid within extent (with finite/positive spacing & cell budget guard)
         x_min, x_max = float(xy[:, 0].min()), float(xy[:, 0].max())
         y_min, y_max = float(xy[:, 1].min()), float(xy[:, 1].max())
+        validate_grid_cell_budget(x_min, x_max, y_min, y_max, grid_spacing)
 
         grid_x = np.arange(x_min, x_max + grid_spacing, grid_spacing)
         grid_y = np.arange(y_min, y_max + grid_spacing, grid_spacing)
@@ -1332,20 +1365,24 @@ class SurfaceService:
         Builds two triangles per grid cell (upper-left & lower-right)
         and skips cells with nodata. Supports distinct X/Y cell sizes.
         """
+        from .spatial_validation import validate_coord_finite_bounded, validate_finite_positive
+
         nrows, ncols = grid_data.shape
-        dy = float(cell_size_y) if cell_size_y is not None else float(cell_size)
-        if float(cell_size) <= 0.0 or dy <= 0.0 or not math.isfinite(float(cell_size)) or not math.isfinite(dy):
-            raise ValueError(f"Grid cell sizes must be finite and positive (got dx={cell_size}, dy={dy})")
+        dx = validate_finite_positive(cell_size, label="cell_size")
+        dy = validate_finite_positive(cell_size_y if cell_size_y is not None else cell_size, label="cell_size_y")
+        x_origin = validate_coord_finite_bounded(x_origin, label="x_origin")
+        y_origin = validate_coord_finite_bounded(y_origin, label="y_origin")
         vertices: List[Point3D] = []
         idx_map: Dict[Tuple[int, int], int] = {}
 
-        # Build vertex list (skip nodata)
+        # Build vertex list (skip nodata & non-finite values; bound magnitude)
         for r in range(nrows):
             for c in range(ncols):
                 z = float(grid_data[r, c])
-                if z == nodata or np.isnan(z):
+                if z == nodata or not math.isfinite(z):
                     continue
-                x = x_origin + c * cell_size
+                validate_coord_finite_bounded(z, label="grid Z")
+                x = x_origin + c * dx
                 y = y_origin + (nrows - 1 - r) * dy  # rows top-to-bottom
                 idx_map[(r, c)] = len(vertices)
                 vertices.append(Point3D(x=x, y=y, z=z))
