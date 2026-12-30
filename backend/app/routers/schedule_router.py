@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..domain import models_scheduling
 from ..domain.models_schedule_results import DecisionExplanation, ScheduleRunRequest
+from ..services.job_manager import JobConflictError, job_manager
 from ..services.schedule_engine import ScheduleEngine, ScheduleRunConfig
 from ..services.security import UserContext, get_current_user, scope_query_to_user_sites
 
@@ -60,10 +61,10 @@ class ScheduleOptimizeRequest(FiniteBaseModel):
 
 
 def _assert_version_mutable(version: models_scheduling.ScheduleVersion) -> None:
-    if (version.status or "").strip().lower() == "published":
+    if (version.status or "").strip().lower() in {"published", "archived"}:
         raise HTTPException(
             status_code=409,
-            detail="Published schedule versions are immutable. Fork a Draft version to edit or re-optimize.",
+            detail=f"{version.status} schedule versions are immutable. Fork a Draft version to edit or re-optimize.",
         )
 
 
@@ -325,11 +326,38 @@ def _execute_db_backed_run(
     engine = ScheduleEngine(db)
     schedule_type = "FastPass" if mode == "fast" else "FullPass"
     try:
+        job_manager.ensure_no_active_job(db, request.schedule_version_id)
+    except JobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
         run_req = engine.create_run_request(config, schedule_type=schedule_type)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    result = engine.run_fast_pass(config) if mode == "fast" else engine.run_full_pass(config)
+    try:
+        result = job_manager.run_fenced_sync(
+            db,
+            version.site_id,
+            request.schedule_version_id,
+            job_type=f"schedule_{mode}_pass",
+            runner_fn=lambda cc, hook: (
+                engine.run_fast_pass(config, commit=False, cancel_check=cc, solver_register_hook=hook)
+                if mode == "fast"
+                else engine.run_full_pass(config, commit=False, cancel_check=cc, solver_register_hook=hook)
+            ),
+        )
+    except JobConflictError as exc:
+        try:
+            engine.update_run_status(run_req.request_id, "Failed", 100.0, stage="Conflict", error_message=str(exc))
+        except Exception:
+            db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        try:
+            engine.update_run_status(run_req.request_id, "Failed", 100.0, stage="Failed", error_message=str(exc))
+        except Exception:
+            db.rollback()
+        raise
     stats = {
         "tasks_created": result.tasks_created,
         "flows_created": result.flows_created,
@@ -412,6 +440,10 @@ def create_task(version_id: str, task: TaskCreate, db: Session = Depends(get_db)
     if not version:
         raise HTTPException(status_code=404, detail="Schedule version not found")
     _assert_version_mutable(version)
+    try:
+        job_manager.ensure_no_active_job(db, version_id)
+    except JobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     db_task = models_scheduling.Task(
         task_id=str(uuid.uuid4()),
@@ -440,6 +472,10 @@ def update_task(task_id: str, updates: TaskUpdate, db: Session = Depends(get_db)
     )
     if version:
         _assert_version_mutable(version)
+        try:
+            job_manager.ensure_no_active_job(db, version.version_id)
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if updates.resource_id is not None:
         task.resource_id = updates.resource_id
@@ -476,6 +512,10 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
     )
     if version:
         _assert_version_mutable(version)
+        try:
+            job_manager.ensure_no_active_job(db, version.version_id)
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     db.delete(task)
     db.commit()
@@ -485,11 +525,12 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
 @router.post("/versions/{version_id}/publish")
 def publish_version(version_id: str, db: Session = Depends(get_db)):
     """Publish a schedule version (makes it immutable)."""
-    version = (
-        db.query(models_scheduling.ScheduleVersion)
-        .filter(models_scheduling.ScheduleVersion.version_id == version_id)
-        .first()
+    vq = db.query(models_scheduling.ScheduleVersion).filter(
+        models_scheduling.ScheduleVersion.version_id == version_id
     )
+    if db.get_bind() is not None and db.get_bind().dialect.name == "postgresql":
+        vq = vq.with_for_update()
+    version = vq.first()
     if not version:
         raise HTTPException(status_code=404, detail="Schedule version not found")
     if (version.status or "").lower() in {"published", "archived"}:
@@ -497,6 +538,10 @@ def publish_version(version_id: str, db: Session = Depends(get_db)):
             status_code=409,
             detail=f"Schedule version is already '{version.status}' and cannot be re-published.",
         )
+    try:
+        job_manager.ensure_no_active_job(db, version_id)
+    except JobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     task_count = (
         db.query(models_scheduling.Task)
         .filter(models_scheduling.Task.schedule_version_id == version_id)

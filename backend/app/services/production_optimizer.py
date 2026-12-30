@@ -187,9 +187,9 @@ class ProductionOptimizer:
         )
         if not version:
             raise ValueError(f"ScheduleVersion '{config.schedule_version_id}' not found")
-        if (version.status or "").strip().lower() == "published":
+        if (version.status or "").strip().lower() in {"published", "archived"}:
             raise ValueError(
-                "Cannot optimize a Published schedule version; fork a Draft instead."
+                f"Cannot optimize a {version.status} schedule version; fork a Draft instead."
             )
 
         # 1. Resolve SINGLE selected site calendar (CAL-07: never union all site calendars!)
@@ -927,6 +927,18 @@ class ProductionOptimizer:
                         resolved_horizon_end_period_id=periods[-1].period_id,
                         diagnostics=["Optimization cancelled before commit."],
                     )
+                # Re-check version status right before flush/commit in PINNED_ONLY path too (JOB-9-03)
+                sv_pin_q = db.query(ScheduleVersion.status).filter(
+                    ScheduleVersion.version_id == config.schedule_version_id
+                )
+                if db.get_bind() is not None and db.get_bind().dialect.name == "postgresql":
+                    sv_pin_q = sv_pin_q.with_for_update()
+                fresh_pin_status = sv_pin_q.scalar()
+                if fresh_pin_status is None or str(fresh_pin_status).strip().lower() in {"published", "archived"}:
+                    db.rollback()
+                    raise PermissionError(
+                        f"Cannot commit optimization results into {fresh_pin_status} schedule version."
+                    )
                 if commit:
                     db.commit()
                 else:
@@ -1541,6 +1553,18 @@ class ProductionOptimizer:
                 resolved_horizon_start_period_id=periods[0].period_id,
                 resolved_horizon_end_period_id=periods[-1].period_id,
                 diagnostics=["Optimization cancelled before commit."],
+            )
+        # Re-check version status right before flush/commit (JOB-9-03)
+        sv_f_q = db.query(ScheduleVersion.status).filter(
+            ScheduleVersion.version_id == config.schedule_version_id
+        )
+        if db.get_bind() is not None and db.get_bind().dialect.name == "postgresql":
+            sv_f_q = sv_f_q.with_for_update()
+        fresh_status = sv_f_q.scalar()
+        if fresh_status is None or str(fresh_status).strip().lower() in {"published", "archived"}:
+            db.rollback()
+            raise PermissionError(
+                f"Cannot commit optimization results into {fresh_status} schedule version."
             )
         if commit:
             db.commit()

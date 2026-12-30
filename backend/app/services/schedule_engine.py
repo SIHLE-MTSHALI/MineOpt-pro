@@ -215,7 +215,14 @@ class ScheduleEngine:
         self.db.commit()
         return req
 
-    def _run_unified(self, config: ScheduleRunConfig, mode: str) -> ScheduleRunResult:
+    def _run_unified(
+        self,
+        config: ScheduleRunConfig,
+        mode: str,
+        commit: bool = True,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        solver_register_hook: Optional[Callable[[object], None]] = None,
+    ) -> ScheduleRunResult:
         t0 = datetime.utcnow()
         self._emit_progress("Building OR-Tools MILP model", 25.0)
         opt_cfg = ProductionScheduleConfig(
@@ -233,7 +240,13 @@ class ScheduleEngine:
             discount_rate_per_period=config.discount_rate_per_period,
             enforce_full_extraction=config.enforce_full_extraction,
         )
-        res = production_optimizer.optimize(self.db, opt_cfg)
+        res = production_optimizer.optimize(
+            self.db,
+            opt_cfg,
+            commit=commit,
+            cancel_check=cancel_check,
+            solver_register_hook=solver_register_hook,
+        )
         elapsed_ms = round((datetime.utcnow() - t0).total_seconds() * 1000.0, 2)
         self._emit_progress("Done", 100.0)
         return ScheduleRunResult(
@@ -256,10 +269,34 @@ class ScheduleEngine:
             stage_timings={"ortools_milp_ms": elapsed_ms},
         )
 
-    def run_fast_pass(self, config: ScheduleRunConfig) -> ScheduleRunResult:
+    def run_fast_pass(
+        self,
+        config: ScheduleRunConfig,
+        commit: bool = True,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        solver_register_hook: Optional[Callable[[object], None]] = None,
+    ) -> ScheduleRunResult:
         """Execute FastPass (<5s time-limited) OR-Tools MILP optimization."""
-        return self._run_unified(config, mode="fast")
+        return self._run_unified(
+            config,
+            mode="fast",
+            commit=commit,
+            cancel_check=cancel_check,
+            solver_register_hook=solver_register_hook,
+        )
 
-    def run_full_pass(self, config: ScheduleRunConfig) -> ScheduleRunResult:
+    def run_full_pass(
+        self,
+        config: ScheduleRunConfig,
+        commit: bool = True,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        solver_register_hook: Optional[Callable[[object], None]] = None,
+    ) -> ScheduleRunResult:
         """Execute FullPass OR-Tools MILP optimization."""
-        return self._run_unified(config, mode="full")
+        return self._run_unified(
+            config,
+            mode="full",
+            commit=commit,
+            cancel_check=cancel_check,
+            solver_register_hook=solver_register_hook,
+        )

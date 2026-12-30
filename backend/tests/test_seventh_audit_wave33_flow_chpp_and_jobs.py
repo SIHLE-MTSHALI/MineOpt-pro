@@ -228,6 +228,7 @@ def test_db_backed_optimization_jobs_auth_idempotency_conflict_and_resolved_para
     # Verify DB-backed row persists and per-version active-job conflict returns 409
     with SessionLocal() as db:
         assert db.query(OptimizationJob).filter(OptimizationJob.job_id == job_id).first() is not None
+        now_utc = datetime.utcnow()
         active = OptimizationJob(
             job_id=str(uuid.uuid4()),
             site_id=ids["s1"],
@@ -236,6 +237,11 @@ def test_db_backed_optimization_jobs_auth_idempotency_conflict_and_resolved_para
             status="running",
             progress_pct=20.0,
             message="Busy",
+            worker_id="w33-live-worker",
+            fencing_token=1,
+            started_at=now_utc,
+            heartbeat_at=now_utc,
+            lease_expires_at=now_utc + timedelta(minutes=5),
         )
         db.add(active)
         db.commit()
