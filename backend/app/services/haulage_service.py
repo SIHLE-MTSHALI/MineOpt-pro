@@ -124,6 +124,8 @@ class HaulageService:
             raise ValueError(
                 f"Unknown truck model '{truck_model}'. Available models: {sorted(TRUCK_LIBRARY.keys())}"
             )
+        from .spatial_validation import validate_vertices_bounded
+        validate_vertices_bounded(vertices_3d, label="haul vertex")
         for idx, pt in enumerate(vertices_3d):
             if len(pt) < 2:
                 raise ValueError(f"Haul vertex {idx + 1} must have at least X and Y coordinates")

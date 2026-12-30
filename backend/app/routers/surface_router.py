@@ -166,12 +166,12 @@ def create_surface_from_points(
         )
         tin.seam_name = request.seam_name
         
-        # Save to database
-        surface_id = service.save_surface(tin, request.site_id)
+        # Save to database atomically: validate response before commit
+        surface_id = service.save_surface(tin, request.site_id, commit=False)
         
         extent_min, extent_max = tin.get_extent()
         
-        return SurfaceResponse(
+        resp = SurfaceResponse(
             surface_id=surface_id,
             name=tin.name,
             surface_type=tin.surface_type,
@@ -183,10 +183,17 @@ def create_surface_from_points(
             extent_max=[extent_max.x, extent_max.y, extent_max.z],
             created_at=datetime.utcnow()
         )
+        db.commit()
+        return resp
         
+    except HTTPException:
+        db.rollback()
+        raise
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to create surface: {str(e)}")
 
 
@@ -233,8 +240,23 @@ def create_surface_from_file(
             surface_type=surface_type
         )
         
-        # Save to database
-        surface_id = service.save_surface(tin, site_id)
+        # Save to database atomically: validate response before commit
+        surface_id = service.save_surface(tin, site_id, commit=False)
+        extent_min, extent_max = tin.get_extent()
+        # Validate finiteness via SurfaceResponse before committing
+        SurfaceResponse(
+            surface_id=surface_id,
+            name=name,
+            surface_type=surface_type,
+            seam_name=tin.seam_name,
+            vertex_count=tin.vertex_count,
+            triangle_count=tin.triangle_count,
+            area_m2=service.calculate_surface_area(tin),
+            extent_min=[extent_min.x, extent_min.y, extent_min.z],
+            extent_max=[extent_max.x, extent_max.y, extent_max.z],
+            created_at=datetime.utcnow(),
+        )
+        db.commit()
         
         return {
             "surface_id": surface_id,
@@ -246,8 +268,13 @@ def create_surface_from_file(
         }
         
     except HTTPException:
+        db.rollback()
         raise
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -361,12 +388,15 @@ def calculate_volume_between(
     if request.boundary:
         boundary = [(p[0], p[1]) for p in request.boundary]
     
-    result = service.calculate_volume_between_surfaces(
-        upper=upper,
-        lower=lower,
-        grid_spacing=request.grid_spacing,
-        boundary=boundary
-    )
+    try:
+        result = service.calculate_volume_between_surfaces(
+            upper=upper,
+            lower=lower,
+            grid_spacing=request.grid_spacing,
+            boundary=boundary
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     
     # Calculate tonnage
     result.tonnage = result.volume_m3 * request.density_t_m3
@@ -404,15 +434,18 @@ def calculate_seam_tonnage(
     if request.boundary:
         boundary = [(p[0], p[1]) for p in request.boundary]
     
-    result = service.calculate_seam_tonnage(
-        roof=roof,
-        floor=floor,
-        density_t_m3=request.density_t_m3,
-        mining_loss_pct=request.mining_loss_pct,
-        yield_pct=request.yield_pct,
-        grid_spacing=request.grid_spacing,
-        boundary=boundary
-    )
+    try:
+        result = service.calculate_seam_tonnage(
+            roof=roof,
+            floor=floor,
+            density_t_m3=request.density_t_m3,
+            mining_loss_pct=request.mining_loss_pct,
+            yield_pct=request.yield_pct,
+            grid_spacing=request.grid_spacing,
+            boundary=boundary
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     
     return SeamTonnageResponse(
         in_situ_tonnes=result.in_situ_tonnes,
@@ -606,10 +639,10 @@ def create_surface_with_breaklines(
             surface_type=request.surface_type,
         )
 
-        surface_id = service.save_surface(tin, request.site_id)
+        surface_id = service.save_surface(tin, request.site_id, commit=False)
         extent_min, extent_max = tin.get_extent()
 
-        return SurfaceResponse(
+        resp = SurfaceResponse(
             surface_id=surface_id,
             name=tin.name,
             surface_type=tin.surface_type,
@@ -621,10 +654,17 @@ def create_surface_with_breaklines(
             extent_max=[extent_max.x, extent_max.y, extent_max.z],
             created_at=datetime.utcnow(),
         )
+        db.commit()
+        return resp
 
+    except HTTPException:
+        db.rollback()
+        raise
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to create surface: {str(e)}")
 
 
@@ -649,10 +689,10 @@ def create_surface_from_contours(
             surface_type=request.surface_type,
         )
 
-        surface_id = service.save_surface(tin, request.site_id)
+        surface_id = service.save_surface(tin, request.site_id, commit=False)
         extent_min, extent_max = tin.get_extent()
 
-        return SurfaceResponse(
+        resp = SurfaceResponse(
             surface_id=surface_id,
             name=tin.name,
             surface_type=tin.surface_type,
@@ -664,10 +704,17 @@ def create_surface_from_contours(
             extent_max=[extent_max.x, extent_max.y, extent_max.z],
             created_at=datetime.utcnow(),
         )
+        db.commit()
+        return resp
 
+    except HTTPException:
+        db.rollback()
+        raise
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to create surface: {str(e)}")
 
 
@@ -698,10 +745,10 @@ def create_surface_from_grid(
             surface_type=request.surface_type,
         )
 
-        surface_id = service.save_surface(tin, request.site_id)
+        surface_id = service.save_surface(tin, request.site_id, commit=False)
         extent_min, extent_max = tin.get_extent()
 
-        return SurfaceResponse(
+        resp = SurfaceResponse(
             surface_id=surface_id,
             name=tin.name,
             surface_type=tin.surface_type,
@@ -713,10 +760,17 @@ def create_surface_from_grid(
             extent_max=[extent_max.x, extent_max.y, extent_max.z],
             created_at=datetime.utcnow(),
         )
+        db.commit()
+        return resp
 
+    except HTTPException:
+        db.rollback()
+        raise
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to create surface: {str(e)}")
 
 
@@ -767,194 +821,208 @@ def import_surface_file(
     surf_name = (name or os.path.splitext(filename)[0]).strip()
     tin = None
 
-    if ext == ".dxf":
-        from ..services.dxf_service import DXFEntityType
+    try:
+        if ext == ".dxf":
+            from ..services.dxf_service import DXFEntityType
 
-        dxf_svc = get_dxf_service()
-        parsed = dxf_svc.parse_bytes(raw, filename)
-        verts: List[Tuple[float, float, float]] = []
-        tris: List[Tuple[int, int, int]] = []
-        v_map: Dict[Tuple[float, float, float], int] = {}
+            dxf_svc = get_dxf_service()
+            parsed = dxf_svc.parse_bytes(raw, filename)
+            verts: List[Tuple[float, float, float]] = []
+            tris: List[Tuple[int, int, int]] = []
+            v_map: Dict[Tuple[float, float, float], int] = {}
 
-        def _add_v(pt: Tuple[float, float, float]) -> int:
-            key = (round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(pt[2]), 4))
-            if key not in v_map:
-                v_map[key] = len(verts)
-                verts.append((float(pt[0]), float(pt[1]), float(pt[2])))
-            return v_map[key]
+            def _add_v(pt: Tuple[float, float, float]) -> int:
+                key = (round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(pt[2]), 4))
+                if key not in v_map:
+                    v_map[key] = len(verts)
+                    verts.append((float(pt[0]), float(pt[1]), float(pt[2])))
+                return v_map[key]
 
-        import math as _math_dxf
-        fallback_pts: List[Tuple[float, float, float]] = []
-        for ent in getattr(parsed, "entities", []) or []:
-            e_pts = [(float(p.x), float(p.y), float(p.z)) for p in (getattr(ent, "points", []) or [])]
-            if any(not (_math_dxf.isfinite(px) and _math_dxf.isfinite(py) and _math_dxf.isfinite(pz)) for px, py, pz in e_pts):
-                raise HTTPException(status_code=422, detail="DXF surface contains non-finite coordinates (NaN/Inf)")
-            if ent.entity_type == DXFEntityType.FACE3D and len(e_pts) >= 3:
-                idxs = [_add_v(p) for p in e_pts]
-                tris.append((idxs[0], idxs[1], idxs[2]))
-                if len(idxs) == 4 and idxs[3] != idxs[2]:
-                    tris.append((idxs[0], idxs[2], idxs[3]))
-            else:
-                fallback_pts.extend(e_pts)
+            import math as _math_dxf
+            fallback_pts: List[Tuple[float, float, float]] = []
+            for ent in getattr(parsed, "entities", []) or []:
+                e_pts = [(float(p.x), float(p.y), float(p.z)) for p in (getattr(ent, "points", []) or [])]
+                if any(not (_math_dxf.isfinite(px) and _math_dxf.isfinite(py) and _math_dxf.isfinite(pz)) for px, py, pz in e_pts):
+                    raise HTTPException(status_code=422, detail="DXF surface contains non-finite coordinates (NaN/Inf)")
+                if ent.entity_type == DXFEntityType.FACE3D and len(e_pts) >= 3:
+                    idxs = [_add_v(p) for p in e_pts]
+                    tris.append((idxs[0], idxs[1], idxs[2]))
+                    if len(idxs) == 4 and idxs[3] != idxs[2]:
+                        tris.append((idxs[0], idxs[2], idxs[3]))
+                else:
+                    fallback_pts.extend(e_pts)
 
-        if tris:
-            tin = TINSurface(
-                name=surf_name,
-                surface_type=surface_type,
-                vertices=[Point3D(*v) for v in verts],
-                triangles=[],
-            )
-            from ..services.surface_service import Triangle
-            tin.triangles = [Triangle(a, b, c) for a, b, c in tris]
-        else:
-            if len(fallback_pts) < 3:
-                raise HTTPException(status_code=400, detail="DXF contains no 3DFACE meshes or >= 3 3D points")
-            tin = svc.create_tin_from_points(fallback_pts, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
-
-    elif ext in {".asc", ".grd"}:
-        ascii_svc = get_ascii_grid_service()
-        parsed_res = ascii_svc.parse_asc_bytes(raw, filename)
-        if not parsed_res.success or parsed_res.grid is None:
-            detail = "; ".join(parsed_res.errors) if parsed_res.errors else "Failed to parse ASCII grid"
-            raise HTTPException(status_code=400, detail=detail)
-        parsed_grid = parsed_res.grid
-        tin = svc.create_tin_from_grid(
-            grid_data=np.array(parsed_grid.data, dtype=float),
-            x_origin=parsed_grid.xllcorner + 0.5 * parsed_grid.cellsize,
-            y_origin=parsed_grid.yllcorner + 0.5 * parsed_grid.cellsize,
-            cell_size=parsed_grid.cellsize,
-            nodata=parsed_grid.nodata_value,
-            name=surf_name,
-            surface_type=surface_type,
-        )
-
-    elif ext == ".xml":
-        xml_text = raw.decode("utf-8", errors="ignore")
-        upper_xml = xml_text.upper()
-        if "<!DOCTYPE" in upper_xml or "<!ENTITY" in upper_xml:
-            raise HTTPException(
-                status_code=400,
-                detail="LandXML files containing DOCTYPE or ENTITY declarations are not permitted.",
-            )
-        root = ET.fromstring(xml_text)
-        pts_list: List[Tuple[float, float, float]] = []
-        id_to_idx: Dict[str, int] = {}
-        tris_list: List[Tuple[int, int, int]] = []
-        import math as _math_xml
-        for elem in root.iter():
-            tag = elem.tag.split("}")[-1]
-            if tag == "P" and elem.text:
-                try:
-                    parts = [float(x) for x in elem.text.strip().split()]
-                except ValueError as exc:
-                    raise HTTPException(status_code=422, detail="LandXML <P> vertex contains non-numeric coordinates") from exc
-                if len(parts) >= 3:
-                    if not (_math_xml.isfinite(parts[0]) and _math_xml.isfinite(parts[1]) and _math_xml.isfinite(parts[2])):
-                        raise HTTPException(status_code=422, detail="LandXML surface contains non-finite coordinates (NaN/Inf)")
-                    # LandXML order is typically Northing Easting Elevation
-                    pid = elem.attrib.get("id", str(len(pts_list)))
-                    id_to_idx[pid] = len(pts_list)
-                    pts_list.append((parts[1], parts[0], parts[2]))
-            elif tag == "F" and elem.text:
-                pids = elem.text.strip().split()
-                if len(pids) == 3 and all(p in id_to_idx for p in pids):
-                    tris_list.append((id_to_idx[pids[0]], id_to_idx[pids[1]], id_to_idx[pids[2]]))
-        if tris_list:
-            from ..services.surface_service import Triangle
-            tin = TINSurface(
-                name=surf_name,
-                surface_type=surface_type,
-                vertices=[Point3D(*v) for v in pts_list],
-                triangles=[Triangle(a, b, c) for a, b, c in tris_list],
-            )
-        elif len(pts_list) >= 3:
-            tin = svc.create_tin_from_points(pts_list, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
-        else:
-            raise HTTPException(status_code=400, detail="LandXML file contains no surface <P>/<F> geometry")
-
-    elif ext in {".tif", ".tiff"}:
-        try:
-            import rasterio
-            from rasterio.io import MemoryFile
-            with MemoryFile(raw) as memfile, memfile.open() as src:
-                step = max(1, max(src.width, src.height) // 160)
-                out_h = max(2, src.height // step)
-                out_w = max(2, src.width // step)
-                arr = src.read(1, out_shape=(out_h, out_w)).astype(float)
-                if src.nodata is not None:
-                    arr = np.where(arr == src.nodata, np.nan, arr)
-                if abs(float(src.transform.b)) > 1e-6 or abs(float(src.transform.d)) > 1e-6:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="Rotated/sheared GeoTIFF transforms are not supported for direct grid import; reproject to north-up first.",
-                    )
-                if float(src.transform.e) > 0:
-                    arr = np.flipud(arr)
-                if float(src.transform.a) < 0:
-                    arr = np.fliplr(arr)
-                import math as _math_tif
-                b = src.bounds
-                min_bx, max_bx = min(float(b.left), float(b.right)), max(float(b.left), float(b.right))
-                min_by, max_by = min(float(b.bottom), float(b.top)), max(float(b.bottom), float(b.top))
-                if not all(_math_tif.isfinite(v) for v in (min_bx, max_bx, min_by, max_by)):
-                    raise HTTPException(status_code=422, detail="GeoTIFF bounds contain non-finite values")
-                dx = (max_bx - min_bx) / max(out_w, 1)
-                dy = (max_by - min_by) / max(out_h, 1)
-                if not (_math_tif.isfinite(dx) and _math_tif.isfinite(dy) and dx > 0.0 and dy > 0.0):
-                    raise HTTPException(status_code=422, detail="GeoTIFF resolution must be finite and positive")
-                if np.any(np.isinf(arr)):
-                    raise HTTPException(status_code=422, detail="GeoTIFF raster contains infinite elevation values")
-                tin = svc.create_tin_from_grid(
-                    grid_data=arr,
-                    x_origin=min_bx + 0.5 * dx,
-                    y_origin=min_by + 0.5 * dy,
-                    cell_size=dx,
-                    cell_size_y=dy,
-                    nodata=float(-9999.0),
+            if tris:
+                tin = TINSurface(
                     name=surf_name,
                     surface_type=surface_type,
+                    vertices=[Point3D(*v) for v in verts],
+                    triangles=[],
                 )
-        except ImportError as exc:
-            raise HTTPException(status_code=501, detail="rasterio unavailable for GeoTIFF DEM import") from exc
+                from ..services.surface_service import Triangle
+                tin.triangles = [Triangle(a, b, c) for a, b, c in tris]
+            else:
+                if len(fallback_pts) < 3:
+                    raise HTTPException(status_code=400, detail="DXF contains no 3DFACE meshes or >= 3 3D points")
+                tin = svc.create_tin_from_points(fallback_pts, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
 
-    else:
-        # CSV / XYZ / TXT survey points
-        text = raw.decode("utf-8", errors="ignore")
-        pts_csv: List[Tuple[float, float, float]] = []
-        import math as _math
-        for line in io.StringIO(text):
-            line_s = line.strip()
-            if not line_s or line_s.startswith("#"):
-                continue
-            sep = "," if "," in line_s else None
-            toks = [t.strip() for t in (line_s.split(sep) if sep else line_s.split())]
-            if len(toks) < 3:
-                continue
+        elif ext in {".asc", ".grd"}:
+            ascii_svc = get_ascii_grid_service()
+            parsed_res = ascii_svc.parse_asc_bytes(raw, filename)
+            if not parsed_res.success or parsed_res.grid is None:
+                detail = "; ".join(parsed_res.errors) if parsed_res.errors else "Failed to parse ASCII grid"
+                raise HTTPException(status_code=400, detail=detail)
+            parsed_grid = parsed_res.grid
+            tin = svc.create_tin_from_grid(
+                grid_data=np.array(parsed_grid.data, dtype=float),
+                x_origin=parsed_grid.xllcorner + 0.5 * parsed_grid.cellsize,
+                y_origin=parsed_grid.yllcorner + 0.5 * parsed_grid.cellsize,
+                cell_size=parsed_grid.cellsize,
+                nodata=parsed_grid.nodata_value,
+                name=surf_name,
+                surface_type=surface_type,
+            )
+
+        elif ext == ".xml":
+            xml_text = raw.decode("utf-8", errors="ignore")
+            upper_xml = xml_text.upper()
+            if "<!DOCTYPE" in upper_xml or "<!ENTITY" in upper_xml:
+                raise HTTPException(
+                    status_code=400,
+                    detail="LandXML files containing DOCTYPE or ENTITY declarations are not permitted.",
+                )
+            root = ET.fromstring(xml_text)
+            pts_list: List[Tuple[float, float, float]] = []
+            id_to_idx: Dict[str, int] = {}
+            tris_list: List[Tuple[int, int, int]] = []
+            import math as _math_xml
+            for elem in root.iter():
+                tag = elem.tag.split("}")[-1]
+                if tag == "P" and elem.text:
+                    try:
+                        parts = [float(x) for x in elem.text.strip().split()]
+                    except ValueError as exc:
+                        raise HTTPException(status_code=422, detail="LandXML <P> vertex contains non-numeric coordinates") from exc
+                    if len(parts) >= 3:
+                        if not (_math_xml.isfinite(parts[0]) and _math_xml.isfinite(parts[1]) and _math_xml.isfinite(parts[2])):
+                            raise HTTPException(status_code=422, detail="LandXML surface contains non-finite coordinates (NaN/Inf)")
+                        # LandXML order is typically Northing Easting Elevation
+                        pid = elem.attrib.get("id", str(len(pts_list)))
+                        id_to_idx[pid] = len(pts_list)
+                        pts_list.append((parts[1], parts[0], parts[2]))
+                elif tag == "F" and elem.text:
+                    pids = elem.text.strip().split()
+                    if len(pids) == 3 and all(p in id_to_idx for p in pids):
+                        tris_list.append((id_to_idx[pids[0]], id_to_idx[pids[1]], id_to_idx[pids[2]]))
+            if tris_list:
+                from ..services.surface_service import Triangle
+                tin = TINSurface(
+                    name=surf_name,
+                    surface_type=surface_type,
+                    vertices=[Point3D(*v) for v in pts_list],
+                    triangles=[Triangle(a, b, c) for a, b, c in tris_list],
+                )
+            elif len(pts_list) >= 3:
+                tin = svc.create_tin_from_points(pts_list, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
+            else:
+                raise HTTPException(status_code=400, detail="LandXML file contains no surface <P>/<F> geometry")
+
+        elif ext in {".tif", ".tiff"}:
             try:
-                xv, yv, zv = float(toks[0]), float(toks[1]), float(toks[2])
-            except ValueError:
-                continue
-            if not (_math.isfinite(xv) and _math.isfinite(yv) and _math.isfinite(zv)):
-                raise HTTPException(status_code=422, detail="CSV/XYZ surface file contains non-finite coordinates (NaN/Inf)")
-            pts_csv.append((xv, yv, zv))
-        if len(pts_csv) < 3:
-            raise HTTPException(status_code=400, detail="CSV/XYZ requires at least 3 valid (X, Y, Z) rows")
-        tin = svc.create_tin_from_points(pts_csv, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
+                import rasterio
+                from rasterio.io import MemoryFile
+                with MemoryFile(raw) as memfile, memfile.open() as src:
+                    step = max(1, max(src.width, src.height) // 160)
+                    out_h = max(2, src.height // step)
+                    out_w = max(2, src.width // step)
+                    arr = src.read(1, out_shape=(out_h, out_w)).astype(float)
+                    if src.nodata is not None:
+                        arr = np.where(arr == src.nodata, np.nan, arr)
+                    if abs(float(src.transform.b)) > 1e-6 or abs(float(src.transform.d)) > 1e-6:
+                        raise HTTPException(
+                            status_code=422,
+                            detail="Rotated/sheared GeoTIFF transforms are not supported for direct grid import; reproject to north-up first.",
+                        )
+                    if float(src.transform.e) > 0:
+                        arr = np.flipud(arr)
+                    if float(src.transform.a) < 0:
+                        arr = np.fliplr(arr)
+                    import math as _math_tif
+                    b = src.bounds
+                    min_bx, max_bx = min(float(b.left), float(b.right)), max(float(b.left), float(b.right))
+                    min_by, max_by = min(float(b.bottom), float(b.top)), max(float(b.bottom), float(b.top))
+                    if not all(_math_tif.isfinite(v) for v in (min_bx, max_bx, min_by, max_by)):
+                        raise HTTPException(status_code=422, detail="GeoTIFF bounds contain non-finite values")
+                    dx = (max_bx - min_bx) / max(out_w, 1)
+                    dy = (max_by - min_by) / max(out_h, 1)
+                    if not (_math_tif.isfinite(dx) and _math_tif.isfinite(dy) and dx > 0.0 and dy > 0.0):
+                        raise HTTPException(status_code=422, detail="GeoTIFF resolution must be finite and positive")
+                    if np.any(np.isinf(arr)):
+                        raise HTTPException(status_code=422, detail="GeoTIFF raster contains infinite elevation values")
+                    tin = svc.create_tin_from_grid(
+                        grid_data=arr,
+                        x_origin=min_bx + 0.5 * dx,
+                        y_origin=min_by + 0.5 * dy,
+                        cell_size=dx,
+                        cell_size_y=dy,
+                        nodata=float(-9999.0),
+                        name=surf_name,
+                        surface_type=surface_type,
+                    )
+            except ImportError as exc:
+                raise HTTPException(status_code=501, detail="rasterio unavailable for GeoTIFF DEM import") from exc
 
-    surface_id = svc.save_surface(tin, site_id, source_type=ext.lstrip("."), source_reference=filename)
-    extent_min, extent_max = tin.get_extent()
-    return SurfaceResponse(
-        surface_id=surface_id,
-        name=tin.name,
-        surface_type=tin.surface_type,
-        seam_name=tin.seam_name,
-        vertex_count=tin.vertex_count,
-        triangle_count=tin.triangle_count,
-        area_m2=svc.calculate_surface_area(tin),
-        extent_min=[extent_min.x, extent_min.y, extent_min.z],
-        extent_max=[extent_max.x, extent_max.y, extent_max.z],
-        source_type=ext.lstrip("."),
-        source_reference=filename,
-        created_at=datetime.utcnow(),
-    )
+        else:
+            # CSV / XYZ / TXT survey points
+            text = raw.decode("utf-8", errors="ignore")
+            pts_csv: List[Tuple[float, float, float]] = []
+            import math as _math
+            for line in io.StringIO(text):
+                line_s = line.strip()
+                if not line_s or line_s.startswith("#"):
+                    continue
+                sep = "," if "," in line_s else None
+                toks = [t.strip() for t in (line_s.split(sep) if sep else line_s.split())]
+                if len(toks) < 3:
+                    continue
+                try:
+                    xv, yv, zv = float(toks[0]), float(toks[1]), float(toks[2])
+                except ValueError:
+                    continue
+                if not (_math.isfinite(xv) and _math.isfinite(yv) and _math.isfinite(zv)):
+                    raise HTTPException(status_code=422, detail="CSV/XYZ surface file contains non-finite coordinates (NaN/Inf)")
+                pts_csv.append((xv, yv, zv))
+            if len(pts_csv) < 3:
+                raise HTTPException(status_code=400, detail="CSV/XYZ requires at least 3 valid (X, Y, Z) rows")
+            tin = svc.create_tin_from_points(pts_csv, name=surf_name, surface_type=surface_type, max_edge_length=max_edge_length)
+
+        surface_id = svc.save_surface(
+            tin, site_id, source_type=ext.lstrip("."), source_reference=filename, commit=False
+        )
+        extent_min, extent_max = tin.get_extent()
+        resp = SurfaceResponse(
+            surface_id=surface_id,
+            name=tin.name,
+            surface_type=tin.surface_type,
+            seam_name=tin.seam_name,
+            vertex_count=tin.vertex_count,
+            triangle_count=tin.triangle_count,
+            area_m2=svc.calculate_surface_area(tin),
+            extent_min=[extent_min.x, extent_min.y, extent_min.z],
+            extent_max=[extent_max.x, extent_max.y, extent_max.z],
+            source_type=ext.lstrip("."),
+            source_reference=filename,
+            created_at=datetime.utcnow(),
+        )
+        db.commit()
+        return resp
+    except HTTPException:
+        db.rollback()
+        raise
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to import surface: {str(exc)}") from exc
 

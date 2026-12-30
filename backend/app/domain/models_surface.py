@@ -218,19 +218,21 @@ class CADString(Base):
     
     @property
     def length(self) -> float:
-        """Calculate polyline length."""
+        """Calculate polyline length using overflow-safe math.hypot."""
+        import math
+
         total = 0.0
         verts = self.vertices
         for i in range(len(verts) - 1):
-            dx = verts[i+1][0] - verts[i][0]
-            dy = verts[i+1][1] - verts[i][1]
-            dz = verts[i+1][2] - verts[i][2]
-            total += (dx*dx + dy*dy + dz*dz) ** 0.5
+            dx = float(verts[i+1][0]) - float(verts[i][0])
+            dy = float(verts[i+1][1]) - float(verts[i][1])
+            dz = (float(verts[i+1][2]) - float(verts[i][2])) if (len(verts[i+1]) > 2 and len(verts[i]) > 2) else 0.0
+            total += math.hypot(dx, dy, dz)
         if self.is_closed and len(verts) > 2:
-            dx = verts[0][0] - verts[-1][0]
-            dy = verts[0][1] - verts[-1][1]
-            dz = verts[0][2] - verts[-1][2]
-            total += (dx*dx + dy*dy + dz*dz) ** 0.5
+            dx = float(verts[0][0]) - float(verts[-1][0])
+            dy = float(verts[0][1]) - float(verts[-1][1])
+            dz = (float(verts[0][2]) - float(verts[-1][2])) if (len(verts[0]) > 2 and len(verts[-1]) > 2) else 0.0
+            total += math.hypot(dx, dy, dz)
         return total
 
 

@@ -48,17 +48,12 @@ class Vertex:
         return (self.x, self.y, self.z)
     
     def distance_to(self, other: 'Vertex') -> float:
-        """Calculate 3D distance to another vertex."""
-        dx = self.x - other.x
-        dy = self.y - other.y
-        dz = self.z - other.z
-        return math.sqrt(dx*dx + dy*dy + dz*dz)
+        """Calculate 3D distance to another vertex (overflow-safe)."""
+        return math.hypot(self.x - other.x, self.y - other.y, self.z - other.z)
     
     def distance_2d_to(self, other: 'Vertex') -> float:
-        """Calculate 2D (XY) distance to another vertex."""
-        dx = self.x - other.x
-        dy = self.y - other.y
-        return math.sqrt(dx*dx + dy*dy)
+        """Calculate 2D (XY) distance to another vertex (overflow-safe)."""
+        return math.hypot(self.x - other.x, self.y - other.y)
 
 
 @dataclass
@@ -69,41 +64,45 @@ class StringGeometry:
     
     @property
     def length_3d(self) -> float:
-        """Calculate 3D polyline length."""
+        """Calculate 3D polyline length (overflow-safe)."""
         if len(self.vertices) < 2:
             return 0.0
         
         total = 0.0
         for i in range(len(self.vertices) - 1):
-            dx = self.vertices[i+1][0] - self.vertices[i][0]
-            dy = self.vertices[i+1][1] - self.vertices[i][1]
-            dz = self.vertices[i+1][2] - self.vertices[i][2]
-            total += math.sqrt(dx*dx + dy*dy + dz*dz)
+            total += math.hypot(
+                self.vertices[i+1][0] - self.vertices[i][0],
+                self.vertices[i+1][1] - self.vertices[i][1],
+                self.vertices[i+1][2] - self.vertices[i][2],
+            )
         
         if self.is_closed and len(self.vertices) > 2:
-            dx = self.vertices[0][0] - self.vertices[-1][0]
-            dy = self.vertices[0][1] - self.vertices[-1][1]
-            dz = self.vertices[0][2] - self.vertices[-1][2]
-            total += math.sqrt(dx*dx + dy*dy + dz*dz)
+            total += math.hypot(
+                self.vertices[0][0] - self.vertices[-1][0],
+                self.vertices[0][1] - self.vertices[-1][1],
+                self.vertices[0][2] - self.vertices[-1][2],
+            )
         
         return total
     
     @property
     def length_2d(self) -> float:
-        """Calculate 2D (XY) polyline length."""
+        """Calculate 2D (XY) polyline length (overflow-safe)."""
         if len(self.vertices) < 2:
             return 0.0
         
         total = 0.0
         for i in range(len(self.vertices) - 1):
-            dx = self.vertices[i+1][0] - self.vertices[i][0]
-            dy = self.vertices[i+1][1] - self.vertices[i][1]
-            total += math.sqrt(dx*dx + dy*dy)
+            total += math.hypot(
+                self.vertices[i+1][0] - self.vertices[i][0],
+                self.vertices[i+1][1] - self.vertices[i][1],
+            )
         
         if self.is_closed and len(self.vertices) > 2:
-            dx = self.vertices[0][0] - self.vertices[-1][0]
-            dy = self.vertices[0][1] - self.vertices[-1][1]
-            total += math.sqrt(dx*dx + dy*dy)
+            total += math.hypot(
+                self.vertices[0][0] - self.vertices[-1][0],
+                self.vertices[0][1] - self.vertices[-1][1],
+            )
         
         return total
     
@@ -222,6 +221,8 @@ class CADStringService:
         """
         if len(vertices) < 2:
             raise ValueError("At least 2 vertices required")
+        from .spatial_validation import validate_vertices_bounded
+        validate_vertices_bounded(vertices, label="CAD string vertex")
         
         if surface_id:
             from ..domain.models_surface import Surface
@@ -384,6 +385,8 @@ class CADStringService:
         
         if len(vertices) < 2:
             raise ValueError("At least 2 vertices required")
+        from .spatial_validation import validate_vertices_bounded
+        validate_vertices_bounded(vertices, label="CAD string vertex")
         
         string.vertex_data = [list(v) for v in vertices]
         string.updated_at = datetime.datetime.utcnow()
@@ -413,6 +416,9 @@ class CADStringService:
             if y is None or z is None:
                 raise ValueError("Vertex requires x, y, z coordinates")
             vx, vy, vz = float(x), float(y), float(z)
+
+        from .spatial_validation import validate_vertices_bounded
+        validate_vertices_bounded([(vx, vy, vz)], label="CAD string vertex")
 
         vertices.insert(index, [vx, vy, vz])
         string.vertex_data = vertices
@@ -456,6 +462,9 @@ class CADStringService:
         if index < 0 or index >= len(vertices):
             raise ValueError(f"Index {index} out of range")
         
+        from .spatial_validation import validate_vertices_bounded
+        validate_vertices_bounded([(x, y, z)], label="CAD string vertex")
+
         vertices[index] = [x, y, z]
         string.vertex_data = vertices
         string.updated_at = datetime.datetime.utcnow()
@@ -836,6 +845,10 @@ class CADStringService:
         Returns:
             Success status
         """
+        from .spatial_validation import validate_finite_positive
+        max_seg = validate_finite_positive(max_segment_length, label="max_segment_length")
+        MAX_DENSIFY_SEGMENTS = 100_000
+
         string = self.get_string(string_id)
         if not string:
             return False
@@ -845,20 +858,27 @@ class CADStringService:
             return False
         
         new_vertices = [vertices[0]]
+        added_total = 0
         
         for i in range(len(vertices) - 1):
             p1 = vertices[i]
             p2 = vertices[i + 1]
             
-            # Calculate segment length
+            # Calculate segment length (overflow-safe)
             dx = p2[0] - p1[0]
             dy = p2[1] - p1[1]
             dz = p2[2] - p1[2]
-            length = math.sqrt(dx*dx + dy*dy + dz*dz)
+            length = math.hypot(dx, dy, dz)
             
-            if length > max_segment_length:
+            if length > max_seg:
+                if length > (MAX_DENSIFY_SEGMENTS - added_total) * max_seg:
+                    raise ValueError(
+                        f"Densification would exceed safe limit of {MAX_DENSIFY_SEGMENTS:,} vertices. "
+                        "Increase max_segment_length."
+                    )
                 # Add intermediate points
-                n_segments = math.ceil(length / max_segment_length)
+                n_segments = math.ceil(length / max_seg)
+                added_total += max(0, n_segments - 1)
                 for j in range(1, n_segments):
                     t = j / n_segments
                     new_vertices.append((
@@ -882,13 +902,15 @@ class CADStringService:
         elevation: float
     ) -> bool:
         """Set all vertices to a constant elevation."""
+        from .spatial_validation import validate_coord_finite_bounded
+        elev_v = validate_coord_finite_bounded(elevation, label="elevation")
         string = self.get_string(string_id)
         if not string:
             return False
         
-        vertices = [(v[0], v[1], elevation) for v in string.vertices]
+        vertices = [(v[0], v[1], elev_v) for v in string.vertices]
         string.vertex_data = [list(v) for v in vertices]
-        string.elevation = elevation
+        string.elevation = elev_v
         string.updated_at = datetime.datetime.utcnow()
         self.db.commit()
         

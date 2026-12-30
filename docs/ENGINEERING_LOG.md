@@ -4,6 +4,19 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.056.000 — 2026-12-30 — Wave 45: Conformal Terrain Clipping, Prismoidal Volumes, EOP Manifolds & Spatial Bounds
+
+- **GitHub Issue:** `#241`
+- **Key Changes:**
+  - `.github/workflows/release.yml`, `docs/RELEASE_POLICY.md`, `docs/AUDIT_EVIDENCE_LEDGER.md`, `backend/tests/test_p0_security_and_safety.py`: Adopted `X.YYY.ZZZ` triple-digit versioning, integer-tuple `PREV_TAG` sorting, and initialized the Ninth Audit + missed-gap Evidence Ledger.
+  - `backend/app/services/spatial_validation.py`, `surface_service.py`, `surface_router.py`, `models_surface.py`, `block_model_service.py`, `borehole_import_service.py`, `cad_string_service.py`, `haulage_service.py`: `SEC-9-01` finite/bounds validation, `math.hypot`, pre-division grid/block/densify DoS guards, atomic `commit=False` + `SurfaceResponse` + `db.rollback()` across all 6 surface create/import routes, `ValueError -> 422` in `/volume-between` & `/seam-tonnage`.
+  - `backend/app/services/pit_design_service.py`: `GEO-8-04` conformal 2D terrain clipping + non-tautological `expected_cap_area_m2` + MultiPolygon/hole `carve_pit_into_surface`, `GEO-9-03` exact triangle-pair prismoidal volume with `Δz=0` split & `unary_union` area deduplication, `GEO-9-02` MultiPolygon cut/fill edge-cell unpacking, `GEO-M3` top-capped prismoidal dump lifts, `GEO-M7` exact polygon containment block slicing.
+  - `backend/app/services/playback_4d_service.py`: `GEO-9-01` post-`buffer(0)` split registration + vertical pillar two-pointer Z-chain zip (`0` T-junctions on staggered multi-RL blocks), `GEO-9-04` real `_audit_mesh_manifold` on both early returns.
+  - `backend/app/services/pit_optimizer_service.py`, `backend/app/services/seam_modeling_service.py`: `GEO-M1/M2` barren perimeter depth & clipped crest lobes (`secondary_lobe_count`); `GEO-M5` `has_overlying_valid` preserving full overburden cover and zero phantom standoff on `bow_depth_m < 0.3`.
+  - Tests: `backend/tests/test_ninth_audit_wave45_geometry_and_spatial_bounds.py` (16 tests) + Wave 14 `volume_basis` alignment; `122/122` passed, `ruff check` clean, 2 adversarial self-audit rounds converged to `Verdict: CLEAN` (`0C/0H/0M`).
+
+---
+
 ## v2.55.0 — 2026-12-30 — Wave 44: Operational Controls, Docs Overhaul & RC Freeze
 
 - **GitHub Issue:** `#234`

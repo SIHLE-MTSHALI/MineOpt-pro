@@ -217,7 +217,9 @@ class PitOptimizerService:
                         surf_z = float(topo_raw[fy, fx]) if np.isfinite(topo_raw[fy, fx]) else None
                         if surf_z is None:
                             continue
-                        col_min_floor = surf_z - eff_bh * 2.0
+                        # GEO-M1: Keep full model depth active in barren perimeter columns so 3D slope cones
+                        # cannot form free vertical cliffs with zero stripping waste cost.
+                        col_min_floor = float(bench_bots[-1])
                         for s in seams_arrays:
                             fv = s["floor_raw"][fy, fx]
                             if np.isfinite(fv):
@@ -600,14 +602,26 @@ class PitOptimizerService:
                 if col_mined[iy, ix]
             ]
             crest_verts: List[List[float]] = []
+            secondary_lobe_count = 0
             footprint_ha = 0.0
             base_z = float(grid["bench_bots"][-1])
             top_z = float(grid["bench_tops"][0])
             shell_num_benches = 1
             if boxes:
                 uni = unary_union(boxes)
+                # GEO-M2: Clip crest polygon to modelled terrain box [xs[0], xs[-1]] x [ys[0], ys[-1]]
+                from shapely.geometry import box as _sh_opt_box
+                terrain_bounds_box = _sh_opt_box(float(xs[0]), float(ys[0]), float(xs[-1]), float(ys[-1]))
+                uni_clipped = uni.intersection(terrain_bounds_box)
+                if not uni_clipped.is_empty:
+                    uni = uni_clipped
                 footprint_ha = round(float(uni.area) / 10000.0, 2)
-                main_poly = max(uni.geoms, key=lambda g: g.area) if hasattr(uni, "geoms") else uni
+                if hasattr(uni, "geoms"):
+                    polys_lobe = [g for g in uni.geoms if g.geom_type == "Polygon" and g.area > 0]
+                    secondary_lobe_count = max(0, len(polys_lobe) - 1)
+                    main_poly = max(polys_lobe, key=lambda g: g.area) if polys_lobe else uni
+                else:
+                    main_poly = uni
                 simp = main_poly.simplify(max(dx, dy) * 0.35, preserve_topology=True)
                 mined_ks = np.where(mask)[0]
                 shallow_k = int(np.min(mined_ks))
@@ -616,7 +630,6 @@ class PitOptimizerService:
                 top_z = round(float(grid["bench_tops"][shallow_k]), 2)
                 shell_num_benches = max(1, int(deep_k - shallow_k + 1))
                 for vx, vy in list(simp.exterior.coords)[:-1]:
-                    # Clamp vertex RL cleanly to modeled surface top
                     ix_c = min(nx - 1, max(0, int(np.argmin(np.abs(xs - vx)))))
                     iy_c = min(ny - 1, max(0, int(np.argmin(np.abs(ys - vy)))))
                     tz = float(topo[iy_c, ix_c]) if np.isfinite(topo[iy_c, ix_c]) else base_z + bh * shell_num_benches
@@ -627,6 +640,7 @@ class PitOptimizerService:
                 "shell_id": f"RF_{int(round(rf * 100))}",
                 "block_count": int(np.sum(mask)),
                 "footprint_ha": footprint_ha,
+                "secondary_lobe_count": secondary_lobe_count,
                 "base_rl": base_z,
                 "top_rl": top_z,
                 "bench_height_m": round(bh, 2),

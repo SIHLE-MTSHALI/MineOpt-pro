@@ -83,11 +83,13 @@ def p0_env():
 
 
 def test_version_endpoint_matches_version_file(p0_env):
+    import re
+
     client, _, _, _ = p0_env
     r = client.get("/health")
     assert r.status_code == 200
     assert r.json()["version"] == APP_VERSION
-    assert APP_VERSION.startswith("2.")
+    assert re.fullmatch(r"\d+\.\d+\.\d+", APP_VERSION), APP_VERSION
     assert r.headers.get("X-Content-Type-Options") == "nosniff"
     assert "Content-Security-Policy" in r.headers
 
