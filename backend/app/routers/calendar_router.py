@@ -345,22 +345,29 @@ def add_period(
             status_code=422,
             detail="Period cannot simultaneously have is_working_period=True and is_maintenance_window=True",
         )
+    from ..services.time_contract import parse_to_local_and_utc
+
     tz_name = calendar_service.validate_timezone(cal.timezone or "UTC")
     try:
-        ps = calendar_service.normalize_calendar_datetime(payload.start_datetime, tz_name)
-        pe = calendar_service.normalize_calendar_datetime(payload.end_datetime, tz_name)
+        ps, ps_utc = parse_to_local_and_utc(payload.start_datetime, tz_name, strict_dst=True)
+        pe, pe_utc = parse_to_local_and_utc(payload.end_datetime, tz_name, strict_dst=True)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if pe_utc <= ps_utc:
+        raise HTTPException(status_code=422, detail="end_datetime must be after start_datetime (UTC instant order)")
     if pe <= ps:
-        raise HTTPException(status_code=422, detail="end_datetime must be after start_datetime")
+        raise HTTPException(
+            status_code=422,
+            detail="Sub-hour DST fold-crossing periods where local end_datetime <= start_datetime are not supported by ck_periods_valid_bounds.",
+        )
     try:
-        dur_h = calendar_service.elapsed_hours(ps, pe, tz_name)
+        dur_h = round((pe_utc - ps_utc).total_seconds() / 3600.0, 4)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if dur_h <= 0:
         raise HTTPException(status_code=422, detail=f"Period has non-positive DST duration ({dur_h}h)")
     try:
-        calendar_service.assert_no_overlap(db, calendar_id, ps, pe)
+        calendar_service.assert_no_overlap(db, calendar_id, ps, pe, start_utc=ps_utc, end_utc=pe_utc)
     except calendar_service.PeriodOverlapError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -372,6 +379,8 @@ def add_period(
         name=payload.name.strip(),
         start_datetime=ps,
         end_datetime=pe,
+        start_utc=ps_utc,
+        end_utc=pe_utc,
         duration_hours=dur_h,
         working_hours=dur_h if (payload.is_working_period and not payload.is_maintenance_window) else 0.0,
         group_shift="Custom",
@@ -417,25 +426,38 @@ def update_period(
         .filter(models_calendar.Calendar.calendar_id == period.calendar_id)
         .first()
     )
+    from ..services.time_contract import parse_to_local_and_utc, period_utc_bounds
+
     tz_name = calendar_service.validate_timezone(cal.timezone if cal else "UTC")
     if payload.name is not None:
         period.name = payload.name.strip()
+    old_start_utc, old_end_utc = period_utc_bounds(period, tz_name)
     try:
-        new_start = (
-            calendar_service.normalize_calendar_datetime(payload.start_datetime, tz_name)
-            if payload.start_datetime is not None
-            else period.start_datetime
-        )
-        new_end = (
-            calendar_service.normalize_calendar_datetime(payload.end_datetime, tz_name)
-            if payload.end_datetime is not None
-            else period.end_datetime
-        )
+        if payload.start_datetime is not None:
+            new_start, new_start_utc = parse_to_local_and_utc(payload.start_datetime, tz_name, strict_dst=True)
+        else:
+            new_start, new_start_utc = period.start_datetime, old_start_utc
+        if payload.end_datetime is not None:
+            new_end, new_end_utc = parse_to_local_and_utc(payload.end_datetime, tz_name, strict_dst=True)
+        else:
+            new_end, new_end_utc = period.end_datetime, old_end_utc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if (new_start_utc is not None and new_end_utc is not None and new_end_utc <= new_start_utc) or (
+        (new_start_utc is None or new_end_utc is None) and new_end <= new_start
+    ):
+        raise HTTPException(status_code=422, detail="end_datetime must be after start_datetime (UTC instant order)")
     if new_end <= new_start:
-        raise HTTPException(status_code=422, detail="end_datetime must be after start_datetime")
-    bounds_changed = new_start != period.start_datetime or new_end != period.end_datetime
+        raise HTTPException(
+            status_code=422,
+            detail="Sub-hour DST fold-crossing periods where local end_datetime <= start_datetime are not supported by ck_periods_valid_bounds.",
+        )
+    bounds_changed = (
+        new_start != period.start_datetime
+        or new_end != period.end_datetime
+        or new_start_utc != old_start_utc
+        or new_end_utc != old_end_utc
+    )
     if bounds_changed:
         try:
             calendar_service.assert_periods_unused(db, [period.period_id])
@@ -449,14 +471,24 @@ def update_period(
             detail="Period cannot simultaneously have is_working_period=True and is_maintenance_window=True",
         )
     try:
-        dur_h = calendar_service.elapsed_hours(new_start, new_end, tz_name)
+        dur_h = (
+            round((new_end_utc - new_start_utc).total_seconds() / 3600.0, 4)
+            if (new_start_utc is not None and new_end_utc is not None)
+            else calendar_service.elapsed_hours(new_start, new_end, tz_name)
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if dur_h <= 0:
         raise HTTPException(status_code=422, detail=f"Period has non-positive DST duration ({dur_h}h)")
     try:
         calendar_service.assert_no_overlap(
-            db, period.calendar_id, new_start, new_end, exclude_period_id=period.period_id
+            db,
+            period.calendar_id,
+            new_start,
+            new_end,
+            exclude_period_id=period.period_id,
+            start_utc=new_start_utc,
+            end_utc=new_end_utc,
         )
     except calendar_service.PeriodOverlapError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -464,6 +496,8 @@ def update_period(
     prev_maint = bool(period.is_maintenance_window)
     period.start_datetime = new_start
     period.end_datetime = new_end
+    period.start_utc = new_start_utc
+    period.end_utc = new_end_utc
     period.duration_hours = dur_h
     if bounds_changed or new_work != prev_work or new_maint != prev_maint:
         if not new_work or new_maint:

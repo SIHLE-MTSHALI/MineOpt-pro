@@ -205,13 +205,15 @@ def compare_versions(version_ids: str, db: Session = Depends(get_db)):
         cv_den = 0.0
         period_totals: dict = {}
 
+        from ..services.budget_service import _parse_strict_bool
+
         for t in tasks:
             qty = float(t.planned_quantity or 0.0)
             total_t += qty
             if (t.status or "").strip().lower() == "pinned":
                 pinned_cnt += 1
             tags = t.kpi_tags or {}
-            is_coal = bool(tags.get("is_coal"))
+            is_coal = _parse_strict_bool(tags.get("is_coal")) is True
             if is_coal:
                 coal_t += qty
             else:

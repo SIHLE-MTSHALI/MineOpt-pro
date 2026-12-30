@@ -8,7 +8,7 @@ The calendar system provides the temporal backbone for scheduling:
 Periods support grouping for reporting (by shift, day, week, month).
 """
 
-from sqlalchemy import CheckConstraint, Column, String, Integer, DateTime, ForeignKey, Boolean, Float, Text, JSON
+from sqlalchemy import CheckConstraint, Column, String, Integer, DateTime, ForeignKey, Boolean, Float, Index, Text, JSON
 from sqlalchemy.orm import relationship
 import uuid
 from datetime import datetime
@@ -63,6 +63,7 @@ class Period(Base):
     __tablename__ = "periods"
     __table_args__ = (
         CheckConstraint("end_datetime > start_datetime", name="ck_periods_valid_bounds"),
+        Index("ix_periods_start_end_utc", "start_utc", "end_utc"),
     )
 
     period_id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -71,9 +72,11 @@ class Period(Base):
     # Identification
     name = Column(String, nullable=False)  # "2026-01-01 Day Shift"
     
-    # Time bounds
+    # Time bounds (local wall-clock + exact UTC instants for DST fold-safe bucketing)
     start_datetime = Column(DateTime, nullable=False)
     end_datetime = Column(DateTime, nullable=False)
+    start_utc = Column(DateTime, nullable=True)
+    end_utc = Column(DateTime, nullable=True)
     
     # Duration (calculated or specified)
     duration_hours = Column(Float, nullable=True)
@@ -110,7 +113,9 @@ class Period(Base):
 
     @property
     def calculated_duration_hours(self) -> float:
-        """Calculate duration from datetime bounds if not explicitly set."""
+        """Calculate duration from UTC instants (DST-safe) or explicit duration_hours."""
+        if self.start_utc is not None and self.end_utc is not None:
+            return (self.end_utc - self.start_utc).total_seconds() / 3600.0
         if self.duration_hours is not None and self.duration_hours > 0:
             return float(self.duration_hours)
         if self.start_datetime and self.end_datetime:

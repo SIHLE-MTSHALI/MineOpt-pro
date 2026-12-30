@@ -53,6 +53,18 @@ def _is_nonexistent_local_time(dt_naive: datetime, tz: ZoneInfo) -> bool:
     return round_trip != dt_naive
 
 
+def _snap_valid_local_boundary(dt_naive: datetime, tz: ZoneInfo) -> datetime:
+    """Snap a nonexistent spring-forward boundary forward to the first valid local instant (FIN-8-03)."""
+    if dt_naive.tzinfo is not None or not _is_nonexistent_local_time(dt_naive, tz):
+        return dt_naive
+    # Step forward in 1-minute increments (DST transitions are typically 30 or 60 min; bound at 180 min)
+    for mins in range(1, 181):
+        cand = dt_naive + timedelta(minutes=mins)
+        if not _is_nonexistent_local_time(cand, tz):
+            return cand
+    return dt_naive.replace(tzinfo=tz).astimezone(_dt_tz.utc).astimezone(tz).replace(tzinfo=None)
+
+
 def normalize_calendar_datetime(raw_value: Any, tz_name: Optional[str] = "UTC") -> datetime:
     """Strictly parse and normalize an ISO date/datetime to naive local wall time in ``tz_name``.
 
@@ -127,13 +139,22 @@ def _compute_interval_capacity(
         if not day_maint and ds not in off_dates and d_cur.weekday() in work_dow:
             has_work = True
             if day_end > day_start:
-                try:
-                    working_hours += max(0.0, elapsed_hours(day_start, day_end, tz_name))
-                except ValueError:
-                    working_hours += max(0.0, (day_end - day_start).total_seconds() / 3600.0)
+                tz_obj = ZoneInfo(validate_timezone(tz_name))
+                ds_s = _snap_valid_local_boundary(day_start, tz_obj)
+                de_s = _snap_valid_local_boundary(day_end, tz_obj)
+                if de_s > ds_s:
+                    try:
+                        working_hours += max(0.0, elapsed_hours(ds_s, de_s, tz_name))
+                    except ValueError:
+                        working_hours += max(0.0, (de_s - ds_s).total_seconds() / 3600.0)
         d_cur = next_day
         steps += 1
     working_hours = round(working_hours, 4)
+    try:
+        cap_dur = max(0.0, elapsed_hours(p_start, p_end, tz_name))
+    except ValueError:
+        cap_dur = max(0.0, (p_end - p_start).total_seconds() / 3600.0)
+    working_hours = min(working_hours, cap_dur)
     if gran in ("Shift", "Day"):
         if has_maint:
             return False, True, 0.0
@@ -179,6 +200,7 @@ def recompute_calendar_periods(db: Session, cal: models_calendar.Calendar) -> in
     )
     off_dates = {str(d)[:10] for d in (cfg.get("non_working_dates") or []) if d}
     maint_dates = {str(d)[:10] for d in (cfg.get("maintenance_dates") or []) if d}
+    tz_obj = ZoneInfo(tz_name)
     for p in periods:
         dur = elapsed_hours(p.start_datetime, p.end_datetime, tz_name)
         if dur <= 0:
@@ -186,6 +208,8 @@ def recompute_calendar_periods(db: Session, cal: models_calendar.Calendar) -> in
                 f"INVALID_PERIOD_DURATION: period '{p.name}' has non-positive duration ({dur}h) in '{tz_name}'"
             )
         p.duration_hours = dur
+        p.start_utc = p.start_datetime.replace(tzinfo=tz_obj).astimezone(_dt_tz.utc).replace(tzinfo=None)
+        p.end_utc = p.end_datetime.replace(tzinfo=tz_obj).astimezone(_dt_tz.utc).replace(tzinfo=None)
         if p.is_working_period and not p.is_maintenance_window:
             _cw, _cm, calc_wh = _compute_interval_capacity(
                 p.start_datetime, p.end_datetime, p.period_granularity, work_dow, off_dates, maint_dates, tz_name=tz_name
@@ -263,12 +287,37 @@ def assert_no_overlap(
     start_dt: datetime,
     end_dt: datetime,
     exclude_period_id: Optional[str] = None,
+    start_utc: Optional[datetime] = None,
+    end_utc: Optional[datetime] = None,
 ) -> None:
-    """Enforce strict non-overlapping [start, end) intervals within a calendar (CAL-06)."""
+    """Enforce strict non-overlapping [start, end) intervals within a calendar (UTC-aware, CAL-06 / FIN-8-01)."""
+    from sqlalchemy import and_, or_
+
+    if start_utc is not None and end_utc is not None:
+        overlap_expr = or_(
+            and_(
+                models_calendar.Period.start_utc.isnot(None),
+                models_calendar.Period.end_utc.isnot(None),
+                models_calendar.Period.start_utc < end_utc,
+                models_calendar.Period.end_utc > start_utc,
+            ),
+            and_(
+                or_(
+                    models_calendar.Period.start_utc.is_(None),
+                    models_calendar.Period.end_utc.is_(None),
+                ),
+                models_calendar.Period.start_datetime < end_dt,
+                models_calendar.Period.end_datetime > start_dt,
+            ),
+        )
+    else:
+        overlap_expr = and_(
+            models_calendar.Period.start_datetime < end_dt,
+            models_calendar.Period.end_datetime > start_dt,
+        )
     q = db.query(models_calendar.Period).filter(
         models_calendar.Period.calendar_id == calendar_id,
-        models_calendar.Period.start_datetime < end_dt,
-        models_calendar.Period.end_datetime > start_dt,
+        overlap_expr,
     )
     if exclude_period_id:
         q = q.filter(models_calendar.Period.period_id != exclude_period_id)
@@ -543,10 +592,24 @@ def generate_flexible_calendar(
         raise ValueError("week_start_day must be between 0 (Mon) and 6 (Sun)")
     tz_name = validate_timezone(timezone)
 
-    base_dt = normalize_calendar_datetime(start_date, tz_name)
+    is_date_only_start = len(str(start_date or "").strip()) == 10
+    try:
+        base_dt = normalize_calendar_datetime(start_date, tz_name)
+    except ValueError as exc:
+        if "NONEXISTENT_DST_LOCAL_TIME" in str(exc) and is_date_only_start:
+            raw_d = datetime.fromisoformat(str(start_date).strip())
+            base_dt = _snap_valid_local_boundary(raw_d, ZoneInfo(tz_name))
+        else:
+            raise
 
-    if base_dt.hour == 0 and base_dt.minute == 0 and gran == "Shift":
-        base_dt = base_dt.replace(hour=6, minute=0, second=0, microsecond=0)
+    if gran == "Shift" and (
+        (base_dt.hour == 0 and base_dt.minute == 0)
+        or is_date_only_start
+    ):
+        base_dt = _snap_valid_local_boundary(
+            base_dt.replace(hour=6, minute=0, second=0, microsecond=0),
+            ZoneInfo(tz_name),
+        )
 
     off_dates = {d[:10] for d in (non_working_dates or []) if d}
     maint_dates = {d[:10] for d in (maintenance_dates or []) if d}
@@ -617,6 +680,9 @@ def generate_flexible_calendar(
         maint_override: Optional[bool] = None,
     ) -> None:
         nonlocal seq
+        tz_obj = ZoneInfo(tz_name)
+        p_start = _snap_valid_local_boundary(p_start, tz_obj)
+        p_end = _snap_valid_local_boundary(p_end, tz_obj)
         if p_end <= p_start:
             raise ValueError(f"Period '{p_name}' end_datetime must be after start_datetime")
         dur_h = elapsed_hours(p_start, p_end, tz_name)
@@ -635,6 +701,9 @@ def generate_flexible_calendar(
         else:
             is_work = calc_work
         eff_work_hrs = calc_work_hrs if (working_override is None and maint_override is None) else (dur_h if is_work else 0.0)
+        eff_work_hrs = min(eff_work_hrs, dur_h)
+        s_utc = p_start.replace(tzinfo=tz_obj).astimezone(_dt_tz.utc).replace(tzinfo=None)
+        e_utc = p_end.replace(tzinfo=tz_obj).astimezone(_dt_tz.utc).replace(tzinfo=None)
 
         periods.append(
             models_calendar.Period(
@@ -642,6 +711,8 @@ def generate_flexible_calendar(
                 name=p_name,
                 start_datetime=p_start,
                 end_datetime=p_end,
+                start_utc=s_utc,
+                end_utc=e_utc,
                 duration_hours=dur_h,
                 working_hours=eff_work_hrs,
                 group_shift=grps.get("group_shift"),
@@ -802,10 +873,14 @@ def split_period(
     cur = origin
     new_periods: List[models_calendar.Period] = []
     idx = 0
+    tz_obj = ZoneInfo(tz_name)
     while cur < end:
         if len(new_periods) >= MAX_GENERATED_PERIODS:
             raise ValueError(f"Split would exceed maximum of {MAX_GENERATED_PERIODS} child periods.")
-        candidate_next = _advance_from_origin(origin, sub_gran, idx + 1, shift_hours=shift_hours)
+        candidate_next = _snap_valid_local_boundary(
+            _advance_from_origin(origin, sub_gran, idx + 1, shift_hours=shift_hours),
+            tz_obj,
+        )
         nxt = min(end, candidate_next)
         if nxt <= cur:
             break
@@ -818,6 +893,9 @@ def split_period(
         child_work, child_maint, child_work_hrs = _compute_interval_capacity(
             cur, nxt, sub_gran, work_dow, off_dates, maint_dates, tz_name=tz_name
         )
+        c_dur = elapsed_hours(cur, nxt, tz_name)
+        s_utc = cur.replace(tzinfo=tz_obj).astimezone(_dt_tz.utc).replace(tzinfo=None)
+        e_utc = nxt.replace(tzinfo=tz_obj).astimezone(_dt_tz.utc).replace(tzinfo=None)
 
         new_periods.append(
             models_calendar.Period(
@@ -825,8 +903,10 @@ def split_period(
                 name=p_name,
                 start_datetime=cur,
                 end_datetime=nxt,
-                duration_hours=elapsed_hours(cur, nxt, tz_name),
-                working_hours=child_work_hrs,
+                start_utc=s_utc,
+                end_utc=e_utc,
+                duration_hours=c_dur,
+                working_hours=min(child_work_hrs, c_dur),
                 group_shift=grps["group_shift"],
                 group_day=grps["group_day"],
                 group_week=grps["group_week"],
@@ -929,13 +1009,18 @@ def merge_periods(
         merged_is_work = bool(rows[0].is_working_period)
         merged_is_maint = bool(rows[0].is_maintenance_window)
 
+    m_tz = ZoneInfo(tz_name)
+    m_start_utc = m_start.replace(tzinfo=m_tz).astimezone(_dt_tz.utc).replace(tzinfo=None)
+    m_end_utc = m_end.replace(tzinfo=m_tz).astimezone(_dt_tz.utc).replace(tzinfo=None)
     merged = models_calendar.Period(
         calendar_id=calendar_id,
         name=(new_name or f"{rows[0].name} → {rows[-1].name}").strip(),
         start_datetime=m_start,
         end_datetime=m_end,
+        start_utc=m_start_utc,
+        end_utc=m_end_utc,
         duration_hours=merged_dur,
-        working_hours=merged_work_hrs,
+        working_hours=min(merged_work_hrs, merged_dur),
         group_shift="Merged",
         group_day=m_start.strftime("%Y-%m-%d"),
         group_week=week_bucket_label(m_start, week_start_day=wsd),

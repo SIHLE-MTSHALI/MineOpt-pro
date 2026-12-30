@@ -20,7 +20,7 @@ from ..domain.models_resource import ActivityArea, MaterialType
 from ..domain.models_scheduling import ScheduleVersion, Task
 from ..domain.models_shift_scheduling import ShiftAssignment
 from .report_branding import REPORT_BRAND_CSS, render_brand_footer, render_brand_header
-from .time_contract import resolve_site_timezone, to_site_local_naive
+from .time_contract import actual_utc_instant, period_utc_bounds, resolve_site_timezone, to_site_local_naive
 
 
 DEFAULT_CAPEX = [
@@ -358,54 +358,190 @@ def _compute_irr_detailed(
         except Exception:
             pass
 
-    # 2. Derivative-based extremum bracketing (finds closely spaced roots even in dated XIRR mode)
-    d_grid_pts = sorted(set(
-        grid
-        + [round(-0.99 + 0.005 * i, 6) for i in range(400) if -0.99 + 0.005 * i < 1.0]
-        + [round(1.0 * (1.05 ** i), 6) for i in range(85) if 1.0 * (1.05 ** i) <= 50.0]
-    ))
-    extrema: List[float] = []
-    d_vals = [dnpv_fn(g) for g in d_grid_pts]
-    for i in range(len(d_grid_pts) - 1):
-        da, db = d_vals[i], d_vals[i + 1]
-        if math.isfinite(da) and math.isfinite(db) and da * db < 0:
-            lo, hi, f_lo = d_grid_pts[i], d_grid_pts[i + 1], da
-            for _ in range(60):
-                mid = 0.5 * (lo + hi)
-                f_mid = dnpv_fn(mid)
-                if not math.isfinite(f_mid) or abs(hi - lo) <= 1e-11:
-                    break
-                if f_lo * f_mid <= 0:
-                    hi = mid
-                else:
-                    lo = mid
-                    f_lo = f_mid
-            ext_r = 0.5 * (lo + hi)
-            extrema.append(ext_r)
-            if math.isfinite(npv_fn(ext_r)) and abs(npv_fn(ext_r)) <= tol:
-                _record_root(ext_r)
+    # 2. Exact Rolle-Cascade exponential-polynomial root isolation (FIN-8-04 / FIN-7-07)
+    # Transform x = ln(1 + r) so g(x) = sum(c_j * exp(-t_j * x)) is entire C^inf.
+    # Each differentiation eliminates the smallest-exponent constant term (after shift),
+    # strictly reducing term count m -> m-1 down to the closed-form 2-term base case.
+    strict_tol = max(1e-9, 1e-11 * cf_scale)
+    unresolved = False
 
-    # 3. Bracketed bisection across base grid + discovered local extrema
-    bracket_pts = sorted(set(grid + extrema))
-    vals = [npv_fn(g) for g in bracket_pts]
-    for i in range(len(bracket_pts)):
-        if math.isfinite(vals[i]) and abs(vals[i]) <= tol:
-            _record_root(bracket_pts[i])
-    for i in range(len(bracket_pts) - 1):
-        fa, fb = vals[i], vals[i + 1]
-        if math.isfinite(fa) and math.isfinite(fb) and fa * fb < 0:
-            root = _bisect(npv_fn, bracket_pts[i], bracket_pts[i + 1], fa)
-            if root is not None:
-                _record_root(root)
+    def _eval_exp_poly_norm(terms: List[tuple[float, float]], x: float) -> tuple[float, float]:
+        """Return (sign_scaled_value, max_log_term) using log-sum-exp shift to prevent overflow."""
+        max_arg = max(-t_j * x for _c_j, t_j in terms)
+        s = 0.0
+        for c_j, t_j in terms:
+            arg = (-t_j * x) - max_arg
+            if arg > -745.0:
+                s += c_j * math.exp(arg)
+        return s, max_arg
+
+    def _bisect_exp_poly(terms: List[tuple[float, float]], lo: float, hi: float, f_lo: float) -> Optional[float]:
+        for _ in range(100):
+            mid = 0.5 * (lo + hi)
+            if hi - lo <= 1e-12 * max(1.0, abs(mid)):
+                return mid
+            f_mid, _ = _eval_exp_poly_norm(terms, mid)
+            if not math.isfinite(f_mid):
+                return None
+            if abs(f_mid) <= 1e-15:
+                return mid
+            if (f_lo < 0.0 and f_mid < 0.0) or (f_lo > 0.0 and f_mid > 0.0):
+                lo = mid
+                f_lo = f_mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    def _solve_rolle_cascade(raw_terms: List[tuple[float, float]]) -> List[float]:
+        nonlocal unresolved
+        terms = [(c, t) for c, t in raw_terms if abs(c) > 0.0]
+        if len(terms) < 2:
+            return []
+        terms.sort(key=lambda item: item[1])
+        t_min = terms[0][1]
+        terms = [(c, t - t_min) for c, t in terms]
+        # Base case: 2 terms c0 + c1 * exp(-a1 * x) = 0
+        if len(terms) == 2:
+            (c0, _), (c1, a1) = terms[0], terms[1]
+            if a1 <= 0.0 or c0 * c1 >= 0.0:
+                return []
+            return [math.log(-c1 / c0) / a1]
+
+        deriv_terms = [(-c * t, t) for c, t in terms[1:] if t > 0.0]
+        crit = sorted(_solve_rolle_cascade(deriv_terms))
+
+        # Build bracketing endpoints spanning all monotone intervals (-inf, c1, ..., ck, +inf)
+        # Always expand with a strictly growing positive step (fixes C1 stall when crit[-1] < 0 or crit[0] > 0).
+        x_lo = min((crit[0] - 1.0) if crit else -1.0, -1.0)
+        target_neg_sign = terms[-1][0]  # dominant as x -> -inf
+        step_lo = 1.0
+        lo_ok = False
+        for _ in range(30):
+            fv, _ = _eval_exp_poly_norm(terms, x_lo)
+            if fv * target_neg_sign > 0.0:
+                lo_ok = True
+                break
+            if x_lo <= -500.0:
+                break
+            x_lo = max(-500.0, x_lo - step_lo)
+            step_lo *= 2.0
+
+        x_hi = max((crit[-1] + 1.0) if crit else 1.0, 1.0)
+        target_pos_sign = terms[0][0]  # dominant as x -> +inf (t=0)
+        step_hi = 1.0
+        hi_ok = False
+        for _ in range(30):
+            fv, _ = _eval_exp_poly_norm(terms, x_hi)
+            if fv * target_pos_sign > 0.0:
+                hi_ok = True
+                break
+            if x_hi >= 500.0:
+                break
+            x_hi = min(500.0, x_hi + step_hi)
+            step_hi *= 2.0
+
+        if not (lo_ok and hi_ok):
+            unresolved = True
+
+        pts = [x_lo] + crit + [x_hi]
+        roots_x: List[float] = []
+        vals_x = [_eval_exp_poly_norm(terms, px)[0] for px in pts]
+        for idx, px in enumerate(pts):
+            if abs(vals_x[idx]) <= 1e-12 * max(1.0, sum(abs(c) for c, _ in terms)):
+                if all(abs(px - prev) > 1e-9 for prev in roots_x):
+                    roots_x.append(px)
+        for idx in range(len(pts) - 1):
+            a, b = pts[idx], pts[idx + 1]
+            fa, fb = vals_x[idx], vals_x[idx + 1]
+            if b <= a or not (math.isfinite(fa) and math.isfinite(fb)):
+                continue
+            if fa * fb < 0.0:
+                xr = _bisect_exp_poly(terms, a, b, fa)
+                if xr is not None and all(abs(xr - prev) > 1e-9 for prev in roots_x):
+                    roots_x.append(xr)
+        roots_x.sort()
+        return roots_x
+
+    if use_dated and len(eff_cfs) <= 36:
+        try:
+            rolle_xs = _solve_rolle_cascade(list(zip(eff_cfs, exps)))
+            for rx in rolle_xs:
+                if -20.0 < rx < 50.0:
+                    r_cand = math.expm1(rx)
+                    if r_cand > -0.999999 and math.isfinite(r_cand):
+                        if abs(npv_fn(r_cand)) <= max(strict_tol * 100.0, 1e-5 * cf_scale):
+                            _record_root(r_cand)
+        except Exception:
+            unresolved = True
+    elif use_dated:
+        # Large cashflow stream fallback: dense adaptive scan (mark unresolved if sign changes exceed grid resolution)
+        d_grid_pts = sorted(set(
+            grid
+            + [round(-0.99 + 0.002 * i, 6) for i in range(1000) if -0.99 + 0.002 * i < 1.0]
+            + [round(1.0 * (1.02 ** i), 6) for i in range(200) if 1.0 * (1.02 ** i) <= 50.0]
+        ))
+        extrema: List[float] = []
+        d_vals = [dnpv_fn(g) for g in d_grid_pts]
+        for i in range(len(d_grid_pts) - 1):
+            da, db = d_vals[i], d_vals[i + 1]
+            if math.isfinite(da) and math.isfinite(db) and da * db < 0:
+                lo, hi, f_lo = d_grid_pts[i], d_grid_pts[i + 1], da
+                for _ in range(80):
+                    mid = 0.5 * (lo + hi)
+                    f_mid = dnpv_fn(mid)
+                    if not math.isfinite(f_mid) or abs(hi - lo) <= 1e-12:
+                        break
+                    if f_lo * f_mid <= 0:
+                        hi = mid
+                    else:
+                        lo = mid
+                        f_lo = f_mid
+                ext_r = 0.5 * (lo + hi)
+                extrema.append(ext_r)
+                if math.isfinite(npv_fn(ext_r)) and abs(npv_fn(ext_r)) <= strict_tol:
+                    _record_root(ext_r)
+        bracket_pts = sorted(set(grid + extrema))
+        vals = [npv_fn(g) for g in bracket_pts]
+        for i in range(len(bracket_pts)):
+            if math.isfinite(vals[i]) and abs(vals[i]) <= strict_tol:
+                _record_root(bracket_pts[i])
+        for i in range(len(bracket_pts) - 1):
+            fa, fb = vals[i], vals[i + 1]
+            if math.isfinite(fa) and math.isfinite(fb) and fa * fb < 0:
+                root = _bisect(npv_fn, bracket_pts[i], bracket_pts[i + 1], fa)
+                if root is not None:
+                    _record_root(root)
+        # Cannot guarantee all close roots isolated for >36-term dated streams (M3)
+        sign_changes = sum(
+            1 for i in range(len(eff_cfs) - 1) if eff_cfs[i] * eff_cfs[i + 1] < 0.0
+        )
+        if sign_changes > 1 and sign_changes > len(found_roots):
+            unresolved = True
+
+    if not use_dated:
+        # 3. Periodic companion-matrix supplement via bracketed bisection
+        bracket_pts = sorted(set(grid))
+        vals = [npv_fn(g) for g in bracket_pts]
+        for i in range(len(bracket_pts)):
+            if math.isfinite(vals[i]) and abs(vals[i]) <= strict_tol:
+                _record_root(bracket_pts[i])
+        for i in range(len(bracket_pts) - 1):
+            fa, fb = vals[i], vals[i + 1]
+            if math.isfinite(fa) and math.isfinite(fb) and fa * fb < 0:
+                root = _bisect(npv_fn, bracket_pts[i], bracket_pts[i + 1], fa)
+                if root is not None:
+                    _record_root(root)
 
     if not found_roots:
-        return None, "no_root_in_bracket"
+        return None, ("unresolved" if unresolved else "no_root_in_bracket")
 
     found_roots.sort()
     annual_roots = [_to_annual_pct(rv) for rv in found_roots]
     annual_roots = [a for a in annual_roots if a is not None]
     if not annual_roots:
-        return None, "no_root_in_bracket"
+        return None, ("unresolved" if unresolved else "no_root_in_bracket")
+    if unresolved and len(annual_roots) == 1:
+        return annual_roots[0], "unresolved"
     status = "multiple_roots" if len(annual_roots) > 1 else "converged"
     return annual_roots[0], status
 
@@ -654,17 +790,13 @@ class BudgetService:
                 actuals_excluded_count += 1
                 continue
             if not act.period_id:
-                # Date-match period_id=None actuals into the enclosing period [start, end) in site-local time
+                # Date-match period_id=None actuals into [start_utc, end_utc) (DST fold-safe, FIN-8-01)
                 matched_pid = None
-                r_dt = getattr(act, "record_date", None)
-                if r_dt is not None and periods:
-                    r_naive = to_site_local_naive(r_dt, cal_tz)
+                r_utc = actual_utc_instant(act, cal_tz)
+                if r_utc is not None and periods:
                     for p_cand in periods:
-                        if (
-                            p_cand.start_datetime is not None
-                            and p_cand.end_datetime is not None
-                            and p_cand.start_datetime <= r_naive < p_cand.end_datetime
-                        ):
+                        ps_u, pe_u = period_utc_bounds(p_cand, cal_tz)
+                        if ps_u is not None and pe_u is not None and ps_u <= r_utc < pe_u:
                             matched_pid = p_cand.period_id
                             break
                 if matched_pid is not None:

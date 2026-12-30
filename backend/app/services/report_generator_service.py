@@ -666,7 +666,7 @@ class ReportGeneratorService:
         # Get comparable real actuals (ActualProductionRecord), never dropping period_id=None records
         from .calendar_service import get_default_calendar
         from .reconciliation_service import is_comparable_mine_survey_record
-        from .time_contract import resolve_site_timezone, to_site_local_naive
+        from .time_contract import actual_utc_instant, period_utc_bounds, resolve_site_timezone
 
         from ..domain.models_calendar import Calendar
 
@@ -692,6 +692,8 @@ class ReportGeneratorService:
                 cal_ids = [def_cal.calendar_id]
 
         cal_periods_by_tz: List[Tuple[str, List[Period]]] = []
+        allowed_cal_pids: set[str] = set()
+        period_start_utc_map: Dict[str, Any] = {}
         for cid in cal_ids:
             c_tz = resolve_site_timezone(self.db, version.site_id, calendar_id=cid)
             c_pers = (
@@ -700,6 +702,11 @@ class ReportGeneratorService:
                 .order_by(Period.start_datetime.asc())
                 .all()
             )
+            for cp in c_pers:
+                allowed_cal_pids.add(cp.period_id)
+                s_u, _e_u = period_utc_bounds(cp, c_tz)
+                if s_u is not None:
+                    period_start_utc_map[cp.period_id] = s_u
             cal_periods_by_tz.append((c_tz, c_pers))
 
         coverage_warnings: List[str] = []
@@ -713,10 +720,11 @@ class ReportGeneratorService:
             ActualProductionRecord.site_id == version.site_id
         ).all()
 
-        # Assign period_id using explicit value or site-local date-boundary resolver across referenced calendars
+        # Assign period_id using explicit value or UTC-instant resolver across referenced calendars (FIN-8-01 / FIN-8-06)
         survey_by_period: Dict[str, List[ActualProductionRecord]] = {}
         weigh_by_period: Dict[str, List[ActualProductionRecord]] = {}
         unassigned_actuals = 0
+        other_cal_actuals = 0
 
         for act in all_actuals:
             is_survey = is_comparable_mine_survey_record(act)
@@ -724,18 +732,19 @@ class ReportGeneratorService:
             if not is_survey and not is_weigh:
                 continue
             matched_pid = act.period_id
+            if matched_pid and matched_pid not in allowed_cal_pids:
+                other_cal_actuals += 1
+                continue
             if not matched_pid:
-                r_dt = getattr(act, 'record_date', None)
-                if r_dt is not None and cal_periods_by_tz:
+                if (getattr(act, 'record_date', None) is not None or getattr(act, 'record_timestamp_utc', None) is not None) and cal_periods_by_tz:
                     candidate_pids: List[str] = []
                     for c_tz, c_pers in cal_periods_by_tz:
-                        r_naive = to_site_local_naive(r_dt, c_tz)
+                        r_utc = actual_utc_instant(act, c_tz)
+                        if r_utc is None:
+                            continue
                         for p_cand in c_pers:
-                            if (
-                                p_cand.start_datetime is not None
-                                and p_cand.end_datetime is not None
-                                and p_cand.start_datetime <= r_naive < p_cand.end_datetime
-                            ):
+                            ps_u, pe_u = period_utc_bounds(p_cand, c_tz)
+                            if ps_u is not None and pe_u is not None and ps_u <= r_utc < pe_u:
                                 candidate_pids.append(p_cand.period_id)
                                 break
                     if candidate_pids:
@@ -756,6 +765,11 @@ class ReportGeneratorService:
             else:
                 weigh_by_period.setdefault(matched_pid, []).append(act)
 
+        if other_cal_actuals > 0:
+            coverage_warnings.append(
+                f"EXCLUDED_OTHER_CALENDAR_ACTUALS: {other_cal_actuals} actual production record(s) belong to "
+                "calendars not referenced by this schedule version and were excluded."
+            )
         if unassigned_actuals > 0:
             coverage_warnings.append(
                 f"UNASSIGNED_ACTUALS: {unassigned_actuals} actual production record(s) could not be matched to any calendar period."
@@ -772,21 +786,33 @@ class ReportGeneratorService:
             planned_by_period[pid]['tonnes'] += float(task.planned_quantity or 0.0)
             planned_by_period[pid]['tasks'] += 1
 
-        # Select source PER PERIOD: survey preferred, weighbridge fallback for periods without survey
+        # Select source PER PERIOD: survey preferred ONLY when comparable survey tonnage > 0 (FIN-8-05)
         actual_by_period: Dict[str, Dict[str, Any]] = {}
         source_by_period: Dict[str, str] = {}
         all_act_pids = set(survey_by_period.keys()) | set(weigh_by_period.keys())
         for pid in all_act_pids:
             s_recs = survey_by_period.get(pid) or []
             w_recs = weigh_by_period.get(pid) or []
-            if s_recs:
+            s_tonnes = sum(float(r.actual_tonnes or 0.0) for r in s_recs)
+            w_tonnes = sum(float(r.actual_tonnes or 0.0) for r in w_recs)
+            if s_tonnes > 0.0:
                 chosen = s_recs
                 source_by_period[pid] = 'survey'
+                tot_t = s_tonnes
+            elif w_recs and w_tonnes > 0.0:
+                chosen = w_recs
+                source_by_period[pid] = 'weighbridge'
+                tot_t = w_tonnes
+            elif s_recs:
+                chosen = s_recs
+                source_by_period[pid] = 'survey'
+                tot_t = s_tonnes
             else:
                 chosen = w_recs
                 source_by_period[pid] = 'weighbridge'
+                tot_t = w_tonnes
             actual_by_period[pid] = {
-                'tonnes': sum(float(r.actual_tonnes or 0.0) for r in chosen),
+                'tonnes': tot_t,
                 'records': len(chosen),
             }
 
@@ -797,8 +823,15 @@ class ReportGeneratorService:
                 "survey is preferred per period with weighbridge fallback where survey is absent."
             )
 
-        # Build variance table
-        all_periods = sorted(set(list(planned_by_period.keys()) + list(actual_by_period.keys())))
+        # Build variance table sorted chronologically by period UTC start (FIN-8-06)
+        all_periods = sorted(
+            set(list(planned_by_period.keys()) + list(actual_by_period.keys())),
+            key=lambda pid: (
+                period_start_utc_map.get(pid) is None,
+                period_start_utc_map.get(pid) or '',
+                pid,
+            ),
+        )
         
         variance_data = []
         total_planned = 0.0

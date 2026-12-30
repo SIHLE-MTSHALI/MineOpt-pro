@@ -145,6 +145,74 @@ def to_utc_aware(dt_val: datetime, tz_name: str = "UTC", *, strict_dst: bool = T
     return dt_val.replace(tzinfo=tz).astimezone(_dt_tz.utc)
 
 
+def parse_to_local_and_utc(
+    dt_or_str: Union[datetime, str],
+    tz_name: str = "UTC",
+    *,
+    strict_dst: bool = True,
+) -> tuple[datetime, datetime]:
+    """Parse aware or naive datetime/ISO string into ``(local_naive, utc_naive)``.
+
+    - Aware inputs preserve their exact UTC instant (including DST fall-back fold).
+    - Naive inputs are interpreted in ``tz_name`` and checked against spring-forward
+      nonexistent wall times when ``strict_dst=True`` (FIN-8-01 / FIN-8-02).
+    """
+    from .calendar_service import _is_nonexistent_local_time, validate_timezone
+
+    tz = ZoneInfo(validate_timezone(tz_name))
+    if isinstance(dt_or_str, datetime):
+        parsed = dt_or_str
+    else:
+        txt = str(dt_or_str or "").strip()
+        if not txt:
+            raise ValueError("INVALID_DATETIME: empty datetime string")
+        if txt.endswith("Z") or txt.endswith("z"):
+            txt = txt[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(txt)
+
+    if parsed.tzinfo is not None:
+        utc_aware = parsed.astimezone(_dt_tz.utc)
+        local_naive = utc_aware.astimezone(tz).replace(tzinfo=None)
+        return local_naive, utc_aware.replace(tzinfo=None)
+
+    if strict_dst and _is_nonexistent_local_time(parsed, tz):
+        raise ValueError(
+            f"NONEXISTENT_DST_LOCAL_TIME: '{parsed.isoformat()}' does not exist in timezone '{tz.key}'"
+        )
+    utc_naive = parsed.replace(tzinfo=tz).astimezone(_dt_tz.utc).replace(tzinfo=None)
+    return parsed, utc_naive
+
+
+def period_utc_bounds(period: Any, tz_name: str = "UTC") -> tuple[Optional[datetime], Optional[datetime]]:
+    """Return ``(start_utc_naive, end_utc_naive)`` preferring persisted UTC columns (FIN-8-01)."""
+    s_utc = getattr(period, "start_utc", None)
+    e_utc = getattr(period, "end_utc", None)
+    if s_utc is not None and e_utc is not None:
+        if s_utc.tzinfo is not None:
+            s_utc = s_utc.astimezone(_dt_tz.utc).replace(tzinfo=None)
+        if e_utc.tzinfo is not None:
+            e_utc = e_utc.astimezone(_dt_tz.utc).replace(tzinfo=None)
+        return s_utc, e_utc
+    s_dt = getattr(period, "start_datetime", None)
+    e_dt = getattr(period, "end_datetime", None)
+    if s_dt is not None and s_utc is None:
+        s_utc = to_utc_aware(s_dt, tz_name, strict_dst=False).replace(tzinfo=None)
+    if e_dt is not None and e_utc is None:
+        e_utc = to_utc_aware(e_dt, tz_name, strict_dst=False).replace(tzinfo=None)
+    return s_utc, e_utc
+
+
+def actual_utc_instant(actual: Any, tz_name: str = "UTC") -> Optional[datetime]:
+    """Return UTC-naive instant for an ``ActualProductionRecord`` preferring persisted column (FIN-8-01)."""
+    r_utc = getattr(actual, "record_timestamp_utc", None)
+    if r_utc is not None:
+        return r_utc.astimezone(_dt_tz.utc).replace(tzinfo=None) if r_utc.tzinfo is not None else r_utc
+    r_dt = getattr(actual, "record_date", None)
+    if r_dt is None:
+        return None
+    return to_utc_aware(r_dt, tz_name, strict_dst=False).replace(tzinfo=None)
+
+
 def elapsed_hours_between(start_dt: datetime, end_dt: datetime, tz_name: str = "UTC") -> float:
     """Return true UTC elapsed hours from ``start_dt`` to ``end_dt`` (DST-safe)."""
     s_utc = to_utc_aware(start_dt, tz_name)

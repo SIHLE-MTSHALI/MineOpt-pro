@@ -44,7 +44,7 @@ def survey_deplete(req: SurveyDepleteRequest, db: Session = Depends(get_db)):
         )
     except ValueError as exc:
         msg = str(exc)
-        status_code = 422 if ("DUAL_TAGGED_LOCATION" in msg or "INVALID_HORIZON" in msg) else 400
+        status_code = 422 if any(k in msg for k in ("DUAL_TAGGED_LOCATION", "INVALID_HORIZON", "INVALID_RECORD_DATE", "NONEXISTENT_DST_LOCAL_TIME")) else 400
         raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
@@ -71,7 +71,7 @@ async def import_actuals_csv(
         return ReconciliationService(db).import_actuals_csv(site_id=site_id, csv_bytes=raw)
     except ValueError as exc:
         msg = str(exc)
-        status_code = 422 if ("DUAL_TAGGED_LOCATION" in msg or "INVALID_HORIZON" in msg) else 400
+        status_code = 422 if any(k in msg for k in ("DUAL_TAGGED_LOCATION", "INVALID_HORIZON", "INVALID_RECORD_DATE", "NONEXISTENT_DST_LOCAL_TIME")) else 400
         raise HTTPException(status_code=status_code, detail=msg) from exc
 
 

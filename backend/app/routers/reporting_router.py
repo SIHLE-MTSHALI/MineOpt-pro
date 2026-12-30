@@ -582,8 +582,14 @@ def get_executive_pack(
         if sv
         else []
     )
+    from ..services.budget_service import _parse_strict_bool
+
     total_t = sum(float(t.planned_quantity or 0.0) for t in tasks)
-    coal_t = sum(float(t.planned_quantity or 0.0) for t in tasks if (t.kpi_tags or {}).get("is_coal"))
+    coal_t = sum(
+        float(t.planned_quantity or 0.0)
+        for t in tasks
+        if _parse_strict_bool((t.kpi_tags or {}).get("is_coal")) is True
+    )
     waste_t = max(0.0, total_t - coal_t)
     sr = round(waste_t / coal_t, 3) if coal_t > 0 else None
 
