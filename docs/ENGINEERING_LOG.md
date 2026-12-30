@@ -4,6 +4,14 @@ Structured log of every versioned remediation and feature milestone, linking sem
 
 ---
 
+## v2.55.0 — 2026-12-30 — Wave 44: Operational Controls, Docs Overhaul & RC Freeze
+
+- **GitHub Issue:** `#234`
+- **Key Changes:**
+  - `docs/monitoring/alerts.yml`, `docs/monitoring/prometheus.yml`, `scripts/backup_and_verify.sh`, `docker-compose.ops.yml`: `DEP-8-06` deployable Prometheus alerting rules (verified against emitted counters in `backend/app`), pure Unix LF automated backup + ephemeral `pg_restore` verification script, optional `ops`/`backup` Compose overlay validated via `docker compose config -q`.
+  - `docs/OPERATIONS_RUNBOOK.md`, `CONTRIBUTING.md`, `docs/DEVELOPER_GUIDE.md`, `README.md`: RPO/RTO targets, TLS 1.2/1.3 & `set_real_ip_from` proxy examples, DB/Redis password guidance, single `MINEOPT_MIGRATION_ALLOW_DESTRUCTIVE=true` policy, Pillow `13.0.0` / `CVE-2026-137940` note, `Python 3.12+` / `Node.js 20+` alignment, removed stale `src/` Dash reference, updated `README.md` to `v2.55.0` with exact verified counts (`706` backend, `2` root, `26` suites / `73` frontend tests, `75` ORM / `76` physical tables, `36` mounted routers), zero PII/competitor names.
+  - `backend/tests/test_eighth_audit_wave44_ops_docs_rc.py`: 4 RC freeze verification tests covering YAML/metric parity, Unix LF script guards, Compose mounts, lockfile/README version sync, runbook completeness, and competitor-name hygiene.
+
 ## v2.54.0 — 2026-12-30 — Wave 43: Export Accuracy, Phased 3D DXF, Version-Scoped Shifts & UI State Sync
 
 - **GitHub Issue:** `#233`

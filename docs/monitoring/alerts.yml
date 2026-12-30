@@ -1,0 +1,90 @@
+# Note: Backend counters are lazily emitted on first increment (absent at 0).
+# Each rule uses `(increase(m[W]) OP N) or ((m OP N) unless (m offset W))` so the first rare event fires immediately.
+# Trade-off: after a fresh Prometheus start or scrape gap > W, pre-existing counters >= N may alert once for up to W.
+groups:
+  - name: mineopt_availability_and_errors
+    rules:
+      - alert: MineOptBackendDown
+        expr: up{job="mineopt-backend"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MineOpt Pro backend scrape target is down"
+          description: "Prometheus cannot scrape /health/metrics on {{ $labels.instance }} for more than 2 minutes."
+
+      - alert: MineOptUnhandledExceptions
+        expr: (increase(mineopt_unhandled_exceptions_total[10m]) >= 5) or ((mineopt_unhandled_exceptions_total >= 5) unless (mineopt_unhandled_exceptions_total offset 10m))
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MineOpt Pro unhandled server exception spike"
+          description: "Detected {{ $value }} unhandled backend exceptions in the last 10 minutes. Inspect structured logs by correlation_id."
+
+  - name: mineopt_security_and_access
+    rules:
+      - alert: MineOptCrossSiteAccessDeniedSpike
+        expr: (increase(mineopt_cross_site_denied_total[10m]) >= 5) or ((mineopt_cross_site_denied_total >= 5) unless (mineopt_cross_site_denied_total offset 10m))
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cross-site tenant access denials spiked"
+          description: "Detected {{ $value }} cross-site tenant access denials in the last 10 minutes."
+
+      - alert: MineOptAuthzDeniedSpike
+        expr: (increase(mineopt_authz_denied_total[10m]) >= 20) or ((mineopt_authz_denied_total >= 20) unless (mineopt_authz_denied_total offset 10m))
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Authorization denials spiked"
+          description: "Detected {{ $value }} authorization denials in the last 10 minutes."
+
+      - alert: MineOptRateLimitSpike
+        expr: (increase(mineopt_rate_limited_total[5m]) >= 25) or ((mineopt_rate_limited_total >= 25) unless (mineopt_rate_limited_total offset 5m))
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API rate limit rejections spiked"
+          description: "Detected {{ $value }} HTTP 429 rate-limit rejections in the last 5 minutes."
+
+  - name: mineopt_engineering_integrity
+    rules:
+      - alert: MineOptMassBalanceViolation
+        expr: (increase(mineopt_mass_balance_violation_total[15m]) > 0) or ((mineopt_mass_balance_violation_total > 0) unless (mineopt_mass_balance_violation_total offset 15m))
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Material flow mass-balance violation detected"
+          description: "Detected {{ $value }} mass-balance violation event(s) in the last 15 minutes. Halt downstream publishing and inspect flow run logs."
+
+      - alert: MineOptSolverInfeasibleSpike
+        expr: (increase(mineopt_solver_infeasible_total[30m]) >= 3) or ((mineopt_solver_infeasible_total >= 3) unless (mineopt_solver_infeasible_total offset 30m))
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated infeasible optimization runs"
+          description: "Detected {{ $value }} infeasible optimization runs (production, flow, or shift) in the last 30 minutes."
+
+      - alert: MineOptSolverFallbackActivated
+        expr: (increase(mineopt_solver_fallback_total[30m]) > 0) or ((mineopt_solver_fallback_total > 0) unless (mineopt_solver_fallback_total offset 30m))
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Production optimizer fallback mode triggered"
+          description: "Detected {{ $value }} solver fallback event(s) in the last 30 minutes. Verify optimality gap and solver limits."
+
+      - alert: MineOptNonBankableValuationSpike
+        expr: (increase(mineopt_non_bankable_valuation_total[1h]) >= 5) or ((mineopt_non_bankable_valuation_total >= 5) unless (mineopt_non_bankable_valuation_total offset 1h))
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: "Repeated non-bankable budget valuations"
+          description: "Detected {{ $value }} non-bankable valuation evaluations in the last hour."
